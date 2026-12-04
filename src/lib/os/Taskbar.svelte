@@ -78,6 +78,7 @@
   });
 
   function pickerLabel(win: (typeof $windowStore)[number], fallback: string): string {
+    if (win.characterDraft) return 'New Character';
     if (win.appId === 'story-player') return 'Story Player';
     // FocusedGraph: synthesize a name from the focal set since FG
     // windows aren't bound to a single entity.
@@ -123,7 +124,7 @@
     }
     for (const win of $windowStore) {
       // Child appIds (e.g. focused-graph) are hoisted to their parent dock group.
-      const targetAppId = APP_CATALOG[win.appId].parent ?? win.appId;
+      const targetAppId = win.characterDraft ? 'character-editor' : APP_CATALOG[win.appId].parent ?? win.appId;
       const group = map.get(targetAppId);
       if (group) group.windows.push(win);
     }

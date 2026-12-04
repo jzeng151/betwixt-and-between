@@ -13,6 +13,8 @@
     height: number;
     zIndex: number;
     minimized: boolean;
+    keepMounted?: boolean;
+    closeDisabled?: boolean;
     maximized: boolean;
     restoreBounds?: WindowBounds | null;
     bare?: boolean;
@@ -21,7 +23,7 @@
     children?: import('svelte').Snippet;
   }
 
-  let { id, title, x, y, width, height, zIndex, minimized, maximized, restoreBounds = null, bare = false, compact = false, alwaysOnTop = false, children }: Props = $props();
+  let { id, title, x, y, width, height, zIndex, minimized, keepMounted = false, closeDisabled = false, maximized, restoreBounds = null, bare = false, compact = false, alwaysOnTop = false, children }: Props = $props();
 
   const effectiveZ = $derived(alwaysOnTop ? PIN_Z_BASE + zIndex : zIndex);
 
@@ -54,13 +56,13 @@
 
   function restoreFocus() {
     queueMicrotask(() => {
-      if (returnFocus?.isConnected && !returnFocus.closest('[aria-hidden="true"]')) {
+      if (returnFocus?.isConnected && !returnFocus.closest('[aria-hidden="true"], [hidden]')) {
         const owner = returnFocus.closest<HTMLElement>('.window');
         if (owner?.dataset.windowId) windowStore.focus(owner.dataset.windowId);
         returnFocus.focus();
         return;
       }
-      const fallback = [...document.querySelectorAll<HTMLElement>('.window')]
+      const fallback = [...document.querySelectorAll<HTMLElement>('.window:not([hidden])')]
         .sort((a, b) => Number(a.style.zIndex) - Number(b.style.zIndex))
         .at(-1);
       if (fallback?.dataset.windowId) windowStore.focus(fallback.dataset.windowId);
@@ -274,7 +276,7 @@
 
 <svelte:window onmousemove={onMousemove} onmouseup={onMouseup} onblur={endDrag} onresize={updateViewport} onkeydown={cancelDrag} />
 
-{#if !minimized}
+{#if !minimized || keepMounted}
   {#if preview}
     <div class="snap-preview" aria-hidden="true" style={`left:${preview.x}px; top:${preview.y}px; width:${preview.width}px; height:${preview.height}px; z-index:${effectiveZ + 1}`}></div>
   {/if}
@@ -282,6 +284,7 @@
   <div
     bind:this={windowElement}
     class="window"
+    hidden={minimized}
 	data-window-id={id}
     class:maximized
     class:compact
@@ -324,6 +327,7 @@
         <button
           class="win-control close"
           aria-label="Close"
+          disabled={closeDisabled}
           onclick={(e) => { e.stopPropagation(); windowStore.close(id); }}
         >×</button>
         <button
@@ -377,6 +381,8 @@
     min-width: 280px;
     min-height: 200px;
   }
+
+  .window[hidden] { display: none; }
 
   .window.compact {
     min-width: 240px;

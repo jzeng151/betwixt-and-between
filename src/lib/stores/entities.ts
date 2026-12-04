@@ -186,10 +186,17 @@ function createEntityStore() {
 	async function createEntity(
 		type: EntityType,
 		name: string,
-		options?: { data?: unknown; parentId?: string | null; position?: number | null }
+		options?: {
+			data?: unknown;
+			parentId?: string | null;
+			position?: number | null;
+			notes?: Array<{ name: string; body: string }>;
+			retryKey?: symbol;
+		}
 	): Promise<Entity> {
 		const body: Record<string, unknown> = { type, name };
 		if (options?.data !== undefined) body.data = options.data;
+		if (options?.notes?.length) body.notes = options.notes;
 		if (options?.parentId !== undefined) body.parentId = options.parentId;
 		if (options?.position !== undefined) body.position = options.position;
 
@@ -197,13 +204,17 @@ function createEntityStore() {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(body)
-		});
+		}, { retryKey: options?.retryKey });
 		if (!res.ok) throw new Error(await res.text());
 		const created: Entity = await res.json();
 		const needsFreshSnapshot = await settleSnapshotBeforeCreate();
-		if (created.type === 'Note') notesStore.invalidateEntries();
+		if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
 		upsertEntities([created]);
-		if (needsFreshSnapshot) {
+		if (options?.notes?.length) {
+			// The response is the confirmed character, not its newly attached notes.
+			// A failed refresh must not invite a second POST for an already saved draft.
+			void Promise.allSettled([refreshAfterMutation(), relationships.load()]);
+		} else if (needsFreshSnapshot) {
 			entitySnapshotReady.set(true);
 			await replaceSnapshot().catch(() => {});
 		}

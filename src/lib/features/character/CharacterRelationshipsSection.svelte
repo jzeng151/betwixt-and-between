@@ -16,9 +16,10 @@
 	interface Props {
 		entityId: string;
 		readOnly: boolean;
+		draft?: boolean;
 		onError: (msg: string) => void;
 	}
-	const { entityId, readOnly, onError }: Props = $props();
+	const { entityId, readOnly, draft = false, onError }: Props = $props();
 
 	const REL_GROUPS: { label: string; type: RelationshipType }[] = [
 		{ label: 'Allies',      type: 'allied_with' },
@@ -114,9 +115,10 @@
 				{#if !readOnly}
 					<button
 						class="chip-add"
+						disabled={draft}
 						class:chip-add-open={pickerGroup === group.type}
 						onclick={() => (pickerGroup = pickerGroup === group.type ? null : group.type)}
-						title="Add {group.label}"
+						title={draft ? 'Save the character before adding relationships' : `Add ${group.label}`}
 					>+</button>
 				{/if}
 				{#if !readOnly && pickerGroup === group.type}

@@ -1,0 +1,152 @@
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { clearAll } from './helpers/db.js';
+import { E2E_USER_HEADERS } from './pglite-config.js';
+
+test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 1440, height: 1000 } });
+test.beforeEach(async ({ page, request }) => {
+	await clearAll(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+});
+
+async function openDraft(page: Page) {
+	const writes: string[] = [];
+	page.on('request', r => {
+		const path = new URL(r.url()).pathname;
+		if (/^\/api\/(entities|relationships|notes)(\/|$)/.test(path) && r.method() !== 'GET') writes.push(`${r.method()} ${path}`);
+	});
+	await page.goto('/app');
+	const launcher = page.getByRole('button', { name: 'Create a character', exact: true });
+	await launcher.click();
+	const win = page.getByRole('dialog').filter({ has: page.getByRole('region', { name: 'Character details' }) });
+	const name = win.locator('.entity-detail-title input');
+	await expect(name).toBeFocused();
+	return { win, name, launcher, writes };
+}
+
+async function expectEmpty(request: APIRequestContext) {
+	for (const path of ['/api/entities', '/api/relationships']) {
+		const response = await request.get(path);
+		expect(response.ok()).toBe(true);
+		expect(await response.json()).toEqual([]);
+	}
+}
+
+test('minimize/restore keeps edit mode and the focused field; Cancel leaves no character', async ({ page, request }) => {
+	const { win, launcher, writes } = await openDraft(page);
+	const affiliation = win.getByPlaceholder('Affiliation');
+	await affiliation.fill('Unblurred text');
+	// Invoke the chrome without moving focus first, like a keyboard/programmatic minimize.
+	await win.getByRole('button', { name: 'Minimize' }).dispatchEvent('click');
+	await expect(win).toBeHidden();
+	await page.getByTitle('Characters', { exact: true }).hover();
+	await page.getByRole('button', { name: /New Character.*Minimized/ }).click();
+	await expect(affiliation).toHaveValue('Unblurred text');
+	await win.getByRole('button', { name: 'Cancel' }).click();
+	await expect(launcher).toBeFocused();
+	await page.reload();
+	await expect(launcher).toBeVisible();
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+});
+
+test('Cancel with a blurred edit and an attached note needs neither autosave nor a successful refresh', async ({ page, request }) => {
+	const { win, name, launcher, writes } = await openDraft(page);
+	await page.route('**/api/entities/*', r => r.request().method() === 'PATCH' ? r.fulfill({ status: 503 }) : r.continue());
+	await page.route('**/api/relationships', r => r.request().method() === 'GET' ? r.fulfill({ status: 503 }) : r.continue());
+	await name.fill('Discard me');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await win.getByPlaceholder('Write the note…').fill('Discard the note too');
+	await win.getByRole('button', { name: 'Cancel' }).click();
+	await expect(launcher).toBeFocused();
+	await expect(win).toHaveCount(0);
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+	const target = await (await request.post('/api/stories', { data: { name: 'After cancel' } })).json();
+	await page.getByTitle('Settings', { exact: true }).click();
+	const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+	await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+	await settings.getByRole('button', { name: `Open ${target.name}`, exact: true }).click();
+	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
+});
+
+test('Close and reload drop the draft, its notes, and its window metadata', async ({ page, request }) => {
+	const { win, name, launcher, writes } = await openDraft(page);
+	await name.fill('Ephemeral');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await win.getByRole('button', { name: 'Close', exact: true }).click();
+	await expect(launcher).toBeFocused();
+	await launcher.click();
+	await expect(name).toHaveValue('New Character');
+	await expect(win.getByText('No notes yet.')).toBeVisible();
+	await page.reload();
+	await expect(launcher).toBeVisible();
+	await expect(page.getByRole('dialog')).toHaveCount(0);
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+});
+
+test('a minimized draft does not appear in another story or on return', async ({ page, request }) => {
+	const { win, name, launcher, writes } = await openDraft(page);
+	await name.fill('Only in the first draft');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await win.getByRole('button', { name: 'Minimize' }).click();
+	const original = page.url();
+	const other = await (await request.post('/api/stories', { data: { name: 'Isolated draft' } })).json();
+	await page.goto(`/app?story=${other.id}`);
+	await launcher.click();
+	await expect(name).toHaveValue('New Character');
+	await expect(win.getByText('No notes yet.')).toBeVisible();
+	await page.goto(original);
+	await expect(launcher).toBeVisible();
+	await expect(page.locator('[data-window-id]')).toHaveCount(0);
+	// A restored minimized window may have no DOM at all. Check the layout snapshots too.
+	const windows = await page.evaluate(() => Object.keys(sessionStorage)
+		.filter(key => key.startsWith('betwixt-windows-v1'))
+		.flatMap(key => JSON.parse(sessionStorage.getItem(key)!).windows));
+	expect(windows).toEqual([]);
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+});
+
+test('failed Done retains fields and note; retry saves both and their link once', async ({ page, request }) => {
+	const { win, name, writes } = await openDraft(page);
+	await name.fill('Aster');
+	await win.getByPlaceholder('Affiliation').fill('The watch');
+	await win.locator('.entity-detail-body textarea').fill('Find the map.');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await win.getByRole('button', { name: 'Rename', exact: true }).click();
+	await win.locator('.note-title input').fill('Clue');
+	await win.getByPlaceholder('Write the note…').fill('Look north.');
+	expect(writes).toEqual([]);
+	await page.route('**/api/entities', r => r.fulfill({ status: 503 }), { times: 1 });
+	const done = win.getByRole('button', { name: 'Done editing' });
+	await done.click();
+	await expect(win.getByRole('alert')).toContainText(/save/i);
+	await expect(name).toHaveValue('Aster');
+	await expect(win.getByPlaceholder('Write the note…')).toHaveValue('Look north.');
+	await expectEmpty(request);
+	await done.click();
+	const saved = page.getByRole('dialog', { name: 'Aster', exact: true });
+	await expect(saved.locator('summary')).toContainText('Clue');
+	await page.reload();
+	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Aster');
+	await expect(saved.getByText('The watch', { exact: true })).toBeVisible();
+	await expect(saved.locator('.entity-detail-body')).toContainText('Find the map.');
+	await saved.locator('summary').click();
+	await expect(saved.locator('.note-body')).toContainText('Look north.');
+	expect(writes).toEqual(['POST /api/entities', 'POST /api/entities']);
+	expect(await (await request.get('/api/entities')).json()).toHaveLength(2);
+	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of' }]);
+});
+
+test('a refresh failure after Done is not a failed save', async ({ page, request }) => {
+	const { win, name, writes } = await openDraft(page);
+	await name.fill('Saved once');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await page.route('**/api/relationships', r => r.fulfill({ status: 503 }));
+	await win.getByRole('button', { name: 'Done editing' }).click();
+	const saved = page.getByRole('dialog', { name: 'Saved once', exact: true });
+	await expect(saved.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+	expect(writes).toEqual(['POST /api/entities']);
+	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of' }]);
+});

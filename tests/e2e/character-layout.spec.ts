@@ -16,22 +16,24 @@ async function resize(page: Page, win: Locator, width: number, height: number) {
   await expect.poll(async () => (await win.boundingBox())?.height).toBe(height);
 }
 
-for (const mode of ['new', 'view', 'edit'] as const) {
-  test(`character portrait and lower sections remain reachable in ${mode} mode`, async ({ page, request }) => {
-    if (mode !== 'new') {
+for (const mode of ['draft', 'new', 'view', 'edit'] as const) {
+  test(`character portrait and lower sections remain reachable in ${mode} mode`, async ({ page, request }, testInfo) => {
+    if (mode === 'view' || mode === 'edit') {
       const character = await request.post('/api/entities', { data: { type: 'Character', name: 'Aster', data: { motivation: 'Find home', body: 'A memory.\n'.repeat(64) } } });
       const note = await request.post('/api/entities', { data: { type: 'Note', name: 'Field notes' } });
       const rel = await request.post('/api/relationships', { data: { fromId: (await note.json()).id, toId: (await character.json()).id, type: 'note_of' } });
       expect(rel.ok()).toBeTruthy();
     }
     await page.goto('/app');
-    if (mode === 'new') {
+    if (mode === 'draft') {
+      await page.getByRole('button', { name: 'Create a character' }).click();
+    } else if (mode === 'new') {
       await page.getByTitle('Characters', { exact: true }).click();
       await page.getByRole('button', { name: '+ New', exact: true }).click();
     } else {
       await page.getByRole('button', { name: /Aster Character/ }).click();
     }
-    const win = page.getByRole('dialog', { name: mode === 'new' ? 'New Character' : 'Aster', exact: true });
+    const win = page.getByRole('dialog', { name: mode === 'draft' || mode === 'new' ? 'New Character' : 'Aster', exact: true });
     if (mode === 'edit') await win.getByRole('button', { name: 'Edit', exact: true }).click();
     const avatar = win.locator('.avatar-lg');
     for (const height of [586, 340, 740]) {
@@ -41,6 +43,9 @@ for (const mode of ['new', 'view', 'edit'] as const) {
       await page.keyboard.press('Home');
       // Intersection includes clipping by *every ancestor*: a portrait sliver above Style fails.
       await expect(avatar).toBeInViewport({ ratio: 0.99 });
+      if (mode === 'draft' && height === 586) {
+        await win.screenshot({ path: testInfo.outputPath('first-character-600x586.png') });
+      }
       if (mode !== 'view') {
         await expect(win.locator('.hfield-select')).toBeInViewport({ ratio: 0.99 });
         await win.getByPlaceholder('Affiliation').focus();
@@ -52,7 +57,9 @@ for (const mode of ['new', 'view', 'edit'] as const) {
         await win.locator('.entity-detail-body textarea').scrollIntoViewIfNeeded();
         await expect(win.locator('.entity-detail-body textarea')).toBeInViewport({ ratio: 0.99 });
       }
-      const last = mode === 'view' ? win.locator('summary') : win.getByRole('button', { name: 'Delete character' });
+      const last = mode === 'view' ? win.locator('summary') : win.getByRole('button', {
+        name: mode === 'draft' ? '+ Add note' : 'Delete character'
+      });
       // Scroll the entry itself via the keyboard (not the outer desktop).
       await entry.focus();
       await page.keyboard.press('End');

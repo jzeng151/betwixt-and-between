@@ -28,8 +28,6 @@
 -->
 
 <script module lang="ts">
-
-	import { windowStore } from '$lib/os/windows-store.js';
 	// IDs of entities freshly created via a "+ New" affordance elsewhere.
 	// Callers add the id BEFORE calling windowStore.open('entity-detail', id);
 	// the next EntityDetail mount that matches consumes the entry and lands
@@ -37,19 +35,13 @@
 	// `pendingEditMode` in CharacterEditor.svelte:4 — same pattern for the
 	// universal entity-detail surface.
 	export const pendingEditMode = new Set<string>();
-	const discardableCharacters = new Set<string>();
-
-	// Like Wiki and Characters → + New, the autosaving detail form needs a real ID.
-	export function openNewCharacter(id: string) {
-		discardableCharacters.add(id);
-		pendingEditMode.add(id);
-		windowStore.openForEntity(id, 'Character');
-	}
 </script>
 
 <script lang="ts">
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
-	import { entities, type Entity } from '$lib/stores/entities.js';
+	import { onDestroy } from 'svelte';
+	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
@@ -66,6 +58,9 @@
 
 	interface Props {
 		entityId: string | null;
+		characterDraft?: boolean;
+		onDraftSaved?: (id: string) => void;
+		onDraftSaving?: (saving: boolean) => void;
 		/** Called when the user clicks Close on the side-panel chrome. */
 		onClose?: () => void;
 		/** True when hosted inside a popout Window (hides the
@@ -80,14 +75,20 @@
 
 	const {
 		entityId,
+		characterDraft = false,
+		onDraftSaved,
+		onDraftSaving,
 		onClose,
 		isPopout = false,
 		initialMode = 'view'
 	}: Props = $props();
 
-	const entity = $derived(
-		entityId ? ($entities as Entity[]).find((e) => e.id === entityId) : null
-	);
+	// The window is rekeyed on Done, remounting the ordinary editor with a real ID.
+	// svelte-ignore state_referenced_locally
+	const draft = characterDraft ? provideCharacterDraft() : null;
+	const entities = draft ?? persistedEntities;
+	const entity = $derived($entities.find(e => e.id === (draft?.id ?? entityId)));
+	onDestroy(() => draft?.dispose());
 
 	// View/edit mode (Block 5). Default 'view'; resets to initialMode on entityId change.
 	// Freshly-created entities flagged in `pendingEditMode` land in 'edit' so
@@ -99,10 +100,7 @@
 	// svelte-ignore state_referenced_locally
 	if (_initialPending && entityId != null) pendingEditMode.delete(entityId);
 	// svelte-ignore state_referenced_locally
-	let mode = $state<'view' | 'edit'>(_initialPending ? 'edit' : initialMode);
-	// Only the initial editing session launched from the empty workspace is discardable.
-	// svelte-ignore state_referenced_locally
-	let discardOnCancel = $state(isPopout && entityId != null && discardableCharacters.delete(entityId));
+	let mode = $state<'view' | 'edit'>(draft || _initialPending ? 'edit' : initialMode);
 	// Only reset when entityId changes to a different value — not on every
 	// prop re-evaluation. Using a plain variable (not $state) so the effect
 	// doesn't track it and avoids an extra re-run cycle.
@@ -111,7 +109,7 @@
 	$effect(() => {
 		if (entityId !== _prevEntityId) {
 			_prevEntityId = entityId;
-			discardOnCancel = false;
+
 			copyStatus = 'idle';
 			if (entityId && pendingEditMode.has(entityId)) {
 				pendingEditMode.delete(entityId);
@@ -218,13 +216,36 @@
 	let confirmingDelete = $state(false);
 	let deleting = $state(false);
 	let deleteError = $state<string | null>(null);
+	let saving = $state(false);
+	let saveError = $state('');
+	async function finishEdit() {
+		if (!draft) {
+			mode = mode === 'view' ? 'edit' : 'view';
+			return;
+		}
+		if (saving) return;
+		// Some input methods activate Done without moving focus from the last field.
+		if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+		saving = true;
+		saveError = '';
+		onDraftSaving?.(true);
+		try {
+			const created = await draft.save();
+			onDraftSaved?.(created.id);
+		} catch {
+			saveError = "Couldn't save character. Your draft is still here. Try Done again.";
+		} finally {
+			saving = false;
+			onDraftSaving?.(false);
+		}
+	}
 
 	async function confirmDelete() {
 		if (!entity) return;
 		deleting = true;
 		deleteError = null;
 		try {
-			await entities.deleteEntity(entity.id);
+			await persistedEntities.deleteEntity(entity.id);
 			confirmingDelete = false;
 			onClose?.();
 		} catch (err) {
@@ -248,7 +269,7 @@
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="entity-detail-host" data-entity-id={entity.id} data-entity-type={entity.type}
+	<div class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
@@ -256,14 +277,14 @@
 			<div class="entity-detail-eyebrow-row">
 				<span class="entity-detail-eyebrow">{eyebrowFor(entity)}</span>
 				<div class="entity-detail-actions">
-					<button type="button" class="copy-link" onclick={() => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name)}>Send to whiteboard…</button>
-					<button type="button" class="copy-link" onclick={copyWikiLink}>Copy Wiki link</button>
+					<button type="button" class="copy-link" disabled={!!draft} onclick={() => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name)}>Send to whiteboard…</button>
+					<button type="button" class="copy-link" disabled={!!draft} onclick={copyWikiLink}>Copy Wiki link</button>
 					{#if mode === 'edit'}
 						<button
 							type="button"
 							class="mode-cancel"
 							onmousedown={(event) => event.preventDefault()}
-							onclick={() => discardOnCancel ? confirmDelete() : cancelEdit()}
+							onclick={() => draft ? onClose?.() : cancelEdit()}
 							disabled={deleting}
 						>Cancel</button>
 					{/if}
@@ -273,9 +294,9 @@
 						aria-label={mode === 'view' ? 'Edit' : 'Done editing'}
 						title={mode === 'view' ? 'Edit' : 'Done editing'}
 						disabled={deleting}
-						onclick={() => { discardOnCancel = false; mode = mode === 'view' ? 'edit' : 'view'; }}
+						onclick={finishEdit}
 					>
-						{mode === 'view' ? 'Edit' : 'Done'}
+						{saving ? 'Saving…' : mode === 'view' ? 'Edit' : 'Done'}
 					</button>
 					{#if !isPopout && onClose}
 						<button
@@ -291,7 +312,7 @@
 			{#if copyStatus === 'failed'}
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
-			{#if discardOnCancel && deleteError}<p role="alert">Could not discard character. Please try again.</p>{/if}
+			{#if saveError}<p role="alert">{saveError}</p>{/if}
 			<div class="entity-detail-title">
 				{#if mode === 'edit'}
 					<InlineEdit value={entity.name} onSave={rename} forceEditing />
@@ -369,7 +390,7 @@
 			<NotesSection entityId={entity.id} readOnly={mode === 'view'} />
 		{/if}
 
-		{#if mode !== 'view'}
+		{#if mode !== 'view' && !draft}
 		<div class="entity-detail-footer">
 			{#if confirmingDelete}
 				<div class="delete-confirm">
