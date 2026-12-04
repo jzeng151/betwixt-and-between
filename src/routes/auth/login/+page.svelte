@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { authClient } from '$lib/auth-client';
-	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import type { PageData } from './$types.js';
 
 	// Server-driven Google button visibility (Codex P2 fix). +page.server.ts
@@ -16,6 +15,7 @@
 	let error = $state('');
 	let sent = $state(false);
 	const showGoogle = $derived(data.googleEnabled);
+	const signOutUnconfirmed = $derived(page.url.searchParams.get('signOut') === 'unconfirmed');
 
 	async function handleMagicLink(e: Event) {
 		e.preventDefault();
@@ -43,11 +43,15 @@
 	}
 </script>
 
+<svelte:head>
+	<title>{signOutUnconfirmed ? 'Sign-out not confirmed' : 'Sign in'} — Betwixt &amp; Between</title>
+</svelte:head>
+
 <div class="login-card">
 	<h1>Welcome to Betwixt</h1>
 	<p class="subtitle">Sign in to your writing workspace</p>
 
-	{#if $page.url.searchParams.get('signOut') === 'unconfirmed'}
+	{#if signOutUnconfirmed}
 		<p class="error" role="alert">Your workspaces were closed, but sign-out could not be confirmed. You may still be signed in. <a href="/app">Return to the workspace</a> to try again.</p>
 	{/if}
 
