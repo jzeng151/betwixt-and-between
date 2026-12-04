@@ -40,13 +40,13 @@ for (const source of ['Wiki', 'Story Graph', 'Focused Graph'] as const) test(`${
     await win.getByRole('complementary').getByRole('button', { name: b.name, exact: true }).press('Shift+F10');
     await expect(page.getByRole('menuitem', { name: 'Open focused graph', exact: true })).toBeVisible();
   } else {
-    const first = win.getByRole('button', { name: `Open ${a.name}`, exact: true });
+    const first = win.getByRole('button', { name: `Open ${a.name} Character`, exact: true });
     await first.click({ button: 'right' });
     if (source === 'Focused Graph') {
       await page.getByRole('menuitem', { name: 'Open Focused Graph', exact: true }).click();
       win = page.locator('.window').filter({ has: page.locator('.fg') });
     } else await page.keyboard.press('Escape');
-    await win.getByRole('button', { name: `Open ${b.name}`, exact: true }).click({ button: 'right' });
+    await win.getByRole('button', { name: `Open ${b.name} Location`, exact: true }).click({ button: 'right' });
   }
   await send(page, request, b);
 });
@@ -81,7 +81,7 @@ test('Timeline sends the exact act, scene, palette item and interval without cha
     ['.act-name', act, true], ['.scene-cell', scene, false],
     ['.palette-item', character, true], ['.bar-activate', character, false]
   ] as const) {
-    await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+    await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
     const search = page.getByRole('combobox', { name: 'Search this story and apps' });
     await search.fill('Timeline'); await search.press('Enter');
     const timeline = page.getByRole('dialog', { name: 'Timeline', exact: true });

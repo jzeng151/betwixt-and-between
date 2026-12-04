@@ -54,7 +54,7 @@ test.describe('Story Player window', () => {
 
 		await page.setViewportSize({ width: 320, height: 650 });
 		await page.getByRole('button', { name: 'Continue at this size' }).click();
-		await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+		await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
 		const search = page.getByRole('dialog', { name: 'Command palette' }).getByRole('combobox');
 		await search.fill('Act A');
 		await search.press('Enter');
