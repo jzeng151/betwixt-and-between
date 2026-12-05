@@ -328,7 +328,6 @@
       <button
         type="button"
         class="titlebar-action"
-        aria-label="Set current size and position as default"
         title="Set current size & position as default"
         onclick={(e) => { e.stopPropagation(); windowStore.setAsDefault(id); }}
       >Set default</button>

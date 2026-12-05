@@ -13,7 +13,7 @@ async function start(page: Page) {
 }
 
 async function app(page: Page, name: string) {
-  await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+  await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
   const search = page.getByRole('combobox', { name: 'Search this story and apps' });
   await search.fill(name);
   await search.press('Enter');

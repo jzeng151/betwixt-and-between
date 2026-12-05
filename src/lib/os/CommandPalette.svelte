@@ -108,8 +108,8 @@
 
 <svelte:window onkeydown={globalKeydown} />
 
-<button bind:this={trigger} class="launcher" title="Command palette (Ctrl/Cmd+K)" aria-label="Command palette" aria-keyshortcuts="Control+k Meta+k" onclick={show}>
-  <Search size={16} aria-hidden="true" /><span>Search</span>
+<button bind:this={trigger} class="launcher" title="Search/command palette (Ctrl/Cmd+K)" aria-keyshortcuts="Control+k Meta+k" onclick={show}>
+  <Search size={16} aria-hidden="true" /><span>Search/command palette</span>
 </button>
 
 <dialog bind:this={dialog} aria-label="Command palette" onclose={() => { open = false; }} onkeydown={keydown} onclick={backdrop}>

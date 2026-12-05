@@ -204,7 +204,6 @@
 				class="map-variant-chip"
 				onclick={onOpenVariantForm}
 				title="Edit variant scene range"
-				aria-label="Edit variant scene range"
 			>
 				{variantLabel(activeMap)}
 			</button>

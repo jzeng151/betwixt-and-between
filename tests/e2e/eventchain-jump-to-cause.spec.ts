@@ -92,8 +92,8 @@ test.describe('EventChain click-to-jump', () => {
 		const storyGraph = await openWindow(page, 'Story Graph');
 
 		// Both Event nodes must be on the graph for the edge to render.
-		await expect(storyGraph.locator('.node[aria-label="Open Cause"]')).toBeVisible();
-		await expect(storyGraph.locator('.node[aria-label="Open Effect"]')).toBeVisible();
+		await expect(storyGraph.getByRole('button', { name: 'Open Cause Event', exact: true })).toBeVisible();
+		await expect(storyGraph.getByRole('button', { name: 'Open Effect Event', exact: true })).toBeVisible();
 
 		// The scoped caused_by edge exposes the clickable hit-area. Its presence
 		// proves StoryGraph derived `clickable` and plumbed it through GraphCanvas.

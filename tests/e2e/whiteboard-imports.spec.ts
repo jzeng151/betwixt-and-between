@@ -11,7 +11,7 @@ async function start(page: Page) {
   await page.goto('/app'); await loaded;
 }
 async function app(page: Page, name: string) {
-  await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+  await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
   await page.getByRole('combobox', { name: 'Search this story and apps' }).fill(name); await page.getByRole('combobox', { name: 'Search this story and apps' }).press('Enter');
   return page.getByRole('dialog', { name, exact: true });
 }
@@ -57,7 +57,7 @@ test('imports the filtered graph as an editable frozen diagram with live source 
   const relationship = await (await request.post('/api/relationships', { data: { fromId: a.id, toId: b.id, type: 'allied_with', label: 'Trust at dusk' } })).json();
   await request.post('/api/relationships', { data: { fromId: a.id, toId: b.id, type: 'rivals', label: 'Hidden rivalry' } });
   await start(page); const graph = await app(page, 'Story Graph');
-  await expect(graph.getByRole('button', { name: 'Open Mara', exact: true })).toBeVisible();
+  await expect(graph.getByRole('button', { name: 'Open Mara Character', exact: true })).toBeVisible();
   await graph.getByRole('button', { name: 'Toggle rivals edges', exact: true }).click();
   const canvas = graph.getByRole('application', { name: 'Graph canvas' });
   await canvas.focus(); await canvas.press('Shift+F10');
@@ -87,7 +87,7 @@ test('captures a focused graph snapshot with labels hidden and retries an upload
   await request.post('/api/entities', { data: { type: 'Character', name: 'Outside this view' } });
   await request.post('/api/relationships', { data: { fromId: a.id, toId: b.id, type: 'rivals', label: 'A disputed debt' } });
   await start(page); const graph = await app(page, 'Story Graph');
-  await graph.getByRole('button', { name: 'Open Mara', exact: true }).click({ button: 'right' });
+  await graph.getByRole('button', { name: 'Open Mara Character', exact: true }).click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Open Focused Graph', exact: true }).click();
   const focused = page.locator('.window').filter({ has: page.locator('.fg') });
   await expect(focused.locator('.node')).toHaveCount(2);
