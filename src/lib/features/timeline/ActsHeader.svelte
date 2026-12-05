@@ -1028,6 +1028,10 @@
 		width: 2px;
 		background: rgba(200, 148, 42, 0.55);
 	}
+	.act-name,
+	.break-btn {
+		min-height: 24px;
+	}
 	.act-name {
 		background: none;
 		border: 0;
