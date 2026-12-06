@@ -395,7 +395,7 @@
   }
   @media (max-width: 600px) {
     .taskbar { padding: 2px; }
-    .dock { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; gap: 2px; }
+    .dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; gap: 2px; }
     .dock-btn { width: 100%; padding: 0 2px; gap: 2px; }
     .dock-label { font-size: 11px; }
     .window-picker { position: fixed; bottom: var(--taskbar-height); }

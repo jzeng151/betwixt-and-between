@@ -13,6 +13,25 @@ async function openWorkspace(page: Page, url = '/app') {
   await mounted;
 }
 
+for (const width of [320, 375]) {
+  test(`palette launcher label fits its button at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Continue at this size' }).click();
+    const launcher = page.getByRole('button', { name: 'Search/command palette', exact: true });
+    const text = launcher.getByText('Search/command palette', { exact: true });
+    await expect(text).toBeVisible();
+    const button = (await launcher.boundingBox())!;
+    const label = (await text.boundingBox())!;
+    expect(label.y).toBeGreaterThanOrEqual(button.y);
+    expect(label.y + label.height).toBeLessThanOrEqual(button.y + button.height);
+    expect(label.x).toBeGreaterThanOrEqual(button.x);
+    expect(label.x + label.width).toBeLessThanOrEqual(button.x + button.width);
+    await launcher.click();
+    await expect(page.getByRole('dialog', { name: 'Command palette' })).toBeVisible();
+  });
+}
+
 test('searches names and types, opens the selected entity, and restores focus on dismissal', async ({ page, request }) => {
   const name = `Palette Elara ${Date.now()}`;
   await request.post('/api/entities', { data: { type: 'Character', name } });
