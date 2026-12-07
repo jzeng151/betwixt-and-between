@@ -697,6 +697,10 @@
 		color: var(--color-text);
 	}
 	.layer-row input[type='checkbox'] {
+		width: 24px;
+		height: 24px;
+		margin: 0;
+		flex: none;
 		cursor: pointer;
 	}
 	.layer-row .layer-name {
@@ -724,6 +728,11 @@
 		display: flex;
 		align-items: center;
 		gap: 4px;
+	}
+	.art-layer-name,
+	.art-layer-controls select,
+	.art-layer-controls input {
+		min-height: 24px;
 	}
 	.art-layer-name {
 		flex: 1;

@@ -32,7 +32,7 @@ test.describe('Story Graph delete-confirmation modal', () => {
 
 		const sg = await openStoryGraph(page);
 
-		const node = sg.locator('.node[aria-label="Open Aragorn"]').first();
+		const node = sg.getByRole('button', { name: 'Open Aragorn Character', exact: true });
 		await expect(node).toBeVisible();
 		await node.click({ button: 'right' });
 

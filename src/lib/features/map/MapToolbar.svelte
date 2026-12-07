@@ -20,6 +20,7 @@
 		hasCanvas,
 		preparingCanvas,
 		gridSettingsOpen = $bindable(false),
+		height = $bindable(0),
 		locations,
 		duplicating,
 		renamingMapName = $bindable(),
@@ -48,6 +49,7 @@
 		hasCanvas: boolean;
 		preparingCanvas: boolean;
 		gridSettingsOpen?: boolean;
+		height?: number;
 		locations: Entity[];
 		duplicating: boolean;
 		renamingMapName: string | null;
@@ -95,7 +97,7 @@
 	}
 </script>
 
-<div class="map-toolbar">
+<div class="map-toolbar" bind:offsetHeight={height}>
 	<select
 		class="map-switcher"
 		aria-label="Active map"
@@ -204,7 +206,6 @@
 				class="map-variant-chip"
 				onclick={onOpenVariantForm}
 				title="Edit variant scene range"
-				aria-label="Edit variant scene range"
 			>
 				{variantLabel(activeMap)}
 			</button>

@@ -36,7 +36,7 @@ test('story-graph node right-click recolor writes data.color and persists', asyn
 	const sg = page.locator('.window[aria-label="Story Graph"]').first();
 	await expect(sg).toBeVisible();
 
-	const node = sg.locator('.node[aria-label="Open Recolor Knight"]').first();
+	const node = sg.getByRole('button', { name: 'Open Recolor Knight Character', exact: true });
 	await expect(node).toBeVisible();
 	await node.click({ button: 'right' });
 

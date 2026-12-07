@@ -1311,6 +1311,7 @@
 	// open. Also feeds the authoringOpen gate (Codex PR #72 #857).
 	let placementAuthoringOpen = $state(false);
 	let gridSettingsOpen = $state(false);
+	let toolbarHeight = $state(0);
 	let gridEditing = $derived(gridSettingsOpen || $mapGeometrySaving.has(activeMapId ?? ''));
 
 	// True while ANY authoring form/flow OR canvas interaction is open. Cycling must
@@ -2416,6 +2417,7 @@
 	<!-- Keep the stage mounted while setting up a canvas or switching maps. -->
 	<div
 		class="map-wrapper"
+		style:--toolbar-height={`${toolbarHeight}px`}
 		class:has-breadcrumb={breadcrumbAncestors.length > 0 && activeMap}
 		onpointerdowncapture={pinOnMapInteraction}
 		onfocusincapture={pinOnMapInteraction}
@@ -2433,6 +2435,7 @@
 			{activeMapId}
 			{hasCanvas}
 			{preparingCanvas}
+			bind:height={toolbarHeight}
 			bind:gridSettingsOpen
 			{locations}
 			{duplicating}
@@ -2979,6 +2982,14 @@
 		padding: 4px 8px;
 		box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
 	}
+
+  @media (max-width: 600px) {
+    .map-wrapper :global(.map-toolbar) { right: 4px; flex-wrap: wrap; }
+    /* Layer controls must start below every row of the wrapped toolbar. */
+    .map-wrapper :global(.map-sidebar) { top: calc(16px + var(--toolbar-height)); }
+    .map-wrapper.has-breadcrumb :global(.map-sidebar) { top: calc(44px + var(--toolbar-height)); }
+    .map-wrapper :global(.map-toolbar > *) { max-width: 100%; }
+  }
 
 	.map-wrapper.has-breadcrumb :global(.map-toolbar) {
 		/* Breadcrumb bar sits in normal flow above the canvas; nudge the

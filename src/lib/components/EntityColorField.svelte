@@ -73,8 +73,8 @@
 		gap: 6px;
 	}
 	.swatch {
-		width: 22px;
-		height: 22px;
+		width: 24px;
+		height: 24px;
 		border-radius: 50%;
 		background: var(--sw);
 		border: 1px solid var(--color-border, #2a2d35);

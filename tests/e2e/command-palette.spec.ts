@@ -13,11 +13,31 @@ async function openWorkspace(page: Page, url = '/app') {
   await mounted;
 }
 
+for (const width of [320, 375]) {
+  test(`palette launcher label fits its button at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Continue at this size' }).click();
+    const launcher = page.getByRole('button', { name: 'Search/command palette', exact: true });
+    const text = launcher.getByText('Search/command palette', { exact: true });
+    await expect(text).toBeVisible();
+    const button = (await launcher.boundingBox())!;
+    const label = (await text.boundingBox())!;
+    expect(label.y).toBeGreaterThanOrEqual(button.y);
+    expect(label.y + label.height).toBeLessThanOrEqual(button.y + button.height);
+    expect(label.x).toBeGreaterThanOrEqual(button.x);
+    expect(label.x + label.width).toBeLessThanOrEqual(button.x + button.width);
+    await launcher.click();
+    await expect(page.getByRole('dialog', { name: 'Command palette' })).toBeVisible();
+  });
+}
+
 test('searches names and types, opens the selected entity, and restores focus on dismissal', async ({ page, request }) => {
   const name = `Palette Elara ${Date.now()}`;
   await request.post('/api/entities', { data: { type: 'Character', name } });
   await openWorkspace(page);
-  const launcher = page.getByRole('button', { name: 'Command palette', exact: true });
+  const launcher = page.getByRole('button', { name: 'Search/command palette', exact: true });
+  await expect(launcher).toHaveText('Search/command palette');
   await launcher.click();
   const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
   const search = palette.getByRole('combobox');
@@ -96,7 +116,7 @@ test('shows load failures with retry while keeping app commands available', asyn
   let fail = true;
   await page.route('**/api/entities', route => fail ? route.fulfill({ status: 503, body: 'Unavailable' }) : route.continue());
   await openWorkspace(page);
-  await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+  await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
   const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
   await expect(palette.getByRole('alert')).toContainText("Couldn't load your story.");
   await expect(palette.getByRole('option', { name: 'Settings App', exact: true })).toBeVisible();
@@ -110,7 +130,7 @@ test('searches only the current story', async ({ page, request }) => {
   await request.post('/api/entities', { data: { type: 'Location', name } });
   const story = await (await request.post('/api/stories', { data: { name: `Palette isolated ${Date.now()}` } })).json();
   await openWorkspace(page, `/app?story=${story.id}`);
-  await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+  await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
   const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
   await palette.getByRole('combobox').fill(name);
   await expect(palette.getByRole('option')).toHaveCount(0);
@@ -126,7 +146,7 @@ test('retries a failed notebook load and reuses it when reopening', async ({ pag
       : { json: [] });
   });
   await openWorkspace(page);
-  const launcher = page.getByRole('button', { name: 'Command palette', exact: true });
+  const launcher = page.getByRole('button', { name: 'Search/command palette', exact: true });
   const palette = page.getByRole('dialog', { name: 'Command palette', exact: true });
   await launcher.click();
   await expect(palette.getByRole('alert')).toContainText("Couldn't refresh notebook notes.");

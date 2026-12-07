@@ -138,16 +138,19 @@ test.describe('Characters section collapse', () => {
 
 		// Characters visible initially
 		await expect(charSection.locator('.palette-item')).toHaveCount(3);
+		await expect(toggle).toHaveAccessibleName('all: Hide characters');
 		await expect(toggle).toContainText('all');
 
 		// Collapse characters
 		await toggle.click();
 		await expect(charSection.locator('.palette-item')).toHaveCount(0);
+		await expect(toggle).toHaveAccessibleName('none: Show characters');
 		await expect(toggle).toContainText('none');
 
 		// Restore characters
 		await toggle.click();
 		await expect(charSection.locator('.palette-item')).toHaveCount(3);
+		await expect(toggle).toHaveAccessibleName('all: Hide characters');
 		await expect(toggle).toContainText('all');
 	});
 

@@ -101,10 +101,10 @@
       <span class="palette-label-text"><span class="palette-stripe" aria-hidden="true"></span>Characters</span>
       <button
         class="palette-filter"
-        aria-label={charactersCollapsed ? 'Show characters' : 'Hide characters'}
+        aria-label={charactersCollapsed ? 'none: Show characters' : 'all: Hide characters'}
         aria-expanded={!charactersCollapsed}
         onclick={() => (charactersCollapsed = !charactersCollapsed)}
-      >{charactersCollapsed ? 'none' : 'all'} <span class="palette-filter-chevron">{charactersCollapsed ? '▸' : '▾'}</span></button>
+      >{charactersCollapsed ? 'none' : 'all'} <span class="palette-filter-chevron" aria-hidden="true">{charactersCollapsed ? '▸' : '▾'}</span></button>
     </header>
     {#if !charactersCollapsed || q}
       {#each filteredCharacters as { entity: char, idx } (char.id)}
@@ -254,7 +254,7 @@
   .palette-label {
     font-size: 11px;
     font-weight: 600;
-    color: var(--type-color, var(--color-text-muted, #6b7280));
+    color: var(--color-text);
     margin-bottom: 10px;
     display: flex;
     justify-content: space-between;
