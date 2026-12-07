@@ -5,7 +5,7 @@ async function open(page: Page) {
   await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
   const mounted = page.waitForResponse(r => new URL(r.url()).pathname === '/api/entities');
   await page.goto('/app'); await mounted;
-  await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+  await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
   await page.getByRole('combobox').fill('Whiteboard'); await page.getByRole('combobox').press('Enter');
   return page.getByRole('dialog', { name: 'Whiteboard', exact: true });
 }

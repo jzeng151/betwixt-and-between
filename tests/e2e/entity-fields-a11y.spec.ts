@@ -18,7 +18,7 @@ for (const type of ['Act', 'Scene', 'Event', 'Location']) {
     const response = await request.post('/api/entities', { data: { name, type } });
     expect(response.ok()).toBeTruthy();
     await page.goto('/app');
-    await page.getByRole('button', { name: 'Command palette', exact: true }).click();
+    await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
     const palette = page.getByRole('dialog', { name: 'Command palette' });
     const search = palette.getByRole('combobox');
     await search.fill(name);

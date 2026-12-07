@@ -21,6 +21,7 @@ async function openMapMenu(page: Page) {
   await page.getByRole('button', { name: 'World Map', exact: true }).click();
   const map = page.getByRole('dialog', { name: 'World Map', exact: true });
   await map.getByRole('button', { name: 'Maximize', exact: true }).click();
+  await expect(map.getByRole('button', { name: 'Default variant', exact: true })).toBeVisible();
   const canvas = map.locator('.pixi-stage canvas');
   await expect(canvas).toBeVisible();
   await expect(map.locator('.map-loading-overlay')).toBeHidden();

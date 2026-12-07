@@ -889,9 +889,9 @@
 						onkeydown={(e) => onNodeKeydown(e, node.id)}
 						role="button"
 						tabindex="0"
-						aria-label="Open {node.name}"
 						aria-describedby={nodeMovementHelpId}
 					>
+						<span class="sr-only">Open</span>
 						<span class="node-name">{node.name}</span>
 						<span class="node-type">{node.type}</span>
 						{#if nodeBadge}

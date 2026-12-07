@@ -58,7 +58,7 @@ test('single-instance window restores saved size + position on reopen', async ({
 	if (!customized) throw new Error('no customized box');
 
 	// Persist current geometry as the default for this app.
-	await win.locator('button[aria-label="Set current size and position as default"]').click();
+	await win.getByRole('button', { name: 'Set default', exact: true }).click();
 
 	// Server carries size + position for the single-instance app.
 	await expect
@@ -96,7 +96,7 @@ test('multi-instance window persists size only, never position', async ({ page, 
 
 	await dragResizeBR(page, win, 140, 100);
 	await dragTitlebar(page, win, 150, 110);
-	await win.locator('button[aria-label="Set current size and position as default"]').click();
+	await win.getByRole('button', { name: 'Set default', exact: true }).click();
 
 	await expect
 		.poll(async () => (await windowsPrefs(request))?.['story-graph'] ?? null, { timeout: 5000 })
