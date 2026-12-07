@@ -32,6 +32,7 @@ function createDraft() {
 		save() {
 			const [character, ...notes] = get(rows);
 			return entities.createEntity('Character', character.name, {
+				draftId: character.id,
 				data: character.data,
 				notes: notes.map(n => ({ name: n.name, body: String(n.data.body ?? '') })),
 				retryKey

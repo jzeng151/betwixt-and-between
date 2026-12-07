@@ -2,6 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
+import { isUuid } from '$lib/server/validation.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
 import {
 	validateStyleInData,
@@ -105,6 +106,10 @@ export const POST: RequestHandler = async (event) => {
 	}
 
 	const draftNotes = parseDraftNotes(body);
+	const draftId: unknown = body.draftId;
+	if (draftId !== undefined && (type !== 'Character' || !isUuid(draftId))) {
+		error(400, 'draftId must be a UUID for a Character draft');
+	}
 	if (typeof parentId === 'string') {
 		await assertParentOwned(db, storyId, parentId);
 	}
@@ -118,6 +123,7 @@ export const POST: RequestHandler = async (event) => {
 	// anchors/events were silently skipped while intervals were rewritten).
 	// storyId in WHERE: critical for multi-tenant isolation.
 	let created: typeof entities.$inferSelect;
+	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
 			let didActInsertBetween = false;
@@ -177,17 +183,28 @@ export const POST: RequestHandler = async (event) => {
 				}
 			}
 
-			const [row] = await tx
+			const insert = tx
 				.insert(entities)
 				.values({
+					id: draftId,
 					storyId,
 					type,
 					name: name.trim(),
 					data: (data ?? {}) as Record<string, unknown>,
 					parentId: typeof parentId === 'string' ? parentId : null,
 					position: typeof position === 'number' ? position : null
-				})
-				.returning();
+				});
+			const [row] = await (draftId ? insert.onConflictDoNothing({ target: entities.id }) : insert).returning();
+			if (!row) {
+				// A concurrent or unacknowledged save already owns this primary key.
+				// Return only a Character from the authorized story; never attach notes twice.
+				const [existing] = await tx.select().from(entities).where(and(
+					eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character')
+				));
+				if (!existing) error(409, 'Character draft ID unavailable');
+				replayed = true;
+				return existing;
+			}
 
 			if (draftNotes.length) {
 				const notes = draftNotes.map(({ name, body }) => ({
@@ -226,5 +243,5 @@ export const POST: RequestHandler = async (event) => {
 		throw err;
 	}
 
-	return json(created, { status: 201 });
+	return json(created, { status: replayed ? 200 : 201 });
 };

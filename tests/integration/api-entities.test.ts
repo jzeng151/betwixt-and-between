@@ -110,6 +110,20 @@ describe('/api/entities POST', () => {
 		}
 	});
 
+	it('coalesces two saves of one draft and never replays it in another story', async () => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		const [story, other] = await currentDb.insert(stories).values([
+			{ userId, name: 'Draft story' }, { userId, name: 'Other story' }
+		]).returning();
+		const save = (storyId: string) => POST(mkEvent({ body, url: new URL(`http://localhost/api/entities?story=${storyId}`) }));
+		const responses = await Promise.all([save(story.id), save(story.id)]);
+		expect(responses.map(r => r.status).sort()).toEqual([200, 201]);
+		for (const response of responses) expect(await response.json()).toMatchObject({ id: body.draftId, storyId: story.id });
+		await expect(save(other.id)).rejects.toMatchObject({ status: 409 });
+		expect(await currentDb.select().from(entities)).toHaveLength(2);
+		expect(await currentDb.select().from(relationships)).toHaveLength(1);
+	});
+
 	it('rejects malformed or oversized draft notes without creating any rows', async () => {
 		const good = { name: 'Note', body: 'Draft' };
 		for (const [label, notes] of [

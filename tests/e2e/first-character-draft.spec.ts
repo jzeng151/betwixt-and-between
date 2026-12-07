@@ -139,6 +139,32 @@ test('failed Done retains fields and note; retry saves both and their link once'
 	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of' }]);
 });
 
+test('retry after a lost Done response returns the committed character without duplicating notes', async ({ page, request }) => {
+	const { win, name } = await openDraft(page);
+	await name.fill('Saved before disconnect');
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	await win.getByPlaceholder('Write the note…').fill('Only once.');
+	let originalId: string;
+	await page.route('**/api/entities', async route => {
+		const committed = await route.fetch();
+		expect(committed.status()).toBe(201);
+		originalId = (await committed.json()).id;
+		await route.abort('connectionreset');
+	}, { times: 1 });
+	const done = win.getByRole('button', { name: 'Done editing' });
+	await done.click();
+	await expect(win.getByRole('alert')).toBeVisible();
+	const replay = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/entities');
+	await done.click();
+	expect(await (await replay).json()).toMatchObject({ id: originalId! });
+	await expect(page.getByRole('dialog', { name: 'Saved before disconnect', exact: true })).toBeVisible();
+	const rows = await (await request.get('/api/entities')).json();
+	expect(rows).toHaveLength(2);
+	const note = rows.find((row: { type: string }) => row.type === 'Note');
+	expect(note.data.body).toBe('Only once.');
+	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of', fromId: note.id, toId: originalId! }]);
+});
+
 test('a refresh failure after Done is not a failed save', async ({ page, request }) => {
 	const { win, name, writes } = await openDraft(page);
 	await name.fill('Saved once');

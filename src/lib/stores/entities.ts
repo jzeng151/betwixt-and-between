@@ -191,10 +191,12 @@ function createEntityStore() {
 			parentId?: string | null;
 			position?: number | null;
 			notes?: Array<{ name: string; body: string }>;
+			draftId?: string;
 			retryKey?: symbol;
 		}
 	): Promise<Entity> {
 		const body: Record<string, unknown> = { type, name };
+		if (options?.draftId !== undefined) body.draftId = options.draftId;
 		if (options?.data !== undefined) body.data = options.data;
 		if (options?.notes?.length) body.notes = options.notes;
 		if (options?.parentId !== undefined) body.parentId = options.parentId;
