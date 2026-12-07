@@ -849,6 +849,7 @@
 	<!-- Node canvas layer: pan/zoom applied here -->
 	<div
 		class="canvas"
+		style:--canvas-zoom={zoom}
 		style="transform: translate({panX}px,{panY}px) scale({zoom}); transform-origin: 0 0"
 	>
 		{#each nodes as node (node.id)}

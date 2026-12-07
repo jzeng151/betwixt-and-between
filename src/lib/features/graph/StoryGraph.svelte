@@ -752,23 +752,25 @@
   {/snippet}
 
   {#snippet nodeOverlay({ id })}
-    <button
-      class="connect-btn gc-no-drag"
-      title="Drag to connect"
-      onpointerdown={(e) => canvas?.startConnect(e, id)}
-	  onclick={(e) => {
-		  e.stopPropagation();
-		  if (e.detail === 0) canvas?.startKeyboardConnect(id);
-	  }}
-      aria-label="Connect node"
-    >◉</button>
-    <button
-      class="delete-btn gc-no-drag"
-      class:armed={confirmDeleteId === id}
-      title={confirmDeleteId === id ? 'Click again to confirm delete' : 'Delete'}
-      onclick={(e) => onDeleteClick(e, id)}
-      aria-label="Delete node"
-    >×</button>
+    <div class="node-actions">
+      <button
+        class="connect-btn gc-no-drag"
+        title="Drag to connect"
+        onpointerdown={(e) => canvas?.startConnect(e, id)}
+      onclick={(e) => {
+          e.stopPropagation();
+          if (e.detail === 0) canvas?.startKeyboardConnect(id);
+      }}
+        aria-label="Connect node"
+      >◉</button>
+      <button
+        class="delete-btn gc-no-drag"
+        class:armed={confirmDeleteId === id}
+        title={confirmDeleteId === id ? 'Click again to confirm delete' : 'Delete'}
+        onclick={(e) => onDeleteClick(e, id)}
+        aria-label="Delete node"
+      >×</button>
+    </div>
   {/snippet}
 </GraphCanvas>
 
@@ -1035,11 +1037,22 @@
   .graph-load { min-height: 100%; display: grid; place-content: center; gap: 10px; color: var(--color-text-muted); }
   .graph-refresh { position: absolute; z-index: 8; margin: 10px; padding: 8px; background: var(--color-surface-2); color: var(--color-text); }
   /* ── Per-node overlay buttons ───────────────────────────────────────────── */
+  /* Adjoin the node without covering its text. Keep the actions in screen
+     pixels as the graph zooms, including the gap between them. */
+  .node-actions {
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 2px;
+    transform: translateY(-50%) scale(calc(1 / var(--canvas-zoom)));
+    transform-origin: left center;
+  }
   .connect-btn,
   .delete-btn {
-    position: absolute;
-    width: 18px;
-    height: 18px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     border: none;
     cursor: pointer;
@@ -1052,16 +1065,11 @@
   }
 
   .connect-btn {
-    right: -10px;
-    top: 50%;
-    transform: translateY(-50%);
     background: var(--color-accent);
     color: white;
   }
 
   .delete-btn {
-    right: -10px;
-    top: -8px;
     background: var(--color-surface-2);
     color: var(--color-text-muted);
     border: 1px solid var(--color-border);
