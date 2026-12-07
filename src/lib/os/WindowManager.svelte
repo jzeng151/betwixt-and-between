@@ -85,7 +85,9 @@
 {#each $windowStore as win (win.id)}
   <Window
     id={win.id}
-    title={windowTitle(win.appId, win.entityId)}
+    title={win.characterDraft ? 'New Character' : windowTitle(win.appId, win.entityId)}
+    keepMounted={win.characterDraft}
+    closeDisabled={win.draftSaving}
     x={win.x}
     y={win.y}
     width={win.width}
@@ -112,6 +114,9 @@
         <App
           entityId={win.entityId}
           isPopout={true}
+          characterDraft={win.characterDraft}
+          onDraftSaving={(saving: boolean) => windowStore.setDraftSaving(win.id, saving)}
+          onDraftSaved={(id: string) => windowStore.finishCharacterDraft(win.id, id)}
           onClose={() => windowStore.close(win.id)}
         />
       {:else if win.appId === 'world-map'}

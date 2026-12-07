@@ -24,6 +24,8 @@ type WindowState = {
 	appId: AppId;
 	entityId: string | null;
 	mapTarget?: { id: string };
+	characterDraft?: boolean;
+	draftSaving?: boolean;
 	x: number;
 	y: number;
 	width: number;
@@ -190,7 +192,7 @@ function createWindowStore() {
 		zCounter = Math.max(100, ...restored.map((w) => w.zIndex));
 		set(restored);
 		function save() {
-			try { sessionStorage.setItem(key, JSON.stringify({ userId, windows: get({ subscribe }) })); }
+			try { sessionStorage.setItem(key, JSON.stringify({ userId, windows: get({ subscribe }).filter(w => !w.characterDraft) })); }
 			catch { /* A layout snapshot must never block editing or navigation. */ }
 		}
 		function onVisibilityChange() { if (document.visibilityState === 'hidden') save(); }
@@ -289,6 +291,17 @@ function createWindowStore() {
 		update((all) => all.map((w) => (w.id === id ? { ...w, ...patch } : w)));
 	}
 
+	/** A single transient editor per workspace. Its contents live in the mounted form. */
+	function openCharacterDraft() {
+		const id = open('entity-detail');
+		patchWindow(id, { characterDraft: true });
+	}
+
+	function finishCharacterDraft(id: string, entityId: string) {
+		// Rekey to the ordinary detail window without losing size/position.
+		patchWindow(id, { id: `entity-detail-${entityId}`, entityId, characterDraft: false, draftSaving: false });
+	}
+
 	function openMap(id: string): string {
 		const windowId = open('world-map');
 		patchWindow(windowId, { mapTarget: { id } });
@@ -349,6 +362,7 @@ function createWindowStore() {
 		// — user expects state preserved on those — so cleanup only fires
 		// on explicit close (X button or Ctrl-W).
 		const w = get({ subscribe }).find((x) => x.id === id);
+		if (w?.draftSaving) return;
 		if (w?.appId === 'focused-graph' && typeof fetch !== 'undefined') {
 			void storyFetch(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }, { required: false }).catch(() => {
 				// non-fatal — the row stays orphan, no user impact
@@ -484,6 +498,9 @@ function createWindowStore() {
 		startSession,
 		open,
 		openForEntity,
+		openCharacterDraft,
+		finishCharacterDraft,
+		setDraftSaving: (id: string, draftSaving: boolean) => patchWindow(id, { draftSaving }),
 		openFocusedGraph,
 		openMap,
 		setFocalSet,

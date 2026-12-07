@@ -25,7 +25,8 @@
 
 <script lang="ts">
 	import { failedWrites } from '$lib/stores/pending-writes.js';
-	import { entities } from '$lib/stores/entities.js';
+	import { editorEntities } from '$lib/features/character/character-draft.js';
+	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
 	import type { Entity } from '$lib/stores/entities.js';
 	import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';

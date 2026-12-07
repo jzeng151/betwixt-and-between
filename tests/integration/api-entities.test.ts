@@ -11,6 +11,8 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import { entities, relationships, stories } from '../../src/lib/server/db/schema.js';
+import { eq, sql } from 'drizzle-orm';
 
 // Module-level holder so each test can swap in a fresh DB. The mock factory
 // closes over `currentDb` by reference via a getter.
@@ -80,6 +82,78 @@ describe('/api/entities POST', () => {
 		expect(body.type).toBe('Character');
 		expect(body.name).toBe('Ellie');
 		expect(body.id).toBeTruthy();
+	});
+
+	it('creates attached notes and directed note_of edges in the selected story', async () => {
+		const [story] = await currentDb.insert(stories).values({ userId, name: 'Second story' }).returning();
+		const res = await POST(mkEvent({
+			url: new URL(`http://localhost/api/entities?story=${story.id}`),
+			body: { type: 'Character', name: 'Jane', notes: [
+				{ name: ' Journal ', body: '  Entry one\n' }, { name: 'Ideas', body: '' }
+			] }
+		}));
+		expect(res.status).toBe(201);
+		const character = await res.json();
+		expect(character).toMatchObject({ type: 'Character', name: 'Jane', storyId: story.id, data: {} });
+		expect(character).not.toHaveProperty('notes');
+		const notes = await currentDb.select().from(entities).where(eq(entities.type, 'Note')).orderBy(entities.name);
+		expect(notes).toMatchObject([
+			{ name: 'Ideas', data: { body: '' }, storyId: story.id, parentId: null },
+			{ name: 'Journal', data: { body: '  Entry one\n' }, storyId: story.id, parentId: null }
+		]);
+		const edges = await currentDb.select().from(relationships);
+		expect(edges).toHaveLength(notes.length);
+		for (const note of notes) {
+			expect(edges).toContainEqual(expect.objectContaining({
+				storyId: story.id, type: 'note_of', fromId: note.id, toId: character.id
+			}));
+		}
+	});
+
+	it('coalesces two saves of one draft and never replays it in another story', async () => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		const [story, other] = await currentDb.insert(stories).values([
+			{ userId, name: 'Draft story' }, { userId, name: 'Other story' }
+		]).returning();
+		const save = (storyId: string) => POST(mkEvent({ body, url: new URL(`http://localhost/api/entities?story=${storyId}`) }));
+		const responses = await Promise.all([save(story.id), save(story.id)]);
+		expect(responses.map(r => r.status).sort()).toEqual([200, 201]);
+		for (const response of responses) expect(await response.json()).toMatchObject({ id: body.draftId, storyId: story.id });
+		await expect(save(other.id)).rejects.toMatchObject({ status: 409 });
+		expect(await currentDb.select().from(entities)).toHaveLength(2);
+		expect(await currentDb.select().from(relationships)).toHaveLength(1);
+	});
+
+	it('rejects malformed or oversized draft notes without creating any rows', async () => {
+		const good = { name: 'Note', body: 'Draft' };
+		for (const [label, notes] of [
+			['not an array', {}], ['null list', null], ['non-object entry', [good, null]],
+			['blank title', [good, { ...good, name: '  ' }]], ['missing body', [{ name: 'Note' }]],
+			['non-string body', [{ ...good, body: 1 }]], ['long name', [{ ...good, name: 'x'.repeat(257) }]],
+			['oversized UTF-8 note', [{ ...good, body: '界'.repeat(90_000) }]],
+			['too many notes', Array(33).fill(good)],
+			['oversized request', Array(5).fill({ ...good, body: 'x'.repeat(210_000) })]
+		] as const) {
+			await expect(POST(mkEvent({ body: { type: 'Character', name: 'Jane', notes } })), label)
+				.rejects.toMatchObject({ status: 400 });
+		}
+		expect(await currentDb.select().from(entities)).toEqual([]);
+		expect(await currentDb.select().from(relationships)).toEqual([]);
+	});
+
+	it('rejects draft notes on non-Character entities', async () => {
+		await expect(POST(mkEvent({ body: { type: 'Location', name: 'Home', notes: [] } })))
+			.rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities)).toEqual([]);
+	});
+
+	it('rolls back the character and notes when the database rejects a note_of edge', async () => {
+		await currentDb.execute(sql`ALTER TABLE relationships ADD CONSTRAINT reject_test_edge CHECK (type <> 'note_of')`);
+		await expect(POST(mkEvent({ body: {
+			type: 'Character', name: 'Jane', notes: [{ name: 'Journal', body: 'Draft' }]
+		} }))).rejects.toMatchObject({ cause: { constraint: 'reject_test_edge' } });
+		expect(await currentDb.select().from(entities)).toEqual([]);
+		expect(await currentDb.select().from(relationships)).toEqual([]);
 	});
 
 	it('trims whitespace from name', async () => {

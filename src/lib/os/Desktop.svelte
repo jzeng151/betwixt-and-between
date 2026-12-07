@@ -37,7 +37,12 @@
     windowStore.openForEntity(entity.id, entity.type);
   }
 
-  function openApp(appId: 'character-editor' | 'wiki') {
+  function createCharacter() {
+    returnFocusKey = 'character-editor';
+    windowStore.openCharacterDraft();
+  }
+
+  function openApp(appId: 'wiki') {
     returnFocusKey = appId;
     windowStore.open(appId);
   }
@@ -124,7 +129,7 @@
 		  <h1>Start with one true thing.</h1>
 		  <p>Give the story a person, a place, or a piece of the world. The shape can come later.</p>
 		  <div class="empty-actions">
-			<button data-workspace-return="character-editor" class="primary-action" onclick={() => openApp('character-editor')}>Create a character</button>
+			<button data-workspace-return="character-editor" class="primary-action" onclick={createCharacter}>Create a character</button>
 			<button data-workspace-return="wiki" class="secondary-action" onclick={() => openApp('wiki')}>Open the wiki</button>
 		  </div>
 		</div>

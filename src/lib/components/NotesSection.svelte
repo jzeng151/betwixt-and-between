@@ -13,7 +13,10 @@
 -->
 
 <script lang="ts">
-	import { entities } from '$lib/stores/entities.js';
+	import { entities as persistedEntities } from '$lib/stores/entities.js';
+	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
+	const draft = getCharacterDraft();
+	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
@@ -25,6 +28,7 @@
 	const { entityId, readOnly = false }: Props = $props();
 
 	const attachedNotes = $derived.by(() => {
+		if (draft) return $entities.filter(e => e.type === 'Note');
 		const noteIds = new Set<string>();
 		for (const r of $relationships) {
 			if (r.type !== 'note_of') continue;
@@ -48,10 +52,14 @@
 
 	async function addNote() {
 		if (busy || readOnly) return;
+		if (draft) {
+			openSet = new Set([...openSet, draft.addNote().id]);
+			return;
+		}
 		busy = true;
 		createError = '';
 		try {
-			const created = await entities.createEntity('Note', 'Untitled Note');
+			const created = await persistedEntities.createEntity('Note', 'Untitled Note');
 			await relationships.createRelationship(created.id, entityId, 'note_of');
 			openSet = new Set([...openSet, created.id]);
 		} catch {
@@ -78,7 +86,8 @@
 		// the entity is the note, so deleting it is the only meaningful
 		// "remove this note" action).
 		try {
-			await entities.deleteEntity(id);
+			if (draft) draft.removeNote(id);
+			else await persistedEntities.deleteEntity(id);
 		} catch {
 			// Surface via the inline create-error slot since failure is rare.
 			createError = "Couldn't remove note.";
@@ -95,7 +104,7 @@
 		<div class="notes-list">
 			{#each attachedNotes as note (note.id)}
 				{@const isOpen = openSet.has(note.id)}
-				<details class="note" data-entity-id={note.id} open={isOpen}>
+				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
 						class="note-summary"
 						onclick={(e) => {

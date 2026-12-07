@@ -13,6 +13,8 @@
     height: number;
     zIndex: number;
     minimized: boolean;
+    keepMounted?: boolean;
+    closeDisabled?: boolean;
     maximized: boolean;
     restoreBounds?: WindowBounds | null;
     single?: boolean;
@@ -23,7 +25,7 @@
     children?: import('svelte').Snippet;
   }
 
-  let { id, title, x: storedX, y: storedY, width: storedWidth, height: storedHeight, zIndex, minimized, maximized, restoreBounds = null, single = false, covered = false, bare = false, compact = false, alwaysOnTop = false, children }: Props = $props();
+  let { id, title, x: storedX, y: storedY, width: storedWidth, height: storedHeight, zIndex, minimized, keepMounted = false, closeDisabled = false, maximized, restoreBounds = null, single = false, covered = false, bare = false, compact = false, alwaysOnTop = false, children }: Props = $props();
 
   const fixed = $derived(maximized || single);
   const effectiveZ = $derived(alwaysOnTop ? PIN_Z_BASE + zIndex : zIndex);
@@ -63,14 +65,13 @@
 
   function restoreFocus() {
     queueMicrotask(() => {
-      if (returnFocus?.isConnected && !returnFocus.closest('.window.covered') && !returnFocus.closest('[aria-hidden="true"]')) {
+      if (returnFocus?.isConnected && !returnFocus.closest('.window.covered, [aria-hidden="true"], [hidden]')) {
         const owner = returnFocus.closest<HTMLElement>('.window');
         if (owner?.dataset.windowId) windowStore.focus(owner.dataset.windowId);
         returnFocus.focus();
         return;
       }
-      const fallback = [...document.querySelectorAll<HTMLElement>('.window')]
-        .filter(el => !el.classList.contains('covered'))
+      const fallback = [...document.querySelectorAll<HTMLElement>('.window:not([hidden]):not(.covered)')]
         .sort((a, b) => Number(a.style.zIndex) - Number(b.style.zIndex))
         .at(-1);
       if (fallback?.dataset.windowId) windowStore.focus(fallback.dataset.windowId);
@@ -284,7 +285,7 @@
 
 <svelte:window onmousemove={onMousemove} onmouseup={onMouseup} onblur={endDrag} onresize={updateViewport} onkeydown={cancelDrag} />
 
-{#if !minimized}
+{#if !minimized || keepMounted}
   {#if preview}
     <div class="snap-preview" aria-hidden="true" style={`left:${preview.x}px; top:${preview.y}px; width:${preview.width}px; height:${preview.height}px; z-index:${effectiveZ + 1}`}></div>
   {/if}
@@ -292,6 +293,7 @@
   <div
     bind:this={windowElement}
     class="window"
+    hidden={minimized}
 	data-window-id={id}
     class:maximized={fixed}
     class:covered
@@ -335,6 +337,7 @@
         <button
           class="win-control close"
           aria-label="Close"
+          disabled={closeDisabled}
           onclick={(e) => { e.stopPropagation(); windowStore.close(id); }}
         >×</button>
         <button
@@ -388,6 +391,8 @@
     min-width: 280px;
     min-height: 200px;
   }
+
+  .window[hidden] { display: none; }
 
   .window.compact {
     min-width: 240px;

@@ -1,8 +1,8 @@
 import { json, error } from '@sveltejs/kit';
-import { entities } from '$lib/server/db/schema.js';
-import { EntityType } from '$lib/server/db/schema.js';
+import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
+import { isUuid } from '$lib/server/validation.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
 import {
 	validateStyleInData,
@@ -16,6 +16,42 @@ import {
 } from '$lib/server/intervals.js';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
+
+const MAX_DRAFT_NOTES = 32;
+const MAX_DRAFT_NOTE_NAME_LENGTH = 256;
+const MAX_DRAFT_REQUEST_BYTES = 1024 * 1024;
+
+function parseDraftNotes(payload: Record<string, unknown>): { name: string; body: string }[] {
+	const notes = payload.notes;
+	if (notes === undefined) return [];
+	if (payload.type !== 'Character') error(400, 'notes are only supported when creating a Character');
+	if (!Array.isArray(notes)) error(400, 'notes must be an array');
+	if (notes.length > MAX_DRAFT_NOTES) {
+		error(400, `notes cannot contain more than ${MAX_DRAFT_NOTES} entries`);
+	}
+
+	// Limit the whole parsed draft, not just each individual note's jsonb column.
+	const serialized = JSON.stringify(payload);
+	if (
+		serialized.length > MAX_DRAFT_REQUEST_BYTES ||
+		new TextEncoder().encode(serialized).length > MAX_DRAFT_REQUEST_BYTES
+	) {
+		error(400, `Character draft exceeds ${MAX_DRAFT_REQUEST_BYTES} bytes`);
+	}
+	return notes.map((note, i) => {
+		if (!note || typeof note !== 'object' || Array.isArray(note)) {
+			error(400, `notes[${i}] must be an object`);
+		}
+		const name = typeof note.name === 'string' ? note.name.trim() : '';
+		if (!name) error(400, `notes[${i}].name is required`);
+		if (name.length > MAX_DRAFT_NOTE_NAME_LENGTH) {
+			error(400, `notes[${i}].name exceeds ${MAX_DRAFT_NOTE_NAME_LENGTH} characters`);
+		}
+		if (typeof note.body !== 'string') error(400, `notes[${i}].body must be a string`);
+		validateNoteDataSize({ body: note.body }, `notes[${i}].body`);
+		return { name, body: note.body };
+	});
+}
 
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
@@ -35,6 +71,8 @@ export const GET: RequestHandler = async (event) => {
  *
  * For Scenes added to an Act, recomputes interval positions for the parent
  * act (m changed → scene-anchored intervals shift).
+ * A Character's optional draft notes are attached with Note → Character edges
+ * in the same transaction. Only the Character is returned.
  */
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
@@ -67,6 +105,11 @@ export const POST: RequestHandler = async (event) => {
 		error(400, 'position must be an integer');
 	}
 
+	const draftNotes = parseDraftNotes(body);
+	const draftId: unknown = body.draftId;
+	if (draftId !== undefined && (type !== 'Character' || !isUuid(draftId))) {
+		error(400, 'draftId must be a UUID for a Character draft');
+	}
 	if (typeof parentId === 'string') {
 		await assertParentOwned(db, storyId, parentId);
 	}
@@ -80,6 +123,7 @@ export const POST: RequestHandler = async (event) => {
 	// anchors/events were silently skipped while intervals were rewritten).
 	// storyId in WHERE: critical for multi-tenant isolation.
 	let created: typeof entities.$inferSelect;
+	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
 			let didActInsertBetween = false;
@@ -139,17 +183,38 @@ export const POST: RequestHandler = async (event) => {
 				}
 			}
 
-			const [row] = await tx
+			const insert = tx
 				.insert(entities)
 				.values({
+					id: draftId,
 					storyId,
 					type,
 					name: name.trim(),
 					data: (data ?? {}) as Record<string, unknown>,
 					parentId: typeof parentId === 'string' ? parentId : null,
 					position: typeof position === 'number' ? position : null
-				})
-				.returning();
+				});
+			const [row] = await (draftId ? insert.onConflictDoNothing({ target: entities.id }) : insert).returning();
+			if (!row) {
+				// A concurrent or unacknowledged save already owns this primary key.
+				// Return only a Character from the authorized story; never attach notes twice.
+				const [existing] = await tx.select().from(entities).where(and(
+					eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character')
+				));
+				if (!existing) error(409, 'Character draft ID unavailable');
+				replayed = true;
+				return existing;
+			}
+
+			if (draftNotes.length) {
+				const notes = draftNotes.map(({ name, body }) => ({
+					id: crypto.randomUUID(), storyId, type: 'Note' as const, name, data: { body }
+				}));
+				await tx.insert(entities).values(notes);
+				await tx.insert(relationships).values(notes.map(({ id }) => ({
+					storyId, type: 'note_of' as const, fromId: id, toId: row.id
+				})));
+			}
 
 			if (type === 'Scene' && row.parentId) {
 				await recomputeIntervalsForAct(tx, row.parentId, storyId);
@@ -178,5 +243,5 @@ export const POST: RequestHandler = async (event) => {
 		throw err;
 	}
 
-	return json(created, { status: 201 });
+	return json(created, { status: replayed ? 200 : 201 });
 };

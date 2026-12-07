@@ -25,7 +25,9 @@
 -->
 
 <script lang="ts">
-	import { entities } from '$lib/stores/entities.js';
+	import { editorEntities, getCharacterDraft } from './character-draft.js';
+	const entities = editorEntities();
+	const draft = getCharacterDraft();
 	import { HEX_COLOR_RE, type TimelineLabelMode } from '$lib/features/timeline/timeline-helpers.js';
 	import CharacterHeader from './CharacterHeader.svelte';
 	import CharacterIconPicker from './CharacterIconPicker.svelte';
@@ -186,8 +188,9 @@
 		{#if saveError}<p class="save-error">{saveError}</p>{/if}
 
 		<CharacterRelationshipsSection
-			{entityId}
-			{readOnly}
+					{entityId}
+					{readOnly}
+					draft={!!draft}
 			onError={(msg) => (saveError = msg)}
 		/>
 
