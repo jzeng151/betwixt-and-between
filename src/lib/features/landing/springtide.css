@@ -1,0 +1,144 @@
+@font-face {
+	font-family: 'Blossom';
+	font-weight: 100 900;
+	font-display: swap;
+	src: url('$lib/assets/springtide/fraunces-normal.woff2') format('woff2');
+}
+@font-face {
+	font-family: 'Spring DM';
+	font-weight: 100 1000;
+	font-display: swap;
+	src: url('$lib/assets/springtide/dm-sans-normal.woff2') format('woff2');
+}
+/* Respect the browser font preference without resizing the workspace or login screen. */
+html:has(.springtide) {
+	font-size: 100%;
+}
+.springtide {
+	--pine: #113e37;
+	--paper: #fdfbf2;
+	--poppy: #9e352c;
+	--rule: #bdcfc0;
+	--serif: 'Blossom', Georgia, serif;
+	--ease: cubic-bezier(0.22, 0.7, 0.26, 1);
+	--gutter: clamp(18px, 6.35vw, 160px);
+	background: var(--paper);
+	color: var(--pine);
+	font:
+		480 clamp(16px, 1.12vw, 21px)/1.5 'Spring DM',
+		Arial,
+		sans-serif;
+	color-scheme: light;
+}
+.springtide :where(button, a) {
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+	touch-action: manipulation;
+	display: inline-flex;
+	justify-content: center;
+	align-items: center;
+	gap: 8px;
+	min-height: 44px;
+	border: 0;
+	text-decoration: none;
+	background: none;
+}
+.springtide :where(button:disabled) {
+	cursor: default;
+}
+.springtide :focus-visible {
+	outline: 3px solid #1462ba !important;
+	outline-offset: 3px;
+	box-shadow: 0 0 0 3px ivory;
+}
+.springtide:has(dialog[open]) {
+	overscroll-behavior: contain;
+}
+.springtide .skip {
+	position: absolute;
+	left: 10px;
+	top: -150px;
+	z-index: 4;
+	background: var(--paper);
+	padding: 12px;
+}
+.springtide .skip:focus {
+	top: 10px;
+}
+.springtide .primary {
+	background: var(--pine);
+	color: white;
+	border-radius: 60px;
+	padding: 0.96em 1.85em;
+	line-height: 1.4;
+	font-weight: 630;
+	font-size: clamp(15px, 1.17vw, 22px);
+}
+.springtide .text-link {
+	text-decoration: underline;
+	text-underline-offset: 5px;
+	text-decoration-thickness: 1px;
+	font-weight: 580;
+}
+.springtide .label {
+	color: var(--poppy);
+	font-size: clamp(12px, 0.9vw, 16px);
+	font-weight: 740;
+	letter-spacing: 0.115em;
+	text-transform: uppercase;
+}
+.springtide h2 {
+	font: 445 clamp(44px, 4.9vw, 90px)/1.035 var(--serif);
+	letter-spacing: -0.036em;
+	text-wrap: balance;
+	margin: 0.29em 0 0.37em;
+}
+@media (hover: hover) {
+	.springtide .text-link:hover {
+		text-underline-offset: 8px;
+	}
+	.springtide .primary:hover {
+		background: #205447;
+	}
+}
+@media (prefers-reduced-motion: no-preference) {
+	html:has(.springtide) {
+		scroll-behavior: smooth;
+	}
+	.springtide a,
+	.springtide button {
+		transition:
+			background 0.22s,
+			color 0.22s,
+			text-underline-offset 0.22s;
+	}
+	.springtide .arrive.arrived {
+		animation: spring-open 0.84s var(--ease) backwards;
+	}
+	@keyframes spring-open {
+		from {
+			opacity: 0.18;
+			transform: translateY(27px);
+		}
+	}
+}
+@media (max-width: 800px) {
+	.springtide {
+		--gutter: clamp(18px, 5.9vw, 44px);
+	}
+	.springtide h2 {
+		font-size: clamp(38px, 9.2vw, 60px);
+	}
+}
+@media (max-width: 550px) {
+	.springtide .primary {
+		padding-inline: 1.46em;
+	}
+}
+@media (max-width: 365px) {
+	.springtide .primary {
+		font-size: 14px;
+		padding-inline: 1.22em;
+	}
+}
