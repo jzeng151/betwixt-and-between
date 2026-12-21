@@ -190,7 +190,7 @@ button {
   --chip-color: var(--color-text-muted);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 1000px) {
   :root { --taskbar-height: 106px; }
 }
 

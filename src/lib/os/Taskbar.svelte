@@ -1,9 +1,12 @@
 <script lang="ts">
   import CommandPalette from './CommandPalette.svelte';
+  import { ChevronUp } from 'lucide-svelte';
   import { windowStore, type AppId } from '$lib/os/windows-store.js';
   import { APP_CATALOG, DOCK_ORDER } from '$lib/os/app-catalog.js';
   import { entities } from '$lib/stores/entities.js';
   import { nodeColorFor } from '$lib/relationship-colors.js';
+
+  let { storyName, showStories }: { storyName: string; showStories: () => void } = $props();
 
   // Dock items derived from the shared catalog. Order comes from DOCK_ORDER;
   // when dock customization lands it will resolve from preferences instead.
@@ -132,9 +135,14 @@
   });
 </script>
 
-<div class="taskbar">
+<nav class="taskbar" aria-label="Workspace">
   <div class="dock">
-    <CommandPalette />
+    <div class="dock-tools">
+      <button class="story-switch" title={storyName} aria-label={`Switch stories: ${storyName}`} aria-haspopup="dialog" onclick={showStories}>
+        <span>{storyName}</span><ChevronUp size={16} aria-hidden="true" />
+      </button>
+      <CommandPalette />
+    </div>
     {#each grouped() as group}
       <!-- Wrap is the hover-zone: covers icon AND popover so cursor travel
            between them doesn't dismiss. Both onmouseenter and onmouseleave
@@ -214,7 +222,7 @@
       </div>
     {/each}
   </div>
-</div>
+</nav>
 
 <!-- Close popover on outside click (touch/keyboard fallback). -->
 <svelte:window onclick={(e) => {
@@ -237,11 +245,23 @@
     padding: 0 16px;
   }
 
-  .dock {
+  .dock, .dock-tools {
     display: flex;
+    min-width: 0;
     gap: 4px;
     align-items: center;
   }
+
+  .story-switch {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    min-width: 0; max-width: 180px; height: 32px; padding: 0 8px;
+    color: var(--color-text); background: var(--color-surface);
+    border: 1px solid var(--color-border); border-radius: 4px;
+    font: 600 14px/1.2 var(--font-display);
+  }
+  .story-switch:hover { border-color: var(--color-focus); }
+  .story-switch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .story-switch :global(svg) { flex: none; color: var(--color-accent); }
 
   .dock-item-wrap {
     position: relative;
@@ -394,9 +414,10 @@
     font-size: 9px;
     flex-shrink: 0;
   }
-  @media (max-width: 600px) {
+  @media (max-width: 1000px) {
     .taskbar { padding: 2px; }
     .dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; gap: 2px; }
+    .dock-tools { grid-column: 1 / -1; justify-content: center; }
     .dock-btn { width: 100%; padding: 0 2px; gap: 2px; }
     .dock-label { font-size: 11px; }
     .window-picker { position: fixed; bottom: var(--taskbar-height); }
