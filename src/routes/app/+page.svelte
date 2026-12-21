@@ -4,6 +4,7 @@
   import type { PageData } from './$types.js';
 
   import Desktop from '$lib/os/Desktop.svelte';
+  import Stories, { setCurrentStory } from '$lib/components/apps/Stories.svelte';
   import WindowManager from '$lib/os/WindowManager.svelte';
   import Taskbar from '$lib/os/Taskbar.svelte';
   import TooSmall from '$lib/os/TooSmall.svelte';
@@ -13,7 +14,16 @@
   let { data }: { data: PageData } = $props();
   const userId = $derived(data.user.id);
   const storyId = $derived(data.story.id);
+  let storyName = $derived(data.story.name);
+  setCurrentStory({
+    get id() { return storyId; },
+    get name() { return storyName; },
+    set name(value) { storyName = value; }
+  });
   $effect(() => windowStore.startSession(userId, storyId));
+
+  let choosingStory = $state(false);
+  function showStories() { choosingStory = true; }
 
   let allowSmallScreen = $state(false);
   let loaded = false;
@@ -43,7 +53,7 @@
 </script>
 
 <svelte:head>
-  <title>Betwixt &amp; Between</title>
+  <title>{storyName} · Betwixt &amp; Between</title>
 </svelte:head>
 
 <div class="too-small" class:small-screen-accepted={allowSmallScreen} style="display:none; height:100vh; align-items:center; justify-content:center; background:var(--color-desktop)">
@@ -51,14 +61,15 @@
 </div>
 
 <div class="app-shell" class:small-screen-accepted={allowSmallScreen}>
-  <Desktop />
-  <div class="story-name" title="Switch or rename stories in Settings → Stories">{data.story.name}</div>
+  <Desktop {storyName} {showStories} />
   <WindowManager />
-  <Taskbar />
+  <Taskbar {storyName} {showStories} />
+  {#if choosingStory}
+    <Stories onclose={() => choosingStory = false} />
+  {/if}
 </div>
 
 <style>
-  .story-name { position: absolute; top: 12px; left: 20px; color: var(--color-text-muted); max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
   .app-shell {
     height: 100vh;
     width: 100vw;

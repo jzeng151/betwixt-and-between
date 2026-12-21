@@ -2,6 +2,7 @@
   import SendToWhiteboard from '$lib/features/whiteboard/SendToWhiteboard.svelte';
   import EntityContextMenu from '$lib/components/EntityContextMenu.svelte';
   import { tick } from 'svelte';
+  import { ChevronDown } from 'lucide-svelte';
   import { windowStore } from '$lib/os/windows-store.js';
   import {
     entities,
@@ -9,6 +10,7 @@
     entitySnapshotReady
   } from '$lib/stores/entities.js';
 
+  let { storyName = 'My story', showStories }: { storyName?: string; showStories?: () => void } = $props();
   const hasVisibleWindows = $derived($windowStore.some((window) => !window.minimized));
   let returnFocusKey = $state<string | null>(null);
   let overviewElement: HTMLElement;
@@ -88,6 +90,11 @@
       aria-label="Story workspace overview"
       tabindex="-1"
     >
+      <h1 class="story-name">
+        <button aria-label={`Switch stories: ${storyName}`} aria-haspopup="dialog" onclick={showStories}>
+          <span>{storyName}</span><ChevronDown size={24} aria-hidden="true" />
+        </button>
+      </h1>
       {#if $entitySnapshotReady}
 		{#if $entityLoadStatus === 'error' || retrying}
           <div class="refresh-error" role="alert">
@@ -99,7 +106,7 @@
         {/if}
 		{#if $entities.length > 0}
 		<header class="index-heading">
-          <h1>The story so far</h1>
+          <h2>The story so far</h2>
           <p>{$entities.length} {$entities.length === 1 ? 'entry' : 'entries'} across your cast, structure, and world.</p>
         </header>
 
@@ -126,7 +133,7 @@
 		</div>
 		{:else}
 		<div class="empty-state">
-		  <h1>Start with one true thing.</h1>
+		  <h2>Start with one true thing.</h2>
 		  <p>Give the story a person, a place, or a piece of the world. The shape can come later.</p>
 		  <div class="empty-actions">
 			<button data-workspace-return="character-editor" class="primary-action" onclick={createCharacter}>Create a character</button>
@@ -206,6 +213,14 @@
     line-height: 1.08;
     color: var(--color-text);
   }
+
+  h1 button {
+    display: flex; align-items: center; gap: 10px; max-width: 100%; margin-bottom: 24px;
+    background: none; border: 0; border-radius: 6px; text-align: left;
+    color: inherit; font: inherit; overflow-wrap: anywhere;
+  }
+  h1 button :global(svg) { flex: none; color: var(--color-accent); }
+  h1 button:is(:hover, :focus-visible) { color: var(--color-focus); }
 
   .index-heading p,
   .empty-state > p {
