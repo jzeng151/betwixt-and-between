@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { mapPlacements } from '../../src/lib/stores/map-placements.js';
+import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import type { MapPlacement } from '../../src/lib/types/map-placement.js';
 
 function makeResponse(body: unknown, ok = true, status = 200): Response {
@@ -44,6 +45,7 @@ beforeEach(async () => {
 	// mechanism: each test must settle the fetches it starts. We still call it to
 	// clear the placement list before re-seeding.
 	mapPlacements.reset();
+	failedWrites.set([]);
 	globalThis.fetch = vi.fn().mockResolvedValue(makeResponse([placement({ id: 'p1' })])) as unknown as typeof fetch;
 	await mapPlacements.load({ locationId: 'loc-1' });
 });
@@ -100,6 +102,28 @@ describe('mapPlacements.update — optimistic', () => {
 
 describe('mapPlacements.update — per-placement PATCH serialization (Codex P2)', () => {
 	const tick = () => new Promise((r) => setTimeout(r, 0));
+
+	it('flushes a queued edit even when the first response body is still loading', async () => {
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const response = makeResponse(null);
+		response.json = async () => {
+			reading.resolve();
+			await release.promise;
+			return placement({ id: 'p1', x: 0.1 });
+		};
+		const send = vi.fn().mockResolvedValueOnce(response)
+			.mockResolvedValueOnce(makeResponse(placement({ id: 'p1', x: 0.2 })));
+		globalThis.fetch = send;
+		const first = mapPlacements.update('p1', { x: 0.1 });
+		await reading.promise;
+		const second = mapPlacements.update('p1', { x: 0.2 });
+		const sendsAtExit = flushPendingWrites().then(() => send.mock.calls.length);
+		await tick();
+		release.resolve();
+		await Promise.all([first, second]);
+		expect(await sendsAtExit).toBe(2);
+	});
 
 	it('does not send the second PATCH until the first resolves (in-order on the wire)', async () => {
 		// Two rapid edits to p1. The first PATCH is held open; the second must

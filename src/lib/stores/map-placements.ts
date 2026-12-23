@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { trackWrite } from '$lib/stores/pending-writes.js';
 /**
  * Client-side store for /api/map-placements. Mirrors the world-map.ts store
  * shape (writable list + load/create/update/delete + JSON-error surfacing).
@@ -111,9 +112,9 @@ function createPlacementsStore() {
 			if (!res.ok) throw new Error(await errorMessage(res));
 			return (await res.json()) as MapPlacement;
 		})();
-		// Park a non-rejecting handle as the chain tail so the next edit waits
-		// for us regardless of our outcome.
-		updateChains.set(id, run.catch(() => {}));
+		// Navigation and the next edit both wait for the queued PATCH. Leave
+		// keyed failure tracking to storyFetch so retries clear the error once.
+		updateChains.set(id, trackWrite(run.catch(() => {})));
 
 		try {
 			const updated = await run;
