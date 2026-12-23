@@ -207,7 +207,7 @@
   }
 
   h1 {
-    font-family: var(--font-display);
+    font-family: var(--font-ui);
     font-size: clamp(30px, 4vw, 42px);
     font-weight: 600;
     line-height: 1.08;

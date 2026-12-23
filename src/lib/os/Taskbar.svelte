@@ -257,7 +257,7 @@
     min-width: 0; max-width: 180px; height: 32px; padding: 0 8px;
     color: var(--color-text); background: var(--color-surface);
     border: 1px solid var(--color-border); border-radius: 4px;
-    font: 600 14px/1.2 var(--font-display);
+    font: 500 12px var(--font-ui);
   }
   .story-switch:hover { border-color: var(--color-focus); }
   .story-switch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

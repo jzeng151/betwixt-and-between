@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { trackWrite } from '$lib/stores/pending-writes.js';
 import { get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
@@ -304,7 +305,9 @@ function createEntityStore() {
 			if (!res.ok) throw new Error(await res.text());
 			return (await res.json()) as Entity;
 		})();
-		updateChains.set(id, run.catch(() => {}));
+		// Count queued work before fetch starts. storyFetch tracks keyed failures;
+		// the non-rejecting tail only makes navigation wait for the entire PATCH.
+		updateChains.set(id, trackWrite(run.catch(() => {})));
 
 		let updated: Entity;
 		try {
