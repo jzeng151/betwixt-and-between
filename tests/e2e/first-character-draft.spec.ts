@@ -31,6 +31,32 @@ async function expectEmpty(request: APIRequestContext) {
 	}
 }
 
+test('a new character draft keeps its controls separate from an editor parked on Home', async ({ page, request }) => {
+	const created = await request.post('/api/entities', { data: { type: 'Character', name: 'Aster' } });
+	expect(created.ok()).toBeTruthy();
+	await page.goto('/app');
+	const aster = page.getByRole('region', { name: 'Cast' }).getByRole('button', { name: /Aster/ });
+	await aster.click();
+	const editor = page.getByRole('dialog', { name: 'Aster', exact: true });
+	await editor.getByRole('button', { name: 'Edit', exact: true }).click();
+	const originalMode = editor.getByRole('radio', { name: /Name \+ note snippet/ });
+	await expect(originalMode).toBeChecked();
+
+	const home = page.getByRole('button', { name: 'Story home' });
+	await home.click();
+	await page.getByRole('button', { name: 'Create a character' }).click();
+	const draft = page.getByRole('dialog', { name: 'New Character', exact: true });
+	await draft.getByRole('radio', { name: 'Name only' }).check();
+	for (const name of ['Timeline snippet', 'Motivation']) {
+		await draft.getByText(name, { exact: true }).click();
+		await expect.soft(draft.getByRole('textbox', { name, exact: true })).toBeFocused();
+	}
+
+	await home.click();
+	await aster.click();
+	await expect(originalMode).toBeChecked();
+});
+
 test('minimize/restore keeps edit mode and the focused field; Cancel leaves no character', async ({ page, request }) => {
 	const { win, launcher, writes } = await openDraft(page);
 	const affiliation = win.getByPlaceholder('Affiliation');
@@ -127,12 +153,12 @@ test('failed Done retains fields and note; retry saves both and their link once'
 	await expectEmpty(request);
 	await done.click();
 	const saved = page.getByRole('dialog', { name: 'Aster', exact: true });
-	await expect(saved.locator('summary')).toContainText('Clue');
+	await expect(saved.locator('summary.note-summary')).toContainText('Clue');
 	await page.reload();
 	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Aster');
 	await expect(saved.getByText('The watch', { exact: true })).toBeVisible();
 	await expect(saved.locator('.entity-detail-body')).toContainText('Find the map.');
-	await saved.locator('summary').click();
+	await saved.locator('summary.note-summary').click();
 	await expect(saved.locator('.note-body')).toContainText('Look north.');
 	expect(writes).toEqual(['POST /api/entities', 'POST /api/entities']);
 	expect(await (await request.get('/api/entities')).json()).toHaveLength(2);

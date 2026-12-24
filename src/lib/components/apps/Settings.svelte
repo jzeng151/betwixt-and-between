@@ -628,8 +628,9 @@
   }
 
   .sidebar-item.active {
-    background: var(--color-surface-2);
-    color: var(--color-accent);
+    background: var(--wash);
+    color: var(--ink-accent);
+    box-shadow: inset 3px 0 var(--color-accent);
     font-weight: 500;
   }
 
@@ -640,9 +641,8 @@
   }
 
   h2 {
-    margin: 0 0 20px 0;
-    font-size: 15px;
-    font-weight: 600;
+    margin: 0 0 22px;
+    font: 500 26px var(--font-display);
   }
 
   .setting-group {
@@ -651,8 +651,9 @@
 
   .setting-label {
     display: block;
-    margin-bottom: 8px;
-    font-size: 11px;
+    margin-bottom: 10px;
+    font-size: 14px;
+    font-weight: 600;
     color: var(--color-text-muted);
   }
 
@@ -1017,5 +1018,16 @@
     margin: 8px 0 0 0;
     font-size: 11px;
     color: var(--color-danger);
+  }
+
+  .sidebar { overflow: auto; }
+  .sidebar-item { padding: 11px 16px; font-size: 14px; }
+  .panel { min-width: 0; max-width: 880px; }
+  .setting-group + .setting-group { padding-top: 16px; border-top: 1px solid var(--color-border); }
+  @container work (max-width: 530px) {
+    .settings { flex-direction: column; }
+    .sidebar { display: flex; width: 100%; padding: 0; border: 0; }
+    .sidebar-item { width: auto; white-space: nowrap; }
+    .panel { padding: 16px 6px; }
   }
 </style>

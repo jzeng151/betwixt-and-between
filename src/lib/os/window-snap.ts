@@ -1,3 +1,5 @@
+import { clampToViewport } from './context-menu-clamp.js';
+
 export const SNAP_LABELS = {
 	left: 'Left half',
 	right: 'Right half',
@@ -9,6 +11,13 @@ export const SNAP_LABELS = {
 
 export type SnapZone = keyof typeof SNAP_LABELS;
 export type WindowBounds = { x: number; y: number; width: number; height: number };
+
+export function fitWindow(bounds: WindowBounds, viewport: { width: number; height: number }): WindowBounds {
+	const width = Math.min(bounds.width, viewport.width);
+	const height = Math.min(bounds.height, viewport.height);
+	const position = clampToViewport(bounds.x, bounds.y, width, height, viewport.width, viewport.height);
+	return { ...position, width, height };
+}
 
 export function snapZone(x: number, y: number, width: number, height: number): SnapZone | null {
 	if (x < 0 || x > width || y < 0) return null;

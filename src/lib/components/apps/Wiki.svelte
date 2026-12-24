@@ -8,7 +8,7 @@
 -->
 
 <script lang="ts">
-	import { setContext, onDestroy } from 'svelte';
+	import { setContext, onDestroy, tick } from 'svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { entities, entityLoadStatus, entitySnapshotReady } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
@@ -21,6 +21,9 @@
 	import { getEntityTypeColor } from '$lib/entity-type-colors.js';
 	import EntityDetail, { pendingEditMode } from '$lib/components/EntityDetail.svelte';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
+	import EntryMark from '$lib/components/EntryMark.svelte';
+	import { ArrowLeft } from 'lucide-svelte';
+	import journal from '$lib/assets/springtide/journal.webp';
 
 	interface Props {
 		entityId: string | null;
@@ -53,6 +56,22 @@
 
 	function navigate(id: string) {
 		windowStore.setEntityId(windowId, id);
+	}
+
+	let back = $state<HTMLButtonElement>();
+	let search = $state<HTMLInputElement>();
+	let selectedRow: HTMLButtonElement | undefined;
+	async function selectRow(id: string, row: HTMLButtonElement) {
+		selectedRow = row;
+		navigate(id);
+		await tick();
+		// Only the single-pane layout hides the row and exposes the back button.
+		if (back?.offsetWidth) back.focus();
+	}
+	async function showList() {
+		windowStore.setEntityId(windowId, null);
+		await tick();
+		(selectedRow?.isConnected ? selectedRow : search)?.focus();
 	}
 
 	let mounted = true;
@@ -216,11 +235,12 @@
 		{#if createError}<p role="alert">{createError}</p>{/if}
 	</div>
 {:else}
-	<div class="wiki-layout">
+	<div class="wiki-layout" class:reading={!!entityId}>
 		<aside class="wiki-sidebar">
 			<div class="sidebar-toolbar">
 				<input
 					class="search-input"
+					bind:this={search}
 					type="search"
 					placeholder="Search…"
 					aria-label="Search wiki"
@@ -229,23 +249,24 @@
 			</div>
 
 			<div class="sidebar-list">
-				{#each grouped as group}
+				{#each grouped as group (group.type)}
 					<div class="type-group" style="--type-color: {getEntityTypeColor(group.type)}">
 						<div class="type-divider">
 							<span class="type-stripe" aria-hidden="true"></span>
 							<span class="type-divider-label">{TYPE_LABEL[group.type]}</span>
 						</div>
-						{#each group.entries as entry}
+						{#each group.entries as entry (entry.id)}
 							<button
 								type="button"
 								class="entry"
 								class:active={entry.id === entityId}
 								class:out-of-scope={outOfScopeIds.has(entry.id)}
-								onclick={() => navigate(entry.id)}
+								onclick={(event) => selectRow(entry.id, event.currentTarget)}
 								oncontextmenu={(e) => openContextMenu(e, entry.id)}
 								onkeydown={(e) => keyboardContextMenu(e, entry.id)}
 							>
-								{entry.name}
+								{#if entry.type === 'Character'}<EntryMark type={entry.type} avatar={entry.data?.avatar} />{/if}
+								<span>{entry.name}</span>
 							</button>
 						{/each}
 					</div>
@@ -261,6 +282,7 @@
 						type="button"
 						class="type-pill"
 						class:on={activeTypes.has(t)}
+						aria-pressed={activeTypes.has(t)}
 						style="--type-color: {getEntityTypeColor(t)}"
 						onclick={() => toggleType(t)}
 						title={`Toggle ${TYPE_LABEL[t]}`}
@@ -273,9 +295,14 @@
 
 		<section class="wiki-content">
 			{#if entityId}
+				<button class="back" bind:this={back} onclick={showList}><ArrowLeft size={16} aria-hidden="true" /> All entries</button>
 				<EntityDetail entityId={entityId} isPopout={true} />
 			{:else}
-				<p class="no-selection">Pick an entity from the sidebar.</p>
+				<div class="no-selection">
+					<img src={journal} width="142" height="142" alt="" />
+					<h2>Story wiki</h2>
+					<p>Choose an entry to read its notes and follow its connections.</p>
+				</div>
 			{/if}
 		</section>
 	</div>
@@ -298,7 +325,8 @@
 	}
 
 	.wiki-sidebar {
-		flex: 0 0 240px;
+		flex: 0 0 clamp(216px, 23cqw, 292px);
+		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
@@ -350,31 +378,36 @@
 		background: var(--type-color, var(--color-text-muted));
 	}
 	.type-divider-label {
-		font-size: 11px;
+		font-size: 13px;
 		font-weight: 600;
 		color: var(--color-text);
 	}
 
 	.entry {
-		display: block;
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: 34px;
 		width: 100%;
 		text-align: left;
 		background: transparent;
 		border: none;
 		color: var(--color-text);
-		font-size: 11px;
+		font-size: 14px;
 		font-family: var(--font-ui, 'Inter', sans-serif);
-		padding: 6px 14px;
+		padding: 5px 18px;
 		cursor: pointer;
 		line-height: 1.3;
 		transition: opacity 200ms ease;
 	}
+	.entry span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.entry:hover {
 		background: var(--color-surface-2);
 	}
 	.entry.active {
-		background: var(--color-surface-2);
-		color: var(--color-accent);
+		background: var(--wash);
+		box-shadow: inset 3px 0 var(--color-accent);
+		color: var(--ink-accent);
 		font-weight: 500;
 	}
 	.entry.out-of-scope {
@@ -424,14 +457,25 @@
 		flex-direction: column;
 		min-width: 0;
 		min-height: 0;
-		background: var(--color-surface-2);
+		background: var(--color-desktop);
+		overflow-y: auto;
 	}
 
 	.no-selection {
 		margin: auto;
-		font-size: 13px;
+		max-width: 330px;
+		text-align: center;
+		padding: 20px;
+		font-size: 15px;
 		color: var(--color-text-muted);
-		font-style: italic;
+	}
+	.no-selection h2 { font: 500 32px var(--font-display); color: var(--color-text); margin: 12px 0; }
+	.wiki-content :global(.entity-detail-host) { min-height: 0; }
+	.back { display: none; }
+	@container work (max-width: 615px) {
+		.wiki-layout:not(.reading) .wiki-content, .reading .wiki-sidebar { display: none; }
+		.wiki-sidebar { flex-basis: 100%; }
+		.back { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border: none; background: var(--color-surface); color: var(--ink-accent); }
 	}
 
 	.empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }

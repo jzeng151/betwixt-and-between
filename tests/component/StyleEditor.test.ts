@@ -5,7 +5,7 @@
 // of truth; these tests cover the client mirror's observable contract.
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, fireEvent, cleanup } from '@testing-library/svelte';
+import { render, fireEvent, cleanup, within } from '@testing-library/svelte';
 import StyleEditor from '$lib/components/StyleEditor.svelte';
 import type { ResolvedStyle } from '$lib/features/map/style-cascade.js';
 import { ENTITY_TYPE_HEX } from '$lib/entity-type-colors.js';
@@ -14,14 +14,23 @@ const INHERITED: ResolvedStyle = { color: '#123456', icon: null, scale: 1, opaci
 
 beforeEach(() => cleanup());
 
+it('keeps every label tied to its own editor when another window is parked', () => {
+	const props = { value: {}, inherited: INHERITED, onChange: vi.fn() };
+	render(StyleEditor, { props }).container.hidden = true;
+	const { container } = render(StyleEditor, { props });
+	const labels = container.querySelectorAll('label');
+	expect(labels).toHaveLength(4);
+	for (const label of labels) expect(container.contains(label.control)).toBe(true);
+});
+
 describe('StyleEditor — inherited placeholders', () => {
 	it('shows the inherited color as the hex placeholder when unset', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange: vi.fn() }
 		});
-		const hex = container.querySelector('#se-color') as HTMLInputElement;
-		expect(hex.value).toBe('');
-		expect(hex.placeholder).toBe('#123456');
+		const hex = within(container).getByLabelText('Color');
+		expect(hex).toHaveValue('');
+		expect(hex).toHaveAttribute('placeholder', '#123456');
 	});
 
 	it('marks scale/opacity as inherited when no override is set', () => {
@@ -39,7 +48,7 @@ describe('StyleEditor — hex validation', () => {
 		const { container, getByRole } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange }
 		});
-		const hex = container.querySelector('#se-color') as HTMLInputElement;
+		const hex = within(container).getByLabelText('Color');
 		await fireEvent.input(hex, { target: { value: 'nope' } });
 		await fireEvent.blur(hex);
 		expect(getByRole('alert').textContent).toMatch(/hex color/i);
@@ -51,7 +60,7 @@ describe('StyleEditor — hex validation', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange }
 		});
-		const hex = container.querySelector('#se-color') as HTMLInputElement;
+		const hex = within(container).getByLabelText('Color');
 		await fireEvent.input(hex, { target: { value: '#abcdef' } });
 		await fireEvent.blur(hex);
 		expect(onChange).toHaveBeenCalledWith({ color: '#abcdef' }, 'color');
@@ -65,7 +74,7 @@ describe('StyleEditor — hex validation', () => {
 		const { container, getByRole } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange }
 		});
-		const hex = container.querySelector('#se-color') as HTMLInputElement;
+		const hex = within(container).getByLabelText('Color');
 		await fireEvent.input(hex, { target: { value: '#ff000080' } });
 		await fireEvent.blur(hex);
 		expect(getByRole('alert').textContent).toMatch(/opacity/i);
@@ -77,7 +86,7 @@ describe('StyleEditor — hex validation', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: { color: '#abcdef' }, inherited: INHERITED, onChange }
 		});
-		const hex = container.querySelector('#se-color') as HTMLInputElement;
+		const hex = within(container).getByLabelText('Color');
 		await fireEvent.input(hex, { target: { value: '' } });
 		await fireEvent.blur(hex);
 		expect(onChange).toHaveBeenCalledWith({}, 'color');
@@ -90,7 +99,7 @@ describe('StyleEditor — icon (commits on blur)', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange }
 		});
-		const icon = container.querySelector('#se-icon') as HTMLInputElement;
+		const icon = within(container).getByLabelText('Icon URL');
 		await fireEvent.input(icon, { target: { value: 'https://x/i.png' } });
 		expect(onChange).not.toHaveBeenCalled(); // not committed mid-typing
 		await fireEvent.blur(icon);
@@ -102,7 +111,7 @@ describe('StyleEditor — icon (commits on blur)', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: { icon: 'https://x/i.png' }, inherited: INHERITED, onChange }
 		});
-		const icon = container.querySelector('#se-icon') as HTMLInputElement;
+		const icon = within(container).getByLabelText('Icon URL');
 		await fireEvent.input(icon, { target: { value: '' } });
 		await fireEvent.blur(icon);
 		expect(onChange).toHaveBeenCalledWith({}, 'icon');
@@ -127,7 +136,7 @@ describe('StyleEditor — swatches & sliders', () => {
 		const { container } = render(StyleEditor, {
 			props: { value: {}, inherited: INHERITED, onChange }
 		});
-		const scale = container.querySelector('#se-scale') as HTMLInputElement;
+		const scale = within(container).getByLabelText(/^Scale/);
 		await fireEvent.input(scale, { target: { value: '3' } });
 		expect(onChange).toHaveBeenCalledWith({ scale: 3 }, 'scale');
 	});

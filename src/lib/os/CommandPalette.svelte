@@ -138,10 +138,13 @@
 </dialog>
 
 <style>
-  .launcher { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-muted); font: inherit; font-size: 12px; cursor: pointer; }
+  .launcher { display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text); font: 520 13px var(--font-ui); white-space: nowrap; cursor: pointer; }
   .launcher:hover { background: var(--color-surface); color: var(--color-text); }
-  @media (max-width: 600px) {
-    .launcher { grid-column: 1 / -1; justify-content: center; }
+  @media (max-width: 1280px) {
+    .launcher { padding: 0 4px; font-size: 12px; }
+  }
+  @media (max-width: 1000px) {
+    .launcher { height: 36px; gap: 4px; }
   }
   dialog { position: fixed; inset: 12vh 0 auto; margin: 0 auto; width: min(580px, calc(100vw - 32px)); max-height: 76dvh; padding: 0; border: 1px solid var(--color-border); border-radius: var(--window-radius); background: var(--color-surface); color: var(--color-text); overflow: auto; }
   dialog::backdrop { background: rgb(0 0 0 / 45%); }

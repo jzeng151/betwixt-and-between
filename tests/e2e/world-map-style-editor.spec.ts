@@ -181,7 +181,7 @@ test('popover commits a typed hex when dismissed by clicking outside (Codex P2)'
 	await expect(popover).toBeVisible({ timeout: 5000 });
 
 	// Type a hex into the color field — it commits on BLUR, not per keystroke.
-	await popover.locator('#se-color').fill('#abcdef');
+	await popover.getByLabel('Color', { exact: true }).fill('#abcdef');
 	// Dismiss by clicking outside (top-left corner, away from the popover).
 	await page.mouse.click(5, 5);
 	await expect(popover).toBeHidden();

@@ -44,7 +44,14 @@
   let editEndSceneId = $state('');
   let editRevealedAtPosition = $state<number | null>(null);
 
+  // Opening a map reloads the relationship store. An identical new object
+  // must not replace an unfinished edit in a parked graph window.
+  const sourceFields = ['id', 'type', 'label', 'startActId', 'startSceneId',
+    'endActId', 'endSceneId', 'revealedAtPosition'] as const;
+  let previous: Relationship | undefined;
   $effect(() => {
+    if (previous && sourceFields.every(key => previous?.[key] === relationship[key])) return;
+    previous = relationship;
     editType = relationship.type;
     editLabel = relationship.label ?? '';
     editStartActId = relationship.startActId ?? '';
@@ -67,6 +74,7 @@
   let saveError = $state('');
 
   async function handleSave() {
+    if (saving) return;
     if ((editStartActId && !editEndActId) || (!editStartActId && editEndActId)) {
       saveError = 'Set both a start and end act, or neither.';
       return;
@@ -93,13 +101,12 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-	if (!isActiveFocusTrapTarget(e.target)) return;
-    if (e.key === 'Escape' && !saving) onClose();
-    if (e.key === 'Enter' && !e.shiftKey) handleSave();
+    if (e.key !== 'Enter' || e.shiftKey || e.repeat || e.isComposing || e.defaultPrevented) return;
+    if (!isActiveFocusTrapTarget(e.currentTarget) || (e.target instanceof Element && e.target.closest('button'))) return;
+    e.preventDefault();
+    void handleSave();
   }
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div class="backdrop" onclick={onClose} role="presentation"></div>
@@ -110,13 +117,14 @@
   aria-modal="true"
   aria-labelledby={titleId}
   tabindex="-1"
+  onkeydown={onKeydown}
   use:focusTrap={{ onEscape: () => !saving && onClose() }}
 >
   <h2 class="modal-title" id={titleId}>Edit relationship</h2>
 
   <div class="field-row">
-    <label for="edit-rel-type">Type</label>
-    <select id="edit-rel-type" bind:value={editType}>
+    <label for="{titleId}-type">Type</label>
+    <select id="{titleId}-type" bind:value={editType}>
       {#each REL_TYPES as t}
         <option value={t}>{t.replace(/_/g, ' ')}</option>
       {/each}
@@ -124,9 +132,9 @@
   </div>
 
   <div class="field-row">
-    <label for="edit-rel-label">Label</label>
+    <label for="{titleId}-label">Label</label>
     <input
-      id="edit-rel-label"
+      id="{titleId}-label"
       type="text"
       placeholder="Optional"
       bind:value={editLabel}
@@ -136,9 +144,9 @@
 
   {#if acts.length > 0}
     <div class="field-row">
-      <label for="edit-rel-start">Starts</label>
+      <label for="{titleId}-start">Starts</label>
       <select
-        id="edit-rel-start"
+        id="{titleId}-start"
         bind:value={editStartActId}
         onchange={() => (editStartSceneId = '')}
       >
@@ -151,8 +159,8 @@
 
     {#if editStartActId && startScenes.length > 0}
       <div class="field-row">
-        <label for="edit-rel-start-scene">↳ start scene</label>
-        <select id="edit-rel-start-scene" bind:value={editStartSceneId}>
+        <label for="{titleId}-start-scene">↳ start scene</label>
+        <select id="{titleId}-start-scene" bind:value={editStartSceneId}>
           <option value="">Whole act</option>
           {#each startScenes as scene}
             <option value={scene.id}>{scene.name}</option>
@@ -162,8 +170,8 @@
     {/if}
 
     <div class="field-row">
-      <label for="edit-rel-end">Ends</label>
-      <select id="edit-rel-end" bind:value={editEndActId} onchange={() => (editEndSceneId = '')}>
+      <label for="{titleId}-end">Ends</label>
+      <select id="{titleId}-end" bind:value={editEndActId} onchange={() => (editEndSceneId = '')}>
         <option value="">Forever</option>
         {#each acts as act}
           <option value={act.id}>{act.name}</option>
@@ -173,8 +181,8 @@
 
     {#if editEndActId && endScenes.length > 0}
       <div class="field-row">
-        <label for="edit-rel-end-scene">↳ end scene</label>
-        <select id="edit-rel-end-scene" bind:value={editEndSceneId}>
+        <label for="{titleId}-end-scene">↳ end scene</label>
+        <select id="{titleId}-end-scene" bind:value={editEndSceneId}>
           <option value="">Whole act</option>
           {#each endScenes as scene}
             <option value={scene.id}>{scene.name}</option>
@@ -184,9 +192,9 @@
     {/if}
 
     <div class="field-row">
-      <label for="edit-rel-reveal">Revealed at</label>
+      <label for="{titleId}-reveal">Revealed at</label>
       <select
-        id="edit-rel-reveal"
+        id="{titleId}-reveal"
         value={editRevealedAtPosition}
         onchange={(e) => {
           const v = (e.currentTarget as HTMLSelectElement).value;

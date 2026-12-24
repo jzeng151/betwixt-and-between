@@ -19,14 +19,11 @@
   import { openEntity } from '$lib/navigation.js';
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
-  import { DEFAULT_TYPE_ORDER } from '$lib/features/graph/defaults.js';
+  import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
-  import GraphCanvas, {
-    type GraphNode,
-    type GraphEdge
-  } from '$lib/features/graph/GraphCanvas.svelte';
+  import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import EntityColorPopover from '$lib/components/EntityColorPopover.svelte';
@@ -200,7 +197,7 @@
     return m;
   });
 
-  const graphNodes = $derived<GraphNode[]>(
+  const graphNodes = $derived(
     displayEntities
       .filter((e) => renderedEntityIds.has(e.id))
       .map((e) => ({
@@ -208,6 +205,7 @@
         type: e.type,
         name: e.name,
         color: nodeColorFor(e, characterIndexById.get(e.id)),
+        avatar: e.type === 'Character' && typeof e.data?.avatar === 'string' ? e.data.avatar : undefined,
         aliasMember: aliasEntityIds.has(e.id)
       }))
   );
@@ -328,13 +326,11 @@
         entityId: string;
         x: number;
         y: number;
-        width: number;
-        height: number;
         pinned: number;
       };
       const winRows: WinRow[] = winRes?.ok ? await winRes.json() : [];
       const winMap = Object.fromEntries(
-        winRows.map((r) => [r.entityId, { x: r.x, y: r.y, w: r.width, h: r.height }])
+        winRows.map((r) => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }])
       );
       pinnedSet = new Set(winRows.filter((r) => r.pinned === 1).map((r) => r.entityId));
 
@@ -422,7 +418,7 @@
     // surfaces. Lazy-population spec (Lane A) accepts arbitrary x/y on
     // first write.
     const p =
-      currentPositions[id] ?? initialPositions[id] ?? { x: 0, y: 0, w: 120, h: 32 };
+      currentPositions[id] ?? initialPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
     const newPinned = !wasPinned;
 
     void (async () => {
@@ -485,18 +481,16 @@
         // graphNodes; edges already filtered by displayEntityIds + Legend.
         // Over-estimate per-node rendered width: name @ ~9px/char +
         // 100px constant covers padding, gap, and the type-tag suffix.
-        const layoutNodes = displayEntities.map((e) => ({
+        const layoutNodes = graphNodes.map((e) => ({
           id: e.id,
           type: e.type,
           width: Math.max(180, e.name.length * 9 + 100),
-          height: 32
+          height: NODE_H
         }));
-        // Reuse the same predicate that drives graphEdges — keeps the
-        // visible-edge contract DRY.
         // Only include currently-visible entities. currentPositions accumulates
         // stale entries from prior display states; stale pinned positions skew
         // pinnedCentroid and shift the unpinned cluster away from visible pins.
-        const displayEntityIdSet = new Set(displayEntities.map((e) => e.id));
+        const displayEntityIdSet = new Set(graphNodes.map((e) => e.id));
         const positionsForCentroid = Object.entries(currentPositions)
           .filter(([id]) => displayEntityIdSet.has(id))
           .map(([id, p]) => ({ id, x: p.x, y: p.y }));
@@ -513,12 +507,11 @@
         // Apply to local mirror so the UI updates immediately.
         const updates: Record<string, NodePosition> = {};
         for (const np of newPositions) {
-          const existing = currentPositions[np.id];
           updates[np.id] = {
             x: np.x,
             y: np.y,
-            w: existing?.w ?? 120,
-            h: existing?.h ?? 32
+            w: NODE_W,
+            h: NODE_H
           };
         }
         currentPositions = { ...currentPositions, ...updates };
@@ -539,8 +532,8 @@
               entityId: np.id,
               x: Math.round(np.x),
               y: Math.round(np.y),
-              width: 120,
-              height: 32,
+              width: NODE_W,
+              height: NODE_H,
               pinned: pinnedSet.has(np.id) ? 1 : 0
             }))
           )

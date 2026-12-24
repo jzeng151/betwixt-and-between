@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Bookmark, Minus, Maximize2, Minimize2, X } from 'lucide-svelte';
   import { onMount } from 'svelte';
   import { takeNextFocusReturn } from '$lib/actions/focus-trap.js';
   import { windowStore, PIN_Z_BASE, readTaskbarHeight } from '$lib/os/windows-store.js';
-  import { SNAP_LABELS, snapZone, snapBounds, type SnapZone, type WindowBounds } from './window-snap.js';
+  import { SNAP_LABELS, fitWindow, snapZone, snapBounds, type SnapZone, type WindowBounds } from './window-snap.js';
 
   interface Props {
     id: string;
@@ -42,10 +43,8 @@
   let viewport = $state({ width: 0, height: 0 });
 
   // Fit the displayed rectangle only. Resizing the viewport must not persist a move or resize.
-  const width = $derived(viewport.width ? Math.min(storedWidth, viewport.width) : storedWidth);
-  const height = $derived(viewport.height ? Math.min(storedHeight, viewport.height) : storedHeight);
-  const x = $derived(viewport.width ? Math.max(0, Math.min(storedX, viewport.width - width)) : storedX);
-  const y = $derived(viewport.height ? Math.max(0, Math.min(storedY, viewport.height - height)) : storedY);
+  const saved = $derived({ x: storedX, y: storedY, width: storedWidth, height: storedHeight });
+  const { x, y, width, height } = $derived(viewport.width ? fitWindow(saved, viewport) : saved);
 
   type ResizeDir = 'l' | 'r' | 'b' | 'bl' | 'br';
   let resizeDir: ResizeDir | null = null;
@@ -105,7 +104,7 @@
   $effect(() => { if (minimized || fixed) endDrag(); });
 
   function updateViewport() {
-    viewport = { width: window.innerWidth, height: window.innerHeight - readTaskbarHeight() };
+    viewport = { width: window.innerWidth, height: Math.max(0, window.innerHeight - readTaskbarHeight()) };
     if (dragging && dragStarted) {
       const zone = snapZone(dragPointer.x, dragPointer.y, viewport.width, viewport.height);
       preview = zone ? targetBounds(zone) : null;
@@ -125,18 +124,14 @@
     const select = e.currentTarget as HTMLSelectElement;
     const choice = select.value;
     select.value = '';
-    if (maximized) return;
+    if (fixed) return;
     if (choice === 'restore' && restoreBounds) {
-      const usableHeight = window.innerHeight - readTaskbarHeight();
-      const bounds = { ...restoreBounds, width: Math.min(restoreBounds.width, window.innerWidth), height: Math.min(restoreBounds.height, usableHeight) };
-      bounds.x = Math.max(0, Math.min(bounds.x, window.innerWidth - bounds.width));
-      bounds.y = Math.max(0, Math.min(bounds.y, usableHeight - bounds.height));
-      applyBounds(bounds);
+      applyBounds(fitWindow(restoreBounds, viewport));
       windowStore.setRestoreBounds(id, null);
     } else if (Object.hasOwn(SNAP_LABELS, choice)) {
       const bounds = targetBounds(choice as SnapZone);
       if (!bounds) return;
-      if (!restoreBounds) windowStore.setRestoreBounds(id, { x: storedX, y: storedY, width: storedWidth, height: storedHeight });
+      if (!restoreBounds) windowStore.setRestoreBounds(id, saved);
       applyBounds(bounds);
     }
     windowStore.focus(id);
@@ -150,7 +145,7 @@
     dragging = true;
     dragOffsetX = e.clientX - x;
     dragOffsetY = e.clientY - y;
-    dragStart = { x: storedX, y: storedY, width: storedWidth, height: storedHeight };
+    dragStart = saved;
     dragStartPointer = { x: e.clientX, y: e.clientY };
     dragRestoreBounds = restoreBounds;
     dragStarted = false;
@@ -177,7 +172,10 @@
       const nextHeight = e.key === 'ArrowUp' || e.key === 'ArrowDown'
         ? Math.min(maxHeight, Math.max(MIN_H, height + direction * delta))
         : height;
-      if (nextWidth !== width || nextHeight !== height) windowStore.setRestoreBounds(id, null);
+      if (nextWidth !== width || nextHeight !== height) {
+        windowStore.setRestoreBounds(id, null);
+        if (x !== storedX || y !== storedY) windowStore.move(id, x, y);
+      }
       windowStore.resize(id, nextWidth, nextHeight);
     } else {
       const nextX = e.key === 'ArrowLeft' || e.key === 'ArrowRight'
@@ -331,25 +329,30 @@
         type="button"
         class="titlebar-action"
         title="Set current size & position as default"
+        aria-label="Set default"
+        disabled={maximized}
         onclick={(e) => { e.stopPropagation(); windowStore.setAsDefault(id); }}
-      >Set default</button>
+      ><Bookmark size={15} aria-hidden="true" /></button>
       <div class="win-controls">
         <button
           class="win-control close"
           aria-label="Close"
           disabled={closeDisabled}
           onclick={(e) => { e.stopPropagation(); windowStore.close(id); }}
-        >×</button>
+          title="Close"
+        ><X size={17} aria-hidden="true" /></button>
         <button
           class="win-control minimize"
           aria-label="Minimize"
           onclick={(e) => { e.stopPropagation(); minimizeWindow(); }}
-        >−</button>
+          title="Minimize"
+        ><Minus size={16} aria-hidden="true" /></button>
         <button
           class="win-control maximize-btn"
           aria-label={maximized ? 'Restore' : 'Maximize'}
           onclick={(e) => { e.stopPropagation(); windowStore.maximize(id); }}
-        >{maximized ? '◇' : '□'}</button>
+          title={maximized ? 'Restore' : 'Maximize'}
+        >{#if maximized}<Minimize2 size={15} aria-hidden="true" />{:else}<Maximize2 size={15} aria-hidden="true" />{/if}</button>
       </div>
     </div>
     <div class="win-content" class:bare>
@@ -395,6 +398,7 @@
   .window[hidden] { display: none; }
 
   .window.compact {
+    --titlebar-height: 32px;
     min-width: 240px;
     min-height: 88px;
   }
@@ -423,9 +427,16 @@
 
   .win-controls {
     display: flex;
-    gap: 0;
+    gap: 3px;
     flex-shrink: 0;
+    border-left: 1px solid var(--color-border);
+    padding-left: 6px;
   }
+  .win-controls :global(svg), .titlebar-action :global(svg) { pointer-events: none; }
+  .window:not(.compact) .win-control { width: 28px; height: 28px; }
+  .compact .titlebar { padding: 0 5px; gap: 3px; }
+  .compact .win-title { font: 600 12px var(--font-ui); }
+  .titlebar-action:disabled { opacity: .5; cursor: default; }
 
   .win-control {
     width: 24px;
@@ -462,9 +473,8 @@
   }
 
   .win-title {
-    font-family: var(--font-display);
-    font-size: 14px;
-    font-weight: 600;
+    font: 520 17px/1.4 var(--font-tool);
+    letter-spacing: -.014em;
     color: var(--color-text);
     flex: 1;
     min-width: 0;
@@ -476,6 +486,8 @@
   }
 
   .titlebar-action {
+    display: grid;
+    place-items: center;
     flex-shrink: 0;
     background: transparent;
     border: none;

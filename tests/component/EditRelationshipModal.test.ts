@@ -7,7 +7,8 @@
 //   - save forwards startSceneId/endSceneId, force-nulled when no act is set.
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, fireEvent, cleanup } from '@testing-library/svelte';
+import { render, fireEvent, cleanup, within } from '@testing-library/svelte';
+import AliasModal from '$lib/components/AliasModal.svelte';
 import EditRelationshipModal from '$lib/components/EditRelationshipModal.svelte';
 import type { Relationship } from '$lib/stores/relationships.js';
 
@@ -51,8 +52,68 @@ function renderModal(rel: Relationship, onSave = vi.fn().mockResolvedValue(undef
 	return { ...r, onSave };
 }
 
+beforeEach(() => cleanup());
+
+describe('graph dialog keyboard isolation', () => {
+	it('keeps a draft when another window reloads the same relationship', async () => {
+		const original = makeRel({ label: 'Ally' });
+		const { rerender, getByLabelText } = renderModal(original);
+		const label = getByLabelText('Label');
+		await fireEvent.input(label, { target: { value: 'Former ally' } });
+		await rerender({ relationship: { ...original } });
+		expect(label).toHaveValue('Former ally');
+		await rerender({ relationship: { ...original, id: 'r2' } });
+		expect(label).toHaveValue('Ally');
+	});
+
+	const entity = { id: 'alias', name: 'Alias', type: 'Character' };
+	const allEntities = [entity, { ...entity, id: 'primary', name: 'Original' }];
+
+	async function open(kind: 'relationship' | 'alias') {
+		const onSave = vi.fn(() => new Promise<void>(() => {}));
+		const onClose = vi.fn();
+		const props = { acts, scenes, onSave, onClose };
+		const { container } = kind === 'relationship'
+			? render(EditRelationshipModal, {
+				props: { ...props, relationship: makeRel({ startActId: ACT0, endActId: ACT1 }) }
+			})
+			: render(AliasModal, { props: { ...props, entity, allEntities } });
+		const dialog = within(container);
+		const field = kind === 'relationship'
+			? dialog.getByRole('textbox')
+			: dialog.getAllByRole('combobox')[0];
+		if (kind === 'alias') await fireEvent.change(field, { target: { value: 'primary' } });
+		return { dialog, field, onSave, onClose, container };
+	}
+
+	it.each(['relationship', 'alias'] as const)('%s saves once only from its own active field', async (kind) => {
+		const parked = await open(kind);
+		const active = await open(kind);
+		for (const name of ['Cancel', 'Save']) {
+			const button = active.dialog.getByRole('button', { name });
+			button.focus();
+			expect(await fireEvent.keyDown(button, { key: 'Enter' })).toBe(true);
+			expect(parked.onSave).not.toHaveBeenCalled();
+			expect(active.onSave).not.toHaveBeenCalled();
+		}
+
+		active.field.focus();
+		await fireEvent.keyDown(active.field, { key: 'Escape' });
+		expect(active.onClose).toHaveBeenCalledTimes(1);
+		expect(parked.onClose).not.toHaveBeenCalled();
+		await fireEvent.keyDown(active.field, { key: 'Enter', repeat: true });
+		expect(active.onSave).not.toHaveBeenCalled();
+		await fireEvent.keyDown(active.field, { key: 'Enter' });
+		await fireEvent.keyDown(active.field, { key: 'Enter' });
+		expect(active.onSave).toHaveBeenCalledTimes(1);
+		expect(parked.onSave).not.toHaveBeenCalled();
+		for (const label of active.container.querySelectorAll('label')) {
+			expect(active.container.contains(label.control)).toBe(true);
+		}
+	});
+});
+
 describe('EditRelationshipModal — scene scope (Slice 5 PR-B)', () => {
-	beforeEach(() => cleanup());
 
 	it('preselects the scoped scene and shows only the start act’s scenes', () => {
 		const { getByLabelText } = renderModal(

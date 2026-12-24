@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Copy, ImagePlus } from 'lucide-svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { tick } from 'svelte';
 	import { mapGeometrySaving } from './store.js';
@@ -144,15 +145,15 @@
 	>×</button>
 	{#if hasCanvas}
 		<label class="btn-icon" title={activeMap?.baseImageUrl ? 'Replace image' : 'Import image'}>
-			📁
+			<ImagePlus size={16} aria-hidden="true" />
 			<!-- onclick fires as the dialog opens → parent pins to suspend cycling (#954). -->
 			<input
-				type="file"
+				type="file" aria-label={activeMap?.baseImageUrl ? 'Replace image' : 'Import image'}
 				accept=".jpg,.jpeg,.png,.webp"
 				onclick={() => onImagePickerOpen?.()}
 				onchange={onImageUpload}
 				disabled={preparingCanvas || $mapGeometrySaving.has(activeMapId ?? '')}
-				hidden
+				class="image-picker"
 			/>
 		</label>
 	{/if}
@@ -160,9 +161,6 @@
 		<button class="btn-icon grid-toggle" type="button" title="Grid settings" aria-haspopup="dialog" aria-expanded={gridSettingsOpen}
 			disabled={$mapGeometrySaving.has(activeMap.id)}
 			bind:this={gridButton} onclick={() => (gridSettingsOpen = !gridSettingsOpen)}>Grid</button>
-		{#if gridSettingsOpen}
-			{#key activeMap.id}<MapGridSettings map={activeMap} onClose={closeGridSettings} />{/key}
-		{/if}
 	{/if}
 	{#if activeMap}
 		{#if creatingToolbarLocation}
@@ -217,12 +215,20 @@
 			title="Duplicate this map (clones regions; clears variant range)"
 			aria-label="Duplicate map"
 		>
-			⧉
+			<Copy size={15} aria-hidden="true" />
 		</button>
+	{/if}
+	{#if activeMap && hasCanvas && gridSettingsOpen}
+		{#key activeMap.id}<MapGridSettings map={activeMap} onClose={closeGridSettings} />{/key}
 	{/if}
 </div>
 
 <style>
-  .btn-icon.map-send { width: auto; padding: 0 8px; font-size: 11px; }
-	button.grid-toggle { width: auto; padding: 0 8px; font-size: 12px; }
+	.map-toolbar { max-width: calc(100% - 120px); flex-wrap: wrap; border-radius: 10px; }
+	.map-toolbar > :is(button, label, select) { min-height: 32px; }
+	.map-toolbar select { max-width: min(180px, 100%); }
+	.map-toolbar .btn-icon { min-width: 32px; border-radius: 6px; }
+	.btn-icon.map-send, button.grid-toggle { width: auto; padding: 0 10px; font-size: 13px; }
+	.image-picker { position: absolute; width: 1px; height: 1px; opacity: 0; }
+	label:focus-within { outline: 2px solid var(--color-focus); }
 </style>

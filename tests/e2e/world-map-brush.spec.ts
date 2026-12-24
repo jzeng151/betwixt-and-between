@@ -39,6 +39,27 @@ async function livePaintEvents(request: APIRequestContext, mapId: string): Promi
 	return rows.filter((e) => e.kind === 'paint_cells');
 }
 
+test('Escape only closes a texture picker in the active map, not one parked on Home', async ({ page, request }) => {
+	await clearAll(request);
+	const map = await (await request.post('/api/maps', { data: { name: 'Tidal flats' } })).json();
+	await request.patch(`/api/maps/${map.id}`, { data: { width: 640, height: 480 } });
+	await page.goto('/app');
+	const openMap = page.getByTitle('World Map', { exact: true });
+	await openMap.click();
+	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	await win.getByRole('button', { name: 'Brush', exact: true }).click();
+	const terrain = win.getByTitle('Grass — pick a texture');
+	await terrain.click();
+	await expect(terrain).toHaveAttribute('aria-expanded', 'true');
+	await page.getByRole('button', { name: 'Story home' }).click();
+	await expect(win).toBeHidden();
+	await page.keyboard.press('Escape');
+	await openMap.click();
+	await expect(terrain).toHaveAttribute('aria-expanded', 'true');
+	await page.keyboard.press('Escape');
+	await expect(terrain).toHaveAttribute('aria-expanded', 'false');
+});
+
 test('create a blank canvas, paint a stroke, then grouped-undo reverts every painted cell', async ({
 	page,
 	request

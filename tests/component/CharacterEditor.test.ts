@@ -748,17 +748,17 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 	});
 
 	it('clicking Cancel reverts a typed-but-not-saved field and exits to view mode', async () => {
-		const { container, getByText } = render(CharacterEditor, {
+		const { getByLabelText, getByText } = render(CharacterEditor, {
 			props: { winId: 'w1', entityId: 'char-1' }
 		});
 		await fireEvent.click(getByText('Edit'));
 		await tick();
 		// Type into the motivation textarea WITHOUT blurring (auto-save
 		// fires on blur). Cancel should revert this draft.
-		const motivation = container.querySelector('#char-motivation') as HTMLTextAreaElement;
+		const motivation = getByLabelText('Motivation');
 		await fireEvent.input(motivation, { target: { value: 'Drafted but not saved' } });
 		await tick();
-		expect(motivation.value).toBe('Drafted but not saved');
+		expect(motivation).toHaveValue('Drafted but not saved');
 		await fireEvent.click(getByText('Cancel'));
 		await tick();
 		// Mode flipped back; the Edit button is the toggle now.
@@ -767,8 +767,7 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 		// because the fixture has no saved motivation).
 		await fireEvent.click(getByText('Edit'));
 		await tick();
-		const motivation2 = container.querySelector('#char-motivation') as HTMLTextAreaElement;
-		expect(motivation2.value).toBe('');
+		expect(getByLabelText('Motivation')).toHaveValue('');
 	});
 
 	it('Cancel mid-blur does NOT PATCH the draft value (Greptile P1)', async () => {
@@ -777,12 +776,12 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 		// FIRST, which previously triggered saveAll → PATCH with the
 		// draft. The fix flips mode='view' on Cancel's mousedown, and
 		// saveAll bails when mode !== 'edit'.
-		const { container, getByText } = render(CharacterEditor, {
+		const { getByLabelText, getByText } = render(CharacterEditor, {
 			props: { winId: 'w1', entityId: 'char-1' }
 		});
 		await fireEvent.click(getByText('Edit'));
 		await tick();
-		const motivation = container.querySelector('#char-motivation') as HTMLTextAreaElement;
+		const motivation = getByLabelText('Motivation');
 		motivation.focus();
 		await fireEvent.input(motivation, { target: { value: 'Drafted but not saved' } });
 		await tick();

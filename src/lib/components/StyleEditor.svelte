@@ -25,6 +25,7 @@
 		onChange: (next: StyleOverride, field: keyof StyleOverride) => void;
 	}
 	let { value, inherited, onChange }: Props = $props();
+	const instanceId = $props.id();
 
 	// Preset swatches: the placeable-type palette hexes plus neutral, so a
 	// one-click set is always on-palette. Sourced from ENTITY_TYPE_HEX (the single
@@ -121,11 +122,11 @@
 <div class="style-editor">
 	<!-- Color -->
 	<div class="field">
-		<label class="field-label" for="se-color">Color</label>
+		<label class="field-label" for="{instanceId}-color">Color</label>
 		<div class="field-row">
 			<span class="color-preview" style="background: {effColor}" aria-hidden="true"></span>
 			<input
-				id="se-color"
+				id="{instanceId}-color"
 				class="hex-input"
 				class:overridden={value.color !== undefined}
 				type="text"
@@ -160,7 +161,7 @@
 
 	<!-- Icon -->
 	<div class="field">
-		<label class="field-label" for="se-icon">Icon URL</label>
+		<label class="field-label" for="{instanceId}-icon">Icon URL</label>
 		<div class="field-row">
 			{#if effIcon}
 				<img class="icon-preview" src={effIcon} alt="" />
@@ -168,7 +169,7 @@
 				<span class="icon-preview none" aria-hidden="true"></span>
 			{/if}
 			<input
-				id="se-icon"
+				id="{instanceId}-icon"
 				class="text-input"
 				class:overridden={value.icon !== undefined}
 				type="text"
@@ -187,13 +188,13 @@
 
 	<!-- Scale -->
 	<div class="field">
-		<label class="field-label" for="se-scale">
+		<label class="field-label" for="{instanceId}-scale">
 			Scale
 			<span class="val" class:inherited={value.scale === undefined}>{effScale.toFixed(2)}</span>
 		</label>
 		<div class="field-row">
 			<input
-				id="se-scale"
+				id="{instanceId}-scale"
 				type="range"
 				min={STYLE_BOUNDS.scale.min}
 				max={STYLE_BOUNDS.scale.max}
@@ -209,13 +210,13 @@
 
 	<!-- Opacity -->
 	<div class="field">
-		<label class="field-label" for="se-opacity">
+		<label class="field-label" for="{instanceId}-opacity">
 			Opacity
 			<span class="val" class:inherited={value.opacity === undefined}>{effOpacity.toFixed(2)}</span>
 		</label>
 		<div class="field-row">
 			<input
-				id="se-opacity"
+				id="{instanceId}-opacity"
 				type="range"
 				min={STYLE_BOUNDS.opacity.min}
 				max={STYLE_BOUNDS.opacity.max}

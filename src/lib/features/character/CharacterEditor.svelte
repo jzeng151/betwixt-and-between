@@ -493,9 +493,9 @@
 
   .char-list {
     list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
+    display: grid;
+    gap: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(min(295px, 100%), 1fr));
   }
 
   .char-row {
@@ -515,8 +515,8 @@
   .char-row:hover { border-color: var(--color-accent); }
 
   .char-avatar {
-    width: 30px;
-    height: 30px;
+    width: 46px;
+    height: 46px;
     border-radius: 50%;
     background: color-mix(in srgb, var(--color-accent) 18%, transparent);
     border: 1px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
@@ -701,4 +701,11 @@
     font-size: 11px;
     font-family: var(--font-ui);
   }
+
+  .char-name { font: 520 17px var(--font-display); }
+  .char-affiliation { font-size: 12px; }
+  .char-role-badge { color: color-mix(in srgb, var(--rc) 46%, var(--color-text)); }
+  .char-row { padding-block: 14px; }
+  .list-toolbar input { min-width: 0; }
+  .create-btn { color: var(--color-on-accent); }
 </style>

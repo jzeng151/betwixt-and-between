@@ -377,7 +377,7 @@
 	button:disabled { opacity: 0.6; cursor: default; }
 	ul { list-style: none; padding: 0; }
 	li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--color-border); }
-	li > span:first-child { overflow-wrap: anywhere; }
+	li > span:first-child { font: 400 19px/1.35 var(--font-story); overflow-wrap: anywhere; }
 	.current { color: var(--color-text-muted); white-space: nowrap; }
 	.draft-notice { display: grid; justify-items: start; gap: 8px; padding: 12px; background: var(--color-surface-2); border-radius: 8px; }
 	.error { color: var(--color-danger); }

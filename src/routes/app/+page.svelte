@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import './workspace.css';
   import { windowStore } from '$lib/os/windows-store.js';
   import type { PageData } from './$types.js';
 

@@ -204,11 +204,43 @@ test('saving closes stale grid drafts in another map window', async ({ page, req
 	await expect(windows.nth(1).getByLabel('Layout')).toHaveValue('hex');
 });
 
+for (const height of [200, 540]) {
+	test(`existing factions can be edited and saved in a ${height}px map window`, async ({ page, request }) => {
+		await createMap(request, 'Coast');
+		const name = `Harbor ${height}`;
+		const created = await request.post('/api/factions', { data: { name, color: '#3b82f6' } });
+		expect(created.ok()).toBe(true);
+		const { id } = await created.json();
+		await restoreMapWindows(page, null, height);
+		await page.goto('/app');
+		const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+		if (height === 200) await win.getByRole('button', { name: 'Show map controls' }).click();
+		const controls = win.getByRole('complementary', { name: 'Map controls' });
+		const edit = controls.getByRole('button', { name, exact: true });
+		await edit.scrollIntoViewIfNeeded();
+		await expect(edit).toBeInViewport();
+		await edit.click();
+		await controls.locator('.faction-name-input').fill(`${name} renamed`);
+		await controls.getByRole('button', { name: 'Save', exact: true }).click();
+		await expect(controls.getByRole('button', { name: `${name} renamed`, exact: true })).toBeVisible();
+		const { rows } = await (await request.get('/api/factions')).json();
+		expect(rows).toContainEqual(expect.objectContaining({ id, name: `${name} renamed` }));
+		await request.delete(`/api/factions/${id}`);
+	});
+}
+
 test('grid settings fit inside a short map window and remain saveable', async ({ page, request }) => {
 	const map = await createMap(request, 'Short window');
 	await restoreMapWindows(page, null, 200);
 	await page.goto('/app');
 	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	// When the wrapped toolbar leaves no space, controls open over the map
+	// on demand rather than leaving an unusable strip under the tool palette.
+	await win.getByRole('button', { name: 'Show map controls' }).click();
+	const controls = win.getByRole('complementary', { name: 'Map controls' });
+	await expect(controls).toBeInViewport({ ratio: 1 });
+	await win.getByRole('button', { name: 'Hide map controls' }).click();
+	await expect(controls).toBeHidden();
 	await win.getByTitle('Grid settings', { exact: true }).click();
 	const panel = win.getByRole('dialog', { name: 'Map grid settings' });
 	const windowBox = (await win.boundingBox())!;

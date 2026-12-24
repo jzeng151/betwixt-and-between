@@ -67,7 +67,7 @@
 	}
 </script>
 
-<div class="header">
+<div class="header" class:profile={readOnly}>
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div class="avatar-stack">
@@ -91,11 +91,13 @@
 			{:else}
 				<span class="avatar-lg-initials">{initials(entityName)}</span>
 			{/if}
+			{#if !readOnly}
 			<div class="avatar-overlay">
 				<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
 					<path d="M9.5 2.5l2 2-7 7H2.5v-2l7-7z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>
 				</svg>
 			</div>
+			{/if}
 		</div>
 		{#if !readOnly}
 			<button
@@ -117,9 +119,9 @@
 	<div class="header-info">
 		<div class="header-meta">
 			{#if !readOnly}
-				<select class="hfield-select" bind:value={role} onchange={onSaveAll}>
+				<select class="hfield-select" aria-label="Character role" bind:value={role} onchange={onSaveAll}>
 					{#each ROLE_OPTIONS as opt}
-						<option value={opt.value}>{opt.value || '— none —'}</option>
+						<option value={opt.value}>{opt.value || 'No role'}</option>
 					{/each}
 				</select>
 			{:else if role}
@@ -190,10 +192,11 @@
 	}
 
 	.icon-pick-link {
+		min-height: 24px;
 		background: transparent;
 		border: none;
 		color: var(--color-text-muted, #6b7280);
-		font-size: 10px;
+		font-size: 12px;
 		cursor: pointer;
 		padding: 0;
 		text-decoration: underline;
@@ -240,7 +243,7 @@
 		font-size: 11px;
 		font-weight: 500;
 		border-radius: 999px;
-		color: var(--rc, var(--color-text-muted));
+		color: color-mix(in srgb, var(--rc) 48%, var(--color-text));
 		background: color-mix(in srgb, var(--rc, var(--color-text-muted)) 13%, transparent);
 		border: 1px solid color-mix(in srgb, var(--rc, var(--color-text-muted)) 33%, transparent);
 	}
@@ -279,5 +282,15 @@
 		border: 1px solid var(--color-border, #2a2d35);
 		border-radius: 4px;
 		padding: 2px 6px;
+	}
+
+	.header { align-items: center; }
+	.header.profile .avatar-lg { width: clamp(74px, 12cqw, 145px); height: auto; aspect-ratio: 1; cursor: default; }
+	.profile .header-meta { align-items: flex-start; flex-direction: column; }
+	.hfield-text { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+	.role-badge { font-size: 13px; padding: 4px 10px; }
+	.hfield-select, .hfield-input { font-size: 13px; min-height: 32px; max-width: 100%; }
+	@container article (min-width: 680px) and (max-width: 949px) {
+		.profile { align-items: flex-start; flex-direction: column; }
 	}
 </style>

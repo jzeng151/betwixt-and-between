@@ -1,3 +1,5 @@
+import { NODE_W, NODE_H } from './defaults.js';
+
 // Radial layout: place focal nodes at (or near) the canvas center
 // and arrange the remaining displayed nodes on a ring around them.
 // Used by FocusedGraph as the first-open seed when no per-window
@@ -15,8 +17,6 @@ export interface NodePosition {
   h: number;
 }
 
-const NODE_W = 120;
-const NODE_H = 32;
 const CENTER_X = 320;
 const CENTER_Y = 200;
 

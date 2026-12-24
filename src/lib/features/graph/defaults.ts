@@ -4,6 +4,10 @@
 
 import type { EntityType } from '$lib/server/db/schema.js';
 
+// Fixed canvas dimensions for rendering, hit testing and saved positions.
+export const NODE_W = 142;
+export const NODE_H = 42;
+
 /**
  * Default rank for each entity type in the layered ("layout by type")
  * rendering. Lower rank = top of the canvas. Reading order top → bottom:

@@ -45,6 +45,7 @@
   let saveError = $state('');
 
   async function handleSave() {
+    if (saving) return;
     if (!selectedPrimaryId) {
       saveError = 'Pick the primary entity.';
       return;
@@ -66,13 +67,12 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-	if (!isActiveFocusTrapTarget(e.target)) return;
-    if (e.key === 'Escape' && !saving) onClose();
-    if (e.key === 'Enter' && !e.shiftKey) handleSave();
+    if (e.key !== 'Enter' || e.shiftKey || e.repeat || e.isComposing || e.defaultPrevented) return;
+    if (!isActiveFocusTrapTarget(e.currentTarget) || (e.target instanceof Element && e.target.closest('button'))) return;
+    e.preventDefault();
+    void handleSave();
   }
 </script>
-
-<svelte:window onkeydown={onKeydown} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div class="backdrop" onclick={onClose} role="presentation"></div>
@@ -83,6 +83,7 @@
   aria-modal="true"
   aria-labelledby={titleId}
   tabindex="-1"
+  onkeydown={onKeydown}
   use:focusTrap={{ onEscape: () => !saving && onClose() }}
 >
   <h2 class="modal-title" id={titleId}>
@@ -93,8 +94,8 @@
     <p class="empty">No other {entity.type.toLowerCase()} entities exist to alias with.</p>
   {:else}
     <div class="field-row">
-      <label for="alias-primary">Primary</label>
-      <select id="alias-primary" bind:value={selectedPrimaryId}>
+      <label for="{titleId}-primary">Primary</label>
+      <select id="{titleId}-primary" bind:value={selectedPrimaryId}>
         <option value="">Pick {entity.type.toLowerCase()}…</option>
         {#each candidates as c}
           <option value={c.id}>{c.name}</option>
@@ -104,9 +105,9 @@
 
     {#if acts.length > 0}
       <div class="field-row">
-        <label for="alias-reveal">Revealed at</label>
+        <label for="{titleId}-reveal">Revealed at</label>
         <select
-          id="alias-reveal"
+          id="{titleId}-reveal"
           value={selectedRevealedAtPosition}
           onchange={(e) => {
             const v = (e.currentTarget as HTMLSelectElement).value;

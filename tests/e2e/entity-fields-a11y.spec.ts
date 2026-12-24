@@ -14,6 +14,8 @@ test('Appearance labels the accent color picker', async ({ page }) => {
 
 for (const type of ['Act', 'Scene', 'Event', 'Location']) {
   test(`${type} details are a named keyboard scroll stop in view mode`, async ({ page, request }) => {
+    // Keep even the shortest fields scrollable with the larger default editor.
+    await page.setViewportSize({ width: 1280, height: 540 });
     const name = `Keyboard ${type} ${Date.now()}`;
     const response = await request.post('/api/entities', { data: { name, type } });
     expect(response.ok()).toBeTruthy();
@@ -31,6 +33,8 @@ for (const type of ['Act', 'Scene', 'Event', 'Location']) {
     await edit.press('Tab');
     await expect(region).toBeFocused();
     await expect(region).toHaveCSS('outline-style', 'solid');
+    await page.evaluate(() => document.fonts.ready);
+    expect(await region.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
     await page.keyboard.press('ArrowDown');
     await expect.poll(() => region.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
     await page.keyboard.press('PageDown');
