@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { drizzle } from 'drizzle-orm/pglite';
 import { eq, and, isNull, asc } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
@@ -213,6 +214,36 @@ describe('PATCH /api/entities/[id] — Act position cascade (D18 / Issue 12A)', 
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
 		acts = await seedActs(currentDb, userId);
+	});
+
+	it('locks this story for update before reading act order and holds it through the writes', async () => {
+		const queries: string[] = [];
+		const event = mkEvent({ params: { id: acts.act1 }, body: { position: 0 } });
+		event.locals.db = drizzle(currentDb.$client, { logger: { logQuery: q => queries.push(q) } });
+		// One connection cannot prove blocking. Check the actual story row in the
+		// writing transaction as well as the SQL mode (shared locks also set xmax).
+		await currentDb.$client.exec(`
+			CREATE FUNCTION pg_temp.require_story_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NOT EXISTS (SELECT FROM stories WHERE id = NEW.user_id AND xmax::text::bigint = txid_current()) THEN
+					RAISE EXCEPTION 'missing story lock';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER check_story_lock BEFORE UPDATE ON entities
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.require_story_lock();
+		`);
+		try {
+			const res = await idRoute.PATCH(event);
+			expect(res.status).toBe(200);
+		} finally {
+			await currentDb.$client.exec('DROP TRIGGER check_story_lock ON entities; DROP FUNCTION pg_temp.require_story_lock()');
+		}
+		const firstRead = queries.findIndex(q => /from "entities"/i.test(q));
+		const lock = queries.findIndex(q => /from "stories" .*for update/i.test(q));
+		expect(lock).toBeGreaterThanOrEqual(0);
+		expect(firstRead).toBeGreaterThan(lock);
+		expect((await getActsOrdered()).map(a => a.id)).toEqual([acts.act1, acts.act0, acts.act2]);
 	});
 
 	it('uses the order committed by another tab before this move starts its transaction', async () => {
