@@ -22,7 +22,7 @@
   import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
-  import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
+  import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
@@ -286,33 +286,40 @@
   // Layout and relationship writes must target actual nodes on the canvas.
   const visibleEntityIds = $derived(new Set(graphNodes.map(node => node.id)));
 
-  // ── Position seed ─────────────────────────────────────────────────────────
-  // StoryGraph defaults to its unstructured "hairball" state on every
-  // mount: GraphCanvas's auto-place fallback fills positions in a tight
-  // grid as new entities arrive. We deliberately do NOT seed from
-  // `/api/canvas-positions` here so a prior `Layout by type` run or
-  // any old saved positions don't sticky-load on reload — the user
-  // wanted the default to be a fresh hairball every time. Drag
-  // persistence below stays wired so a single session's manual
-  // arrangements still PUT (cheap; the data just isn't read on next
-  // mount). If we ever want session-preserving drag-to-arrange back,
-  // re-enable the fetch here.
+  // Story Graph always opens on a fresh grid. Save the writer's arrangement
+  // for account export, not as the seed for the next window.
   let initialPositions = $state<Record<string, NodePosition>>({});
+  const pendingMoves = new Map<string, NodePosition>();
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
-  // ── Position persistence (per-node debounce) ──────────────────────────────
-  // Greptile P2 on PR #12: a single shared timer dropped cross-node writes
-  // when two drags completed within 500 ms. Per-node map preserves the
-  // coalescing semantic for rapid re-drags of the SAME node while never
-  // canceling a different node's pending PUT.
-  const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => Promise<Response> }>();
-  onMount(() => {
-    const handle = { commitNow: async () => {
-      await layoutLock;
-      await Promise.all([...saveTimers.values()].map(({ timer, commit }) => {
-        clearTimeout(timer);
-        return commit();
+  async function savePositions(entries: [string, NodePosition][]) {
+    for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
+      const rows = entries.slice(i, i + MAX_POSITION_BATCH).map(([entityId, p]) => ({
+        entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
-    } };
+      // Equal-sized batches may describe different cards. Only a save of
+      // the same set can clear a previous failure in Account.
+      await storyFetch('/api/canvas-positions', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(rows)
+      }, { retryKey: `canvas:${rows.map(row => row.entityId).sort().join(',')}` }).catch(() => {});
+    }
+  }
+
+  function flushMoves() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    layoutLock = layoutLock.then(async () => {
+      const moves = [...pendingMoves];
+      pendingMoves.clear();
+      await savePositions(moves);
+    });
+    return layoutLock;
+  }
+
+  onMount(() => {
+    const handle = { commitNow: flushMoves };
     registerDirtyField(handle);
     return () => {
       unregisterDirtyField(handle);
@@ -322,31 +329,11 @@
   });
   function onNodePositionChange(id: string, p: NodePosition) {
     initialPositions = { ...initialPositions, [id]: p };
-    const existing = saveTimers.get(id);
-    if (existing) clearTimeout(existing.timer);
-    const commit = () => {
-      saveTimers.delete(id);
-      return storyFetch('/api/canvas-positions', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          entityId: id,
-          x: Math.round(p.x),
-          y: Math.round(p.y),
-          width: Math.round(p.w),
-          height: Math.round(p.h)
-        })
-      });
-    };
-    saveTimers.set(id, { timer: setTimeout(() => void commit().catch(() => {}), 500), commit });
+    pendingMoves.set(id, p);
+    saveTimer ??= setTimeout(flushMoves, 500);
   }
 
-  // ── Layout-by-type (StoryGraph variant of FG's C5) ────────────────────────
-  // StoryGraph stores positions in the per-entity `canvas_positions` table
-  // (not Lane A's per-window state). PUTs go one-at-a-time since this table
-  // has no batch endpoint; for the typical 50-200 entity load that's fine.
-  // No pinnedSet — pinning is FG-only (per-window state). Layout always runs
-  // against the full visible set.
+  // Layout-by-type runs on the visible set; pinning is focused-graph only.
   let typeOrder = $state<EntityType[]>([...DEFAULT_TYPE_ORDER]);
   let settingsOpen = $state(false);
   let legendOpen = $state(true);
@@ -409,25 +396,9 @@
         initialPositions = { ...initialPositions, ...updates };
         canvas?.reseed(updates);
 
-        // Persist via N parallel PUTs to /api/canvas-positions. The PUT
-        // handler upserts via ON CONFLICT, so the order of resolution
-        // doesn't matter and a partial failure leaves successful rows
-        // saved.
-        await Promise.all(
-          newPositions.map((np) =>
-            storyFetch('/api/canvas-positions', {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                entityId: np.id,
-                x: Math.round(np.x),
-                y: Math.round(np.y),
-                width: NODE_W,
-                height: NODE_H
-              })
-            }).catch(() => null)
-          )
-        );
+        // A layout supersedes older drags only for the cards it moved.
+        for (const id of movingIds) pendingMoves.delete(id);
+        await savePositions(Object.entries(updates));
       } catch (err) {
         console.warn('[StoryGraph] layoutByType failed', err);
       } finally {

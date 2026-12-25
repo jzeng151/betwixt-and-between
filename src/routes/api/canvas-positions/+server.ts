@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { canvasPositions, entities } from '$lib/server/db/schema.js';
-import { and, eq } from 'drizzle-orm';
+import { MAX_POSITION_BATCH } from '$lib/features/graph/defaults.js';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { isUuid } from '$lib/server/validation.js';
 import type { RequestHandler } from './$types';
@@ -33,35 +34,32 @@ export const PUT: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	const body = await event.request.json().catch(() => null);
-	const { entityId, x, y, width, height } = position(body);
+	const batch = Array.isArray(body);
+	const inputs: unknown[] = batch ? body : [body];
+	if (!inputs.length || inputs.length > MAX_POSITION_BATCH) error(400, 'Invalid number of card positions');
+	const rows = inputs.map(position);
+	// A layout supplies complete cards. Single-card moves can still omit size.
+	if (batch && rows.some(row => row.x === undefined || row.y === undefined || row.width === undefined || row.height === undefined)) {
+		error(400, 'A layout needs a position and size for every card');
+	}
+	const ids = rows.map(row => row.entityId);
+	const owned = await db.select({ id: entities.id }).from(entities)
+		.where(and(inArray(entities.id, ids), eq(entities.storyId, storyId)));
+	if (owned.length !== ids.length) error(400, 'Missing or duplicate card');
 
-	// Verify entity belongs to user (cross-user FK = leak).
-	const [entity] = await db
-		.select()
-		.from(entities)
-		.where(and(eq(entities.id, entityId), eq(entities.storyId, storyId)));
-	if (!entity) error(400, 'Entity not found');
-
-	const [upserted] = await db
+	const saved = await db
 		.insert(canvasPositions)
-		.values({
-			storyId,
-			entityId,
-			x: x ?? 0,
-			y: y ?? 0,
-			width: width ?? 160,
-			height: height ?? 80
-		})
+		.values(rows.map(row => ({ ...row, storyId })))
 		.onConflictDoUpdate({
 			target: canvasPositions.entityId,
 			set: {
-				x: x ?? 0,
-				y: y ?? 0,
-				width,
-				height
+				x: sql`excluded.x`,
+				y: sql`excluded.y`,
+				width: rows[0].width === undefined ? undefined : sql`excluded.width`,
+				height: rows[0].height === undefined ? undefined : sql`excluded.height`
 			}
 		})
 		.returning();
 
-	return json(upserted);
+	return json(batch ? saved : saved[0]);
 };

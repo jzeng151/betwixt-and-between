@@ -46,7 +46,7 @@ beforeEach(async () => {
 			if (init?.method === 'POST') return Response.json({ id: 'new-link', ...JSON.parse(String(init.body)) });
 			return Response.json([{ id: 'allies', fromId: 'Mara', toId: 'Nell', type: 'allied_with' }]);
 		}
-		if (url === '/api/canvas-positions' && init?.method === 'PUT') positions.push(JSON.parse(String(init.body)));
+		if (url === '/api/canvas-positions' && init?.method === 'PUT') positions.push(...JSON.parse(String(init.body)));
 		return Response.json([]);
 	});
 	await Promise.all([entities.load(), relationships.load()]);
@@ -59,6 +59,18 @@ afterEach(() => {
 	boardImport.set(null);
 	for (const win of get(windowStore)) windowStore.close(win.id);
 	vi.unstubAllGlobals();
+});
+
+it('coalesces moves of several cards into one save with the last position of each', async () => {
+	const { bodies, release } = holdFirstWrite('/api/canvas-positions', 'PUT');
+	release();
+	const left = (name: RegExp) => Math.round(parseFloat(button(name).parentElement!.style.left));
+	const x = left(/Open Ivo/);
+	await fireEvent.keyDown(button(/Open Ivo/), { key: 'ArrowRight' });
+	await fireEvent.keyDown(button(/Open Nell/), { key: 'ArrowLeft' });
+	await fireEvent.keyDown(button(/Open Ivo/), { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	expect(bodies).toMatchObject([[{ entityId: 'Ivo', x: x + 16 }, { entityId: 'Nell', x: left(/Open Nell/) }]]);
 });
 
 it('lays out and saves only visible nodes, preserving a hidden node’s manual position', async () => {
@@ -89,17 +101,18 @@ it.each(['unfilter', 'filter', 'delete', 'unchanged'])('limits queued layout to 
 	const firstCount = change === 'unfilter' ? 2 : 3;
 	try {
 		await fireEvent.click(button('Apply layout'));
-		await waitFor(() => expect(bodies).toHaveLength(firstCount));
+		await waitFor(() => expect(bodies).toHaveLength(1));
+		expect(bodies[0]).toHaveLength(firstCount);
 		await fireEvent.click(button('Apply layout'));
 		if (change === 'unfilter' || change === 'filter') await fireEvent.click(button('Connected only'));
 		if (change === 'delete') await entities.deleteEntity('Ivo');
-		expect(bodies).toHaveLength(firstCount);
+		expect(bodies).toHaveLength(1);
 	} finally {
 		release();
 	}
 	await drainPendingCommit(true);
 	const expected = change === 'unchanged' ? ['Mara', 'Nell', 'Ivo'] : ['Mara', 'Nell'];
-	expect(bodies.slice(firstCount)).toMatchObject(expected.map(entityId => ({ entityId })));
+	expect(bodies.slice(1)).toMatchObject([expected.map(entityId => ({ entityId }))]);
 	if (change === 'unfilter') expect(ivoPosition()).toBe(original);
 });
 
@@ -124,14 +137,15 @@ it('excludes a deleted ghost from queued layouts before the interval refresh arr
 		playhead.scrubTo(1);
 		await fireEvent.click(button('Toggle layout settings'));
 		await fireEvent.click(button('Apply layout'));
-		await waitFor(() => expect(bodies).toHaveLength(3));
+		await waitFor(() => expect(bodies).toHaveLength(1));
+		expect(bodies[0]).toHaveLength(3);
 		await fireEvent.click(button('Apply layout'));
 		deletion = entities.deleteEntity('Ivo');
 		await waitFor(() => expect(screen.queryByRole('button', { name: /Open Ivo/ })).toBeNull());
 		expect(get(intervals)).toMatchObject([{ entityId: 'Ivo' }]);
 		release();
 		await drainPendingCommit(true);
-		expect(bodies.slice(3)).toMatchObject([{ entityId: 'Mara' }, { entityId: 'Nell' }]);
+		expect(bodies.slice(1)).toMatchObject([[{ entityId: 'Mara' }, { entityId: 'Nell' }]]);
 	} finally {
 		release();
 		finishRefresh(Response.json([]));
@@ -148,7 +162,8 @@ it('uses the type order at Apply, not a subsequent unapplied reorder', async () 
 	await fireEvent.click(button('Toggle layout settings'));
 	try {
 		await fireEvent.click(button('Apply layout'));
-		await waitFor(() => expect(bodies).toHaveLength(4));
+		await waitFor(() => expect(bodies).toHaveLength(1));
+		expect(bodies[0]).toHaveLength(4);
 		const act = screen.getByText('Act', { selector: 'li span' });
 		const character = screen.getByText('Character', { selector: 'li span' });
 		await fireEvent.dragStart(act);
@@ -160,8 +175,9 @@ it('uses the type order at Apply, not a subsequent unapplied reorder', async () 
 		release();
 	}
 	await drainPendingCommit(true);
-	expect(bodies[0]).toMatchObject({ entityId: 'Mara' });
-	expect(bodies[4]).toMatchObject({ entityId: 'act' });
+	expect(bodies).toHaveLength(2);
+	expect(bodies[0]).toHaveProperty('0.entityId', 'Mara');
+	expect(bodies[1]).toHaveProperty('0.entityId', 'act');
 });
 
 async function startConnection(source: RegExp) {

@@ -74,6 +74,30 @@ describe('/api/canvas-positions PUT', () => {
 		entityId = e.id;
 	});
 
+	it('exports all cards in a layout batch, including an existing card that moved', async () => {
+		const { GET: exportAccount } = await import('../../src/routes/api/export/+server.js');
+		const [other] = await currentDb.insert(entities).values({ storyId: userId, type: 'Character', name: 'Other' }).returning();
+		await route.PUT(mkEvent({ body: { entityId, x: 2, y: 3 } }));
+		const body = [
+			{ entityId, x: -12, y: 30, width: 142, height: 42 },
+			{ entityId: other.id, x: 300, y: 4, width: 142, height: 42 }
+		];
+		expect(await readJson(await route.PUT(mkEvent({ body })))).toHaveLength(2);
+		const snapshot = await readJson(await exportAccount(mkEvent()));
+		expect(snapshot.tables.canvasPositions).toHaveLength(2);
+		for (const row of body) expect(snapshot.tables.canvasPositions).toContainEqual(expect.objectContaining(row));
+	});
+
+	it('rejects a mixed-owner batch without changing any card', async () => {
+		const other = await seedTestUser(currentDb);
+		const [foreign] = await currentDb.insert(entities).values({ storyId: other.id, type: 'Character', name: 'Other' }).returning();
+		const row = { entityId, x: 1, y: 2, width: 142, height: 42 };
+		for (const body of [[row, { ...row, entityId: foreign.id }], [row, { ...row, x: 0.2 }], [row, row], Array(2001).fill(row)]) {
+			await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		}
+		expect(await currentDb.select().from(canvasPositions)).toEqual([]);
+	});
+
 	it('inserts a new position when entity has no row', async () => {
 		const res = await route.PUT(
 			mkEvent({ body: { entityId, x: 100, y: 200, width: 300, height: 150 } })
