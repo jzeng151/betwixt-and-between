@@ -71,16 +71,21 @@ test('manual deploy propagates gh failure and fails if the CLI cannot start', as
 });
 
 function requireSteps(job, commands) {
+  assert.ok(!('shell' in (job.defaults?.run ?? {})), 'job overrides the default shell');
   assert.ok(!('continue-on-error' in job));
   for (const step of job.steps) {
     assert.ok(!('if' in step), `conditional step: ${step.run ?? step.uses}`);
     assert.ok(!('continue-on-error' in step));
-    assert.doesNotMatch(step.run ?? '', /\|\|/);
+    assert.ok(!('shell' in step), `shell override: ${step.run ?? step.uses}`);
+    assert.doesNotMatch(JSON.stringify(step), /\|\|/);
   }
   for (const command of commands) assert.ok(job.steps.some(step => step.run === command), command);
 }
 
 test('a release waits for every gate, and no gate can pass without running its tests', () => {
+  for (const file of [workflow, ci]) {
+    assert.ok(!('shell' in (file.defaults?.run ?? {})), 'workflow overrides the default shell');
+  }
   const { verify, deploy } = workflow.jobs;
   assert.deepEqual(new Set(deploy.needs), new Set(['e2e', 'verify']));
   assert.deepEqual(Object.keys(workflow.jobs).sort(), ['deploy', 'e2e', 'plan', 'verify']);
