@@ -212,3 +212,67 @@ test('failed undo and redo show a retryable error on the map', async ({ page, re
 		await expect(button).toBeDisabled();
 	}
 });
+
+async function openDatedMap(page: Page, request: APIRequestContext) {
+	await clearAll(request);
+	const id = await seedMap(request, 'Estuary');
+	for (const [position, name] of ['First', 'Second'].entries()) {
+		const act = await request.post('/api/entities', { data: { type: 'Act', name, position } });
+		expect(act.ok()).toBe(true);
+	}
+	const saved = await request.post(`/api/maps/${id}/events`, { data: {
+		tPosition: 1.25, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'water_grass' }] }
+	} });
+	expect(saved.ok()).toBe(true);
+	const win = await openMap(page);
+	await expect(win.locator('.history-button', { hasText: 'Undo' })).toBeEnabled();
+	return { id, win };
+}
+
+async function insertAct(page: Page) {
+	await page.click('button[title="Timeline"]');
+	const timeline = page.locator('.window[aria-label="Timeline"]');
+	const second = timeline.locator('.act-col-header').nth(1);
+	await second.hover();
+	await second.locator('.insert-btn').click();
+	await second.locator('.insert-input').fill('Middle');
+	await second.locator('.insert-input').press('Enter');
+	await expect(timeline.locator('.act-col-header')).toHaveCount(3);
+	return timeline;
+}
+
+test('open map reloads events and snapshots after act insert, reorder and delete', async ({ page, request }) => {
+	const { id } = await openDatedMap(page, request);
+	const loaded: string[] = [];
+	page.on('response', (res) => {
+		const path = new URL(res.url()).pathname;
+		if (res.ok() && res.request().method() === 'GET' && path.startsWith(`/api/maps/${id}/`)) {
+			loaded.push(path.split('/').pop()!);
+		}
+	});
+	async function expectReload() {
+		await expect.poll(() => loaded).toEqual(expect.arrayContaining(['anchors', 'events']));
+		loaded.length = 0;
+	}
+	const timeline = await insertAct(page);
+	await expectReload();
+	const headers = timeline.locator('.act-col-header');
+	await headers.last().locator('.act-grip').press('ArrowLeft');
+	await expect(headers.nth(1)).toContainText('Second');
+	await expectReload();
+	await timeline.locator('button.act-delete-btn[aria-label="Delete Middle"]').click({ force: true });
+	await timeline.locator('.delete-confirm button.btn-danger').click();
+	await expect(headers).toHaveCount(2);
+	await expectReload();
+});
+
+test('an act change retires an undone stroke rather than reposting its old date', async ({ page, request }) => {
+	const { win, id } = await openDatedMap(page, request);
+	await win.locator('.history-button', { hasText: 'Undo' }).click();
+	const redo = win.locator('.history-button', { hasText: 'Redo' });
+	await expect(redo).toBeEnabled();
+	await insertAct(page);
+	await expect(redo).toBeDisabled();
+	await expect(win.getByRole('alert')).toContainText(/redo.*act/i);
+	expect((await (await request.get(`/api/maps/${id}/events`)).json()).rows).toEqual([]);
+});

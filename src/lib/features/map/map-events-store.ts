@@ -86,12 +86,13 @@ function createMapEventsStore() {
 	// Pages through /api/maps/[id]/events until next_cursor is null. See
 	// map-anchors-store.ts for the lastLoadedMapId rationale (Codex P1 on
 	// PR #55).
-	async function load(mapId: string): Promise<void> {
+	async function load(mapId: string, { actsChanged = false } = {}): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
 		const stale = () => lastLoadedMapId !== mapId || token !== loadToken;
-		// Switching maps invalidates the redo stack.
-		if (redoStackForMapId !== mapId) {
+		// Undone rows aren't in the server's event list, so after an act edit
+		// there is no authoritative date at which to replay them.
+		if (actsChanged || redoStackForMapId !== mapId) {
 			redoStackForMapId = mapId;
 			redoStore.set([]);
 		}

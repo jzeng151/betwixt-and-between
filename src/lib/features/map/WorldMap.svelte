@@ -15,6 +15,7 @@
 	import type { MapEvent } from '$lib/features/map/map-events-store.js';
 	import type { MapPlacement } from '$lib/types/map-placement.js';
 	import { entities } from '$lib/stores/entities.js';
+	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { isInScope } from '$lib/os/scope-store.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -608,8 +609,25 @@
 	// confirmDelete around each loadMapRegions call.
 	let mapRegionsHealthy = $state(false);
 
+	// Timeline publishes the new ordered ids after an act edit. Names, scenes
+	// and other entity edits don't change the dates in map history.
+	const actOrder = $derived(acts.map((act) => act.id).join(','));
+	let previousActOrder: string | undefined;
+	let previousMapId: string | null = null;
 	$effect(() => {
 		const id = activeMapId;
+		const switching = previousMapId !== id;
+		const actsChanged = previousActOrder !== undefined && previousActOrder !== actOrder;
+		previousMapId = id;
+		previousActOrder = actOrder;
+		if (actsChanged) {
+			idleAuthoredTimes = {};
+			cycleDataCache.clear();
+			cyclePrefetching.clear();
+			cycleFailed.clear();
+			cycleGeneration++;
+			cyclePreloadedMapId = null;
+		}
 		if (!id) {
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
@@ -634,11 +652,23 @@
 		anchorsEventsSettled = false;
 		// Slice 3 E2 — layer prefs are independent of anchors/events; load
 		// in parallel. Failure is non-blocking (store returns defaults).
-		void layerPrefs.load(id).catch((err) => {
+		if (switching) void layerPrefs.load(id).catch((err) => {
 			if (cancelled) return;
 			console.error('Failed to load layer prefs:', err);
 		});
-		void Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id)])
+		const loadHistory = async () => {
+			if (cancelled) return;
+			if (actsChanged && !switching && get(mapEventsRedoStack).length) {
+				historyError = 'Redo cleared because the acts changed. Make the edit again at the new story time.';
+			}
+			await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id, { actsChanged })]);
+		};
+		// Entity detail removes acts optimistically. Wait for that write and any
+		// queued undo before reloading. An unrelated failed save must not block it.
+		const history = actsChanged
+			? flushPendingWrites().catch(() => {}).then(() => mapEventsStore.enqueue(loadHistory))
+			: loadHistory();
+		void history
 			.then(() => {
 				if (cancelled) return;
 				// Slice 2 D5: stores now page through completely via cursor

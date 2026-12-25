@@ -127,6 +127,26 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		await expect(flushPendingWrites()).resolves.toBeUndefined();
 	});
 
+	it('does not re-post an undone stroke at its old time on a same-map act reload', async () => {
+		const row = { ...event('paint', 'A'), tPosition: 1.25, kind: 'paint_cells', payloadJsonb: {} };
+		mapEventsStore.applyPrefetched('A', [row]);
+		const posted: number[] = [];
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/undo')) return resp([row]);
+			if (init?.method === 'POST') {
+				posted.push(JSON.parse(String(init.body)).tPosition);
+				return resp(row);
+			}
+			return resp({ rows: [], next_cursor: null });
+		}) as typeof fetch;
+		await mapEventsStore.undo('A');
+		await mapEventsStore.load('A');
+		expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+		await mapEventsStore.load('A', { actsChanged: true });
+		await mapEventsStore.redo('A');
+		expect(posted).toEqual([]);
+	});
+
 	it('never restores a failed redo to a different map', async () => {
 		const row = { ...event('paint', 'A'), kind: 'paint_stroke', payloadJsonb: {} };
 		mapEventsStore.applyPrefetched('A', [row]);
