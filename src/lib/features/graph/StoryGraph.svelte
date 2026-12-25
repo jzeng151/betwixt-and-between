@@ -69,7 +69,7 @@
   let relEndActId = $state('');
   let relRevealedAtPosition = $state<number | null>(null);
   let saving = $state(false);
-  let pending = $state<{ fromId: string; toId: string; sx: number; sy: number } | null>(null);
+  let pending = $state<{ fromId: string; toId: string; sx: number; sy: number; submitted: boolean } | null>(null);
 
   // First × click arms delete; second click on same node confirms.
   let confirmDeleteId = $state<string | null>(null);
@@ -265,12 +265,12 @@
 
   // Filter after scope, legend, and reveal rules so we never surface hidden endpoints.
   let connectedOnly = $state(false);
-  const visibleEntityIds = $derived(connectedOnly
+  const filteredIds = $derived(connectedOnly
     ? new Set(graphEdges.flatMap(edge => [edge.fromId, edge.toId]))
     : renderedEntityIds);
   const graphNodes = $derived(
     displayEntities
-      .filter((e) => visibleEntityIds.has(e.id))
+      .filter((e) => filteredIds.has(e.id))
       .map((e) => ({
         id: e.id,
         type: e.type,
@@ -280,6 +280,10 @@
         aliasMember: aliasEntityIds.has(e.id)
       }))
   );
+
+  // A stale interval can still produce a ghost ID after the entity is gone.
+  // Layout and relationship writes must target actual nodes on the canvas.
+  const visibleEntityIds = $derived(new Set(graphNodes.map(node => node.id)));
 
   // ── Position seed ─────────────────────────────────────────────────────────
   // StoryGraph defaults to its unstructured "hairball" state on every
@@ -351,6 +355,9 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    // Each Apply owns its node list and order, even while a prior layout saves.
+    const requestedNodes = graphNodes;
+    const requestedOrder = [...typeOrder];
     layoutQueueDepth++;
     layoutLock = layoutLock.then(async () => {
       try {
@@ -361,19 +368,21 @@
         // Better to over-allot than under-allot — under-allotting
         // cascades long-label nodes into each other, which has been
         // the recurring complaint with the seeded dataset.
-        const layoutNodes = graphNodes.map((e) => ({
-          id: e.id,
-          type: e.type,
-          width: Math.max(180, e.name.length * 9 + 100),
-          height: NODE_H
-        }));
+        const layoutNodes = requestedNodes
+          .filter((e) => visibleEntityIds.has(e.id))
+          .map((e) => ({
+            id: e.id,
+            type: e.type,
+            width: Math.max(180, e.name.length * 9 + 100),
+            height: NODE_H
+          }));
         // No pinned ids on StoryGraph; pass an empty set to lay out
         // every visible node.
         const newPositions = runLayout({
           nodes: layoutNodes,
           pinnedIds: new Set<string>(),
           currentPositions: [],
-          typeOrder
+          typeOrder: requestedOrder
         });
         if (newPositions.length === 0) return;
 
@@ -423,9 +432,10 @@
   let relFormElement = $state<HTMLDivElement>();
   const pendingVisible = $derived(pending && visibleEntityIds.has(pending.fromId) && visibleEntityIds.has(pending.toId));
 
-  // A filter can also change after the user has already picked both nodes.
+  // Filtering cancels an unsubmitted connection. After a POST, only success
+  // or explicit cancellation may discard the draft, even across retries.
   $effect(() => {
-    if (pending && !pendingVisible) clearPending();
+    if (pending && !pending.submitted && !pendingVisible) clearPending();
   });
 
   async function restoreGraphFocus(id: string) {
@@ -434,8 +444,8 @@
   }
 
   async function onConnect(fromId: string, toId: string, screenX: number, screenY: number) {
-    if (saving) return;
-    pending = { fromId, toId, sx: screenX, sy: screenY };
+    if (saving || pending?.submitted) return;
+    pending = { fromId, toId, sx: screenX, sy: screenY, submitted: false };
     relType = pickDefaultRelType($relationships, fromId, toId);
     relLabel = '';
     saveError = '';
@@ -454,6 +464,7 @@
   }
 
   async function cancelPending() {
+    if (saving) return;
     const focusId = pending?.toId;
     clearPending();
     if (focusId) await restoreGraphFocus(focusId);
@@ -466,6 +477,7 @@
       saveError = 'Set both a start and end act, or neither.';
       return;
     }
+    pending.submitted = true;
     saving = true;
     saveError = '';
     try {
@@ -502,7 +514,7 @@
 
   function onRelFormKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') cancelPending();
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       savePending();
     }
@@ -763,7 +775,8 @@
       <button
         class="connect-btn gc-no-drag"
         title="Drag to connect"
-        onpointerdown={(e) => canvas?.startConnect(e, id)}
+        disabled={pending?.submitted}
+        onpointerdown={(e) => { if (!pending?.submitted) canvas?.startConnect(e, id); }}
       onclick={(e) => {
           e.stopPropagation();
           if (e.detail === 0) canvas?.startKeyboardConnect(id);
@@ -898,7 +911,7 @@
     aria-label="Define relationship"
   >
     <p class="rel-form-heading">Define relationship</p>
-    <select bind:value={relType}>
+    <select bind:value={relType} disabled={saving}>
       {#each REL_TYPES as t}
         <option value={t}>{t.replace(/_/g, ' ')}</option>
       {/each}
@@ -907,13 +920,14 @@
       type="text"
       placeholder="Label (optional)"
       bind:value={relLabel}
+      disabled={saving}
       autocomplete="off"
     />
     {#if acts.length > 0}
       <div class="rel-form-temporal">
         <div class="rel-form-temporal-row">
           <span class="rel-form-temporal-label">Starts</span>
-          <select bind:value={relStartActId}>
+          <select bind:value={relStartActId} disabled={saving}>
             <option value="">Any time</option>
             {#each acts as act}
               <option value={act.id}>{act.name}</option>
@@ -922,7 +936,7 @@
         </div>
         <div class="rel-form-temporal-row">
           <span class="rel-form-temporal-label">Ends</span>
-          <select bind:value={relEndActId}>
+          <select bind:value={relEndActId} disabled={saving}>
             <option value="">Forever</option>
             {#each acts as act}
               <option value={act.id}>{act.name}</option>
@@ -938,6 +952,7 @@
           <span class="rel-form-temporal-label">Revealed at</span>
           <select
             value={relRevealedAtPosition}
+            disabled={saving}
             onchange={(e) => {
               const v = (e.currentTarget as HTMLSelectElement).value;
               relRevealedAtPosition = v ? Number(v) : null;
@@ -952,11 +967,14 @@
       </details>
     {/if}
     {#if saveError}
-      <p class="rel-form-error" role="alert">{saveError}</p>
+      <p class="rel-form-error" role="alert">
+        {saveError}
+        {#if !pendingVisible}<br />Show both nodes again to retry.{/if}
+      </p>
     {/if}
     <div class="rel-form-actions">
-      <button onclick={cancelPending}>Cancel</button>
-      <button class="primary" onclick={savePending} disabled={saving}>
+      <button onclick={cancelPending} disabled={saving}>Cancel</button>
+      <button class="primary" onclick={savePending} disabled={saving || !pendingVisible}>
         {saving ? 'Saving…' : 'Save'}
       </button>
     </div>
