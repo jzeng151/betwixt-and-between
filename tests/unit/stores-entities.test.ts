@@ -146,6 +146,29 @@ describe('entities.createEntity', () => {
 		expect(get(entities)).toEqual([]);
 	});
 
+	it('keeps the first act visible without reloading an empty sibling list', async () => {
+		const first = entity({ id: 'first', name: 'First', type: 'Act', position: 0 });
+		const send = vi.fn().mockResolvedValueOnce(makeResponse(first)).mockResolvedValue(makeResponse([]));
+		globalThis.fetch = send;
+		await entities.createEntity('Act', 'First');
+		expect(get(entities)).toEqual([first]);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('keeps an edit made after a create appeared in a refresh but before its reply', async () => {
+		const created = entity({ id: 'new', name: 'New' });
+		const renamed = { ...created, name: 'Renamed', updatedAt: '2026-01-02T00:00:00Z' };
+		const post = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise).mockResolvedValueOnce(makeResponse([created]))
+			.mockResolvedValueOnce(makeResponse(renamed));
+		const saving = entities.createEntity('Character', 'New');
+		await entities.load();
+		await entities.updateEntity('new', { name: 'Renamed' });
+		post.resolve(makeResponse(created));
+		await saving;
+		expect(get(entities)).toEqual([renamed]);
+	});
+
 	it.each(['Act', 'Scene'] as const)('refreshes renumbered siblings after adding a %s', async (type) => {
 		const old = entity({ id: 'old', name: 'Old', type, position: 10 });
 		const added = entity({ id: 'new', name: 'New', type, position: 1 });

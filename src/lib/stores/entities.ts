@@ -199,6 +199,23 @@ function createEntityStore() {
 		});
 	}
 
+	function installCreations(created: Entity[], removed: ReadonlySet<string>): boolean {
+		const current = get({ subscribe });
+		const existing = new Set(current.map((row) => row.id));
+		// A refresh may already have shown the new entry and allowed an edit
+		// or deletion. Its POST response predates either of those actions.
+		const added = created.filter((row) => !existing.has(row.id) && !removed.has(row.id) && !deleting.has(row.id));
+		if (added.length) set([...current, ...added]);
+		// Only pre-existing siblings can have stale positions. The first act
+		// or the first scenes in an empty act need no extra read.
+		const ids = new Set(created.map((row) => row.id));
+		const parents = new Set(created.filter((row) => row.type === 'Scene').map((row) => row.parentId));
+		const addedAct = created.some((row) => row.type === 'Act');
+		return current.some((row) => !ids.has(row.id) && (
+			(addedAct && row.type === 'Act') || (row.type === 'Scene' && parents.has(row.parentId))
+		));
+	}
+
 	/**
 	 * Create an entity. Locked 2026-04-29 in /plan-eng-review (D19/Issue 13A) —
 	 * options form takes `{data, parentId, position}`. The 2-arg form
@@ -233,12 +250,12 @@ function createEntityStore() {
 			const created: Entity = await res.json();
 			const needsFreshSnapshot = await settleSnapshotBeforeCreate();
 			if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
-			if (!removed.has(created.id) && !deleting.has(created.id)) upsertEntities([created]);
+			const refreshSiblings = installCreations([created], removed);
 			if (options?.notes?.length) {
 				// The response is the confirmed character, not its newly attached notes.
 				// A failed refresh must not invite a second POST for an already saved draft.
 				void Promise.allSettled([refreshAfterMutation(), relationships.load()]);
-			} else if (needsFreshSnapshot || created.type === 'Act' || created.type === 'Scene') {
+			} else if (needsFreshSnapshot || refreshSiblings) {
 				entitySnapshotReady.set(true);
 				await replaceSnapshot().catch(() => {});
 			}
@@ -271,9 +288,8 @@ function createEntityStore() {
 			const created: Entity[] = await res.json();
 			const needsFreshSnapshot = await settleSnapshotBeforeCreate();
 			if (created.some((entity) => entity.type === 'Note')) notesStore.invalidateEntries();
-			upsertEntities(created.filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
-			// Adding scenes or acts can renumber siblings missing from the POST response.
-			if (needsFreshSnapshot || created.some((row) => row.type === 'Act' || row.type === 'Scene')) {
+			const refreshSiblings = installCreations(created, removed);
+			if (needsFreshSnapshot || refreshSiblings) {
 				entitySnapshotReady.set(true);
 				await replaceSnapshot().catch(() => {});
 			}
