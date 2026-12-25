@@ -673,6 +673,21 @@ function isUniqueViolation(err: unknown): boolean {
 	return false;
 }
 
+// Read the current time only after taking the same lock as checkpoint writes.
+// Another editor may have moved this snapshot and baked a new checkpoint.
+async function lockSnapshotTime(tx: Parameters<Parameters<Db['transaction']>[0]>[0], worldMapId: string, anchorId: string) {
+	await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+	const [existing] = await tx
+		.select({ tPosition: mapAnchors.tPosition })
+		.from(mapAnchors)
+		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
+	if (!existing) error(404, 'Anchor not found');
+	if (!Number.isFinite(existing.tPosition)) {
+		error(422, 'The base map stores region shapes. Edit the regions instead.');
+	}
+	return existing.tPosition;
+}
+
 export async function updateMapAnchor(
 	db: Db,
 	storyId: string,
@@ -683,22 +698,6 @@ export async function updateMapAnchor(
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertUuid(anchorId, 'anchor id');
 	assertObjectBody(patch);
-
-	// Slice 2 D2 PR-C hardening (codex review): the baseline anchor at
-	// t_position = -Infinity is canonical for region geometry post-T6.
-	// User-facing PATCH/DELETE on the baseline can erase or poison every
-	// region on the map. Fan-out helpers (fanOutRegionAdd /
-	// fanOutRegionGeometryUpdate / fanOutRegionDelete in
-	// anchor-region-write-through.ts) are the only authorized writers to
-	// baseline state. Reject any direct edit here.
-	const [existing] = await db
-		.select({ tPosition: mapAnchors.tPosition })
-		.from(mapAnchors)
-		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
-	if (!existing) error(404, 'Anchor not found');
-	if (!Number.isFinite(existing.tPosition)) {
-		error(422, 'Cannot edit the baseline anchor — it tracks canonical region geometry');
-	}
 
 	const updates: Record<string, unknown> = {};
 	if ('tPosition' in patch) {
@@ -742,24 +741,11 @@ export async function updateMapAnchor(
 		error(400, 'No updatable fields supplied');
 	}
 
-	// codex P2: invalidate synthetic anchors at/after the earliest of the
-	// old/new t_position BEFORE the update — both to clear stale frozen bases
-	// and so PATCHing the t_position onto a synthetic-occupied slot replaces
-	// that cache row instead of colliding with it. A real authored anchor at
-	// the target T survives (synthetic-only delete) and still 409s below.
-	const affectedT = Math.min(
-		existing.tPosition,
-		(updates.tPosition as number | undefined) ?? existing.tPosition
-	);
-
-	// codex P2 (PR #58): invalidate + update under the same world_maps row lock
-	// paint writes take, so a concurrent paint can't re-materialize a synthetic
-	// anchor from the old base between the delete and the update and shadow the
-	// edited anchor.
 	let row: typeof mapAnchors.$inferSelect | undefined;
 	try {
 		row = await db.transaction(async (tx) => {
-			await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
+			const affectedT = Math.min(oldT, patch.tPosition ?? oldT);
 			// codex P2: re-validate anchor cell bounds UNDER the lock when stateJsonb is
 			// patched (same race as createMapAnchor / paint_cells).
 			if ('stateJsonb' in patch) {
@@ -797,24 +783,8 @@ export async function deleteMapAnchor(
 ): Promise<void> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertUuid(anchorId, 'anchor id');
-	// Slice 2 D2 PR-C hardening (codex review): see updateMapAnchor's
-	// matching guard. Deleting the baseline anchor (t_position = -Infinity)
-	// removes the canonical region geometry post-T6; reject explicitly
-	// instead of silently dropping every region on the map.
-	const [existing] = await db
-		.select({ tPosition: mapAnchors.tPosition })
-		.from(mapAnchors)
-		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
-	if (!existing) error(404, 'Anchor not found');
-	if (!Number.isFinite(existing.tPosition)) {
-		error(422, 'Cannot delete the baseline anchor — it tracks canonical region geometry');
-	}
-	// codex P2 (PR #58): delete + invalidate under the same world_maps row lock
-	// paint writes take, so a concurrent paint can't slip a synthetic anchor in
-	// between the delete and the invalidation and survive it, shadowing the
-	// post-delete base.
 	await db.transaction(async (tx) => {
-		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
 		const deleted = await tx
 			.delete(mapAnchors)
 			.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)))
@@ -822,7 +792,7 @@ export async function deleteMapAnchor(
 		if (deleted.length === 0) error(404, 'Anchor not found');
 		// Removing an authored anchor changes the base for projections at/after
 		// its T — drop synthetic anchors that froze the old base there.
-		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, existing.tPosition);
+		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, oldT);
 	});
 }
 
@@ -1997,7 +1967,6 @@ function decodeTPosCursor(raw: string): TPosCursor {
 		error(400, 'invalid cursor');
 	}
 }
-
 function decodeCreatedAtCursor(raw: string): CreatedAtCursor {
 	try {
 		const decoded = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));

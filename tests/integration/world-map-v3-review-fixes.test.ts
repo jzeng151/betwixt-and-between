@@ -15,7 +15,7 @@
  * sibling slice tests).
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { mkEvent as mkEventCtx, readJson, type TestCtx } from '../helpers/map-test-harness.js';
@@ -30,7 +30,7 @@ const { POST: CREATE_MAP } = await import('../../src/routes/api/maps/+server.js'
 const { PATCH: PATCH_MAP, GET: GET_MAP } = await import('../../src/routes/api/maps/[id]/+server.js');
 const { POST: CREATE_EVENT } = await import('../../src/routes/api/maps/[id]/events/+server.js');
 const { POST: CREATE_ANCHOR } = await import('../../src/routes/api/maps/[id]/anchors/+server.js');
-const { PATCH: PATCH_ANCHOR } = await import(
+const { PATCH: PATCH_ANCHOR, DELETE: DELETE_ANCHOR } = await import(
 	'../../src/routes/api/maps/[id]/anchors/[anchorId]/+server.js'
 );
 
@@ -209,4 +209,25 @@ it('strips unknown snapshot keys on both create and update without dropping know
 		body: { stateJsonb: { ...state, nestedJunk: { unused: true } } }
 	}));
 	expect(await stored()).toEqual(state);
+});
+
+it.each(['edit', 'delete'])('invalidates a checkpoint baked after a concurrent snapshot move before %s', async (action) => {
+	const { id } = await seedMap();
+	const cells = [{ x: 1, y: 1, biome: 'plains' }];
+	const stateJsonb = { regions: [], cells };
+	const anchor = await (await CREATE_ANCHOR(mkEvent({ params: { id }, body: { tPosition: 4, stateJsonb } }))).json();
+	const params = { id, anchorId: anchor.id };
+	// A second editor moves the snapshot earlier and a checkpoint freezes its
+	// terrain before our request gets the map lock.
+	const transaction = ctx.db.transaction.bind(ctx.db);
+	vi.spyOn(ctx.db, 'transaction').mockImplementationOnce(async (fn) => {
+		await PATCH_ANCHOR(mkEvent({ params, body: { tPosition: 1 } }));
+		await ctx.db.insert(mapAnchors).values({ worldMapId: id, tPosition: 2, isSynthetic: true, stateJsonb });
+		return transaction(fn);
+	});
+	if (action === 'delete') await DELETE_ANCHOR(mkEvent({ params }));
+	else await PATCH_ANCHOR(mkEvent({ params, body: { stateJsonb: { cells: [] } } }));
+	const rows = await ctx.db.select().from(mapAnchors).where(eq(mapAnchors.worldMapId, id));
+	expect(rows.filter((row) => row.isSynthetic)).toEqual([]);
+	expect(rows.some((row) => row.id === anchor.id)).toBe(action === 'edit');
 });
