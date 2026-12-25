@@ -100,6 +100,22 @@ export function ensureE2EBuild(root: string, env: NodeJS.ProcessEnv, build: () =
 	return 'built';
 }
 
+function importsPixi(node: ts.Node): true | undefined {
+	let specifier: ts.Node | undefined;
+	if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+		specifier = node.moduleSpecifier;
+	} else if (ts.isCallExpression(node)) {
+		const callee = node.expression;
+		if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) {
+			specifier = node.arguments[0];
+		}
+	}
+	if (specifier && ts.isStringLiteralLike(specifier) && /^(?:pixi\.js|pixi-viewport|@pixi)(?:\/|$)/.test(specifier.text)) {
+		return true;
+	}
+	return ts.forEachChild(node, importsPixi);
+}
+
 // The Worker imports the server tree and adapter manifest. Browser assets in
 // cloudflare/_app legitimately include Pixi and are not Worker code.
 export function assertProductionBuild(root: string) {
@@ -115,10 +131,9 @@ export function assertProductionBuild(root: string) {
 		const source = readFileSync(path, 'utf8');
 		if (/x-test-user-id/i.test(source)) throw new Error(`Unexpected x-test-user-id in production server file: ${path}`);
 		// The manifest also lists assets. Check JS dependencies and bundled module origins, not filenames.
-		const imports = ts.preProcessFile(source, true, true).importedFiles;
-		const pixi = /^(?:pixi\.js|pixi-viewport|@pixi)(?:\/|$)/;
+		const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
 		const bundled = /^\s*\/\/\s*(?:#region\s+)?[^\n]*node_modules\/(?:pixi\.js|pixi-viewport|@pixi)\//m;
-		if (imports.some(({ fileName }) => pixi.test(fileName)) || bundled.test(source)) {
+		if (importsPixi(file) || bundled.test(source)) {
 			throw new Error(`Unexpected Pixi module in production server file: ${path}`);
 		}
 	}

@@ -221,6 +221,17 @@ it('rejects an input edited and restored while building', () => {
 	})).toThrow(/changed/);
 });
 
+it('distinguishes a Pixi import after a regex from an asset method call', () => {
+	const { root, write } = fixture();
+	write('.svelte-kit/cloudflare/_worker.js');
+	write('.svelte-kit/cloudflare-tmp/manifest.js');
+	const check = () => assertProductionBuild(root);
+	write(hook, 'export const mdFence = /^```/m; export function load() { return import("pixi.js"); }');
+	expect.soft(check).toThrow(/Unexpected Pixi module/);
+	write(hook, 'assets.require("pixi.js")');
+	expect(check).not.toThrow();
+});
+
 it('keeps the test login and Pixi out of the Worker, not the browser assets', () => {
 	const { emit, root, write, remove } = fixture();
 	const worker = '.svelte-kit/cloudflare/_worker.js';
