@@ -23,6 +23,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
+  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -376,8 +377,6 @@
             width: Math.max(180, e.name.length * 9 + 100),
             height: NODE_H
           }));
-        // No pinned ids on StoryGraph; pass an empty set to lay out
-        // every visible node.
         const newPositions = runLayout({
           nodes: layoutNodes,
           pinnedIds: new Set<string>(),
@@ -385,6 +384,16 @@
           typeOrder: requestedOrder
         });
         if (newPositions.length === 0) return;
+
+        // Reserve live positions outside this Apply, including nodes revealed
+        // while it was queued. They must not move or receive layout PUTs.
+        const movingIds = new Set(newPositions.map(p => p.id));
+        const occupied = displayEntities.flatMap(({ id }) => {
+          if (movingIds.has(id)) return [];
+          const position = canvas?.getPosition(id);
+          return position ? [position] : [];
+        });
+        shiftClearOfOccupied(newPositions, occupied);
 
         // Apply locally: update initialPositions + push through canvas
         // so visible nodes animate to new spots.

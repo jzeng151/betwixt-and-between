@@ -137,3 +137,62 @@ test('Connected only follows visible edges and can always restore the full graph
   await filter.click();
   await expect(graph.getByRole('button', { name: 'Open Ivo' })).toBeVisible();
 });
+
+for (const scenario of [
+  {
+    name: 'retained positions',
+    entries: [['Character', 'Zinn'], ['Character', 'Ash'], ['Character', 'Kite'], ['Character', 'Beryl']],
+    links: [['rivals', 'Zinn', 'Kite']],
+    reset: false
+  },
+  {
+    name: 'positions cleared by Reset view',
+    entries: [['Event', 'Race'], ['Character', 'Ash'], ['Location', 'Bay'], ['Location', 'Lake'], ['Character', 'Zinn']],
+    links: [['takes_place_at', 'Race', 'Bay'], ['located_at', 'Ash', 'Lake']],
+    reset: true
+  }
+]) {
+  test(`applying a filtered layout leaves room for returning nodes: ${scenario.name}`, async ({ page, request }) => {
+    const ids = new Map<string, string>();
+    for (const [type, name] of scenario.entries) {
+      const response = await request.post('/api/entities', { data: { type, name } });
+      expect(response.ok()).toBeTruthy();
+      ids.set(name, (await response.json()).id);
+    }
+    for (const [type, from, to] of scenario.links) {
+      const rel = await request.post('/api/relationships', { data: { type, fromId: ids.get(from), toId: ids.get(to) } });
+      expect(rel.ok()).toBeTruthy();
+    }
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Story Graph', exact: true }).click();
+    const graph = page.getByRole('dialog', { name: 'Story Graph' });
+    const button = (name: string) => graph.getByRole('button', { name, exact: true });
+    const cards = graph.getByRole('button', { name: /^Open .* (Character|Location|Event)$/ });
+    const apply = async () => {
+      await button('Toggle layout settings').click();
+      const saved = page.waitForResponse(r => r.url().includes('/api/canvas-positions') && r.request().method() === 'PUT');
+      await button('Apply layout').click();
+      expect((await saved).ok()).toBeTruthy();
+      await expect(graph.getByText('Laying out…')).toBeHidden();
+      await button('Toggle layout settings').click();
+    };
+
+    await button('Maximize').click();
+    await expect(cards).toHaveCount(ids.size);
+    await apply();
+    await button('Connected only').click();
+    const linked = new Set(scenario.links.flatMap(([, from, to]) => [from, to]));
+    await expect(cards).toHaveCount(linked.size);
+    if (scenario.reset) await button('Reset view').click();
+    await apply();
+    await button('Connected only').click();
+    await expect(cards).toHaveCount(ids.size);
+
+    const overlaps = await cards.evaluateAll(nodes => {
+      const boxes = nodes.map(n => n.getBoundingClientRect());
+      return boxes.some((a, i) => boxes.slice(i + 1).some(b =>
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+    });
+    expect(overlaps).toBe(false);
+  });
+}
