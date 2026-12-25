@@ -66,6 +66,28 @@ describe('POST /api/entities — Act with position (D1, insert semantics)', () =
 		acts = await seedActs(currentDb, userId);
 	});
 
+	it('keeps spans on their acts when an append normalizes tied positions and timestamps', async () => {
+		const tied = [
+			'ffffffff-ffff-4fff-8fff-ffffffffffff', '00000000-0000-4000-8000-000000000001'
+		];
+		await currentDb.insert(entities).values(tied.map(id => ({
+			id, storyId: userId, name: id, type: 'Act' as const, position: 5
+		})));
+		const [character] = await currentDb.insert(entities).values({
+			storyId: userId, name: 'Hero', type: 'Character'
+		}).returning();
+		for (const id of tied) {
+			await writeInterval(currentDb, { entityId: character.id, startActId: id, endActId: id }, userId);
+		}
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail' } }));
+		const ordered = await getActsOrdered();
+		expect(ordered.at(-1)?.name).toBe('Tail');
+		for (const range of await currentDb.select().from(intervals)) {
+			expect(ordered[range.startPosition].id).toBe(range.startActId);
+			expect(ordered[range.endPosition - 1].id).toBe(range.endActId);
+		}
+	});
+
 	it('append (position >= acts.length): no sibling bump, just inserts', async () => {
 		const res = await POST(
 			mkEvent({ body: { type: 'Act', name: 'Act 3', position: 3 } })

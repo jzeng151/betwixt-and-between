@@ -40,10 +40,9 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 		if (item.type === 'Act' || item.type === 'Scene') {
 			const slot = await reserveTimelineSlot(tx, storyId, parentId, position);
 			position = slot.position;
-			if (position < slot.count) {
-				if (item.type === 'Act') shiftedActs = true;
-				if (rows.length) refresh = true;
-			}
+			// Even appending can reorder older siblings tied on position and creation time.
+			if (item.type === 'Act' && (slot.renumbered || position < slot.count)) shiftedActs = true;
+			if (rows.length && position < slot.count) refresh = true;
 			if (item.type === 'Scene' && parentId) affectedActs.add(parentId);
 		}
 		const insert = tx.insert(entities).values({

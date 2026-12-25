@@ -420,7 +420,7 @@ export async function reserveTimelineSlot(
 			WHERE ${entities.id} = sibling.id AND ${entities.storyId} = ${storyId}
 		`);
 	}
-	return { position, count };
+	return { position, count, renumbered: changes.length > 0 };
 }
 
 /**
