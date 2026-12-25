@@ -1,6 +1,6 @@
 import { json, error } from '@sveltejs/kit';
 import { entities } from '$lib/server/db/schema.js';
-import { and, eq, or, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import { validateNoteDataSize } from '$lib/server/style-validation.js';
 import type { RequestHandler } from './$types';
@@ -10,10 +10,7 @@ const isEntryFilter = (id: string, storyId: string) =>
 		eq(entities.id, id),
 		eq(entities.storyId, storyId),
 		eq(entities.type, 'Note'),
-		or(
-			sql`(${entities.data}->>'isFolder')::boolean IS NOT TRUE`,
-			sql`${entities.data}->>'isFolder' IS NULL`
-		)!
+		sql`${entities.data}->>'isFolder' IS DISTINCT FROM 'true'`
 	);
 
 export const GET: RequestHandler = async (event) => {
@@ -38,8 +35,12 @@ export const PATCH: RequestHandler = async (event) => {
 	if (!existing) error(404, 'Entry not found');
 
 	const updates: Record<string, unknown> = {};
-	if (name !== undefined) updates.name = name.trim();
+	if (name !== undefined) {
+		if (typeof name !== 'string') error(400, 'Name must be text');
+		updates.name = name.trim();
+	}
 	if (noteBody !== undefined) {
+		if (typeof noteBody !== 'string') error(400, 'Note body must be text');
 		const data = (existing.data as Record<string, unknown>) ?? {};
 		const merged = { ...data, body: noteBody };
 		validateNoteDataSize(merged, 'note.body');

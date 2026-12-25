@@ -9,7 +9,7 @@ const isFolderFilter = (id: string, storyId: string) =>
 		eq(entities.id, id),
 		eq(entities.storyId, storyId),
 		eq(entities.type, 'Note'),
-		sql`(${entities.data}->>'isFolder')::boolean = true`
+		sql`${entities.data}->>'isFolder' = 'true'`
 	);
 
 export const PATCH: RequestHandler = async (event) => {
@@ -25,7 +25,10 @@ export const PATCH: RequestHandler = async (event) => {
 	if (!existing) error(404, 'Folder not found');
 
 	const updates: Record<string, unknown> = {};
-	if (name !== undefined) updates.name = name.trim();
+	if (name !== undefined) {
+		if (typeof name !== 'string') error(400, 'Name must be text');
+		updates.name = name.trim();
+	}
 
 	if (Object.keys(updates).length === 0) return json(existing);
 

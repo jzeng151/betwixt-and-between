@@ -1,0 +1,91 @@
+import { beforeEach, expect, it } from 'vitest';
+import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import { entities } from '../../src/lib/server/db/schema.js';
+import * as entries from '../../src/routes/api/notes/entries/+server.js';
+import * as entry from '../../src/routes/api/notes/entries/[id]/+server.js';
+import * as folders from '../../src/routes/api/notes/folders/+server.js';
+import * as folder from '../../src/routes/api/notes/folders/[id]/+server.js';
+
+let db: Awaited<ReturnType<typeof createTestDb>>;
+let owner: string;
+let folderId: string;
+let entryId: string;
+
+function event(userId: string, id?: string, body?: unknown, storyId?: string): any {
+	return {
+		url: new URL('http://localhost/api/notes'),
+		params: { id },
+		request: { json: async () => body, headers: new Headers(storyId ? { 'x-story-id': storyId } : {}) },
+		locals: { db, user: { id: userId } }
+	};
+}
+
+beforeEach(async () => {
+	db = await createTestDb();
+	owner = (await seedTestUser(db)).id;
+	folderId = (await (await folders.POST(event(owner, undefined, { name: 'Drafts' }))).json()).id;
+	const note = await entries.POST(event(owner, undefined, { name: 'Opening', body: 'First line', parentId: folderId }));
+	entryId = (await note.json()).id;
+});
+
+it('keeps notes and folders readable with an invalid folder flag', async () => {
+	const [legacy] = await db.insert(entities).values({
+		storyId: owner, type: 'Note', name: 'Legacy', data: { isFolder: 'unknown', body: 'Keep' }
+	}).returning();
+	const list = await (await entries.GET(event(owner))).json();
+	expect(list.map((row: { id: string }) => row.id).sort()).toEqual([entryId, legacy.id].sort());
+	expect(await (await folders.GET(event(owner))).json()).toEqual([expect.objectContaining({ id: folderId })]);
+	expect(await (await entry.GET(event(owner, legacy.id))).json()).toMatchObject({ data: { body: 'Keep' } });
+	await expect(folder.DELETE(event(owner, legacy.id))).rejects.toMatchObject({ status: 404 });
+});
+
+const invalidFields = [{ name: 42 }, { body: [] }, { body: null }];
+
+it.each(invalidFields)('rejects non-text note fields %j on creation', async (bad) => {
+	await expect(entries.POST(event(owner, undefined, { name: 'New', ...bad }))).rejects.toMatchObject({ status: 400 });
+});
+
+it.each(invalidFields)('rejects non-text note fields %j without changing the entry', async (bad) => {
+	await expect(entry.PATCH(event(owner, entryId, bad))).rejects.toMatchObject({ status: 400 });
+	expect(await (await entries.GET(event(owner))).json()).toEqual([
+		expect.objectContaining({ name: 'Opening', data: { body: 'First line' } })
+	]);
+});
+
+it('rejects a non-text folder name', async () => {
+	await expect(folders.POST(event(owner, undefined, { name: 12 }))).rejects.toMatchObject({ status: 400 });
+	await expect(folder.PATCH(event(owner, folderId, { name: 12 }))).rejects.toMatchObject({ status: 400 });
+});
+
+it('lists only the requesting account’s folders and notes', async () => {
+	const other = (await seedTestUser(db)).id;
+	expect(await (await folders.GET(event(other))).json()).toEqual([]);
+	expect(await (await entries.GET(event(other))).json()).toEqual([]);
+	expect(await (await folders.GET(event(owner))).json()).toEqual([expect.objectContaining({ id: folderId })]);
+	expect(await (await entries.GET(event(owner))).json()).toEqual([expect.objectContaining({ id: entryId })]);
+});
+
+it.each(['GET', 'PATCH', 'DELETE'] as const)('does not let another account %s an entry', async (method) => {
+	const other = (await seedTestUser(db)).id;
+	const before = await (await entry.GET(event(owner, entryId))).json();
+	await expect(entry[method](event(other, entryId, { name: 'Changed', body: 'Changed' })))
+		.rejects.toMatchObject({ status: 404 });
+	expect(await (await entry.GET(event(owner, entryId))).json()).toEqual(before);
+});
+
+it.each(['PATCH', 'DELETE'] as const)('does not let another account %s a folder', async (method) => {
+	const other = (await seedTestUser(db)).id;
+	const before = await (await folders.GET(event(owner))).json();
+	await expect(folder[method](event(other, folderId, { name: 'Changed' }))).rejects.toMatchObject({ status: 404 });
+	expect(await (await folders.GET(event(owner))).json()).toEqual(before);
+	expect(await (await entry.GET(event(owner, entryId))).json()).toMatchObject({ parentId: folderId });
+});
+
+it('does not let another account create a folder in the owner’s story or under their folder', async () => {
+	const other = (await seedTestUser(db)).id;
+	const before = await (await folders.GET(event(owner))).json();
+	await expect(folders.POST(event(other, undefined, { name: 'Child' }, owner))).rejects.toMatchObject({ status: 404 });
+	await expect(folders.POST(event(other, undefined, { name: 'Child', parentId: folderId }))).rejects.toMatchObject({ status: 400 });
+	expect(await (await folders.GET(event(other))).json()).toEqual([]);
+	expect(await (await folders.GET(event(owner))).json()).toEqual(before);
+});

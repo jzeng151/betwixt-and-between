@@ -14,7 +14,7 @@ export const GET: RequestHandler = async (event) => {
 			and(
 				eq(entities.storyId, storyId),
 				eq(entities.type, 'Note'),
-				sql`(${entities.data}->>'isFolder')::boolean = true`
+				sql`${entities.data}->>'isFolder' = 'true'`
 			)
 		)
 		.orderBy(entities.position);
