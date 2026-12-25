@@ -9,6 +9,20 @@ SvelteKit + Cloudflare Workers app for composing stories: typed entities (Charac
 - For schema, API, and relationship references, run `npm run docs:all`. It creates gitignored local files at `docs/schema.md`, `docs/api.md`, and `docs/edges.md`; they are absent in a fresh checkout.
 - [docs/adr/](docs/adr/) — tracked architecture decisions.
 
+## Agent skills
+
+### Issue tracker
+
+Specs and tickets are local Markdown under `docs/specs/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Triage state is a `Status:` line using the default role names. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single context: the glossary is `CONTEXT.md` and ADRs are in `docs/adr/`. See `docs/agents/domain.md`.
+
 ## Conventions
 
 - **Server-only code lives in `src/lib/server/**`.** Client modules may use `import type` from there. Put shared runtime declarations outside that directory; SvelteKit rejects browser imports of server modules even when the imported value is a const array.

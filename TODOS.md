@@ -6,6 +6,14 @@ For full per-version detail see `CHANGELOG.md`. For design specs see
 
 ---
 
+## Roadmap status — 2026-11-13
+
+Last shipped: whiteboards (#114–#118, 2026-10-04). Everything merged after
+v0.8.15.0 is under `## [Unreleased]` in `CHANGELOG.md`; `VERSION` has not been
+bumped since. World Map v3 is complete except the optional polish Slices 6 and 7.
+**Next active feature:** temporal relationships (see "Future feature: temporal
+identity & relationships" below).
+
 ## Audit status — 2026-09-21
 
 The accepted code cleanup, dogfood, story isolation, export, Markdown, backup,
@@ -91,13 +99,19 @@ framework or production-only test hook is needed to close this audit.
 - **T13-playback** — `playhead.ts` `play`/`pause`/`stepForward`/`stepBack`/`jumpTo` + `isPlaying`/`playbackSpeed`. Standalone Story Player (v0.5.0.0) is the surfaced UI.
 - **Wiki sidebar scope-dim subscriber** — landed alongside Wiki rework (v0.1.5).
 
+### v0.7.1.0 – v0.8.15.0 — World Map v3
+- Pixi renderer and projection engine (Leaflet removed), factions, undo, Inkarnate-style authoring, markers and movement, EventChain edges and Causal Cartography, cinematic Spotlight, tile terrain, freeform brush and art layers, June 2026 security audit. See the slice checklist below and `CHANGELOG.md`.
+
+### Unreleased (PRs #77–#118, Aug–Oct 2026)
+- Spotlight camera polish, dashboard accessibility and code-splitting, Notes data-loss fix, Account settings and safe sign-out, window restoration and snapping, multiple stories per account (ADR 0010), story export (ADR 0009), Markdown entity bodies, Wiki link labels and IDs, daily verified backups (ADR 0012), map grid settings and blank canvases, command palette, and whiteboards (ADR 0014).
+
 ---
 
 ## In flight
 
 ### World Map v3 — Living Stage for Game Design (SUPERSEDES World Map v2 Steps 4-7)
 
-**Status: design APPROVED 2026-05-20. Pre-Slice 0 spike PASSED 2026-05-20. Whole-app /office-hours audit COMPLETE 2026-05-20. Pre-Slice 1 burst in progress; Slice 1 starts at burst close.**
+**Status (2026-11-13): core slices shipped (Pre-Slice 0 through 5, plus 8, across v0.7.1.0–v0.8.15.0). Only the optional polish Slices 6 and 7 remain.**
 
 Design doc: `~/.gstack/projects/jzeng151-betwixt-and-between/steve-main-design-20260520-172713.md`
 Test plan: `~/.gstack/projects/jzeng151-betwixt-and-between/steve-main-eng-review-test-plan-20260520-194500.md`
@@ -112,22 +126,25 @@ Foundation rewrite: replace Leaflet+bitmap+polygon with Pixi.js + Paper.js + eve
 
 - [x] **Pre-Slice 0 — Pixi v8 + Svelte 5 integration spike** (completed 2026-05-20). Verdict PASSES; adopt `svelte-pixi@8.0.1`; Slice 1 budget unchanged at 4-5 weeks. See `docs/plans/world-map-v3-pre-slice-0-spike-findings.md`.
 - [x] **Whole-app /office-hours audit** (completed 2026-05-20). 6 hard cuts + 1 conditional cut + 2 keeps challenged + 2 direction commitments + 5 default cuts. Adds data-model cleanup step to pre-Slice 1 burst; extends Slice 5 budget by ~1 week. See audit deliverable in references above.
-- [ ] **Pre-Slice 1 burst — data model cleanup migration** (audit deliverable §Migrations Consolidated). Single Drizzle migration (`drizzle/0010_data_model_cleanup.sql` or next free integer at land time) executes the 4 hard cuts that don't depend on WM3 Slice 5: `pov_of` delete, `mentor_of` → `other`-labeled, `appears_in` → intervals (ADR 0002 logic), `Door` → `Artifact` with `data.legacySubtype='door'`. Removes from `RelationshipType` + `EntityType` + `PlaceableEntityType` enums; removes all 6 call sites for `appears_in` + `pov_of` + `mentor_of` + `Door`. Vitest invariants assert 0 rows of each cut type post-migration. Sequenced after the file carves (burst Steps 2-5 + 4.5) complete. ~1-2 days human / ~4-6h CC.
+- [x] **Pre-Slice 1 burst — data model cleanup migration** **Completed:** `drizzle/0011_data_model_cleanup.sql`. `pov_of`, `mentor_of`, `appears_in`, and `Door` are gone from the schema enums. (audit deliverable §Migrations Consolidated). Single Drizzle migration (`drizzle/0010_data_model_cleanup.sql` or next free integer at land time) executes the 4 hard cuts that don't depend on WM3 Slice 5: `pov_of` delete, `mentor_of` → `other`-labeled, `appears_in` → intervals (ADR 0002 logic), `Door` → `Artifact` with `data.legacySubtype='door'`. Removes from `RelationshipType` + `EntityType` + `PlaceableEntityType` enums; removes all 6 call sites for `appears_in` + `pov_of` + `mentor_of` + `Door`. Vitest invariants assert 0 rows of each cut type post-migration. Sequenced after the file carves (burst Steps 2-5 + 4.5) complete. ~1-2 days human / ~4-6h CC.
 - [x] **Slice 1a — Projection invariant** (~3 weeks). Decompose `WorldMap.svelte` (1990 LOC) into `src/lib/features/map/` (~12-16 files). New schema (`map_anchors`, `map_events`, `factions`) + migration backfilling initial anchor at `t_position = '-Infinity'::float8` per existing world_map (variants included). `projection.ts` emits typed `RenderedState`; Leaflet stays default renderer; state-based parity tests assert pure-projection equivalence. No new visible behavior. **Completed: v0.7.5.0 (2026-05-23).**
   - **Progress (v0.7.4.0, 2026-05-22):** U2 (schema additions + migration 0012) and U3 (recompute extensions + cascade transaction wrappers + `assertSourceEventIdIsEvent`) shipped. Defense-in-depth scoping on `recomputeMapAnchors`/`recomputeMapEvents` UPDATE paths added per /review. Cross-user JOIN regression test pulled forward from U8.
   - **Closed (v0.7.5.0, 2026-05-23):** U4 (svelte-pixi patch-package + postinstall + CI hash check), U5 (`projection.ts` pure projector + cross-user JSONB defense + same-T ordering), U6 (`WorldMap.svelte` decomposed into `src/lib/features/map/` across 4 commits — 16 files now under the feature dir, hitting the 12-16 design target), U8 (Δ1a-A polymorphic-fk-source-event invariant test, Δ1a-B map_anchors bump_updated_at coverage, Δ1a-E recompute-atomicity tx test, Δ1a-F 12 projection-engine parity fixtures; Δ1a-C/D shipped with U5, Δ1a-G covered by existing finding-duplicate-act regression suite). 928 → 949 tests. Remaining (now blocking Slice 1b only): U7.
-- [ ] **Slice 1b — Pixi renderer + faction tide demo** (~3-4 weeks). Pixi renderer via `svelte-pixi@8.0.1` (patched locally via `patch-package` — see A2 above). Minimal faction CRUD (name + color + delete-with-warn-enumerating-events). `transfer_region` event authored via right-click region → "Change owner" → faction picker. Strangler-fig `?renderer=` flag, both renderers alive through Slice 2. Sunday-night-GIF demo: scrub past T → region recolors. User-authored anchors via right-click → "Snapshot world state here" (no auto-anchor toggle; CMT-2 dropped).
+- [x] **Slice 1b — Pixi renderer + faction tide demo** **Completed: v0.7.7.0 (2026-05-24).** (~3-4 weeks). Pixi renderer via `svelte-pixi@8.0.1` (patched locally via `patch-package` — see A2 above). Minimal faction CRUD (name + color + delete-with-warn-enumerating-events). `transfer_region` event authored via right-click region → "Change owner" → faction picker. Strangler-fig `?renderer=` flag, both renderers alive through Slice 2. Sunday-night-GIF demo: scrub past T → region recolors. User-authored anchors via right-click → "Snapshot world state here" (no auto-anchor toggle; CMT-2 dropped).
   - **Progress (v0.7.6.0, 2026-05-23):** PR 1 of 2 shipped — backend foundation. 6 new API endpoints (`/api/factions{,/[id],/[id]/dependents}`, `/api/maps/[id]/{anchors,events}` with sub-routes), `src/lib/server/world-map-v3.ts` chokepoint module enforcing cross-user invariants at write time (`validateEventPayload` rejects cross-user `region_id`/`new_faction_id`, `validateAnchorStateOwnership` rejects cross-user refs in anchor `state_jsonb`), 3 client stores, list-bounds (LIMIT 500 + truncated flag), 22-case auth-isolation test suite, `size-limit` config (1.2 MB gzipped cap), Worker-side `pixi.js`/`paper` import guard. 949 → 972 tests. Remaining: PR 2 — `?renderer=` flag + PixiStage + Pixi RegionLayer + faction CRUD UI + right-click `transfer_region` authoring + right-click anchor authoring + region write-through + Δ1b-A/B/C/E/F tests + Sunday-night-GIF demo.
-- [ ] **Slice 2 — Projection engine completion** (3-4 weeks). Multi-event-kind support, anchor snapshots, authoring undo. Faction tide demo end-to-end. Leaflet retired at end of slice (anti-goal: dual paths must NOT persist past Slice 2; concrete retirement gate per A7: 2 consecutive green ship cycles with `?renderer=pixi` parity + E2E green, deletion PR within 1 week). Three Slice 2 design re-visits scheduled (deferred from 2026-05-21 eng review):
+- [x] **Slice 2 — Projection engine completion** **Completed: v0.7.8.0–v0.7.9.0 (2026-05-27).** Neutral faction, anchor-canonical regions, event undo, and Leaflet retired in v0.7.9.0. All three scheduled design revisits below are resolved. (3-4 weeks). Multi-event-kind support, anchor snapshots, authoring undo. Faction tide demo end-to-end. Leaflet retired at end of slice (anti-goal: dual paths must NOT persist past Slice 2; concrete retirement gate per A7: 2 consecutive green ship cycles with `?renderer=pixi` parity + E2E green, deletion PR within 1 week). Three Slice 2 design re-visits scheduled (deferred from 2026-05-21 eng review):
+  - **Resolved:** Slice 3 (v0.8.0.0) adds a synthetic anchor every 20 events (`is_synthetic`). #107 later bounds this to one automatic checkpoint per map (ADR 0013).
   - **Auto-anchor-at-scene-boundary revisit** (CMT-2). Slice 1 ships user-authored only; at Slice 2 retro after one month of single-user dogfooding, decide whether anchor spam is a real workflow issue and reconsider auto-anchor (likely as `world_maps.auto_anchor_on_scene_boundary` boolean if adopted).
+  - **Resolved:** option A, act-relative reprojection that preserves the fractional offset within the Act (v0.7.4.0).
   - **Historical-edit anchor propagation policy** (CMT-7). Slice 1 ships `t_position`-only recompute (matches design doc clarification 5); semantic drift after Act reorders is the deferred concern. Slice 2 design: lock policy as either (a) keep `t_position`-only, (b) anchor anchors to a `start_scene_id` FK (recompute pulls `t_position` from the scene), or (c) anchors are immutable authored facts. Decision after the user has authored anchors and lived through one reorder.
+  - **Resolved:** option (a). `map_regions` was dropped in migration 0016 (v0.7.8.0), and anchor `state_jsonb.regions[]` is canonical.
   - **`map_regions` collapse decision** (design doc Open Question #6). Anchor `state_jsonb.regions[]` is the canonical snapshot from Slice 1a (A5 reverted via cross-model), so the collapse is migration-safe regardless of (a) drop `map_regions` and read from anchor state vs (b) keep `map_regions` as a denormalized read cache backed by the earliest anchor. Pick at Slice 2 with the engine real.
 - [x] **Slice 3 — Inkarnate-style authoring** (3-4 weeks). Brush tools for terrain, asset library sidebar, layered canvas, type-default + per-instance styles (in `entities.data.style` jsonb, no separate tables). **Completed: v0.8.0.0 (2026-05-28).** Shipped: paint-cells brush (square/hex footprint, eraser, chunked strokes), PixiGridLayer + PixiTerrainLayer + biome-textures, AssetLibrary drag-drop → `map_placements` with `source_asset_id`, pure `resolveStyle` cascade + style whitelist validation, `world_map_layer_prefs` + Layers pane (persists across reload), auto-anchor at K=20 + `is_synthetic`, `command_id` grouped chunked-undo, polygon snap-to-grid (Shift), inline faction rename, migrations 0018–0023. 5 Playwright E2E specs added (brush+undo, asset drag-drop, layer-toggle, faction rename, polygon snap). **Production-500 fix:** auto-anchor + grouped-undo bound a raw JS `Date` into timestamp comparisons that the neon/postgres-js drivers reject (PGlite tolerated it); rebound via scalar subqueries on the row's own `created_at`.
   - [x] **Layer-toggle before prefs finish loading.** `MapSidebar.svelte` disables toggles and guards the handler while preferences are loading or failed, preventing writes based on unloaded defaults.
   - [x] **Grid-settings UI control.** World Map toolbar panel edits square/hex layout, columns/rows, and distance per cell. Uses the existing API terrain guards; grid visibility remains in Layers.
 - [x] **Slice 4 — Markers / Artifacts / Movement** (2-3 weeks). Drag-and-drop placement, per-type hover, movement via `move_entity` continuous events. **Replaces v2 Steps 4 + 5.** **Completed across v0.8.0.0–v0.8.3.0.** Assets/drag-drop + per-type hover shipped v0.8.0.0/v0.8.1.0; marker styling + unified placeables palette v0.8.1.0; **movement v0.8.3.0 (2026-06-01)** — `move_entity` keyframes folded into per-placement position overrides by the projection (prev/next interpolation, tween, same-T LWW, window-aware, anchor-T inclusion; never baked into anchor state per D-PRF-1), location+user scoped write validator (D-PRF-8/9), DS4 unified tool bar (Select/Brush/Place/Move + hoisted undo/redo), drag + keyboard-nudge authoring with ghost line/amber path/ARIA, undo reuse (D-PRF-11). 1277 unit/integration + full Playwright green; cross-model review (codex + fresh-context agent) cleared.
 - [x] **Slice 5 — EventChain visualization** (3-4 weeks; extended +1 wk per 2026-05-20 audit). **Completed v0.8.7.0 (2026-06-02):** PR-C shipped the Bezier polyline map edges (`foldCausalEdges` + `PixiCausalEdgeLayer` + map click-to-jump) and PR-E shipped Causal Cartography (region "Trace cause" provenance walk + `source_event_id` authoring), completing the "Remaining" below. Map-side chain *authoring* (draw-an-edge gesture) stays a named cut (design premise #5). Chain step model, Bezier polyline edges, scope rules from Slice 2, click-to-jump-playhead, Causal Cartography (click changed thing → see why). **+ EventChain steps render as edges in StoryGraph + FocusedGraph with click-to-jump-playhead** (audit Premise #3, makes EventChain the canonical causal model). ~~**+ Migration of `caused_by` rows to `link_chain` events** ships in this slice (`drizzle/0014_caused_by_to_link_chain.sql` or equivalent; audit #3 conditional cut).~~ **Overruled by ADR 0006 (v0.8.4.0):** EventChain is the existing `caused_by` relationship rendered in both graph surfaces — there is no `link_chain` map-event kind and no `caused_by → link_chain` migration (`drizzle/0014` cancelled). **Replaces v2 Step 6.** **Partially shipped v0.8.4.0:** scene-level scope inputs for `caused_by` + click-to-jump in StoryGraph/FocusedGraph (subset). Remaining: Bezier polyline map edges + Causal Cartography.
-- [ ] **Slice 6 — Ambient liveness** (2-3 weeks, polish — slippable).
+- [ ] **Slice 6 — Ambient liveness** (2-3 weeks, polish — slippable). **Partly shipped:** v0.8.11.0 (tile terrain and water shimmer) and v0.8.14.0 (freeform brush, art layers, terrain beats with a dissolve) were released under this slice. Decide whether that closes it or whether more ambient motion is still wanted.
 - [ ] **Slice 7 — Audio + sidebar focus** (1-2 weeks, polish — slippable).
 - [x] **Slice 8 — Spotlight cycling rebased + perf pass** (2 weeks). **Replaces v2 Step 7.** **Completed across v0.8.12.0–v0.8.13.0.** PR1 (v0.8.12.0): cinematic playback reaction — eased region/marker state, conquest flash, within-map camera follow + pin. PR2/PR3 (v0.8.13.0): between-map cycling (pure `active-location.ts` resolver + switch-only-when-ready commit, ancestor-fallback, anti-strobe hysteresis), causal ripples, march trails, diegetic captions (Fraunces), demo-world E2E seed. Perf pass: single shared `takes_place_at` index per tick, `MAX_FX` cap, scene-paced (not per-frame) resolver effects. Reduced-motion jump-cut. Cross-model review (5 specialists + fresh-context code-reviewer) cleared.
 - [ ] **Deferred — Vectorize/parser for imported maps.** Contingent on demonstrated need (catalog of existing bitmap maps via The Assignment).
@@ -235,6 +252,23 @@ Cross-model (Codex) adversarial pass on the same branch added two more deferred 
 
 ## Future feature: temporal identity & relationships
 
+**Status 2026-11-13: next active feature.** Design starts with a vision interview (grill-me).
+
+**Already built (found 2026-11-13; this section predates it):**
+- Relationships have nullable act/scene start and end anchors, giving half-open `[start_position, end_position)` spans (migration 0002). Spans recompute when acts or scenes are reordered.
+- The Story Graph and Focused Graph hide or dim edges outside the playhead, plus mystery and ghost styling.
+- The World Map uses spans for `takes_place_at` and `caused_by`.
+
+**Gaps:**
+- Every span needs both a start and an end: one-sided or open-ended spans can't be stored.
+- There is no link between consecutive rows, so "an alliance becomes a rivalry" is two unrelated edges.
+- No overlap validation, and symmetric types aren't normalized.
+- The create form is act-only.
+- The Timeline doesn't show relationship spans.
+- The Wiki, Character relationship lists, and the `part_of` hierarchy ignore time.
+- `revealed_at_position` is a raw number, not an anchor, so it doesn't follow act reorders.
+- The Prestige seed can't express spans.
+
 Surfaced 2026-05-01 while seeding *The Prestige* (`scripts/seed/prestige.ts`). The current data model is **static** — relationships exist or don't — but stories have identities and allegiances that change across story-time. T11-mystery + T12-alias (now shipped) covered the partial first cut (reveal gating + entity_aliases as a separate table). Full temporal-validity story still pending:
 
 - **Temporal validity on relationships** — optional `start_act_id`/`end_act_id` (or position columns once intervals' positioning is generalized) on relationship rows. NULL = "always true."
@@ -302,7 +336,7 @@ These are decisions captured by the whole-app /office-hours audit that aren't qu
 - **Bulk import from external tools** (T7 replacement) — revisit only if a specific export file exists on disk and the migration is < 1 day of work. The "support Plottr / Aeon" framing is not a workflow you have.
 - **Door mechanics** (#5 forward-pointer) — `data.locked`, `data.key_artifact_id`, `data.connects_to`, projection-engine portal behavior on Character-passes-through-Door-at-T. Door entity-type was cut as breadcrumb (audit #5); when this becomes a real feature, design the data shape at that point with fresh eyes. Trigger: hex-grid + fog-of-war work moves from deferred to active.
 - **Per-POV simulation** (#1 forward-pointer) — render the world at T from a player-character's *knowledge frame*, not the omniscient frame. Needs: knowledge-event type, projection filter `projectStateForPOV(t, pov_character_id, ...)`, propagation rules (X tells Y at T → does Y know?), POV-switcher UI. Estimated 6-10 weeks; v4-scale aspiration. Trigger: post-faction-tide (revisit once the moat demos exist).
-- **Landing page refresh flag** — Scroll Theatre at `/` reflects v0.7.0.0 marketing, not the game-design framing. Re-shoot copy/visuals post-faction-tide once the GIF exists. Not blocking; the page works today.
+- **Landing page refresh flag** — **Done:** the Daylight landing illustration replaced Scroll Theatre in #96. Original note: Scroll Theatre at `/` reflects v0.7.0.0 marketing, not the game-design framing. Re-shoot copy/visuals post-faction-tide once the GIF exists. Not blocking; the page works today.
 
 ---
 

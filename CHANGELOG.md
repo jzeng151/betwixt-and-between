@@ -2,6 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Everything merged after v0.8.15.0 (PRs #77–#118, 2026-08-10 → 2026-10-04). `VERSION` was not bumped for these PRs; cut a release number when you next ship. Each PR body has validation detail.
+
+### Added
+
+- **Whiteboards** (#114–#118). Each story can have up to 100 named boards. A board is a dotted pan/zoom canvas with sticky notes, text, shapes, arrows, ink, uploaded images, frames, and live cards that link to entities, maps, and focused graphs. Boards autosave with revision checks, so a stale tab gets a conflict instead of overwriting newer work. Failed saves can be retried or downloaded. Undo is per session. Boards support Shift-click and box selection, alignment, locks, and labeled connectors that stay attached. Right-click menus, keyboard menus, and the command palette share one set of actions. **Add from story** adds several entities or maps at once. **Send to whiteboard** works from every entity surface (Wiki, Characters, Timeline, Notes, entity links, map markers) and from both graphs. A graph can be sent as a frozen PNG or as editable live cards, and both keep the source filters and story time. See ADR 0014. Migration `0030_whiteboards.sql`.
+- **Multiple stories per account** (#99). Each story has separate characters, notes, timeline, maps, restored windows, appearance, profiles, and saved presets. Every story-scoped request verifies ownership. Switching stories saves pending work first and cancels the switch if a save fails. See ADR 0010. Migration `0029_story_ownership.sql`.
+- **Command palette** (#112). Press Ctrl/Cmd+K or click taskbar Search to find the current story's entities and notebook titles, or to launch an app.
+- **Window snapping** (#111). Drag a titlebar to an edge or corner to snap the window to a half or quarter of the screen. A keyboard-accessible **Arrange** control offers the same layouts. Snapped positions survive reload.
+- **Restore windows on reload** (#94). Each tab restores its own window layout. See ADR 0008. An empty Wiki now offers buttons to create a character or location.
+- **Wiki link labels and stable IDs** (#109). `[[Name|label]]` and `[[#id|label]]` links are supported. Use **Copy Wiki link** to copy an ID link, which keeps working after renames and when names are duplicated.
+- **Markdown in entity bodies** (#98). Headings, lists, tables, quotes, code, and safe links render in view mode, and `[[Entity]]` chips still work inside them. Raw HTML stays literal.
+- **Account settings and safe sign-out** (#90). Sign-out saves Notes, preferences, and pending Settings writes across open tabs before ending the session. See ADR 0007.
+- **Story export** (#97). Settings → Export downloads a versioned JSON snapshot of all saved story data. See ADR 0009.
+- **World Map grid settings** (#110): square or hex layout, column and row counts, and distance per cell.
+- **Blank map canvases** (#89). Set a width and height to start a map without importing an image.
+- **Daily verified backups** (#104, #106). Encrypted daily database archives and deduplicated image copies on B2. Every run restores its archive into disposable Postgres and verifies it. Backups are kept 30 days, plus one per month for 12 months. See ADR 0012.
+- **Keyboard access across the dashboard** (#81, #82). Focus moves into windows and modals and returns when they close. Alt+Arrow moves a window and Shift+Alt+Arrow resizes it. Graph nodes and edges, timeline intervals, acts, and scenes can all be edited without a mouse.
+- **Small-screen entry** (#88, #95). Below 1280 px you can choose **Continue at this size**, and the choice is remembered for the tab.
+- **Daylight landing illustration** (#96), using responsive WebP images (103 KB, down from 2.35 MB).
+
+### Changed
+
+- **Spotlight playback feels steadier** (#77–#80). Opening the World Map no longer moves the global playhead. The camera holds still while the action stays in a central comfort zone, and its smoothing follows playback speed. Map swaps crossfade and keep your framing. Conquests show an outline pulse instead of a white flash.
+- **Faster first load** (#83). Each feature window loads on first open, cutting the initial app JavaScript from about 120 kB to 6 kB gzip. State colors are consolidated and contrast-safe.
+- **Quieter workspace look** (#84). Text-led chrome, native scrollbars, and sentence-case labels.
+- **Bounded map checkpoint storage** (#107). Each map keeps one automatic checkpoint, so painting across story time no longer grows storage quadratically. See ADR 0013.
+- **CI runtimes** (#105). Actions run on Node 24, and jobs are pinned to Ubuntu 24.04.
+
+### Fixed
+
+- **Notes** (#86): the last few hundred milliseconds of typing could be lost when navigating. Drafts now flush before navigation, and failed writes keep the draft with a retry option.
+- **Settings retries** (#100–#102): retries no longer leave stale failures or create duplicate profiles, presets, or stories after a lost response.
+- **Story ordering and brushes** (#108): acts and scenes with tied positions now order the same way in every view. Brush strokes keep their start time during playback. Snapshots drop unknown keys.
+- **Window keyboard cycling** (#92): Ctrl+Tab cycles windows in both directions, and unhandled browser shortcuts pass through.
+- **Map tools** (#88): **Draw region** is in the toolbar, and timeline tooltips use act names.
+- **Local setup docs** (#93) now give correct auth configuration and working links.
+
+### Removed
+
+- Dead code and misleading tests (#87, #103), `adapter-auto`, and `patch-package`.
+
 ## [0.8.15.0] - 2026-06-10
 
 Security and reliability hardening from the 2026-06 audit. No new features — your stories behave the same, but editing is harder to break and the app is tighter about what it stores and what it tells the outside world.
