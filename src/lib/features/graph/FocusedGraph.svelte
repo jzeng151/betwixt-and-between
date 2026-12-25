@@ -3,6 +3,7 @@
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
 	import { storyFetch } from '$lib/story-fetch.js';
+  import { trackWrite } from '$lib/stores/pending-writes.js';
   import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
@@ -374,7 +375,17 @@
       }));
     } };
     registerDirtyField(handle);
-    return () => unregisterDirtyField(handle);
+    return () => {
+      unregisterDirtyField(handle);
+      // Closing removes this window's rows. On other unmounts the window
+      // can return, so include the queued save in the sign-out barrier.
+      if (get(windowStore).some(w => w.id === windowId)) {
+        void trackWrite(handle.commitNow().catch(() => {}));
+      } else {
+        for (const { timer } of saveTimers.values()) clearTimeout(timer);
+        saveTimers.clear();
+      }
+    };
   });
   function onNodePositionChange(id: string, p: NodePosition) {
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
