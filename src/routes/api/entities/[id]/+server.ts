@@ -1,5 +1,6 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
+import { sceneRange } from '$lib/features/timeline/timeline-helpers.js';
 import { isUuid } from '$lib/server/validation.js';
 import { reserveTimelineSlot } from '$lib/server/intervals/crud.js';
 import { lockStory } from '../create.server.js';
@@ -160,7 +161,8 @@ export const DELETE: RequestHandler = async (event) => {
 		// block below — an interval side anchored to one of these scenes now
 		// lives in the TARGET act, so the other side should follow it there
 		// rather than rescope to prev/next).
-		const movedSceneIds = new Set<string>();
+		const movedScenes = new Map<string, number>();
+		let targetSceneCount = 0;
 
 		if (moveScenesTo && entity.type === 'Act') {
 			// Count target's existing scenes to compute append offset.
@@ -171,10 +173,11 @@ export const DELETE: RequestHandler = async (event) => {
 				.orderBy(entities.position, entities.createdAt);
 			const { count: offset } = await reserveTimelineSlot(tx, storyId, moveScenesTo, null);
 
+			targetSceneCount = offset + sourceScenes.length;
 			// Reparent each scene (per-row: each gets a distinct position).
 			for (let i = 0; i < sourceScenes.length; i++) {
 				const scene = sourceScenes[i];
-				movedSceneIds.add(scene.id);
+				movedScenes.set(scene.id, offset + i);
 				await tx
 					.update(entities)
 					.set({ parentId: moveScenesTo, position: offset + i })
@@ -190,8 +193,8 @@ export const DELETE: RequestHandler = async (event) => {
 			// because an `inArray` over all moved scene IDs would otherwise blow
 			// Postgres' 65535 bind-parameter limit on a huge Act (2026-06 review —
 			// same cap the bulk recompute UPDATEs chunk against).
-			if (movedSceneIds.size > 0) {
-				for (const sceneIds of chunked([...movedSceneIds], BULK_UPDATE_CHUNK)) {
+			if (movedScenes.size > 0) {
+				for (const sceneIds of chunked([...movedScenes.keys()], BULK_UPDATE_CHUNK)) {
 					await tx
 						.update(intervalsTable)
 						.set({ startActId: moveScenesTo })
@@ -270,77 +273,34 @@ export const DELETE: RequestHandler = async (event) => {
 						continue;
 					}
 
-					if (endInDeleted) {
-						// 2026-06 audit fix: when the interval's START side is anchored
-						// to a scene that just moved to moveScenesTo, "end of the
-						// deleted act" must follow the scenes to "end of the target
-						// act". Rescoping to prevAct would invert the interval (the
-						// scene side now derives inside the target act, at-or-after
-						// the prevAct boundary) and 500 the whole DELETE.
-						if (iv.startSceneId && movedSceneIds.has(iv.startSceneId) && targetPostIdx >= 0) {
-							// movedSceneIds is only populated when moveScenesTo is set.
-							await tx
-								.update(intervalsTable)
-								.set({
-									endActId: moveScenesTo!,
-									endSceneId: null,
-									endPosition: targetPostIdx + 1
-								})
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-						} else if (!prevAct) {
-							await tx
-								.delete(intervalsTable)
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-							continue;
-						} else {
-							/* See full comment in pre-tx version: ordered-list index, not stored
-							   position; prevAct's pre-delete index = deletedIdx-1 = post-delete
-							   index; end-of-prevAct = idx + 1. */
-							const newEndPos = deletedIdx;
-							await tx
-								.update(intervalsTable)
-								.set({
-									endActId: prevAct.id,
-									endSceneId: null,
-									endPosition: newEndPos
-								})
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-						}
+					// A mixed range follows its scene. Set both positions together:
+					// the old scene can be on the wrong side of the new act boundary.
+					const start = iv.startSceneId ? movedScenes.get(iv.startSceneId) : undefined;
+					const end = iv.endSceneId ? movedScenes.get(iv.endSceneId) : undefined;
+					const where = and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId));
+					if (endInDeleted && moveScenesTo && start !== undefined) {
+						await tx.update(intervalsTable).set({
+							endActId: moveScenesTo, endSceneId: null,
+							startPosition: sceneRange(start, targetSceneCount, targetPostIdx).start,
+							endPosition: targetPostIdx + 1
+						}).where(where);
+					} else if (startInDeleted && moveScenesTo && end !== undefined) {
+						await tx.update(intervalsTable).set({
+							startActId: moveScenesTo, startSceneId: null,
+							startPosition: targetPostIdx,
+							endPosition: sceneRange(end, targetSceneCount, targetPostIdx).end
+						}).where(where);
+					} else if (endInDeleted && prevAct) {
+						// The previous act ends where the next act will start.
+						await tx.update(intervalsTable).set({
+							endActId: prevAct.id, endSceneId: null, endPosition: deletedIdx
+						}).where(where);
+					} else if (startInDeleted && nextAct) {
+						await tx.update(intervalsTable).set({
+							startActId: nextAct.id, startSceneId: null, startPosition: deletedIdx
+						}).where(where);
 					}
-
-					if (startInDeleted) {
-						// Mirror of the endInDeleted case: an END side anchored to a
-						// moved scene pulls the start boundary to the target act.
-						if (iv.endSceneId && movedSceneIds.has(iv.endSceneId) && targetPostIdx >= 0) {
-							// movedSceneIds is only populated when moveScenesTo is set.
-							await tx
-								.update(intervalsTable)
-								.set({
-									startActId: moveScenesTo!,
-									startSceneId: null,
-									startPosition: targetPostIdx
-								})
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-						} else if (!nextAct) {
-							await tx
-								.delete(intervalsTable)
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-							continue;
-						} else {
-							/* nextAct's pre-delete index = deletedIdx+1; post-delete it shifts down
-							   to deletedIdx. Using the post-delete index means recomputeAllIntervals
-							   finds no drift to correct. */
-							const newStartPos = deletedIdx;
-							await tx
-								.update(intervalsTable)
-								.set({
-									startActId: nextAct.id,
-									startSceneId: null,
-									startPosition: newStartPos
-								})
-								.where(and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId)));
-						}
-					}
+					// With no adjacent survivor the FK cascade removes the interval.
 				}
 			}
 		}

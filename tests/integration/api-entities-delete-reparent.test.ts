@@ -210,6 +210,30 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		).rejects.toMatchObject({ status: 400 });
 	});
 
+	it.each(['earlier', 'later'])('moves a mixed scene and act range %s in the story', async direction => {
+		const earlier = direction === 'earlier';
+		const source = earlier ? acts.act2 : acts.act0;
+		const target = earlier ? acts.act0 : acts.act2;
+		const [scene] = await currentDb.insert(entities).values([
+			{ storyId: userId, type: 'Scene', name: 'Moving', parentId: source, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Also moving', parentId: source, position: 1 },
+			{ storyId: userId, type: 'Scene', name: 'Existing', parentId: target, position: 5 }
+		]).returning();
+		const bounds = earlier ? { startSceneId: scene.id } : { endSceneId: scene.id };
+		const iv = await writeInterval(currentDb, {
+			entityId: ellie, startActId: source, endActId: source, ...bounds
+		}, userId);
+		const url = new URL(`http://localhost/api/entities/${source}?moveScenesTo=${target.toUpperCase()}`);
+		const res = await idRoute.DELETE(mkEvent({ params: { id: source }, url }));
+		expect(res.status).toBe(204);
+		const scenes = await currentDb.select().from(entities).where(eq(entities.parentId, target)).orderBy(entities.position);
+		expect(scenes.map(s => [s.name, s.position])).toEqual([['Existing', 0], ['Moving', 1], ['Also moving', 2]]);
+		const [row] = await currentDb.select().from(intervals);
+		expect(row).toMatchObject({ id: iv.id, startActId: target, endActId: target, ...bounds });
+		expect(row.startPosition).toBeCloseTo(earlier ? 1 / 3 : 1);
+		expect(row.endPosition).toBeCloseTo(earlier ? 1 : 1 + 2 / 3);
+	});
+
 	it('rejects moving scenes back into the deleted act regardless of ID case', async () => {
 		const [scene] = await currentDb.insert(entities).values({
 			storyId: userId, type: 'Scene', name: 'Keep', parentId: acts.act1
