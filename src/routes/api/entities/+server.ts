@@ -11,7 +11,7 @@ import {
 	validateEntityDataSize,
 	validateNoteDataSize
 } from '$lib/server/style-validation.js';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 
 const MAX_DRAFT_NOTES = 32;
@@ -115,10 +115,28 @@ export const POST: RequestHandler = async (event) => {
 			if (!row) {
 				// A concurrent or unacknowledged save already owns this primary key.
 				// Return only a Character from the authorized story; never attach notes twice.
-				const [existing] = await tx.select().from(entities).where(and(
+				const [saved] = await tx.select({
+					character: entities,
+					sameData: sql<boolean>`${entities.data} = ${JSON.stringify(data ?? {})}::jsonb`
+				}).from(entities).where(and(
 					eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character')
 				));
-				if (!existing) error(409, 'Character draft ID unavailable');
+				if (!saved) error(409, 'Character draft ID unavailable');
+				const existing = saved.character;
+				const notes = await tx.select({ name: entities.name, data: entities.data })
+					.from(relationships).innerJoin(entities, eq(entities.id, relationships.fromId))
+					.where(and(
+						eq(relationships.storyId, storyId), eq(relationships.type, 'note_of'),
+						eq(relationships.toId, existing.id), eq(entities.storyId, storyId), eq(entities.type, 'Note')
+					)).limit(MAX_DRAFT_NOTES + 1);
+				// Notes have no saved ordering. Compare pairs, retaining duplicates.
+				const submitted = draftNotes.map(n => JSON.stringify([n.name, n.body])).sort();
+				const attached = notes.map(n => JSON.stringify([n.name, n.data.body])).sort();
+				if (!saved.sameData || existing.name !== name.trim() || existing.position !== (position ?? null) ||
+					existing.parentId !== (parentId?.toLowerCase() ?? null) || attached.length !== submitted.length ||
+					attached.some((pair, i) => pair !== submitted[i])) {
+					error(409, 'This character was already saved with different content. Open the saved character to apply your changes.');
+				}
 				replayed = true;
 				return existing;
 			}

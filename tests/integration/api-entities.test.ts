@@ -165,6 +165,34 @@ describe('/api/entities POST', () => {
 		}
 	});
 
+	it('rejects changed draft text and still accepts an identical retry without duplicating notes', async () => {
+		const note = { name: ' Clue ', body: 'East' };
+		const body = {
+			draftId: crypto.randomUUID(), type: 'Character', name: ' Jane ',
+			data: { bio: 'Writer', age: 24 }, notes: [note, note, { name: 'Other', body: 'West' }]
+		};
+		const save = (changes: Record<string, unknown>) => POST(mkEvent({ body: { ...body, ...changes } }));
+		expect((await save({})).status).toBe(201);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(relationships).orderBy(relationships.fromId)
+		]);
+		const before = await snapshot();
+		for (const changes of [
+			{ name: 'Jo' }, { data: { bio: 'Pilot', age: 24 } }, { notes: body.notes.slice(1) },
+			{ notes: [note, { ...note, body: 'North' }, body.notes[2]] },
+			{ notes: [note, { ...note, name: 'Lead' }, body.notes[2]] }
+		]) {
+			await expect(save(changes)).rejects.toMatchObject({
+				status: 409, body: { message: expect.stringMatching(/already saved/i) }
+			});
+		}
+		const replay = await save({ data: { age: 24, bio: 'Writer' } });
+		expect(replay.status).toBe(200);
+		expect(await replay.json()).toMatchObject({ id: body.draftId, name: 'Jane' });
+		expect(await snapshot()).toEqual(before);
+	});
+
 	it('coalesces two saves of one draft and never replays it in another story', async () => {
 		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
 		const [story, other] = await currentDb.insert(stories).values([
