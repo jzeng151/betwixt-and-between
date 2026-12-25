@@ -197,7 +197,7 @@ describe('/api/entities POST', () => {
 		expect(await snapshot()).toEqual(after);
 	});
 
-	it.each(['Character', 'Note'])('protects later edits to the saved %s on draft retry', async type => {
+	it.each(['Character', 'Note'] as const)('protects later edits to the saved %s on draft retry', async type => {
 		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
 		await POST(mkEvent({ body }));
 		const [row] = await currentDb.select().from(entities).where(eq(entities.type, type));
