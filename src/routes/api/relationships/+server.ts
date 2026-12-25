@@ -5,6 +5,8 @@ import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isPgError } from '$lib/server/pg-errors.js';
+import { isUuid } from '$lib/server/validation.js';
+import { allowsRelationship } from '$lib/features/graph/edge-policy.js';
 import { resolveRelationshipBounds } from '$lib/server/intervals.js';
 import { assertPartOfInvariants } from '$lib/server/location-hierarchy.js';
 import type { RequestHandler } from './$types';
@@ -36,8 +38,8 @@ export const POST: RequestHandler = async (event) => {
 	if (!RelationshipType.includes(type)) {
 		error(400, 'Invalid relationship type');
 	}
-	if (!fromId || !toId) {
-		error(400, 'fromId and toId are required');
+	if (!isUuid(fromId) || !isUuid(toId)) {
+		error(400, 'Choose two valid items to link.');
 	}
 
 	// Both endpoints must belong to the user (cross-user FK = leak).
@@ -53,6 +55,9 @@ export const POST: RequestHandler = async (event) => {
 		.where(and(eq(entities.id, toId), eq(entities.storyId, storyId)));
 	if (!to) error(400, 'toId entity not found');
 
+	if (!allowsRelationship(type, from.type, to.type)) {
+		error(400, 'Choose a relationship that fits these two items.');
+	}
 	if (type === 'part_of') {
 		await assertPartOfInvariants(db, storyId, fromId, toId);
 	}
@@ -66,6 +71,11 @@ export const POST: RequestHandler = async (event) => {
 	const normalizedEndActId = endActId ?? null;
 	const normalizedStartSceneId = normalizedStartActId === null ? null : (startSceneId ?? null);
 	const normalizedEndSceneId = normalizedEndActId === null ? null : (endSceneId ?? null);
+
+	if ([normalizedStartActId, normalizedStartSceneId, normalizedEndActId, normalizedEndSceneId]
+		.some(id => id != null && !isUuid(id))) {
+		error(400, 'Choose a valid act or scene.');
+	}
 
 	let startPosition: number | null = null;
 	let endPosition: number | null = null;
@@ -83,12 +93,8 @@ export const POST: RequestHandler = async (event) => {
 		startPosition = bounds.startPosition;
 		endPosition = bounds.endPosition;
 	} catch (err) {
-		// resolveRelationshipBounds throws plain Errors with safe messages (Scene
-		// not found, scene-parent/act mismatch) → 400. A driver error (malformed-
-		// UUID cast etc.) is opaqued as a 500 so its raw message can't leak.
-		if ((err as { status?: number }).status) throw err;
 		if (isPgError(err)) throw err;
-		error(400, (err as Error).message);
+		error(400, 'Choose a valid start and end for this relationship.');
 	}
 
 	let created;

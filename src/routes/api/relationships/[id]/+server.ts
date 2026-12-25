@@ -1,6 +1,10 @@
 import { json, error } from '@sveltejs/kit';
-import { relationships } from '$lib/server/db/schema.js';
-import { and, eq } from 'drizzle-orm';
+import { relationships, entities, RelationshipType } from '$lib/server/db/schema.js';
+import { and, eq, inArray } from 'drizzle-orm';
+import { readJson } from '$lib/server/read-json.js';
+import { isPgError } from '$lib/server/pg-errors.js';
+import { isUuid } from '$lib/server/validation.js';
+import { allowsRelationship } from '$lib/features/graph/edge-policy.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { resolveRelationshipBounds } from '$lib/server/intervals.js';
 import { assertPartOfInvariants } from '$lib/server/location-hierarchy.js';
@@ -15,7 +19,7 @@ export const PATCH: RequestHandler = async (event) => {
 		.where(and(eq(relationships.id, event.params.id), eq(relationships.storyId, storyId)));
 	if (!rel) error(404, 'Relationship not found');
 
-	const body = await event.request.json();
+	const body = (await readJson(event)) as Partial<typeof rel>;
 	const {
 		type,
 		label,
@@ -25,6 +29,25 @@ export const PATCH: RequestHandler = async (event) => {
 		endSceneId,
 		revealedAtPosition
 	} = body;
+
+	if (type !== undefined && !RelationshipType.includes(type)) {
+		error(400, 'Choose a valid relationship type.');
+	}
+	// The edit dialog also sends the existing type when only the label changes.
+	if (type !== undefined && type !== rel.type) {
+		const endpoints = await db
+			.select({ id: entities.id, type: entities.type })
+			.from(entities)
+			.where(and(eq(entities.storyId, storyId), inArray(entities.id, [rel.fromId, rel.toId])));
+		const from = endpoints.find(row => row.id === rel.fromId);
+		const to = endpoints.find(row => row.id === rel.toId);
+		if (!from || !to || !allowsRelationship(type, from.type, to.type)) {
+			error(400, 'Choose a relationship that fits these two items.');
+		}
+		if (type === 'part_of') {
+			await assertPartOfInvariants(db, storyId, rel.fromId, rel.toId, rel.id);
+		}
+	}
 
 	// Merge incoming temporal FKs with existing ones (undefined means keep existing).
 	// Scenes are children of acts — clearing an act FK must also clear its scene FK.
@@ -53,6 +76,10 @@ export const PATCH: RequestHandler = async (event) => {
 		endSceneId !== undefined;
 
 	if (temporalChanged) {
+		if ([mergedStartActId, mergedStartSceneId, mergedEndActId, mergedEndSceneId]
+			.some(id => id != null && !isUuid(id))) {
+			error(400, 'Choose a valid act or scene.');
+		}
 		try {
 			const bounds = await resolveRelationshipBounds(
 				db,
@@ -67,15 +94,9 @@ export const PATCH: RequestHandler = async (event) => {
 			startPosition = bounds.startPosition;
 			endPosition = bounds.endPosition;
 		} catch (err) {
-			error(400, (err as Error).message);
+			if (isPgError(err)) throw err;
+			error(400, 'Choose a valid start and end for this relationship.');
 		}
-	}
-
-	// Validate part_of invariants when the (possibly new) type is part_of.
-	// PATCH doesn't accept fromId/toId, so endpoints are pinned to the existing row.
-	const effectiveType = type !== undefined ? type : rel.type;
-	if (effectiveType === 'part_of') {
-		await assertPartOfInvariants(db, storyId, rel.fromId, rel.toId, rel.id);
 	}
 
 	const patch: Partial<typeof rel> = {
