@@ -165,32 +165,67 @@ describe('/api/entities POST', () => {
 		}
 	});
 
-	it('rejects changed draft text and still accepts an identical retry without duplicating notes', async () => {
+	it.each(['add', 'remove', 'edit'])('applies a changed draft once on retry (%s a note)', async action => {
 		const note = { name: ' Clue ', body: 'East' };
+		const other = { name: 'Other', body: 'West' };
 		const body = {
 			draftId: crypto.randomUUID(), type: 'Character', name: ' Jane ',
-			data: { bio: 'Writer', age: 24 }, notes: [note, note, { name: 'Other', body: 'West' }]
+			data: { bio: 'Writer', age: 24 }, notes: [note, note, other]
 		};
-		const save = (changes: Record<string, unknown>) => POST(mkEvent({ body: { ...body, ...changes } }));
+		const save = (changes: Partial<typeof body>) => POST(mkEvent({ body: { ...body, ...changes } }));
 		expect((await save({})).status).toBe(201);
 		const snapshot = () => Promise.all([
 			currentDb.select().from(entities).orderBy(entities.id),
 			currentDb.select().from(relationships).orderBy(relationships.fromId)
 		]);
 		const before = await snapshot();
-		for (const changes of [
-			{ name: 'Jo' }, { data: { bio: 'Pilot', age: 24 } }, { notes: body.notes.slice(1) },
-			{ notes: [note, { ...note, body: 'North' }, body.notes[2]] },
-			{ notes: [note, { ...note, name: 'Lead' }, body.notes[2]] }
-		]) {
-			await expect(save(changes)).rejects.toMatchObject({
-				status: 409, body: { message: expect.stringMatching(/already saved/i) }
-			});
-		}
-		const replay = await save({ data: { age: 24, bio: 'Writer' } });
-		expect(replay.status).toBe(200);
-		expect(await replay.json()).toMatchObject({ id: body.draftId, name: 'Jane' });
+		expect((await save({ data: { age: 24, bio: 'Writer' }, notes: [other, note, note] })).status).toBe(200);
 		expect(await snapshot()).toEqual(before);
+		const changed = { name: 'Lead', body: 'North' };
+		const notes = action === 'add' ? [...body.notes, changed] : action === 'remove' ? [note, other] : [note, changed, other];
+		const retry = { name: 'Jo', data: { bio: 'Pilot', age: 24 }, notes };
+		const result = await save(retry);
+		expect(result.status).toBe(200);
+		expect(await result.json()).toMatchObject({ id: body.draftId, name: 'Jo', data: retry.data });
+		const after = await snapshot();
+		const saved = after[0].filter(row => row.type === 'Note');
+		expect(saved.map(n => [n.name, n.data.body]).sort()).toEqual(notes.map(n => [n.name.trim(), n.body]).sort());
+		expect(saved).toContainEqual(before[0].find(n => n.name === 'Other'));
+		expect(after[1].map(edge => [edge.fromId, edge.toId])).toEqual(saved.map(n => [n.id, body.draftId]));
+		expect((await save(retry)).status).toBe(200);
+		await expect(save({})).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(after);
+	});
+
+	it.each(['Character', 'Note'])('protects later edits to the saved %s on draft retry', async type => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		await POST(mkEvent({ body }));
+		const [row] = await currentDb.select().from(entities).where(eq(entities.type, type));
+		await idRoute.PATCH(mkEvent({ params: { id: row.id }, body: { name: 'Edited elsewhere' } }));
+		const snapshot = () => currentDb.select().from(entities).orderBy(entities.id);
+		const before = await snapshot();
+		await expect(POST(mkEvent({ body: { ...body, name: 'Jo', notes: [] } }))).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(before);
+	});
+
+	it('keeps omitted character data and notes on a name-only draft retry', async () => {
+		const draftId = crypto.randomUUID();
+		const body = { draftId, type: 'Character', name: 'Jane' };
+		await POST(mkEvent({ body: { ...body, data: { bio: 'Pilot' }, notes: [{ name: 'Clue', body: 'East' }] } }));
+		const response = await POST(mkEvent({ body: { ...body, name: 'Jo' } }));
+		expect(await response.json()).toMatchObject({ id: draftId, name: 'Jo', data: { bio: 'Pilot' } });
+		expect(await currentDb.select().from(entities).where(eq(entities.type, 'Note')))
+			.toMatchObject([{ name: 'Clue', data: { body: 'East' } }]);
+	});
+
+	it('does not cascade-delete new work under a draft note on retry', async () => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		await POST(mkEvent({ body }));
+		const [note] = await currentDb.select().from(entities).where(eq(entities.type, 'Note'));
+		await POST(mkEvent({ body: { type: 'Note', name: 'New work', parentId: note.id } }));
+		const before = await currentDb.select().from(entities).orderBy(entities.id);
+		await expect(POST(mkEvent({ body: { ...body, notes: [] } }))).rejects.toMatchObject({ status: 409 });
+		expect(await currentDb.select().from(entities).orderBy(entities.id)).toEqual(before);
 	});
 
 	it('coalesces two saves of one draft and never replays it in another story', async () => {

@@ -11,7 +11,7 @@ import {
 	validateEntityDataSize,
 	validateNoteDataSize
 } from '$lib/server/style-validation.js';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 
 const MAX_DRAFT_NOTES = 32;
@@ -111,38 +111,73 @@ export const POST: RequestHandler = async (event) => {
 	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
-			const [row] = await insertEntities(tx, storyId, [{ type, name, data, parentId, position }], draftId);
+			let [row] = await insertEntities(tx, storyId, [{ type, name, data, parentId, position }], draftId);
+			let pending = draftNotes;
 			if (!row) {
-				// A concurrent or unacknowledged save already owns this primary key.
-				// Return only a Character from the authorized story; never attach notes twice.
+				// A lost response can leave the editor open. Lock the saved character
+				// and its notes before deciding whether this is still the original save.
+				const where = and(eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character'));
 				const [saved] = await tx.select({
 					character: entities,
-					sameData: sql<boolean>`${entities.data} = ${JSON.stringify(data ?? {})}::jsonb`
-				}).from(entities).where(and(
-					eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character')
-				));
+					sameData: sql<boolean>`${entities.data} = ${JSON.stringify(data ?? {})}::jsonb`,
+					untouched: sql<boolean>`${entities.createdAt} = ${entities.updatedAt}`,
+					created: sql<string>`${entities.createdAt}::text`
+				}).from(entities).where(where).for('update');
 				if (!saved) error(409, 'Character draft ID unavailable');
 				const existing = saved.character;
-				const notes = await tx.select({ name: entities.name, data: entities.data })
-					.from(relationships).innerJoin(entities, eq(entities.id, relationships.fromId))
+				const notes = await tx.select({
+					id: entities.id, name: entities.name, data: entities.data,
+					// now() is shared by the whole original transaction. Compare at
+					// database precision, not the millisecond precision of a JS Date.
+					untouched: sql<boolean>`${entities.createdAt} = ${entities.updatedAt}
+						AND ${entities.createdAt} = ${saved.created}::timestamptz`
+				}).from(relationships).innerJoin(entities, eq(entities.id, relationships.fromId))
 					.where(and(
 						eq(relationships.storyId, storyId), eq(relationships.type, 'note_of'),
 						eq(relationships.toId, existing.id), eq(entities.storyId, storyId), eq(entities.type, 'Note')
-					)).limit(MAX_DRAFT_NOTES + 1);
-				// Notes have no saved ordering. Compare pairs, retaining duplicates.
-				const submitted = draftNotes.map(n => JSON.stringify([n.name, n.body])).sort();
-				const attached = notes.map(n => JSON.stringify([n.name, n.data.body])).sort();
-				if (!saved.sameData || existing.name !== name.trim() || existing.position !== (position ?? null) ||
-					existing.parentId !== (parentId?.toLowerCase() ?? null) || attached.length !== submitted.length ||
-					attached.some((pair, i) => pair !== submitted[i])) {
-					error(409, 'This character was already saved with different content. Open the saved character to apply your changes.');
-				}
+					)).orderBy(entities.id).limit(MAX_DRAFT_NOTES + 1).for('update');
+
+				// The editor sends no note IDs. Match unchanged pairs first, including
+				// repeated notes. Omitted notes are not a request to remove anything.
+				const unmatched = body.notes === undefined ? [] : [...notes];
+				pending = draftNotes.filter(note => {
+					const i = unmatched.findIndex(n => n.name === note.name && n.data.body === note.body);
+					if (i < 0) return true;
+					unmatched.splice(i, 1);
+					return false;
+				});
 				replayed = true;
-				return existing;
+				const sameLocation = existing.position === (position ?? null) && existing.parentId === (parentId?.toLowerCase() ?? null);
+				if (sameLocation && (data === undefined || saved.sameData) && existing.name === name.trim() && !pending.length && !unmatched.length) {
+					return existing;
+				}
+				const conflict = 'This character or its notes changed after the first save. Open the saved character to review your changes.';
+				if (!sameLocation || !saved.untouched || notes.length > MAX_DRAFT_NOTES || notes.some(n => !n.untouched)) {
+					error(409, conflict);
+				}
+				if (unmatched.length) {
+					const ids = unmatched.map(n => n.id);
+					const [shared] = await tx.select({ id: relationships.id }).from(relationships).where(and(
+						eq(relationships.storyId, storyId), or(inArray(relationships.toId, ids),
+							and(inArray(relationships.fromId, ids), ne(relationships.toId, existing.id)))
+					)).limit(1);
+					const [child] = await tx.select({ id: entities.id }).from(entities).where(and(
+						eq(entities.storyId, storyId), inArray(entities.parentId, ids)
+					)).limit(1);
+					if (shared || child) error(409, conflict);
+				}
+				[row] = await tx.update(entities).set({ name: name.trim(), data }).where(where).returning();
+				for (const note of unmatched) {
+					const target = and(eq(entities.storyId, storyId), eq(entities.id, note.id));
+					const sameName = pending.findIndex(n => n.name === note.name);
+					const [replacement] = pending.splice(Math.max(0, sameName), 1);
+					if (!replacement) await tx.delete(entities).where(target);
+					else await tx.update(entities).set({ name: replacement.name, data: { body: replacement.body } }).where(target);
+				}
 			}
 
-			if (draftNotes.length) {
-				const notes = draftNotes.map(({ name, body }) => ({
+			if (pending.length) {
+				const notes = pending.map(({ name, body }) => ({
 					id: crypto.randomUUID(), storyId, type: 'Note' as const, name, data: { body }
 				}));
 				await tx.insert(entities).values(notes);
