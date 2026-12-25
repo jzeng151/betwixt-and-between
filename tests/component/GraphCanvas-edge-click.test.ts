@@ -84,6 +84,42 @@ describe('GraphCanvas edge click gate', () => {
 		}
 	});
 
+	it('reuses unrelated edges and indexed names while dragging one card', async () => {
+		const count = 12;
+		let names = 0;
+		let projections = 0;
+		const cards = Array.from({ length: count }, (_, i) => ({
+			id: String(i), type: 'Event', get name() { if (i !== 0) names++; return `Card ${i}`; }
+		}));
+		const edges = cards.flatMap(({ id }, i) => [1, 2, 3].map(step => ({
+			id: `${id}-${step}`, fromId: id, toId: String((i + step) % count),
+			get color() { projections++; return '#888'; }, label: 'Link', dimmed: false, clickable: true
+		})));
+		const moved = vi.fn();
+		const { container } = render(GraphCanvas, {
+			props: { nodes: cards, edges, dimmedNodes: new Set<string>(), initialPositions: {},
+				onEdgeClick: vi.fn(), onNodePositionChange: moved }
+		});
+		await tick();
+		const card = container.querySelector<HTMLElement>('[data-entity-id="0"]')!;
+		card.setPointerCapture = vi.fn();
+		const incident = container.querySelector('[data-graph-edge="0-1"]')!;
+		const other = container.querySelector('[data-graph-edge="1-1"]')!;
+		const before = incident.getAttribute('x1');
+		const unchanged = other.outerHTML;
+		await fireEvent.pointerDown(card, { pointerId: 1, clientX: 10, clientY: 10 });
+		expect(projections).toBeGreaterThanOrEqual(edges.length);
+		names = projections = 0;
+		for (let i = 1; i <= 10; i++) await fireEvent.pointerMove(card, { pointerId: 1, clientX: 10 + i, clientY: 10 + i });
+		expect(names).toBe(0);
+		await fireEvent.pointerUp(card, { pointerId: 1 });
+		expect(moved).toHaveBeenCalledWith('0', expect.objectContaining({ x: 110, y: 110 }));
+		expect(Number(incident.getAttribute('x1'))).toBeCloseTo(Number(before) + 10);
+		expect(other.outerHTML).toBe(unchanged);
+		// Three incoming and three outgoing links per move.
+		expect(projections).toBeLessThanOrEqual(60);
+	});
+
 	it('left-clicking a non-clickable edge hit-area does NOT fire onEdgeClick', async () => {
 		const onEdgeClick = vi.fn();
 		const { container } = renderCanvas(onEdgeClick);

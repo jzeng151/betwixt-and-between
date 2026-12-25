@@ -226,10 +226,10 @@
 
 	// Positions outlive filters so returning nodes keep their layout. A gesture
 	// must not outlive its source, even when it started from the keyboard.
-	const visibleNodeIds = $derived(new Set(nodes.map(node => node.id)));
+	const namesById = $derived(new Map(nodes.map(node => [node.id, node.name])));
 	$effect(() => {
-		if (connecting && !visibleNodeIds.has(connecting.fromId)) connecting = null;
-		if (draggingNode && !visibleNodeIds.has(draggingNode.id)) draggingNode = null;
+		if (connecting && !namesById.has(connecting.fromId)) connecting = null;
+		if (draggingNode && !namesById.has(draggingNode.id)) draggingNode = null;
 	});
 
 	let viewport: HTMLDivElement = $state(null!);
@@ -242,84 +242,47 @@
 	// fan-out the lines stack at the same coords and only the topmost edge
 	// renders meaningfully.
 	const PARALLEL_OFFSET_PX = 8;
-	const screenEdges = $derived.by(() => {
-		// Pass 1: compute base geometry for each edge.
-		type Geom = GraphEdge & {
-			x1: number;
-			y1: number;
-			x2: number;
-			y2: number;
-		};
-		const base: Geom[] = [];
-		for (const e of edges) {
-			const fp = nodePos[e.fromId];
-			const tp = nodePos[e.toId];
-			if (!fp || !tp) continue;
-			const fw = fp.w || NODE_W,
-				fh = fp.h || NODE_H;
-			const tw = tp.w || NODE_W,
-				th = tp.h || NODE_H;
-			base.push({
-				...e,
-				x1: panX + (fp.x + fw / 2) * zoom,
-				y1: panY + (fp.y + fh / 2) * zoom,
-				x2: panX + (tp.x + tw / 2) * zoom,
-				y2: panY + (tp.y + th / 2) * zoom
-			});
-		}
+	// Each projection tracks its own two position keys. Moving a card only
+	// invalidates its incident edges; pan and zoom still affect every line.
+	function projectEdge(edge: GraphEdge, offset: number) {
+		const geometry = $derived.by(() => {
+			const from = nodePos[edge.fromId];
+			const to = nodePos[edge.toId];
+			if (!from || !to) return null;
+			const x1 = panX + (from.x + (from.w || NODE_W) / 2) * zoom;
+			const y1 = panY + (from.y + (from.h || NODE_H) / 2) * zoom;
+			const x2 = panX + (to.x + (to.w || NODE_W) / 2) * zoom;
+			const y2 = panY + (to.y + (to.h || NODE_H) / 2) * zoom;
+			const length = offset ? Math.hypot(x2 - x1, y2 - y1) : 0;
+			if (length < 1) return { ...edge, x1, y1, x2, y2 };
+			const dx = (y1 - y2) / length * offset;
+			const dy = (x2 - x1) / length * offset;
+			return { ...edge, x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy };
+		});
+		return () => geometry;
+	}
 
-		// Pass 2: group by undirected pair-key. Edges A→B and B→A share a
-		// pair so they fan together (both lines connect the same two nodes
-		// visually).
-		const groups = new Map<string, Geom[]>();
-		for (const g of base) {
-			const key = g.fromId < g.toId ? `${g.fromId}|${g.toId}` : `${g.toId}|${g.fromId}`;
+	const projections = $derived.by(() => {
+		const groups = new Map<string, GraphEdge[]>();
+		for (const edge of edges) {
+			const { fromId, toId } = edge;
+			const key = fromId < toId ? `${fromId}|${toId}` : `${toId}|${fromId}`;
 			const list = groups.get(key) ?? [];
-			list.push(g);
+			list.push(edge);
 			groups.set(key, list);
 		}
-
-		// Pass 3: for each group with > 1 edge, distribute perpendicular
-		// offsets centered around the original line. For a group of N edges,
-		// offset i is (i - (N-1)/2) * PARALLEL_OFFSET_PX. Sort within the
-		// group by edge id for stable ordering across re-renders so an edge
-		// doesn't visually swap sides when sibling edges are added/removed.
-		const out: Geom[] = [];
+		const out = [];
 		for (const group of groups.values()) {
-			if (group.length === 1) {
-				out.push(group[0]);
-				continue;
-			}
 			group.sort((a, b) => a.id.localeCompare(b.id));
-			const n = group.length;
-			for (let i = 0; i < n; i++) {
-				const g = group[i];
-				const dx = g.x2 - g.x1;
-				const dy = g.y2 - g.y1;
-				const len = Math.hypot(dx, dy);
-				if (len < 1) {
-					// Coincident endpoints — can't compute a perpendicular
-					// without dividing by zero. Render at base position.
-					out.push(g);
-					continue;
-				}
-				// Perpendicular unit vector (rotate 90° CCW).
-				const px = -dy / len;
-				const py = dx / len;
+			for (const [i, edge] of group.entries()) {
 				// Reversing the endpoints reverses the perpendicular too.
-				const sign = g.fromId < g.toId ? 1 : -1;
-				const offset = sign * (i - (n - 1) / 2) * PARALLEL_OFFSET_PX;
-				out.push({
-					...g,
-					x1: g.x1 + px * offset,
-					y1: g.y1 + py * offset,
-					x2: g.x2 + px * offset,
-					y2: g.y2 + py * offset
-				});
+				const sign = edge.fromId < edge.toId ? 1 : -1;
+				out.push(projectEdge(edge, sign * (i - (group.length - 1) / 2) * PARALLEL_OFFSET_PX));
 			}
 		}
 		return out;
 	});
+	const screenEdges = $derived(projections.map(project => project()).filter(edge => edge !== null));
 	const keyboardEdges = $derived(
 		screenEdges.filter(
 			(edge) => !edge.id.startsWith('alias-') && (edge.clickable || onEdgeContextMenu)
@@ -418,10 +381,8 @@
 			const rect = viewport.getBoundingClientRect();
 			const nx = (e.clientX - rect.left - draggingNode.offX - panX) / zoom;
 			const ny = (e.clientY - rect.top - draggingNode.offY - panY) / zoom;
-			nodePos = {
-				...nodePos,
-				[draggingNode.id]: { ...nodePos[draggingNode.id], x: nx, y: ny }
-			};
+			const id = draggingNode.id;
+			nodePos[id] = { ...nodePos[id], x: nx, y: ny };
 		} else if (panning) {
 			panX = panning.startPX + (e.clientX - panning.startMX);
 			panY = panning.startPY + (e.clientY - panning.startMY);
@@ -565,7 +526,7 @@
 			x: p.x + (e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0),
 			y: p.y + (e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0)
 		};
-		nodePos = { ...nodePos, [id]: next };
+		nodePos[id] = next;
 		revealNode(next);
 		onNodePositionChange?.(id, next);
 	}
@@ -591,8 +552,8 @@
 	}
 
 	function edgeLabel(edge: GraphEdge): string {
-		const from = nodes.find((node) => node.id === edge.fromId)?.name ?? 'Unknown';
-		const to = nodes.find((node) => node.id === edge.toId)?.name ?? 'Unknown';
+		const from = namesById.get(edge.fromId) ?? 'Unknown';
+		const to = namesById.get(edge.toId) ?? 'Unknown';
 		return `${edge.label || 'Connection'} from ${from} to ${to}`;
 	}
 
