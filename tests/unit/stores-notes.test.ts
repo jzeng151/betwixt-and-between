@@ -129,6 +129,22 @@ describe('notesStore.createEntry', () => {
 // =============================================================================
 
 describe('notesStore.updateEntry', () => {
+	it('clears a failed title save when the retry also saves the body', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({}, false, 503));
+		notesStore.editDraft('entry', { name: 'Changed' });
+		expect(await notesStore.flushDrafts()).toBe(false);
+		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+
+		const saved = { id: 'entry', type: 'Note', name: 'Changed', data: { body: 'Both' } };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse(saved)).mockResolvedValue(makeResponse([saved]));
+		notesStore.editDraft('entry', { body: 'Both' });
+		expect(await notesStore.flushDrafts()).toBe(true);
+		expect(globalThis.fetch).toHaveBeenCalledWith('/api/notes/entries/entry', expect.objectContaining({
+			body: JSON.stringify({ name: 'Changed', body: 'Both' })
+		}));
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
 	it.each([true, false])('updates both caches when entity refresh succeeds: %s', async (refreshOk) => {
 		// Seed an entry
 		const seed = [{ id: 'e1', name: 'Old', type: 'Note', data: { body: 'old' }, parentId: 'f1', position: 0, createdAt: 0, updatedAt: 0 }];

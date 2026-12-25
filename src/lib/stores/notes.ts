@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { SvelteMap } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
 
@@ -17,11 +18,13 @@ export type NoteEntry = {
 	position: number | null;
 };
 
+type NoteDraft = Partial<Pick<NoteEntry, 'name' | 'body'>>;
+
 function createNotesStore() {
 	const folders = writable<NoteFolder[]>([]);
 	const entries = writable<NoteEntry[]>([]);
 	// Drafts survive closing Notes; only a successful write removes one.
-	const drafts = new Map<string, { name: string; body: string }>();
+	const drafts = new SvelteMap<string, NoteDraft>();
 	const saveState = writable<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	const saving = new Map<string, Promise<boolean>>();
@@ -30,10 +33,12 @@ function createNotesStore() {
 	let version = 0;
 	let entryLoadRequest = 0;
 	const entriesLoaded = writable(false);
+	const entryRevision = writable(0);
 
 	function invalidateEntries() {
 		entriesLoaded.set(false);
 		++entryLoadRequest;
+		entryRevision.update((n) => n + 1);
 	}
 
 	function warnAboutDrafts(event: BeforeUnloadEvent) {
@@ -50,8 +55,8 @@ function createNotesStore() {
 		saveState.set(saving.size ? 'saving' : saveErrors.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
 	}
 
-	function editDraft(id: string, draft: { name: string; body: string }) {
-		drafts.set(id, draft);
+	function editDraft(id: string, draft: NoteDraft) {
+		drafts.set(id, { ...drafts.get(id), ...draft });
 		saveErrors.delete(id);
 		updateSaveState();
 		clearTimeout(saveTimer);
@@ -69,8 +74,14 @@ function createNotesStore() {
 				try {
 					while (drafts.has(noteId)) {
 						const draft = drafts.get(noteId)!;
-						await updateEntry(noteId, draft);
-						if (drafts.get(noteId) === draft) drafts.delete(noteId);
+						// A retry can include another field as well as the failed edit.
+						await updateEntry(noteId, draft, `note-draft:${noteId}`);
+						// Keep only edits that weren't in this successful PATCH.
+						const remaining = { ...drafts.get(noteId) };
+						if (remaining.name === draft.name) delete remaining.name;
+						if (remaining.body === draft.body) delete remaining.body;
+						if (remaining.name !== undefined || remaining.body !== undefined) drafts.set(noteId, remaining);
+						else drafts.delete(noteId);
 					}
 					saveErrors.delete(noteId);
 					return true;
@@ -212,7 +223,7 @@ function createNotesStore() {
 		return entry;
 	}
 
-	async function updateEntry(id: string, updates: { name?: string; body?: string; folderId?: string | null }): Promise<void> {
+	async function updateEntry(id: string, updates: { name?: string; body?: string; folderId?: string | null }, retryKey?: string): Promise<void> {
 		const payload: Record<string, unknown> = {};
 		if (updates.name !== undefined) payload.name = updates.name;
 		if (updates.body !== undefined) payload.body = updates.body;
@@ -222,7 +233,7 @@ function createNotesStore() {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload)
-		});
+		}, { retryKey });
 		if (!res.ok) throw new Error('Failed to update entry');
 		const data = await res.json();
 		entryVersions.set(id, ++version);
@@ -257,6 +268,7 @@ function createNotesStore() {
 
 	return {
 		entriesLoaded,
+		entryRevision,
 		invalidateEntries,
 		folders,
 		entries,

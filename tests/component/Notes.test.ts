@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { entities } from '$lib/stores/entities.js';
 import Notes from '$lib/components/apps/Notes.svelte';
 import { notesStore } from '$lib/stores/notes.js';
 
@@ -20,11 +21,15 @@ beforeEach(() => {
   notesStore.drafts.clear();
   notesStore.saveState.set('saved');
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/entities/note' && init?.method === 'PATCH') {
+      saved = { ...saved, ...JSON.parse(init.body as string) };
+      return Response.json({ ...saved, type: 'Note' });
+    }
     if (init?.method === 'PATCH') {
       const draft = JSON.parse(init.body as string);
       writes.push(draft.body);
       if (failSave) return new Response('', { status: 500 });
-      saved = { ...saved, name: draft.name, data: { body: draft.body } };
+      saved = { ...saved, name: draft.name ?? saved.name, data: { body: draft.body ?? saved.data.body } };
       return Response.json(saved);
     }
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
@@ -45,6 +50,80 @@ async function openNote() {
   await fireEvent.click(await ui.findByText('Opening'));
   return ui;
 }
+
+it('refreshes the open note after an edit in entity details', async () => {
+  const ui = await openNote();
+  await entities.updateEntity('note', { data: { body: 'Edited elsewhere' } });
+  await waitFor(() => expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Edited elsewhere'));
+});
+
+it('keeps a draft title and does not send the older body over an entity edit', async () => {
+  const ui = await openNote();
+  const title = ui.getByPlaceholderText('Entry title');
+  await fireEvent.input(title, { target: { value: 'Local title' } });
+  await entities.updateEntity('note', { data: { body: 'Edited elsewhere' } });
+  await notesStore.loadEntries();
+  expect(title).toHaveValue('Local title');
+  await notesStore.flushDrafts();
+  expect(saved).toMatchObject({ name: 'Local title', data: { body: 'Edited elsewhere' } });
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Edited elsewhere');
+});
+
+it('does not resubmit a saved title when the body changes mid-save', async () => {
+  const ui = await openNote();
+  const patches: unknown[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patches.push(JSON.parse(init.body as string));
+      await held;
+    }
+    return normalFetch(url, init);
+  });
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: 'New' } });
+  const saving = notesStore.flushDrafts();
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Next' } });
+  release();
+  await saving;
+  expect(patches).toEqual([{ name: 'New' }, { body: 'Next' }]);
+});
+
+it('keeps typing in a newly listed note when its creation refresh finishes', async () => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  await ui.findByText('Opening');
+  const create = vi.spyOn(notesStore, 'createEntry');
+  const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'POST') {
+      saved = { ...saved, id: 'new', name: 'Untitled', data: { body: '' } };
+      return Response.json(saved);
+    }
+    if (String(url) === '/api/entities') await held;
+    return normalFetch(url, init);
+  });
+  await fireEvent.click(ui.getByTitle('New note'));
+  try {
+    await fireEvent.click(await ui.findByText('Untitled'));
+    await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'First paragraph' } });
+    const saving = notesStore.flushDrafts();
+    await waitFor(() => expect(saved.data.body).toBe('First paragraph'));
+    release();
+    await Promise.all([create.mock.results[0].value, saving]);
+    await tick();
+    const area = ui.getByPlaceholderText('Start writing...') as HTMLTextAreaElement;
+    expect(area).toHaveValue('First paragraph');
+    await fireEvent.input(area, { target: { value: area.value + '!' } });
+    await notesStore.flushDrafts();
+    expect(saved.data.body).toBe('First paragraph!');
+  } finally {
+    release();
+  }
+});
 
 describe('Notes editing', () => {
   it('saves the current draft before immediate folder navigation and provides a way back to the list', async () => {

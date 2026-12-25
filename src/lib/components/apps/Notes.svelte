@@ -9,8 +9,7 @@
 
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
-  let editName = $state('');
-  let editBody = $state('');
+  const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
   const saveState = notesStore.saveState;
   let loadError = $state(false);
   let loadRequest = 0;
@@ -83,9 +82,7 @@
   // ── Helpers ─────────────────────────────────────────────────────────────
 
   function editField(field: 'name' | 'body', value: string) {
-    if (field === 'name') editName = value;
-    else editBody = value;
-    if (selectedEntryId) notesStore.editDraft(selectedEntryId, { name: editName, body: editBody });
+    if (selectedEntryId) notesStore.editDraft(selectedEntryId, { [field]: value });
   }
 
   async function selectFolder(id: string | null): Promise<boolean> {
@@ -94,8 +91,6 @@
     if (request !== loadRequest) return false;
     selectedFolderId = id;
     selectedEntryId = null;
-    editName = '';
-    editBody = '';
     renamingFolderId = null;
     if (!id) return true;
     try {
@@ -111,9 +106,6 @@
 
   function selectEntry(id: string) {
     selectedEntryId = id;
-    const entry = notesStore.drafts.get(id) ?? $noteEntries.find((e) => e.id === id);
-    editName = entry?.name ?? '';
-    editBody = entry?.body ?? '';
   }
 
   // Tweak 1: New folder dialog
@@ -147,10 +139,8 @@
     if (folderId !== selectedFolderId) return;
     const request = loadRequest;
     const entry = await notesStore.createEntry('Untitled', folderId);
-    if (request === loadRequest && folderId === selectedFolderId) {
-      selectedEntryId = entry.id;
-      editName = entry.name;
-      editBody = '';
+    if (request === loadRequest && folderId === selectedFolderId && !selectedEntryId) {
+      selectEntry(entry.id);
     }
   }
 
@@ -201,7 +191,7 @@
     }
   }
 
-  onMount(() => { void loadNotes(); });
+  onMount(() => notesStore.entryRevision.subscribe(() => { void loadNotes(); }));
   onDestroy(() => { ++loadRequest; void notesStore.flushDrafts(); });
 </script>
 
@@ -269,13 +259,13 @@
       <input
         class="entry-title"
         type="text"
-        value={editName}
+        value={draft?.name ?? selectedEntry.name}
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
       <textarea
         class="entry-body"
-        value={editBody}
+        value={draft?.body ?? selectedEntry.body}
         oninput={(event) => editField('body', event.currentTarget.value)}
         placeholder="Start writing..."
       ></textarea>
