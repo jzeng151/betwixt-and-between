@@ -161,7 +161,17 @@ test.describe('V2 Act drag-reorder (D18 / 12A)', () => {
 		} finally {
 			rejectMove();
 		}
-		await expect(win.getByRole('alert')).toHaveText('reorder-failed');
+		const alert = win.getByRole('alert');
+		await expect(alert).toBeInViewport({ ratio: 1 });
+		expect(await alert.evaluate((element) => {
+			const box = element.getBoundingClientRect();
+			const timeline = element.closest('.timeline')!.getBoundingClientRect();
+			return box.top >= timeline.top && box.bottom <= timeline.bottom &&
+				box.left >= timeline.left && box.right <= timeline.right;
+		})).toBe(true);
+		await expect(alert).toHaveText('Could not move the act. Check the order and try again.');
+		await win.getByRole('button', { name: 'Dismiss', exact: true }).click();
+		await expect(alert).toHaveCount(0);
 		await expect(grip).toHaveAttribute('aria-valuenow', '3');
 		await expect(win.locator('.act-name')).toHaveText(['A', 'B', 'C']);
 		await expect(async () => {

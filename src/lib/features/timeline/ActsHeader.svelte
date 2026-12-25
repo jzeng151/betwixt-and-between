@@ -12,11 +12,10 @@
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 	import { trackWrite } from '$lib/stores/pending-writes.js';
-	import { onMount, onDestroy, tick } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { entities } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
-	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
 	import type { Entity } from '$lib/stores/entities.js';
 
 	interface Props {
@@ -231,10 +230,6 @@
 	let keyboardActPending = 0;
 	let keyboardActTail: Promise<void> = Promise.resolve();
 	let reorderError: string | null = $state(null);
-	const reorderErrorToast = createAutoDismiss((msg) => {
-		reorderError = msg;
-	});
-	onDestroy(() => reorderErrorToast.cancel());
 
 	function actDragStart(e: DragEvent, actId: string) {
 		if (!e.dataTransfer) return;
@@ -255,21 +250,40 @@
 		const side: 'left' | 'right' = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
 		actDropTarget = { idx, actId: acts[idx].id, side };
 	}
-	async function moveAct(actId: string, targetPos: number) {
-		const movedFromIdx = acts.findIndex((act) => act.id === actId);
-		if (movedFromIdx < 0) return;
+	async function saveMove(kind: 'act' | 'scene', id: string, move: { position: number; parentId?: string }) {
+		reorderError = null;
+		let message = `Could not move the ${kind}. Check the order and try again.`;
 		try {
-			const res = await storyFetch(`/api/entities/${actId}`, {
+			const res = await storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ position: targetPos })
+				body: JSON.stringify(move)
 			});
-			if (!res.ok) throw new Error(await res.text());
+			if (res.status === 409) {
+				const detail = (await res.json())?.message;
+				if (typeof detail === 'string' && detail.trim()) {
+					if (detail.includes('world-map variants')) {
+						message = 'This move would make two maps of the same location overlap in time. Try a different order.';
+					} else if (detail.includes('duplicate temporal bounds')) {
+						message = 'This move would create duplicate time ranges. Try a different order.';
+					} else {
+						// The overlap warning names the entry and both ranges to fix.
+						message = detail;
+					}
+				}
+			}
+			if (!res.ok) throw new Error(message);
+			message = `The ${kind} moved, but the timeline did not refresh. Reopen it to check the order.`;
 			await refreshTimelineStores();
 		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
+			reorderError = message;
 			throw err;
 		}
+	}
+
+	async function moveAct(actId: string, targetPos: number) {
+		if (!acts.some((act) => act.id === actId)) return;
+		await saveMove('act', actId, { position: targetPos });
 	}
 	function moveActWithKeyboard(e: KeyboardEvent, actId: string) {
 		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
@@ -364,25 +378,14 @@
 			document.activeElement.dataset.entityId === sceneId
 			? document.activeElement
 			: null;
-		try {
-			const res = await storyFetch(`/api/entities/${sceneId}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ parentId: targetActId, position: targetPos })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			if (focusOwner) {
-				await tick();
-				if (document.activeElement === document.body || document.activeElement === focusOwner) {
-					[...document.querySelectorAll<HTMLElement>('.scene-cell')]
-						.find((element) => element.dataset.entityId === sceneId)
-						?.focus();
-				}
+		await saveMove('scene', sceneId, { parentId: targetActId, position: targetPos });
+		if (focusOwner) {
+			await tick();
+			if (document.activeElement === document.body || document.activeElement === focusOwner) {
+				[...document.querySelectorAll<HTMLElement>('.scene-cell')]
+					.find((element) => element.dataset.entityId === sceneId)
+					?.focus();
 			}
-		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
-			throw err;
 		}
 	}
 	function onSceneKeydown(e: KeyboardEvent, scene: Entity) {
@@ -609,6 +612,13 @@
 		};
 	});
 </script>
+
+{#if reorderError}
+	<div class="reorder-error">
+		<div role="alert">{reorderError}</div>
+		<button type="button" onclick={() => reorderError = null}>Dismiss</button>
+	</div>
+{/if}
 
 <div class="acts-header">
 	{#each acts as act, actIdx (act.id)}
@@ -841,10 +851,6 @@
 			</div>
 		{/each}
 	</div>
-{/if}
-
-{#if reorderError}
-	<div class="reorder-error" role="alert">{reorderError}</div>
 {/if}
 
 <style>
@@ -1297,17 +1303,26 @@
 	}
 
 	.reorder-error {
-		position: fixed;
-		bottom: 16px;
-		left: 50%;
-		transform: translateX(-50%);
-		background: #ef4444;
-		color: #fff;
-		font-size: 12px;
-		padding: 6px 12px;
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
+		justify-content: space-between;
+		flex: none;
+		max-height: 35%;
+		overflow: auto;
+		overflow-wrap: anywhere;
+		background: var(--color-danger-solid);
+		color: var(--color-on-danger);
+		font-size: 13px;
+		padding: 8px 12px;
+	}
+	.reorder-error button {
+		flex: none;
+		cursor: pointer;
+		color: inherit;
+		background: transparent;
+		border: 1px solid currentColor;
 		border-radius: 4px;
-		z-index: 100;
-		pointer-events: none;
 	}
 
 	.scene-name { display: none; }

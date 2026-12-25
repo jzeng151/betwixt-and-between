@@ -336,6 +336,24 @@ describe('ActsHeader keyboard controls', () => {
 		expect(onWeightCommit).toHaveBeenLastCalledWith({ 'act-1': 1.2, 'act-2': 0.8 });
 	});
 
+	it('announces a map conflict and a failed scene move without showing server details', async () => {
+		const acts = ['One', 'Two'].map((name, index) => ({ id: `act-${index + 1}`, type: 'Act', name })) as Entity[];
+		const scene = { id: 'scene-1', type: 'Scene', name: 'Opening', parentId: 'act-1' } as Entity;
+		globalThis.fetch = vi.fn()
+			.mockResolvedValueOnce(Response.json({
+				message: 'The reorder would make two world-map variants for a Location overlap in story-time'
+			}, { status: 409 }))
+			.mockRejectedValueOnce(new Error('NetworkError'));
+		const view = render(ActsHeader, {
+			props: { acts, scenesByActId: new Map([['act-1', [scene]], ['act-2', []]]) }
+		});
+
+		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder One/ }), { key: 'ArrowRight' });
+		expect((await view.findByRole('alert')).textContent).toBe('This move would make two maps of the same location overlap in time. Try a different order.');
+		await fireEvent.keyDown(view.getByRole('button', { name: /Select Opening/ }), { key: 'ArrowDown', altKey: true });
+		await waitFor(() => expect(view.getByRole('alert').textContent).toBe('Could not move the scene. Check the order and try again.'));
+	});
+
 	it('cancels queued act and scene moves after a failed request', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
@@ -360,16 +378,16 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder One/ }), { key: 'ArrowRight' });
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Three/ }), { key: 'ArrowLeft' });
 		expect(fetchMock).toHaveBeenCalledOnce();
-		resolveAct({ ok: false, text: async () => 'act rejected' } as Response);
-		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('act rejected'));
+		resolveAct(Response.json({ message: 'This change would place "Lee" in two overlapping time spans. Move one span first.' }, { status: 409 }));
+		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('This change would place "Lee" in two overlapping time spans. Move one span first.'));
 		expect(fetchMock).toHaveBeenCalledOnce();
 
 		const sceneCell = view.getByRole('button', { name: /Select Opening/ });
 		await fireEvent.keyDown(sceneCell, { key: 'ArrowDown', altKey: true });
 		await fireEvent.keyDown(sceneCell, { key: 'ArrowUp', altKey: true });
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		resolveScene({ ok: false, text: async () => 'scene rejected' } as Response);
-		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('scene rejected'));
+		resolveScene(Response.json({ message: 'Internal Error' }, { status: 500 }));
+		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('Could not move the scene. Check the order and try again.'));
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
