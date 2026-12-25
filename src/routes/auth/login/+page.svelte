@@ -12,6 +12,7 @@
 	import symbolReverse from '$lib/assets/springtide/symbol-reverse.svg';
 	import { authClient } from '$lib/auth-client';
 	import { page } from '$app/state';
+	import { isLinkError } from './link-error.js';
 	import type { PageData } from './$types.js';
 
 	// Server-driven Google button visibility (Codex P2 fix). +page.server.ts
@@ -25,7 +26,9 @@
 	let field = $state<HTMLInputElement>();
 	let email = $state('');
 	let loading = $state(false);
-	let error = $state('');
+	let error = $derived(isLinkError(page.url.searchParams.get('error'))
+		? 'This sign-in link no longer works. Enter your email to get a new link.'
+		: '');
 	let sent = $state(false);
 	const showGoogle = $derived(data.googleEnabled);
 	const signOutUnconfirmed = $derived(page.url.searchParams.get('signOut') === 'unconfirmed');
@@ -39,7 +42,7 @@
 		try {
 			const result = await authClient.signIn.magicLink({ email, callbackURL: '/app' });
 			if (result.error) {
-				error = result.error.message || 'We couldn’t send the link. Try again.';
+				error = 'We couldn’t send the link. Try again.';
 			} else {
 				sent = true;
 			}
@@ -94,7 +97,7 @@
 				<form onsubmit={handleMagicLink}>
 					<label for="email">Email</label>
 					<input id="email" type="email" autocomplete="email" bind:this={field} bind:value={email}
-						placeholder="you@example.com" required disabled={loading} />
+						oninput={() => error = ''} placeholder="you@example.com" required disabled={loading} />
 					{#if error}<p class="error" role="alert">{error}</p>{/if}
 					<button class="primary" type="submit" disabled={loading || !email}>
 						<Mail size={18} aria-hidden="true" />{loading ? 'Sending…' : 'Send magic link'}

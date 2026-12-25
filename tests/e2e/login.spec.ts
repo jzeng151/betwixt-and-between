@@ -34,3 +34,24 @@ test('a failed request can be retried and the confirmation fits a narrow screen'
 	await expect(field).toBeFocused();
 	await expect(field).toHaveValue(address);
 });
+
+test('an unusable sign-in link explains how to get another one', async ({ page }) => {
+	await page.goto('/api/auth/magic-link/verify?token=unavailable&callbackURL=/app');
+	await expect(page.getByRole('alert')).toContainText(/no longer works.*new link/i);
+	await expect(page).toHaveURL(/\/auth\/login\?error=INVALID_TOKEN$/);
+	await page.getByRole('textbox', { name: 'Email' }).fill('reader@example.test');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await page.getByRole('button', { name: 'Send magic link' }).click();
+	await expect(page.getByRole('status')).toContainText('reader@example.test');
+	await page.goto('/app?error=TOKEN_EXPIRED');
+	await expect(page.getByRole('alert')).toContainText(/no longer works/i);
+});
+
+test('unknown sign-in errors are neither forwarded nor displayed', async ({ page }) => {
+	await page.goto('/app?error=untrusted-text');
+	await expect(page).toHaveURL(/\/auth\/login$/);
+	await page.goto('/auth/login?error=untrusted-text');
+	await expect(page.getByRole('heading', { name: 'Welcome to Betwixt' })).toBeVisible();
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await expect(page.locator('body')).not.toContainText('untrusted-text');
+});
