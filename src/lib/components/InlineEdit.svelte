@@ -59,7 +59,7 @@
     }
     const trimmed = draft.trim();
     if (trimmed && trimmed !== value) {
-      onSave(trimmed);
+      onSave?.(trimmed);
     } else {
       draft = value;
     }
