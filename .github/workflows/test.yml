@@ -9,6 +9,13 @@ on:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable-deploy-test
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     # `npm test` (vitest unit + PGlite-backed integration) now runs ~9.5 min in
     # CI as the suite has grown; check+test+build+size was overrunning the old
     # 10-min wall and cancelling `npm run build` mid-step. Match the e2e job's
@@ -22,8 +29,8 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run check
-      # Vitest unit + integration tests run against PGlite in-process —
-      # no Postgres service needed in CI.
+      # Only release tests use the disposable PostgreSQL service, never Neon.
+      - run: npm run test:deploy
       - run: npm test
       # Δ1b-G — client bundle size budget. Pixi.js + svelte-pixi are large
       # client-only deps; a Worker-side import leak would double the

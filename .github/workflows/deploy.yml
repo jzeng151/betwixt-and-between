@@ -6,11 +6,12 @@ name: deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
-# Cancel in-flight runs when a newer commit lands; only the latest commit deploys.
+# Never interrupt a migration or interleave it with a second Worker release.
 concurrency:
-  group: deploy-main
-  cancel-in-progress: true
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   # Playwright e2e gate for production. Self-contained (mirrors test.yml's e2e
@@ -21,6 +22,7 @@ jobs:
   # prod artifact is built only in the `deploy` job below, which pins the var
   # empty so the bypass is tree-shaken out.
   e2e:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -34,9 +36,17 @@ jobs:
       - run: npm run test:e2e
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: [e2e]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable-deploy-test
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     permissions:
       contents: read
       deployments: write
@@ -65,8 +75,21 @@ jobs:
       # an accidental change to test.yml can't silently bypass deploy gating.
       - run: npm run check
       - run: npm test
+      - run: npm run test:deploy
 
       - run: npm run build
+
+      - name: Refuse a stale release (including reruns)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+
+      - name: Verify, rehearse and migrate Neon before publishing
+        env:
+          DATABASE_URL_PROD: ${{ secrets.DATABASE_URL_PROD }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PRODUCTION_TARGET: ${{ vars.NEON_PRODUCTION_TARGET }}
+        run: node scripts/deploy/migrate.mjs
 
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v4

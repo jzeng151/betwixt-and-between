@@ -8,9 +8,9 @@ GitHub Actions use Node 24 and pin runners to Ubuntu 24.04. Upgrade the runner i
 
 ## Deploy pipeline
 
-On every push to `main`, `.github/workflows/deploy.yml` runs the E2E job, then `npm run check`, `npm test`, a production build, and `wrangler deploy` in the dependent deploy job. The Worker is deployed to whichever Cloudflare account the `CLOUDFLARE_API_TOKEN` GitHub secret authenticates.
+On pushes to `main` and manual dispatches of `main`, [deploy.yml](.github/workflows/deploy.yml) runs Firefox E2E, type checks, Vitest, release tests and a production build. It checks the ref is still current, [verifies and migrates Neon](#migrations), then publishes the Worker. Main releases share one queue. A newer run does not cancel an active release; GitHub may replace a pending run.
 
-`npm run deploy` builds the app and runs `wrangler deploy` from a developer's machine. Use it for the very first deploy (before the GitHub Action's secrets are set), for one-off hotfixes, and to reproduce a CI failure locally.
+`npm run deploy` uses an authenticated GitHub CLI to dispatch the workflow for **remote main**, not the current checkout. It needs Actions write access, not local production credentials. Run it without arguments, with `GH_REPO` unset. Treat this as a live command: npm can consume flags before they reach the script. The launcher rejects `--preview`, `--check` and `--dry-run`; for local checks use `npm run test:deploy` instead. Dispatch confirms submission only; check **Actions → deploy** for the result. Do not use a direct `wrangler deploy` to bypass the gate.
 
 ## One-time setup
 
@@ -63,25 +63,13 @@ wrangler r2 bucket create betwixt-map-uploads
 
 The `MAP_UPLOADS` binding is declared in `wrangler.jsonc:r2_buckets`; the next `wrangler deploy` wires it up. No dashboard step.
 
-### 5. First deploy (from your machine)
+### 5. Bootstrap a new installation only
 
-Before the GitHub Action can run, the Worker must exist and have its secrets set. Bootstrap from your machine:
+For a **new empty** project, initialize an isolated Neon branch with `npm run db:migrate` using its direct URL in `DATABASE_URL`. Run this bootstrap privately: Drizzle Kit can print a malformed URL in its diagnostics. Validate the database before making it the default `production` branch. The release gate expects the reconciled baseline through `0030`; it will not guess the state of an untracked database. For an existing installation, never reset the ledger or replay the initial migrations. Set up the Worker and bindings in Cloudflare, configure its secrets (including the correct public `BETTER_AUTH_URL`), then use the workflow below.
 
-```sh
-npm install
-DATABASE_URL='postgres://...prod-branch...' npm run db:migrate   # see § Migrations
-npm run deploy   # builds the app, then runs wrangler deploy
-```
+### 6. GitHub Actions production configuration
 
-The first `wrangler deploy` creates the Worker. Note the URL it prints (e.g. `https://betwixt-and-between.<account-subdomain>.workers.dev`). Update `BETTER_AUTH_URL` to match if you didn't already:
-
-```sh
-wrangler secret put BETTER_AUTH_URL   # paste the URL from above
-```
-
-Then `wrangler deploy` once more so the new secret takes effect.
-
-### 6. GitHub Action secrets (enables auto-deploy on push to main)
+In **Settings → Secrets and variables → Actions → Variables**, add `NEON_PRODUCTION_TARGET` as a repository **variable** in the form `project-id/branch-id/database-name`. Copy the project and default `production` branch IDs (not display names) and database name from Neon. Do not paste a connection string. The gate checks this independent value even when no migrations are pending. If production is moved, verify the new target before changing this variable and both connection secrets.
 
 In the GitHub repo: **Settings → Secrets and variables → Actions → New repository secret**. Add:
 
@@ -89,12 +77,14 @@ In the GitHub repo: **Settings → Secrets and variables → Actions → New rep
 |---|---|
 | `CLOUDFLARE_API_TOKEN` | Cloudflare dashboard → My Profile → API Tokens → Create Token → "Edit Cloudflare Workers" template. Restrict to your account. |
 | `CLOUDFLARE_ACCOUNT_ID` | `wrangler whoami` or the dashboard URL. |
+| `DATABASE_URL_PROD` | Direct **non-pooler** Neon URL for the same database and branch as the Worker's `DATABASE_URL`. Use a role that owns the application tables and Drizzle ledger, can inspect all rows and can run DDL. Also used for backups. |
+| `NEON_API_KEY` | [Project-scoped Neon API key](https://neon.com/docs/manage/api-keys) for this project. Required for pending migrations: read the parent and operations, create/read/delete data branches with compute, obtain the child's direct connection URI and create/list snapshots. Keep it out of Worker bindings, builds and PRs. |
 
-Once both are set, `.github/workflows/deploy.yml` will deploy automatically on the next push to `main`.
+Keep the default branch named `production`. Check that branch expiry and snapshots are available and that the project has room for one temporary branch and a snapshot. Protect `main`; review SQL, workflow and release script changes before merging. Only the migration step receives the Neon credentials in the deploy workflow.
 
 ### 7. (Optional) Custom domain
 
-Dashboard → Workers & Pages → your Worker → Settings → Domains & Routes → Add Custom Domain. Then update `BETTER_AUTH_URL` to the custom domain and `wrangler deploy` once more.
+Dashboard → Workers & Pages → your Worker → Settings → Domains & Routes → Add Custom Domain. Then update `BETTER_AUTH_URL` to the custom domain and dispatch `npm run deploy` once more.
 
 ## Migrating from a prior Cloudflare Pages deploy (one-time, only if applicable)
 
@@ -110,13 +100,20 @@ If this project was previously deployed via Cloudflare Pages (URL like `*.pages.
 
 ## Migrations
 
-**Manual. Run before deploying any schema-changing commit.**
+**Commit reviewed migration SQL and its journal entry together.** Use `npm run db:generate` on a dev branch and inspect the result. Do not use `db:push` in production. Deployments never generate SQL. See [ADR 0015](docs/adr/0015-production-migrations.md).
 
-```sh
-DATABASE_URL='postgres://...prod-branch...' npm run db:migrate
-```
+1. Every release checks that the database identifies itself as `NEON_PRODUCTION_TARGET` and compares `drizzle/meta/_journal.json` with the SQL files and complete applied history. The reconciled `0000`–`0030` prefix has historical timestamp inversions and one original checksum from before a final newline was added. Its files are frozen. New timestamps must increase. Only LF/CRLF differences are normalized.
+2. The gate compares a clean PGlite replay of the applied prefix with the public tables (including persistence), columns (type, nullability, default, identity, generation and assigned collation), constraints, indexes, triggers, rewrite rules, application routines and views. Drift in these definitions blocks even a release with no new SQL. A current schema requires no Neon API calls, branch or snapshot.
+3. With pending SQL, the gate checks the default production branch, creates a `deploy-check-*` data copy with a one-hour expiry, and checks the branch identity in Postgres. It runs the pending SQL and ledger inserts together, checks the resulting catalog against a clean replay, compares checksums of the original table values, then verifies the commit. No customer records are printed. A rehearsal failure stops before production.
+4. The gate creates and verifies a `pre-deploy-*` Neon database snapshot (48-hour expiry), then repeats the checks and transaction on production, not by swapping branches. It closes and deletes the temporary branch on success or failure. A cleanup error also blocks publication. Expiry is a fallback if the runner is lost. Snapshots are not a replacement for [backups](#backups) of the database and R2 uploads.
 
-Applies pending migrations from `drizzle/`. There is no CI step, no deploy hook. If you forget, the Worker deploys against a schema it expects to find — and 500s on the first query that hits a missing column.
+**Automatic path:** write additive, transactional PostgreSQL. Use one statement per `--> statement-breakpoint`. New statements start with `CREATE`, `ALTER`, `INSERT`, `UPDATE` or `WITH` (leading `--` comments are fine). Prefer new tables, nullable columns or columns with safe defaults, and non-unique indexes. The previous Worker must still be able to read, write and delete. The gate rejects removal or changes to existing catalog entries, new constraints, unique indexes, rules or triggers on existing tables, required columns without defaults, and changes to existing row values or counts. New tables must not block deletion of existing rows through restrictive foreign keys. For example, a backfilled details table referencing `entities(id)` with the default delete action would break the current Worker's character deletion. Only use `ON DELETE CASCADE` if those details should be deleted with their parent.
+
+Use logged tables for persisted application data. Check the entire delete cascade, including triggers or rules on new child tables that could intercept the deletion. The gate is not a SQL sandbox or a proof of application compatibility. Review permissions, side effects, defaults, data semantics and lock costs. Intentional transformations or breaking changes need a separately reviewed staged rollout before merging; never mark pending SQL as applied to get past the gate.
+
+**Failure:** inspect the failed stage in Actions and the Neon project. Check for an expired key, branch limits, lock contention or a drifted database. Do not print a connection string or query parameters. A failed transaction rolls back; a failure after commit (including cleanup or Wrangler) does not undo the schema. Check the ledger and snapshot, correct the issue and dispatch `main` again. A committed migration is verified, not replayed. If recovery is necessary, restore to a separate branch and reconcile newer writes before any cutover.
+
+**Local regression:** `npm run test:deploy` uses a disposable loopback PostgreSQL 17 service, user `postgres`, password `disposable-deploy-test`, port `5432` (override with `MIGRATION_TEST_PORT`). The role must be able to create temporary test databases and install `btree_gist`. Tests create and remove their own randomly named databases. The Neon HTTP API is simulated. Never use a proxy to production.
 
 ### Migrating existing single-tenant data (legacy)
 
@@ -124,7 +121,7 @@ Migration `0005` added nullable `user_id` columns. T8b's gated routes filter eve
 
 For a deploy that needs to preserve existing single-tenant data:
 
-1. Apply migrations as above.
+1. Plan the upgrade on an isolated branch. This is not the automated upgrade path.
 2. Run `drizzle/backfill-multi-user.sql.example` against prod (substitute `:owner_id` with the UUID of the user who should own the legacy rows). Template is commented-out by default — read it, parameterize, run only what you need.
 3. Deploy the Worker.
 
@@ -132,11 +129,7 @@ For fresh deploys with no pre-existing data, skip the backfill — every new row
 
 ## Deploying
 
-After one-time setup, deploy is `git push origin main`. The GitHub Action gates deployment on E2E, type checks, unit/integration tests, and a production build. First request after deploy may take ~1s as the Worker cold-starts the Neon pool.
-
-If a deploy ships a migration: **run `npm run db:migrate` first** (against the prod Neon branch from your machine), then `git push`.
-
-For an emergency manual deploy: `npm run deploy` from a checkout of the commit you want to ship.
+Merge to `main` to deploy. To retry the latest `main`, run `npm run deploy` or choose **Actions → deploy → Run workflow → main**. No separate production migration command is needed. The first request can be slow while Neon wakes up.
 
 ## Verifying a deploy
 
@@ -204,7 +197,7 @@ Cloudflare retains previous Worker versions. To revert: dashboard → your Worke
 **Database changes are not rolled back automatically.** If a migration is involved:
 
 1. Roll back the Worker first (so the old code is running against the new schema — usually safe if the migration was additive).
-2. If the migration was destructive, restore from the most recent backup via `pg_restore` against a Neon dev branch, validate, then swap branches via Neon's dashboard.
+2. If data recovery is necessary, restore a known-good snapshot or backup to a separate Neon branch. Validate it, pause writes and reconcile changes made since the recovery point before switching traffic. If the target changes, verify the default `production` branch, `NEON_PRODUCTION_TARGET`, the Worker's `DATABASE_URL` and Actions' `DATABASE_URL_PROD` all refer to the recovered database. Verify both application writes and backups before resuming normal deployments.
 3. `drizzle-kit drop` only removes migration files from `drizzle/` locally — it does not roll back applied SQL. Hand-write the reverse migration if you need one.
 
 ## When something is wrong
@@ -231,8 +224,8 @@ Cloudflare retains previous Worker versions. To revert: dashboard → your Worke
 
 ### Story ownership migration 0029
 
-Apply migration 0029 before deploying the story-switching Worker. It creates a first story for each existing account and retargets narrative and appearance ownership foreign keys. Physical `user_id` columns stay in place for the previous Worker; application fields now call them `storyId`. A Worker rollback can still serve the original story, while additional stories remain stored until the newer Worker is restored. Test the migration on a Neon dev branch first.
+Migration 0029 created a first story for each existing account and retargeted narrative and appearance ownership foreign keys. Physical `user_id` columns stayed in place for the previous Worker; application fields now call them `storyId`. A Worker rollback can still serve the original story, while additional stories remain stored until the newer Worker is restored.
 
 ### Whiteboard migration 0030
 
-Apply `0030_whiteboards.sql` through `npm run db:migrate` before deploying the whiteboard Worker. Test it on a Neon dev branch first, then apply it to production before merging the feature PR. It adds only the story-owned whiteboards table, its index, and its timestamp trigger. The previous Worker remains compatible and ignores the table. No new secrets or R2 bindings are required.
+Migration 0030 added the story-owned whiteboards table, its index and its timestamp trigger. The previous Worker ignores the table. Both 0029 and 0030 are part of the verified baseline.
