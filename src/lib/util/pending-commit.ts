@@ -27,7 +27,7 @@ export function unregisterDirtyField(handle: EditableFieldHandle): void {
 interface Draft {
 	value: string;
 	owner: EditableFieldHandle;
-	failed?: boolean;
+	failedValue?: string;
 	saving?: Promise<void>;
 }
 const drafts = new SvelteMap<string, Draft>();
@@ -92,7 +92,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			await attempt.saving;
 			if (drafts.get(key) === attempt) setDraft(key);
 		} catch (error) {
-			if (drafts.get(key) === attempt) setDraft(key, { owner, value: attempt.value, failed: true });
+			if (drafts.get(key) === attempt) setDraft(key, { owner, value: attempt.value, failedValue: attempt.value });
 			throw error;
 		} finally {
 			if (submitted.get(key) === attempt) submitted.delete(key);
@@ -107,14 +107,20 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 
 	return {
 		get draft() { return drafts.get(key); },
+		get failed() {
+			const draft = drafts.get(key);
+			return draft && draft.failedValue === draft.value;
+		},
 		edit(value: string, current: string) {
-			if (value === current) cancel();
-			else setDraft(key, { owner, value });
+			// When the rollback read fails, the store still shows the rejected edit.
+			const failedValue = drafts.get(key)?.failedValue;
+			if (value === current && value !== failedValue) cancel();
+			else setDraft(key, { owner, value, failedValue });
 		},
 		cancel,
 		save(retry = false) {
 			const draft = drafts.get(key);
-			if (!draft || (!retry && (draft.failed || draft.owner !== owner))) return;
+			if (!draft || (!retry && (draft.failedValue === draft.value || draft.owner !== owner))) return;
 			void commitNow().catch(() => {}); // Failure stays on the field for Retry.
 		}
 	};

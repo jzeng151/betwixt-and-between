@@ -229,3 +229,29 @@ it('isolates a new character from the saved editor with the same draftId', async
   expect(patch).toHaveBeenCalledExactlyOnceWith(`/api/entities/${id}`, { name: 'Mara North' });
   expect(localTitle).toHaveValue('Local only');
 });
+
+it('keeps the failed value retryable when offline edits return to the optimistic text', async () => {
+  const ui = openAlpha();
+  const online = fetch;
+  const offline = vi.fn().mockRejectedValue(new TypeError('Offline'));
+  vi.stubGlobal('fetch', offline);
+  await type(ui.body(), 'New wheel');
+  ui.body().blur();
+  await ui.retry();
+  expect(offline).toHaveBeenCalledWith('/api/entities/a', expect.objectContaining({ method: 'PATCH' }));
+  expect(offline).toHaveBeenCalledWith('/api/entities');
+  expect(get(entities)[0].data.body).toBe('New wheel');
+  await type(ui.body(), 'New wheel!');
+  await type(ui.body(), 'New wheel');
+  ui.body().blur();
+  expect.soft(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  expect.soft(get(failedWrites)).toHaveLength(1);
+  const retry = await ui.retry();
+  vi.stubGlobal('fetch', online);
+  await fireEvent.click(retry);
+  await waitFor(() => expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', {
+    data: { body: 'New wheel', synopsis: 'Upstream' }
+  }));
+  await waitFor(() => expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true));
+  expect(get(failedWrites)).toEqual([]);
+});

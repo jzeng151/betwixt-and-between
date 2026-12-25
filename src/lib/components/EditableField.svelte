@@ -372,7 +372,7 @@
 		</div>
 	{/if}
 
-	{#if editor.draft?.failed}
+	{#if editor.failed}
 		<p class="field-error" role="alert">
 			Couldn't save this change.
 			{#if readOnly}

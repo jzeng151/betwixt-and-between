@@ -317,7 +317,7 @@
 					<span class="entity-detail-title-text">{entity.name}</span>
 				{/if}
 			</div>
-			{#if title?.draft?.failed}
+			{#if title?.failed}
 				<p role="alert">
 					Couldn't save the title.
 					{#if mode === 'edit'}
