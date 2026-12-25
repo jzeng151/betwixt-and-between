@@ -1,4 +1,4 @@
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { newerRow, removalHistory, trackWrite } from '$lib/stores/pending-writes.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { writable } from 'svelte/store';
 import { errorMessage } from '$lib/util/api-error-message.js';
@@ -44,39 +44,48 @@ type UpdateIntervalInput = Partial<{
 function createIntervalStore() {
 	const { subscribe, set, update } = writable<Interval[]>([]);
 
-	// Only the newest load may publish. Replay edits that landed during it
-	// so a late snapshot keeps unrelated rows without undoing a merge.
-	type Change = (rows: Interval[]) => Interval[];
-	let loading: Change[] | null = null;
-	const removals = new Set<Change>();
+	// Each reader can publish until a later read has actually published. A
+	// caller awaiting load() must be able to act on at least its own snapshot.
+	type Change = (rows: Interval[], snapshot: number) => Interval[];
+	const loading = new Set<Change[]>();
+	const deleting = new Map<string, Change>();
+	const removals = removalHistory();
+	let requested = 0;
+	let published = 0;
 	function apply(change: Change) {
-		loading?.push(change);
-		update(change);
+		for (const changes of loading) changes.push(change);
+		update((rows) => change(rows, published));
 	}
 
 	async function load() {
-		const changes = [...removals];
-		loading = changes;
+		const generation = ++requested;
+		const changes = [...deleting.values()];
+		loading.add(changes);
 		try {
 			const res = await storyFetch('/api/intervals');
 			if (!res.ok) throw new Error(`intervals.load failed: ${res.status} ${await errorMessage(res)}`);
 			const data: Interval[] = await res.json();
-			if (loading === changes) set(changes.reduce((rows, change) => change(rows), data));
+			if (generation <= published) return;
+			published = generation;
+			set(changes.reduce((rows, change) => change(rows, generation), data));
 		} finally {
-			if (loading === changes) loading = null;
+			loading.delete(changes);
 		}
 	}
 
 	async function createInterval(input: CreateIntervalInput): Promise<Interval> {
-		const res = await storyFetch('/api/intervals', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input)
+		return removals.during(async (removed) => {
+			const res = await storyFetch('/api/intervals', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(input)
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+			const created: Interval = await res.json();
+			if (removed.has(created.id) || deleting.has(created.id)) return created;
+			apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
+			return created;
 		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const created: Interval = await res.json();
-		apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
-		return created;
 	}
 
 	const updateChains = new Map<string, Promise<void>>();
@@ -94,13 +103,15 @@ function createIntervalStore() {
 	}
 
 	async function patchInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+		const sentAfter = requested;
 		const res = await storyFetch(`/api/intervals/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(patch)
 		});
 		if (!res.ok) {
-			await load();
+			// A recovery read is not a write. It must not block retries or sign-out.
+			void load().catch(() => {});
 			throw new Error(await errorMessage(res));
 		}
 		// API returns `{ ...updatedRow, absorbed: string[] }` where `absorbed`
@@ -111,10 +122,11 @@ function createIntervalStore() {
 		const updated: Interval = { ...body };
 		// strip the helper field so the store entries match the Interval type
 		delete (updated as Interval & { absorbed?: string[] }).absorbed;
-		apply((all) =>
+		for (const sibling of absorbed) removals.record(sibling);
+		apply((all, snapshot) =>
 			all
 				.filter((i) => !absorbed.has(i.id))
-				.map((i) => (i.id === id ? updated : i))
+				.map((i) => (i.id === id ? newerRow(i, updated, snapshot <= sentAfter) : i))
 		);
 		return updated;
 	}
@@ -136,17 +148,18 @@ function createIntervalStore() {
 
 	async function deleteInterval(id: string): Promise<void> {
 		const remove: Change = (all) => all.filter((row) => row.id !== id);
-		removals.add(remove);
+		deleting.set(id, remove);
 		apply(remove);
 		try {
 			const res = await storyFetch(`/api/intervals/${id}`, { method: 'DELETE' });
 			if (!res.ok) throw new Error(await errorMessage(res));
 		} catch (err) {
-			removals.delete(remove);
+			deleting.delete(id);
 			await load();
 			throw err;
 		}
-		removals.delete(remove);
+		removals.record(id);
+		deleting.delete(id);
 	}
 
 	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt };

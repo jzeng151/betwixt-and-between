@@ -5,6 +5,34 @@ const latest = new Map<symbol | string, Promise<unknown>>();
 const creations = new Map<string, Promise<unknown>>();
 export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string }>>([]);
 
+// A list read can expose a new row before its POST returns. Remember
+// removals only while an overlapping request could still restore that row.
+export function removalHistory() {
+	const observers = new Set<Set<string>>();
+	return {
+		async during<T>(request: (removed: ReadonlySet<string>) => Promise<T>): Promise<T> {
+			const removed = new Set<string>();
+			observers.add(removed);
+			try {
+				return await request(removed);
+			} finally {
+				observers.delete(removed);
+			}
+		},
+		record(id: string) {
+			for (const removed of observers) removed.add(id);
+		}
+	};
+}
+
+type Versioned = { updatedAt: string | number | Date };
+
+// The server stamps writes. Use request order only to break timestamp ties.
+export function newerRow<T extends Versioned>(current: T, incoming: T, preferIncoming = true): T {
+	const delta = new Date(incoming.updatedAt).getTime() - new Date(current.updatedAt).getTime();
+	return delta > 0 || (!delta && preferIncoming) ? incoming : current;
+}
+
 // Retry identity follows JSON values, independent of object insertion order.
 export function writeRetryKey(operation: string, payload: unknown): string {
 	return `${operation}:${JSON.stringify(payload, (_key, value) =>
