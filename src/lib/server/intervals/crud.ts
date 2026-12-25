@@ -30,7 +30,9 @@
  *      both the old and new parent acts.
  */
 
-import { sql, eq, and, isNull, ne } from 'drizzle-orm';
+import { error } from '@sveltejs/kit';
+import { alias } from 'drizzle-orm/pg-core';
+import { sql, eq, and, isNull, ne, isNotNull, or, inArray, lt } from 'drizzle-orm';
 import { entities, intervals } from '../db/schema.js';
 import {
 	POSITION_EPSILON,
@@ -421,6 +423,44 @@ export async function reserveTimelineSlot(
 	return { position, count };
 }
 
+/**
+ * Compare only collisions introduced by this scene edit. Existing overlaps in
+ * the story must not block unrelated edits or cause silent cleanup. Include
+ * siblings: changing the scene count can change their boundaries too.
+ */
+export async function watchSceneOverlaps(db: Db, storyId: string, actIds: string[]) {
+	const other = alias(intervals, 'other');
+	const collisions = () => db.select({ range: intervals, sibling: other }).from(intervals)
+		.innerJoin(other, and(
+			eq(other.storyId, storyId), eq(other.entityId, intervals.entityId), ne(other.id, intervals.id),
+			lt(intervals.startPosition, other.endPosition), lt(other.startPosition, intervals.endPosition)
+		)).where(and(eq(intervals.storyId, storyId), or(
+			and(inArray(intervals.startActId, actIds), isNotNull(intervals.startSceneId)),
+			and(inArray(intervals.endActId, actIds), isNotNull(intervals.endSceneId))
+		)));
+	const before = new Set((await collisions()).map(({ range, sibling }) => `${range.id}:${sibling.id}`));
+	return async () => {
+		const absorbed = new Set<string>();
+		for (const { range, sibling } of await collisions()) {
+			if (before.has(`${range.id}:${sibling.id}`)) continue;
+			// As in updateInterval, the edited range owns tied endpoints. Never
+			// absorb a different extent or discard a separate scene anchor.
+			if (range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition &&
+				!sibling.startSceneId && !sibling.endSceneId) {
+				absorbed.add(sibling.id);
+				continue;
+			}
+			const [entity] = await db.select({ name: entities.name }).from(entities)
+				.where(and(eq(entities.storyId, storyId), eq(entities.id, range.entityId)));
+			error(409, `This move would give "${entity.name}" overlapping time spans. Nothing was saved. ` +
+				'Move or shorten one of the spans, then try again.');
+		}
+		for (const ids of chunked([...absorbed], BULK_UPDATE_CHUNK)) {
+			await db.delete(intervals).where(and(eq(intervals.storyId, storyId), inArray(intervals.id, ids)));
+		}
+	};
+}
+
 /** Reparent a scene and refresh both acts in the caller's transaction. */
 export async function moveSceneToAct(
 	db: Db,
@@ -446,6 +486,7 @@ export async function moveSceneToAct(
 
 	const oldActId = scene.parentId;
 	newActId = target.id;
+	const resolveOverlaps = await watchSceneOverlaps(db, storyId, [oldActId, newActId]);
 	const { position } = await reserveTimelineSlot(db, storyId, newActId, newPosition, scene.id);
 	await db.update(entities).set({ parentId: newActId, position })
 		.where(and(eq(entities.id, scene.id), eq(entities.storyId, storyId)));
@@ -514,4 +555,5 @@ export async function moveSceneToAct(
 		await recomputeIntervalsForAct(db, oldActId, storyId);
 	}
 	await recomputeIntervalsForAct(db, newActId, storyId);
+	await resolveOverlaps();
 }
