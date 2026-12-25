@@ -111,6 +111,38 @@ test('Close and reload drop the draft, its notes, and its window metadata', asyn
 	await expectEmpty(request);
 });
 
+for (const remote of [false, true]) {
+	test(`an unfinished character blocks sign-out in ${remote ? 'another tab' : 'this tab'}`, async ({ page, context, request }) => {
+		const { win, name, writes } = await openDraft(page);
+		await name.fill('Aster');
+		await win.getByRole('button', { name: 'Minimize' }).click();
+		const account = remote ? await context.newPage() : page;
+		if (remote) await account.goto('/app');
+		let revocations = 0;
+		await account.route('**/api/auth/sign-out', async route => {
+			revocations++;
+			await route.fulfill({ json: { success: true } });
+		});
+		await account.getByTitle('Settings', { exact: true }).click();
+		const settings = account.getByRole('dialog', { name: 'Settings', exact: true });
+		await settings.getByRole('button', { name: 'Account', exact: true }).click();
+		const signOut = settings.getByRole('button', { name: 'Sign out' });
+		await signOut.click();
+		await expect(settings.getByRole('alert')).toContainText('Finish or cancel your character draft');
+		await expect(signOut).toBeEnabled();
+		expect(revocations).toBe(0);
+		await page.getByTitle('Characters', { exact: true }).hover();
+		await page.getByRole('button', { name: /New Character.*Minimized/ }).click();
+		await expect(name).toHaveValue('Aster');
+		await win.getByRole('button', { name: 'Cancel' }).click();
+		await expect(win).toHaveCount(0);
+		expect(writes).toEqual([]);
+		await expectEmpty(request);
+		await signOut.click();
+		await expect.poll(() => revocations).toBe(1);
+	});
+}
+
 test('a minimized draft does not appear in another story or on return', async ({ page, request }) => {
 	const { win, name, launcher, writes } = await openDraft(page);
 	await name.fill('Only in the first draft');
