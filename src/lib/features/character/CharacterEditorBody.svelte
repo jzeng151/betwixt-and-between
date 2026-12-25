@@ -82,8 +82,19 @@
 		}
 	});
 
-	async function saveAll() {
+	async function saveAll(event?: Event) {
 		if (readOnly) return;
+		// Keyboard focus reaches Cancel before its click. Only save if the
+		// writer moves on without activating it in this editor.
+		const next = event instanceof FocusEvent && event.relatedTarget;
+		if (!draft && next instanceof HTMLElement && next.matches('.mode-cancel') &&
+			event?.target instanceof Element && event.target.closest('[data-entity-id]')?.contains(next)) {
+			const id = entityId;
+			next.addEventListener('blur', () => {
+				if (next.isConnected && entityId === id) void saveAll();
+			}, { once: true });
+			return;
+		}
 		await saveFields();
 	}
 

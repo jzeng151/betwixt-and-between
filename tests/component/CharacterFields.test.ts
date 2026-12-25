@@ -65,3 +65,25 @@ it('keeps rejected Motivation text for retry', async () => {
 	await waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
 	expect(get(failedWrites)).toHaveLength(0);
 });
+
+it.each([true, false])('moving focus to Cancel leaves Motivation unsaved until leaving Cancel (cancel: %s)', async cancel => {
+	const ui = render(EntityDetail, { entityId: 'cass', initialMode: 'edit' });
+	const motivation = ui.getByLabelText('Motivation');
+	motivation.focus();
+	await fireEvent.input(motivation, { target: { value: 'A change of heart' } });
+	const button = ui.getByRole('button', { name: 'Cancel' });
+	button.focus();
+	expect(button).toHaveFocus();
+	if (cancel) {
+		await fireEvent.click(button);
+		await fireEvent.click(ui.getByRole('button', { name: 'Edit' }));
+		expect(ui.getByLabelText('Motivation')).toHaveValue('');
+		expect(patches).toEqual([]);
+	} else {
+		expect(get(entities)[0].data.motivation).toBeUndefined();
+		ui.getByRole('button', { name: 'Done editing' }).focus();
+		await waitFor(() => expect(patches[0].motivation).toBe('A change of heart'));
+		respond(true);
+		await waitFor(() => expect(get(entities)[0].data.role).toBe('Hero'));
+	}
+});
