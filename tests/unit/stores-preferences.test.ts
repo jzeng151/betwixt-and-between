@@ -201,14 +201,18 @@ describe('preferences save + reactive store', () => {
 	it('does NOT write defaults to storage at module-load / reload (preserve concurrent-tab + downgrade-protected data)', () => {
 		const storage = makeStubStorage();
 		// Pre-seed storage with valuable data the user wrote from another tab / older build.
-		storage._data.set(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: 0, valuable: 'data' }));
+		const original = JSON.stringify({ schemaVersion: 0, valuable: 'data' });
+		storage._data.set(__testing__.STORAGE_KEY, original);
+		const writes: string[] = [];
+		storage.setItem = (key, value) => { writes.push(key); storage._data.set(key, value); };
 		__setStorageForTesting(storage);
 		__reloadFromStorageForTesting();
 		// After reload, the in-memory store has migrated/defaulted shape — but storage
 		// must NOT have been overwritten by the auto-subscribe on load.
-		const raw = storage._data.get(__testing__.STORAGE_KEY) as string;
-		const stillThere = JSON.parse(raw);
-		expect(stillThere.valuable).toBe('data');
+		expect(writes).toEqual([]);
+		expect(storage.getItem(__testing__.STORAGE_KEY)).toBe(original);
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(writes).toEqual([__testing__.STORAGE_KEY]);
 	});
 
 	it('does NOT write to storage while versionError is set (preserves the user data the version check exists to protect)', () => {

@@ -7,7 +7,7 @@
  * (no lost update), dirty-before-hydrate, and auth transitions.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { applyPreset } from '../../src/lib/os/preferences-presets-client.js';
 import { applyUnset, deepMerge } from '../../src/lib/preferences-merge.js';
@@ -460,6 +460,11 @@ describe('T4 user-scoped cache (codex P1)', () => {
 });
 
 describe('T4 transient-failure retry (codex)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		return () => { vi.useRealTimers(); };
+	});
+
 	it('requeues and retries on a 5xx — the edit is not dropped', async () => {
 		mockFetch((c) => {
 			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, initialized: true });
@@ -469,7 +474,10 @@ describe('T4 transient-failure retry (codex)', () => {
 		await hydratePreferences();
 		applyPreferencePatch({ set: { appearance: { accentColor: '#ff0000' } } });
 		await __flushForTesting(); // PATCH#1 → 503 → requeue + scheduleRetry
-		await __flushForTesting(); // PATCH#2 → 200 v2 (the retry path's work)
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH']);
+		await vi.advanceTimersToNextTimerAsync();
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'PATCH']);
+		expect(calls[2].body).toEqual(calls[1].body);
 		expect(__getServerVersionForTesting()).toBe(2);
 		const last = calls.filter((c) => c.method === 'PATCH').at(-1);
 		expect(last?.body.set.appearance.accentColor).toBe('#ff0000');
@@ -530,10 +538,10 @@ describe('T4 transient-failure retry (codex)', () => {
 		applyPreferencePatch({ set: { appearance: { accentColor: '#abc123' } } });
 		await __flushForTesting();
 		expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
-		// The scheduled retry hydrate (invoked here directly) succeeds and the
-		// stranded edit finally reaches the server.
-		await hydratePreferences();
-		await __flushForTesting();
+		await vi.advanceTimersToNextTimerAsync(); // Retry the GET without a manual hydrate.
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'GET']);
+		await vi.advanceTimersToNextTimerAsync(); // Debounced PATCH.
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'GET', 'PATCH']);
 		expect(__getServerVersionForTesting()).toBe(2);
 		expect(calls.find((c) => c.method === 'PATCH')?.body.set.appearance.accentColor).toBe('#abc123');
 	});

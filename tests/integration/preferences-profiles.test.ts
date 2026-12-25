@@ -160,12 +160,11 @@ describe('Phase 3 profiles', () => {
 		const defaultId = (await getActivePreferences(db, storyId)).profileId;
 		const b = await createProfile(db, storyId, 'B');
 		const c = await createProfile(db, storyId, 'C');
-		await Promise.allSettled([
-			activateProfile(db, storyId, defaultId),
-			activateProfile(db, storyId, b.profileId),
-			activateProfile(db, storyId, c.profileId)
-		]);
+		await createProfile(db, storyId, 'D'); // No target starts active.
+		const targets = [defaultId, b.profileId, c.profileId];
+		await Promise.all(targets.map((id) => activateProfile(db, storyId, id)));
 		expect(await activeCount(db, storyId)).toBe(1);
+		expect(targets).toContain((await getActivePreferences(db, storyId)).profileId);
 	});
 
 	it('delete is blocked for the active profile and the last profile', async () => {
