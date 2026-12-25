@@ -68,6 +68,22 @@ function renderCanvas(
 }
 
 describe('GraphCanvas edge click gate', () => {
+	it('separates opposite links and keeps each hit area on its own line', async () => {
+		const { container } = renderCanvas(vi.fn());
+		await tick();
+		const line = (id: string) => container.querySelector(`[data-graph-edge="${id}"]`)!;
+		const forward = line('edge-clickable');
+		const reverse = line('alias-pair');
+		expect(forward.getAttribute('x1')).toBe(reverse.getAttribute('x2'));
+		expect(forward.getAttribute('x2')).toBe(reverse.getAttribute('x1'));
+		expect(forward.getAttribute('y1')).not.toBe(reverse.getAttribute('y2'));
+		for (const edge of [forward, reverse]) {
+			for (const coord of ['x1', 'x2', 'y1', 'y2']) {
+				expect(edge.nextElementSibling).toHaveAttribute(coord, edge.getAttribute(coord));
+			}
+		}
+	});
+
 	it('left-clicking a non-clickable edge hit-area does NOT fire onEdgeClick', async () => {
 		const onEdgeClick = vi.fn();
 		const { container } = renderCanvas(onEdgeClick);

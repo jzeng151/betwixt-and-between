@@ -306,7 +306,9 @@
 				// Perpendicular unit vector (rotate 90° CCW).
 				const px = -dy / len;
 				const py = dx / len;
-				const offset = (i - (n - 1) / 2) * PARALLEL_OFFSET_PX;
+				// Reversing the endpoints reverses the perpendicular too.
+				const sign = g.fromId < g.toId ? 1 : -1;
+				const offset = sign * (i - (n - 1) / 2) * PARALLEL_OFFSET_PX;
 				out.push({
 					...g,
 					x1: g.x1 + px * offset,
