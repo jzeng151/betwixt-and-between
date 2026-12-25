@@ -4,7 +4,7 @@ import { documentError, emptyDocument, assignFrame, moveElements, deleteSelected
 import { boardDrafts, boardList, loadBoards, loadBoard, createBoard, editBoard, saveBoard, flushBoards, undoBoard, deleteBoard, uploadBoardImage } from '$lib/features/whiteboard/store.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 const element = (extra: Partial<BoardElement> = {}): BoardElement => ({ id: crypto.randomUUID(), type: 'sticky', x: 20, y: 50, width: 100, height: 100, color: '#c8942a', ...extra });
-afterEach(() => { vi.unstubAllGlobals(); boardDrafts.set({}); failedWrites.set([]); });
+afterEach(() => { vi.unstubAllGlobals(); boardDrafts.set({}); boardList.set([]); failedWrites.set([]); });
 it('assigns enclosed items to frames, moves members together, and unlinks items dragged out', () => {
   const frame = element({ type: 'frame', x: 0, y: 0, width: 500, height: 400 }); const note = element();
   const grouped = assignFrame([frame, note], note.id); expect(grouped[1].frameId).toBe(frame.id);
@@ -212,15 +212,43 @@ it('allows a fresh load after a shared failure', async () => {
 it('keeps edits made during a save, retries failed drafts, and allows saving after a clean flush', async () => {
   const id = crypto.randomUUID(), document = emptyDocument();
   const pending = Promise.withResolvers<Response>();
-  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ id, name: 'Clues', revision: 0, document })).mockImplementationOnce(() => pending.promise).mockResolvedValueOnce(Response.json({ revision: 2, name: 'Clues' })).mockResolvedValueOnce(Response.json({ message: 'Conflict' }, { status: 409 })).mockResolvedValueOnce(Response.json({ revision: 3, name: 'Clues' }));
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ id, name: 'Clues', revision: 0, document })).mockImplementationOnce(() => pending.promise).mockResolvedValueOnce(Response.json({ revision: 2, name: 'Clues' })).mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 })).mockResolvedValueOnce(Response.json({ revision: 3, name: 'Clues' }));
   vi.stubGlobal('fetch', fetcher);
   await loadBoard(id); await saveBoard(id);
   editBoard(id, { ...document, elements: [element({ text: 'First' })] }); const saving = saveBoard(id);
   editBoard(id, { ...document, elements: [element({ text: 'Latest' })] }); pending.resolve(Response.json({ revision: 1, name: 'Clues' }));
   expect(await saving).toBe(true); expect(get(boardDrafts)[id]).toMatchObject({ revision: 2, dirty: false });
   expect(JSON.parse(fetcher.mock.calls[2][1].body).document.elements[0].text).toBe('Latest');
-  undoBoard(id); expect(await saveBoard(id)).toBe(false); expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, error: 'Conflict' });
+  undoBoard(id); expect(await saveBoard(id)).toBe(false); expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, error: 'Unavailable' });
   await flushBoards(); expect(get(boardDrafts)[id]).toMatchObject({ revision: 3, dirty: false });
+});
+
+it('blocks leaving without resending a conflicting draft until the writer reloads the saved board', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const latest = { ...board, name: 'Other tab', revision: 2 };
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockImplementation(async (_url, init) => {
+    if (init?.method !== 'PUT') return Response.json(latest);
+    const body = JSON.parse(init.body);
+    if (body.revision !== latest.revision) return Response.json({ message: 'Conflict' }, { status: 409 });
+    return Response.json({ ...body, revision: 3 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id);
+  editBoard(id, board.document, 'My draft');
+  expect(await saveBoard(id)).toBe(false);
+  editBoard(id, board.document, 'Keep me');
+  await expect(flushBoards()).rejects.toThrow(/whiteboard/i);
+  expect(await saveBoard(id)).toBe(false);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(get(boardDrafts)[id]).toMatchObject({ name: 'Keep me', revision: 1, dirty: true, error: expect.stringMatching(/download.*reload/i) });
+  await expect(flushPendingWrites()).rejects.toThrow('Some changes failed');
+  boardList.set([{ id, name: board.name }]);
+  await loadBoard(id, true);
+  expect(get(boardList)).toEqual([{ id, name: latest.name }]);
+  expect(get(boardDrafts)[id]).toMatchObject({ ...latest, dirty: false, error: '', undo: [] });
+  await flushPendingWrites();
+  editBoard(id, board.document, 'Next'); await flushBoards();
+  expect(JSON.parse(fetcher.mock.calls[3][1].body)).toMatchObject({ name: 'Next', revision: 2 });
 });
 
 it('keeps a deleted board in the picker until its unsaved draft can be recovered', async () => {

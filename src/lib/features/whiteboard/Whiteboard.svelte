@@ -325,7 +325,7 @@
   </div>
   {#if showCreate || (!loading && !$boardList.length)}<form class="create" onsubmit={e => { e.preventDefault(); void create(); }}><label>Name <input aria-label="New board name" bind:this={nameInput} bind:value={newName} maxlength="100" placeholder="Ideas for Act II" required disabled={busy} /></label><button disabled={busy || !newName.trim()}>Create board</button></form>{/if}
   {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}
-  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.<button onclick={() => board && saveBoard(board.id)}>Retry save</button><button onclick={download}>Download draft</button><button onclick={() => { confirmAction = 'reload'; }}>Reload saved board</button></div>{/if}
+  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button onclick={download}>Download draft</button><button onclick={() => { confirmAction = 'reload'; }}>Reload saved board</button></div>{/if}
   {#if confirmAction}<div class="message" role="alert">{confirmAction === 'delete' ? 'Delete this board and all its elements?' : 'Discard this draft and reload the saved board?'}<button onclick={confirm} disabled={busy}>Confirm {confirmAction}</button><button onclick={() => { confirmAction = null; }}>Cancel</button></div>{/if}
   {#if loading}<p role="status">Loading boards…</p>{:else if board}
     <div class="tools" role="toolbar" aria-label="Drawing tools">

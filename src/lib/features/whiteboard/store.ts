@@ -4,7 +4,7 @@ import { failedWrites, trackCreation, trackWrite, writeRetryKey } from '$lib/sto
 import { documentError, assignFrame, type Point, type Board, type BoardDocument, type BoardElement } from './model.js';
 
 type Snapshot = Pick<Board, 'name' | 'document'>;
-type Draft = Board & { dirty: boolean; saving: boolean; error: string; undo: Snapshot[]; redo: Snapshot[] };
+type Draft = Board & { dirty: boolean; saving: boolean; conflict: boolean; error: string; undo: Snapshot[]; redo: Snapshot[] };
 export const boardList = writable<Array<{ id: string; name: string }>>([]);
 export const boardDrafts = writable<Record<string, Draft>>({});
 export const activeBoardId = writable<string | null>(null);
@@ -53,8 +53,11 @@ export async function loadBoard(id: string, discard = false) {
     const board: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`));
     // Even a confirmed discard applies only to the draft the writer saw.
     if (get(boardDrafts)[id] !== draft) return;
-    patch(id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
-    if (discard) failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+    patch(id, { ...board, dirty: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
+    if (discard) {
+      boardList.update(all => all.map(b => b.id === id ? { id, name: board.name } : b));
+      failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+    }
   })().finally(() => loads.delete(id));
   loads.set(id, task);
   return task;
@@ -65,7 +68,7 @@ export async function createBoard(name: string) {
   }, { required: false })));
   const draft = get(boardDrafts)[board.id];
   boardList.update(all => [...all.filter(b => b.id !== board.id), { id: board.id, name: draft?.name ?? board.name }]);
-  if (!draft) patch(board.id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
+  if (!draft) patch(board.id, { ...board, dirty: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
   activeBoardId.set(board.id);
   return board.id;
 }
@@ -92,13 +95,20 @@ export function undoBoard(id: string, redo = false) {
 export function saveBoard(id: string): Promise<boolean> {
   clearTimeout(timers.get(id));
   if (saves.has(id)) return saves.get(id)!;
-  if (!get(boardDrafts)[id]?.dirty) return Promise.resolve(true);
+  const draft = get(boardDrafts)[id];
+  if (!draft?.dirty) return Promise.resolve(true);
+  if (draft.conflict) return Promise.resolve(false);
   const task = (async () => {
     patch(id, { saving: true, error: '' });
     try {
       while (get(boardDrafts)[id]?.dirty) {
         const submitted = get(boardDrafts)[id];
-        const saved: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) }));
+        const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) });
+        if (response.status === 409) {
+          patch(id, { conflict: true, error: 'This board changed in another tab. Download your draft, then reload the saved board to continue.' });
+          return false;
+        }
+        const saved: Board = await responseData(response);
         const current = get(boardDrafts)[id];
         patch(id, { revision: saved.revision, dirty: current.document !== submitted.document || current.name !== submitted.name });
         boardList.update(all => all.map(b => b.id === id ? { id, name: saved.name } : b));
@@ -140,6 +150,7 @@ export async function flushBoards() {
   const uploaded = await Promise.allSettled([...uploads]);
   const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(b => saveBoard(b.id)));
   if (uploaded.some(result => result.status === 'rejected')) throw new Error('An image could not be uploaded. Retry the upload before leaving.');
+  if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard changed in another tab. Download your draft and reload the saved board before leaving.');
   if (results.some(ok => !ok)) throw new Error('Save or download your whiteboard drafts before leaving.');
 }
 export async function deleteBoard(id: string) {
