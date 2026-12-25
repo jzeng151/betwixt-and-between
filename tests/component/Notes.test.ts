@@ -29,7 +29,7 @@ beforeEach(() => {
       const draft = JSON.parse(init.body as string);
       writes.push(draft.body);
       if (failSave) return new Response('', { status: 500 });
-      saved = { ...saved, name: draft.name ?? saved.name, data: { body: draft.body ?? saved.data.body } };
+      saved = { ...saved, name: draft.name?.trim() ?? saved.name, data: { body: draft.body ?? saved.data.body } };
       return Response.json(saved);
     }
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
@@ -50,6 +50,18 @@ async function openNote() {
   await fireEvent.click(await ui.findByText('Opening'));
   return ui;
 }
+
+it('keeps the space between title words when autosave finishes during a pause', async () => {
+  const ui = await openNote();
+  const title = ui.getByPlaceholderText('Entry title') as HTMLInputElement;
+  title.focus();
+  await fireEvent.input(title, { target: { value: 'First ' } });
+  await notesStore.flushDrafts();
+  await tick();
+  await fireEvent.input(title, { target: { value: title.value + 'chapter' } });
+  await notesStore.flushDrafts();
+  expect(saved.name).toBe('First chapter');
+});
 
 it('refreshes the open note after an edit in entity details', async () => {
   const ui = await openNote();

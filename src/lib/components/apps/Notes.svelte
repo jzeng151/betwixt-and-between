@@ -10,6 +10,7 @@
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
   const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
+  let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
   let loadError = $state(false);
   let loadRequest = 0;
@@ -89,6 +90,7 @@
   // ── Helpers ─────────────────────────────────────────────────────────────
 
   function editField(field: 'name' | 'body', value: string) {
+    if (field === 'name') typedTitle = value;
     if (selectedEntryId) notesStore.editDraft(selectedEntryId, { [field]: value });
   }
 
@@ -113,6 +115,7 @@
   }
 
   function selectEntry(id: string) {
+    typedTitle = null;
     confirmDeleteEntryId = null;
     selectedEntryId = id;
   }
@@ -301,10 +304,12 @@
         <button onclick={() => selectFolder(selectedFolderId)}>Back to notes</button>
         <button onclick={() => selectedEntry && sendReferenceToBoard({ kind: 'entity', id: selectedEntry.id }, selectedEntry.name)}>Send to whiteboard…</button>
       </div>
+      <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
         type="text"
-        value={draft?.name ?? selectedEntry.name}
+        value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
+        onblur={() => (typedTitle = null)}
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
