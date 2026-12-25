@@ -443,3 +443,46 @@ it.each(['entry', 'folder'])('does not restore an error when a save retry fails 
   expect(notesStore.drafts.size).toBe(0);
   expect(get(notesStore.saveState)).toBe('saved');
 });
+
+it.each(['folder switch', 'context menu', 'new note'])('a background refresh does not cancel a pending %s', async (action) => {
+  const ui = await openNote();
+  const direct = action === 'new note';
+  if (direct) {
+    await fireEvent.click(ui.getByText('Back to notes'));
+    await ui.findByTitle('New note');
+  }
+  const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const started = vi.fn();
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if ((action === 'folder switch' && init?.method === 'PATCH') ||
+        (action === 'context menu' && String(url).includes('folderId=research')) ||
+        (direct && init?.method === 'POST')) {
+      started();
+      await pending;
+    }
+    if (init?.method === 'POST') {
+      return Response.json({ ...saved, id: 'created', name: 'Untitled', parentId: direct ? 'drafts' : 'research' });
+    }
+    return normalFetch(url, init);
+  });
+  if (direct) await fireEvent.click(ui.getByTitle('New note'));
+  else if (action === 'context menu') {
+    await fireEvent.contextMenu(ui.getByText('Research'));
+    await fireEvent.click(ui.getByRole('menuitem', { name: 'New Note...' }));
+  } else {
+    await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: 'Save first' } });
+    await fireEvent.click(ui.getByText('Research'));
+  }
+  await waitFor(() => expect(started).toHaveBeenCalledOnce());
+  notesStore.invalidateEntries();
+  release();
+  if (action === 'folder switch') {
+    await ui.findByTitle('New note');
+    expect(ui.getByRole('button', { name: 'Research' })).toHaveClass('selected');
+  } else {
+    await waitFor(() => expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Untitled'));
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  }
+});

@@ -14,6 +14,7 @@
   const saveState = notesStore.saveState;
   let loadError = $state(false);
   let loadRequest = 0;
+  let navigation = 0;
 
   // Tweak 1: New folder dialog
   let showNewFolderDialog = $state(false);
@@ -95,19 +96,19 @@
   }
 
   async function selectFolder(id: string | null): Promise<boolean> {
-    const request = ++loadRequest;
+    const action = ++navigation;
     if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) return false;
-    if (request !== loadRequest) return false;
+    if (action !== navigation) return false;
     confirmDeleteEntryId = null;
     selectedFolderId = id;
     selectedEntryId = null;
     renamingFolderId = null;
     if (!id) return true;
+    const request = ++loadRequest;
     try {
       await notesStore.loadEntries(id);
-      if (request !== loadRequest) return false;
-      loadError = false;
-      return true;
+      if (request === loadRequest) loadError = false;
+      return action === navigation;
     } catch {
       if (request === loadRequest) loadError = true;
       return false;
@@ -115,6 +116,7 @@
   }
 
   function selectEntry(id: string) {
+    ++navigation;
     typedTitle = null;
     confirmDeleteEntryId = null;
     selectedEntryId = id;
@@ -162,12 +164,12 @@
   // Entries
   async function addEntryInFolder(folderId: string) {
     if (folderId !== selectedFolderId || creatingEntry) return;
-    const request = loadRequest;
+    const action = navigation;
     creatingEntry = true;
     entryCreateError = false;
     try {
       const entry = await notesStore.createEntry('Untitled', folderId);
-      if (request === loadRequest && folderId === selectedFolderId && !selectedEntryId) {
+      if (action === navigation && folderId === selectedFolderId && !selectedEntryId) {
         selectEntry(entry.id);
       }
     } catch {
@@ -237,7 +239,7 @@
   }
 
   onMount(() => notesStore.entryRevision.subscribe(() => { void loadNotes(); }));
-  onDestroy(() => { ++loadRequest; void notesStore.flushDrafts(); });
+  onDestroy(() => { ++navigation; ++loadRequest; void notesStore.flushDrafts(); });
 </script>
 
 <div class="notes-app">
