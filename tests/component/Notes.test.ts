@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import Notes from '$lib/components/apps/Notes.svelte';
@@ -34,6 +35,7 @@ afterEach(async () => {
   cleanup();
   failSave = false;
   await notesStore.flushDrafts();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -65,8 +67,11 @@ describe('Notes editing', () => {
     let ui = await openNote();
     failSave = true;
     await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Keep this' } });
+    const flush = vi.spyOn(notesStore, 'flushDrafts');
     await fireEvent.click(ui.getByText('Research'));
-    await ui.findByText('Retry saving');
+    expect(await flush.mock.results[0].value).toBe(false);
+    await tick();
+    expect(ui.getByText('Retry saving')).toBeInTheDocument();
     expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Keep this');
     cleanup();
     await notesStore.flushDrafts();
@@ -214,10 +219,17 @@ it.each(['note', 'folder'])('keeps a remotely deleted %s accessible after reopen
   await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Recover this text' } });
   await notesStore.flushDrafts();
   cleanup();
+  await notesStore.flushDrafts();
+  const loadFolders = vi.spyOn(notesStore, 'loadFolders');
+  const loadEntries = vi.spyOn(notesStore, 'loadEntries');
   ui = render(Notes);
-  await ui.findByText('Retry saving');
+  await Promise.all([loadFolders.mock.results[0].value, loadEntries.mock.results[0].value]);
+  await tick();
+  expect(ui.getByText('Retry saving')).toBeInTheDocument();
   await fireEvent.click(ui.getByText('Drafts'));
-  await fireEvent.click(await ui.findByText('Opening'));
+  await loadEntries.mock.results[1].value;
+  await tick();
+  await fireEvent.click(ui.getByText('Opening'));
   expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Recover this text');
   if (deleted === 'folder') await notesStore.deleteFolder('drafts');
   else await notesStore.deleteEntry('note');
