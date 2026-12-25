@@ -26,11 +26,12 @@
  *        intervals/[id] PATCH tx wrap prevents).
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { and, asc, eq } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals, mapPlacements, relationships, windowCanvasState, worldMaps } from '../../src/lib/server/db/schema.js';
-import { writeInterval, moveSceneToAct, updateInterval } from '../../src/lib/server/intervals.js';
+import * as timeline from '../../src/lib/server/intervals.js';
+import { writeInterval, moveSceneToAct } from '../../src/lib/server/intervals.js';
 import { recomputeWorldMapVariantsAll } from '../../src/lib/server/world-maps.js';
 
 let db: Awaited<ReturnType<typeof createTestDb>>;
@@ -49,6 +50,7 @@ function mkEvent(overrides: { url?: URL; params?: Record<string, string>; body?:
 	};
 }
 
+const { PATCH: patchInterval } = await import('../../src/routes/api/intervals/[id]/+server.js');
 const { POST: POST_ENTITY } = await import('../../src/routes/api/entities/+server.js');
 const { PATCH: PATCH_ENTITY, DELETE: DELETE_ENTITY } = await import(
 	'../../src/routes/api/entities/[id]/+server.js'
@@ -459,37 +461,34 @@ describe('MRG — updateInterval overlap-merge is transactional', () => {
 			{ entityId: ellie, startActId: acts.act0, endActId: acts.act0 },
 			userId
 		);
-		const b = await writeInterval(
+		await writeInterval(
 			db,
 			{ entityId: ellie, startActId: acts.act2, endActId: acts.act2 },
 			userId
 		);
 
-		// Extend A across act2 → derived [0, 3) overlaps B [2, 3): updateInterval
-		// DELETEs B (absorbed) then UPDATEs A to the union. Inject a failure right
-		// after the merge completes inside the tx; the route wraps updateInterval
-		// in db.transaction for exactly this reason. Pre-fix (raw-pool autocommit)
-		// B's delete would have committed → silent data loss.
-		let absorbedGoneMidTx = false;
-		await expect(
-			db.transaction(async (tx) => {
-				await updateInterval(tx, a.id, { startActId: acts.act0, endActId: acts.act2 }, userId);
-				// The tx sees its own write: B is already deleted, A is the union.
-				const midB = await tx.select().from(intervals).where(eq(intervals.id, b.id));
-				absorbedGoneMidTx = midB.length === 0;
-				throw new Error('injected post-merge failure');
-			})
-		).rejects.toThrow('injected post-merge failure');
-
-		// The merge really did delete B inside the tx (otherwise rollback is vacuous).
-		expect(absorbedGoneMidTx).toBe(true);
-
-		// After rollback: B is back at its original range and A keeps [0, 1).
-		const [rowB] = await db.select().from(intervals).where(eq(intervals.id, b.id));
-		expect(rowB).toBeDefined();
-		expect([rowB.startPosition, rowB.endPosition]).toEqual([2, 3]);
-		const [rowA] = await db.select().from(intervals).where(eq(intervals.id, a.id));
-		expect([rowA.startPosition, rowA.endPosition]).toEqual([0, 1]);
+		const snapshot = () => Promise.all([
+			db.select().from(entities).orderBy(entities.id),
+			db.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.updateInterval;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'updateInterval').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows.length === 1 && rows[0].id === a.id && rows[0].endPosition === 3;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(
+				patchInterval(mkEvent({ params: { id: a.id }, body: { endActId: acts.act2 } }))
+			).rejects.toMatchObject({ status: 400, body: { message: 'after writes' } });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 });
 

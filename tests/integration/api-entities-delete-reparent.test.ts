@@ -20,6 +20,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { eq, and, asc } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
+import * as timeline from '../../src/lib/server/intervals.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -227,38 +228,36 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		).rejects.toMatchObject({ status: 400 });
 	});
 
-	it('transaction rollback if reparent fails midway: source act survives', async () => {
-		// Force failure mid-flight by pointing moveScenesTo at a Scene-typed
-		// entity (a non-Act target). This must abort cleanly with no partial
-		// state — the source act must remain.
-		const [scene] = await currentDb
-			.insert(entities)
-			.values({ storyId: userId, type: 'Scene', name: 'Decoy', parentId: acts.act0, position: 0 })
-			.returning();
-
-		await currentDb
-			.insert(entities)
-			.values({ storyId: userId, type: 'Scene', name: 'X', parentId: acts.act1, position: 0 });
-
-		const url = new URL(
-			`http://localhost/api/entities/${acts.act1}?moveScenesTo=${scene.id}`
-		);
-		await expect(
-			idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))
-		).rejects.toMatchObject({ status: 400 });
-
-		// Source act still there.
-		const [stillThere] = await currentDb
-			.select()
-			.from(entities)
-			.where(eq(entities.id, acts.act1));
-		expect(stillThere).toBeDefined();
-		// Scene under act1 still parented to act1.
-		const stillUnderAct1 = await currentDb
-			.select()
-			.from(entities)
-			.where(eq(entities.parentId, acts.act1));
-		expect(stillUnderAct1).toHaveLength(1);
+	it('rolls back a delete after moving scenes and recomputing their intervals', async () => {
+		const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
+		const [scene] = await currentDb.insert(entities).values([
+			{ storyId: userId, type: 'Scene', name: 'Moved', parentId: acts.act1, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Existing', parentId: acts.act0, position: 0 }
+		]).returning();
+		await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act1, startSceneId: scene.id,
+			endActId: acts.act1, endSceneId: scene.id
+		}, userId);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.recomputeAllIntervals;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'recomputeAllIntervals').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows[0].startPosition === 0.5;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))).rejects.toThrow('after writes');
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 
 	it('default cascade with no scenes still works (act with intervals only)', async () => {

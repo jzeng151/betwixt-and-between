@@ -18,6 +18,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { eq, and, isNull, asc } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
+import * as timeline from '../../src/lib/server/intervals.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -273,16 +274,32 @@ describe('PATCH /api/entities/[id] — Act position cascade (D18 / Issue 12A)', 
 		expect(reparented.position).toBe(0);
 	});
 
-	it('transaction rollback if cascade fails partway (atomic)', async () => {
-		// Try to PATCH a non-existent act — should 404 and not modify siblings.
-		const before = await getActsOrdered();
-		await expect(
-			idRoute.PATCH(
-				mkEvent({ params: { id: '00000000-0000-0000-0000-000000000000' }, body: { position: 1 } })
-			)
-		).rejects.toMatchObject({ status: 404 });
-		const after = await getActsOrdered();
-		expect(after.map((a) => a.position)).toEqual(before.map((a) => a.position));
+	it('rolls back an act reorder when recomputation fails after writing the interval', async () => {
+		const [character] = await currentDb.insert(entities)
+			.values({ storyId: userId, type: 'Character', name: 'Ellie' }).returning();
+		await writeInterval(currentDb, {
+			entityId: character.id, startActId: acts.act0, endActId: acts.act0
+		}, userId);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.recomputeAllIntervals;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'recomputeAllIntervals').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows[0].startPosition === 2;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(idRoute.PATCH(mkEvent({ params: { id: acts.act0 }, body: { position: 2 } }))).rejects.toThrow('after writes');
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 
 	it('PATCH position on Scene cascades within parent act only', async () => {
