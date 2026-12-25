@@ -1,6 +1,6 @@
 import { json, error } from '@sveltejs/kit';
 import { entities } from '$lib/server/db/schema.js';
-import { and, eq, not } from 'drizzle-orm';
+import { and, eq, not, sql } from 'drizzle-orm';
 import { isFolder } from '../../_folder.server.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import { validateNoteDataSize } from '$lib/server/style-validation.js';
@@ -26,7 +26,8 @@ export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	const body = await event.request.json();
-	const { name, body: noteBody, folderId } = body as {
+	const { name, body: noteBody, expectedBody, folderId } = body as {
+		expectedBody?: string;
 		name?: string;
 		body?: string;
 		folderId?: string | null;
@@ -42,6 +43,7 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 	if (noteBody !== undefined) {
 		if (typeof noteBody !== 'string') error(400, 'Note body must be text');
+		if (expectedBody !== undefined && typeof expectedBody !== 'string') error(400, 'Expected body must be text');
 		const data = (existing.data as Record<string, unknown>) ?? {};
 		const merged = { ...data, body: noteBody };
 		validateNoteDataSize(merged, 'note.body');
@@ -57,9 +59,20 @@ export const PATCH: RequestHandler = async (event) => {
 	const [updated] = await db
 		.update(entities)
 		.set(updates)
-		.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)))
+		.where(and(
+			isEntryFilter(event.params.id, storyId),
+			// Compare at write time. A retry of text already saved is safe too.
+			noteBody !== undefined && expectedBody !== undefined
+				? sql`coalesce(${entities.data}->>'body', '') in (${expectedBody}, ${noteBody})`
+				: undefined
+		))
 		.returning();
 
+	if (!updated) {
+		const [current] = await db.select().from(entities).where(isEntryFilter(event.params.id, storyId));
+		if (!current) error(404, 'Entry not found');
+		return json(current, { status: 409 });
+	}
 	return json(updated);
 };
 

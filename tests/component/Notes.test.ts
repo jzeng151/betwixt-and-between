@@ -99,7 +99,7 @@ it('does not resubmit a saved title when the body changes mid-save', async () =>
   await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Next' } });
   release();
   await saving;
-  expect(patches).toEqual([{ name: 'New' }, { body: 'Next' }]);
+  expect(patches).toEqual([{ name: 'New' }, { body: 'Next', expectedBody: 'Original' }]);
 });
 
 it('keeps typing in a newly listed note when its creation refresh finishes', async () => {
@@ -499,4 +499,54 @@ it('refreshes the saved body under a failed title draft before retry', async () 
   expect(ui.getByPlaceholderText('Entry title')).toHaveValue('My new title');
   expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('New saved text');
   expect(ui.getByText('Retry saving')).toBeVisible();
+});
+
+it.each(['Use saved text', 'Save my draft'])('keeps both versions after a failed draft collides with a detail save: %s', async (choice) => {
+  const ui = await openNote();
+  failSave = true;
+  const editor = ui.getByPlaceholderText('Start writing...');
+  await fireEvent.input(editor, { target: { value: 'My draft' } });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const reload = vi.spyOn(notesStore, 'loadEntries');
+  await entities.updateEntity('note', { data: { body: 'From details' } });
+  await reload.mock.results[0].value;
+  failSave = false;
+  const flushed = await notesStore.flushDrafts();
+  expect(saved.data.body).toBe('From details');
+  expect(flushed).toBe(false);
+  expect(writes).toEqual(['My draft']);
+  expect(editor).toHaveValue('My draft');
+  expect(ui.getByLabelText('Saved text')).toHaveValue('From details');
+  await fireEvent.input(editor, { target: { value: 'Revised draft' } });
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: 'Keep this title' } });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  await fireEvent.click(ui.getByRole('button', { name: choice }));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  const expected = choice === 'Use saved text' ? 'From details' : 'Revised draft';
+  expect(saved).toMatchObject({ name: 'Keep this title', data: { body: expected } });
+  expect(editor).toHaveValue(expected);
+  expect(ui.queryByLabelText('Saved text')).toBeNull();
+  expect(await notesStore.flushDrafts()).toBe(true);
+});
+
+it('offers both texts when a saved edit beats the background refresh to the server', async () => {
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Unsent' } });
+  saved = { ...saved, data: { body: 'New version' } };
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const patch = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PATCH');
+  expect(JSON.parse(patch![1]!.body as string)).toEqual({ body: 'Unsent', expectedBody: 'Original' });
+  await tick();
+  expect(ui.getByLabelText('Saved text')).toHaveValue('New version');
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Unsent');
+  cleanup();
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const reopened = render(Notes);
+  await fireEvent.click(await reopened.findByText('Review changes to Opening'));
+  expect(reopened.getByPlaceholderText('Start writing...')).toHaveValue('Unsent');
+  await fireEvent.click(reopened.getByText('Use saved text'));
+  expect(reopened.getByPlaceholderText('Start writing...')).toHaveValue('New version');
+  expect(get(notesStore.saveState)).toBe('saved');
+  expect(writes).toEqual([]);
 });

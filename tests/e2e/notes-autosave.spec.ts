@@ -131,3 +131,35 @@ test('keyboard deletion shows the focused button and asks before removing the no
     await request.delete(`/api/notes/folders/${folder.id}`);
   }
 });
+
+test('a conflicting retry keeps both versions until the writer chooses a body', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Versions' } })).json();
+  try {
+    const entry = await (await request.post('/api/notes/entries', {
+      data: { name: 'Compare drafts', body: 'Original', parentId: folder.id }
+    })).json();
+    const url = `/api/notes/entries/${entry.id}`;
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Notes', exact: true }).click();
+    const notes = page.locator('.notes-app');
+    await notes.getByText(folder.name, { exact: true }).click();
+    await notes.getByText(entry.name, { exact: true }).click();
+    await page.route(`**${url}`, route => route.fulfill({ status: 503 }), { times: 1 });
+    const editor = notes.getByPlaceholder('Start writing...');
+    await editor.fill('My draft');
+    const retry = notes.getByText('Retry saving');
+    await expect(retry).toBeVisible();
+    expect((await request.patch(`/api/entities/${entry.id}`, { data: { data: { body: 'From details' } } })).ok()).toBe(true);
+    await retry.click();
+    await expect(notes.getByLabel('Saved text', { exact: true })).toHaveValue('From details');
+    await expect(editor).toHaveValue('My draft');
+    expect((await (await request.get(url)).json()).data.body).toBe('From details');
+    await editor.fill('My draft plus details');
+    await notes.getByRole('button', { name: 'Save my draft' }).click();
+    await expect(notes.getByRole('status')).toHaveText('Saved');
+    expect((await (await request.get(url)).json()).data.body).toBe('My draft plus details');
+  } finally {
+    await request.delete(`/api/notes/folders/${folder.id}`);
+  }
+});

@@ -47,6 +47,9 @@
     selectedEntryId ? $noteEntries.find((e: NoteEntry) => e.id === selectedEntryId) ?? null : null
   );
 
+  const conflict = $derived(selectedEntry && notesStore.hasBodyConflict(selectedEntry) ? selectedEntry : null);
+  const otherConflict = $derived($noteEntries.find(notesStore.hasBodyConflict));
+
   $effect(() => {
     if (!entryId) return;
     const entry = $noteEntries.find((note) => note.id === entryId);
@@ -297,7 +300,15 @@
       <div role="alert">Couldn't create the note. Check the folder and try again.</div>
     {/if}
     <div class="save-status" role="status">
-      {#if $saveState === 'error'}
+      {#if conflict}
+        This note changed elsewhere. Compare the saved text with your draft below and choose which to keep.
+      {:else if otherConflict}
+        <button onclick={() => {
+          if (!otherConflict) return;
+          selectedFolderId = otherConflict.folderId;
+          selectEntry(otherConflict.id);
+        }}>Review changes to {otherConflict.name}</button>
+      {:else if $saveState === 'error'}
         Couldn't save. Your draft is kept in this session.
         <button onclick={() => notesStore.flushDrafts()}>Retry saving</button>
       {:else if $saveState === 'saving'}Saving...
@@ -318,7 +329,17 @@
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
+      {#if conflict}
+        <label class="saved-text">Saved text
+          <textarea readonly value={conflict.body}></textarea>
+        </label>
+        <div class="entry-actions">
+          <button onclick={() => conflict && notesStore.resolveBody(conflict, 'saved')}>Use saved text</button>
+          <button onclick={() => conflict && notesStore.resolveBody(conflict, 'draft')}>Save my draft</button>
+        </div>
+      {/if}
       <textarea
+        aria-label={conflict ? 'My draft' : 'Note body'}
         class="entry-body"
         bind:this={bodyInput}
         value={draft?.body ?? selectedEntry.body}
@@ -567,7 +588,17 @@
 
   /* ── Content area ─────────────────────────────────────────────────────── */
 
+  .saved-text { display: grid; gap: 4px; margin: 0 14px; }
+  .saved-text textarea {
+    min-width: 0;
+    min-height: 5em;
+    font: inherit;
+    color: inherit;
+    background: var(--color-surface-2);
+  }
+  .content:has(.saved-text) .entry-body { min-height: 7em; }
   .content {
+    overflow-y: auto;
     flex: 1;
     display: flex;
     flex-direction: column;

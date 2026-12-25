@@ -111,3 +111,21 @@ it('keeps every legacy true spelling out of entries and protects the children fr
 		expect((await folder.PATCH(event(owner, id, { name: 'Renamed' }))).status).toBe(200);
 	}
 });
+
+it('rejects an outdated body at write time and permits a deliberate replacement', async () => {
+	await entry.PATCH(event(owner, entryId, { body: 'Edited elsewhere' }));
+	const stale = await entry.PATCH(event(owner, entryId, {
+		body: 'My draft', expectedBody: 'First line', name: 'Pending title'
+	}));
+	expect(stale.status).toBe(409);
+	expect(await stale.json()).toMatchObject({ name: 'Opening', data: { body: 'Edited elsewhere' } });
+	expect(await (await entry.GET(event(owner, entryId))).json()).toMatchObject({
+		name: 'Opening', data: { body: 'Edited elsewhere' }
+	});
+	const retry = { body: 'My draft', expectedBody: 'Edited elsewhere', name: 'Pending title' };
+	expect((await entry.PATCH(event(owner, entryId, retry))).status).toBe(200);
+	expect((await entry.PATCH(event(owner, entryId, retry))).status).toBe(200);
+	expect(await (await entry.GET(event(owner, entryId))).json()).toMatchObject({
+		name: 'Pending title', data: { body: 'My draft' }
+	});
+});

@@ -2,6 +2,7 @@ import { storyFetch } from '$lib/story-fetch.js';
 import { SvelteMap } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
+import { failedWrites } from '$lib/stores/pending-writes.js';
 
 type NoteFolder = {
 	id: string;
@@ -23,8 +24,8 @@ type NoteDraft = Partial<Pick<NoteEntry, 'name' | 'body'>>;
 function createNotesStore() {
 	const folders = writable<NoteFolder[]>([]);
 	const entries = writable<NoteEntry[]>([]);
-	// Drafts survive closing Notes; only a successful write removes one.
-	const drafts = new SvelteMap<string, NoteDraft>();
+	// Drafts survive closing Notes until saved or explicitly discarded.
+	const drafts = new SvelteMap<string, NoteDraft & { expectedBody?: string }>();
 	const saveState = writable<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	const saving = new Map<string, Promise<boolean>>();
@@ -55,8 +56,32 @@ function createNotesStore() {
 		saveState.set(saving.size ? 'saving' : saveErrors.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
 	}
 
+	function hasBodyConflict(entry: NoteEntry) {
+		const draft = drafts.get(entry.id);
+		return draft?.expectedBody !== undefined && draft.expectedBody !== entry.body && draft.body !== entry.body;
+	}
+
+	function resolveBody(entry: NoteEntry, choice: 'draft' | 'saved') {
+		const draft = drafts.get(entry.id);
+		if (!draft || saving.has(entry.id) || !hasBodyConflict(entry)) return;
+		if (choice === 'draft') {
+			drafts.set(entry.id, { ...draft, expectedBody: entry.body });
+		} else if (draft.name !== undefined) {
+			drafts.set(entry.id, { name: draft.name });
+		} else {
+			drafts.delete(entry.id);
+			saveErrors.delete(entry.id);
+			failedWrites.update((errors) => errors.filter((failure) => failure.retryKey !== `note-draft:${entry.id}`));
+			updateSaveState();
+		}
+		void flushDrafts(entry.id);
+	}
+
 	function editDraft(id: string, draft: NoteDraft) {
-		drafts.set(id, { ...drafts.get(id), ...draft });
+		const next = { ...drafts.get(id), ...draft };
+		// Remember the body the writer started with, not the one visible at retry.
+		if (draft.body !== undefined) next.expectedBody ??= get(entries).find((e) => e.id === id)?.body;
+		drafts.set(id, next);
 		saveErrors.delete(id);
 		updateSaveState();
 		clearTimeout(saveTimer);
@@ -70,6 +95,12 @@ function createNotesStore() {
 			const active = saving.get(noteId);
 			if (active) return active;
 			if (!drafts.has(noteId)) return true;
+			const current = get(entries).find((e) => e.id === noteId);
+			if (current && hasBodyConflict(current)) {
+				saveErrors.add(noteId);
+				updateSaveState();
+				return false;
+			}
 			const task = (async () => {
 				try {
 					while (drafts.has(noteId)) {
@@ -79,7 +110,10 @@ function createNotesStore() {
 						// Keep only edits that weren't in this successful PATCH.
 						const remaining = { ...drafts.get(noteId) };
 						if (remaining.name === draft.name) delete remaining.name;
-						if (remaining.body === draft.body) delete remaining.body;
+						if (remaining.body === draft.body) {
+							delete remaining.body;
+							delete remaining.expectedBody;
+						}
 						if (remaining.name !== undefined || remaining.body !== undefined) drafts.set(noteId, remaining);
 						else drafts.delete(noteId);
 					}
@@ -226,10 +260,13 @@ function createNotesStore() {
 		return entry;
 	}
 
-	async function updateEntry(id: string, updates: { name?: string; body?: string; folderId?: string | null }, retryKey?: string): Promise<void> {
+	async function updateEntry(id: string, updates: NoteDraft & { expectedBody?: string; folderId?: string | null }, retryKey?: string): Promise<void> {
 		const payload: Record<string, unknown> = {};
 		if (updates.name !== undefined) payload.name = updates.name;
-		if (updates.body !== undefined) payload.body = updates.body;
+		if (updates.body !== undefined) {
+			payload.body = updates.body;
+			payload.expectedBody = updates.expectedBody;
+		}
 		if (updates.folderId !== undefined) payload.folderId = updates.folderId;
 
 		const res = await storyFetch(`/api/notes/entries/${id}`, {
@@ -237,8 +274,14 @@ function createNotesStore() {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload)
 		}, { retryKey });
-		if (!res.ok) throw new Error('Failed to update entry');
+		if (!res.ok && res.status !== 409) throw new Error('Failed to update entry');
 		const data = await res.json();
+		// Typing during this save starts from our own acknowledged text. A 409
+		// supplies the competing saved row instead, even if the list is stale.
+		const draft = drafts.get(id);
+		if (res.ok && draft && updates.body !== undefined && retryKey) {
+			drafts.set(id, { ...draft, expectedBody: updates.body });
+		}
 		entryVersions.set(id, ++version);
 		entries.update((all) =>
 			all.map((e) =>
@@ -252,6 +295,7 @@ function createNotesStore() {
 					: e
 			)
 		);
+		if (!res.ok) throw new Error('The saved text changed');
 		await entities.applyNoteMutation({ saved: data });
 		await entities.refreshAfterMutation().catch(() => {});
 	}
@@ -278,6 +322,8 @@ function createNotesStore() {
 		drafts,
 		saveState,
 		editDraft,
+		hasBodyConflict,
+		resolveBody,
 		flushDrafts,
 		loadFolders,
 		loadEntries,
