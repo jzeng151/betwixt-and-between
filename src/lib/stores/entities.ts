@@ -365,21 +365,25 @@ function createEntityStore() {
 	}
 
 	async function deleteEntity(id: string): Promise<void> {
-		const isNote = get({ subscribe }).some((entity) => entity.id === id && entity.type === 'Note');
+		const current = get({ subscribe });
+		const index = current.findIndex((entity) => entity.id === id);
+		const removed = current[index];
 		update((all) => all.filter((e) => e.id !== id));
-		let res: Response;
 		try {
-			res = await storyFetch(`/api/entities/${id}`, { method: 'DELETE' });
+			const res = await storyFetch(`/api/entities/${id}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error(await res.text());
 		} catch (err) {
-			// Network error before any response — recover the optimistic remove.
-			await rollbackSnapshot();
+			// Offline, the rollback read can fail too. Restore just this row,
+			// without overwriting changes made while the delete was pending.
+			await rollbackSnapshot().catch(() => {
+				if (!removed) return;
+				update((all) => all.some((row) => row.id === id) ? all : [
+					...all.slice(0, index), removed, ...all.slice(index)
+				]);
+			});
 			throw err;
 		}
-		if (!res.ok) {
-			await rollbackSnapshot();
-			throw new Error(await res.text());
-		}
-		if (isNote) notesStore.invalidateEntries();
+		if (removed?.type === 'Note') notesStore.invalidateEntries();
 		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
 		update((all) => all.filter((e) => e.id !== id));
 		if (needsFreshSnapshot) await replaceSnapshot().catch(() => {});

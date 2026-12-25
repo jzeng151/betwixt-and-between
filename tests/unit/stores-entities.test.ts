@@ -787,7 +787,7 @@ describe('entities.deleteEntity', () => {
 		const serverPromise = new Promise<Response>((resolve) => {
 			resolveServer = resolve;
 		});
-		globalThis.fetch = vi.fn().mockReturnValue(serverPromise) as unknown as typeof fetch;
+		globalThis.fetch = vi.fn().mockReturnValueOnce(serverPromise).mockResolvedValue(makeResponse([])) as unknown as typeof fetch;
 
 		const pending = entities.deleteEntity('d1');
 		expect(get(entities).map((e) => e.id)).toEqual(['d2']);
@@ -798,7 +798,7 @@ describe('entities.deleteEntity', () => {
 	});
 
 	it('uses the correct URL and method', async () => {
-		const fetchMock = vi.fn().mockResolvedValue(makeResponse({}, true, 204));
+		const fetchMock = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204)).mockResolvedValue(makeResponse([]));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 
 		await entities.deleteEntity('d1');
@@ -807,6 +807,20 @@ describe('entities.deleteEntity', () => {
 			'/api/entities/d1',
 			expect.objectContaining({ method: 'DELETE' })
 		);
+	});
+
+	it('restores an offline deletion without rolling back another edit when the reload fails', async () => {
+		const deletion = Promise.withResolvers<Response>();
+		const renamed = entity({ id: 'd2', name: 'Renamed' });
+		globalThis.fetch = vi.fn().mockReturnValueOnce(deletion.promise)
+			.mockResolvedValueOnce(makeResponse(renamed))
+			.mockRejectedValueOnce(new TypeError('refresh offline'));
+		const pending = entities.deleteEntity('d1');
+		await entities.updateEntity('d2', { name: 'Renamed' });
+		deletion.reject(new TypeError('delete offline'));
+		const failure = await pending.catch((error: Error) => error);
+		expect(get(entities)).toEqual([entity({ id: 'd1', name: 'A' }), renamed]);
+		expect(failure).toEqual(new TypeError('delete offline'));
 	});
 
 	it('removes an entity restored by an overlapping refresh', async () => {
