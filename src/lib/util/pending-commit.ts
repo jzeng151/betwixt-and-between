@@ -3,6 +3,8 @@
 
 import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
+import { storyFetch } from '$lib/story-fetch.js';
+import { notesStore } from '$lib/stores/notes.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -32,12 +34,14 @@ interface Draft {
 		field?: string;
 		name: string;
 		cancel: () => void;
+		keepDraft: () => void;
 	};
 	base: string;
 	state:
 		| { kind: 'typing' }
 		| { kind: 'saving'; sent: string; done: Promise<void> }
-		| { kind: 'failed'; sent: string };
+		| { kind: 'failed'; sent: string }
+		| { kind: 'conflict'; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
 function warnAboutDrafts(event: BeforeUnloadEvent) {
@@ -97,15 +101,45 @@ export function missingEntryDrafts(entities: EntityStore, rows: { id: string }[]
 	);
 }
 
+// A note can outlive the location that hosted its editor.
+export function conflictingDrafts(entities: EntityStore, rows: { id: string }[]) {
+	return [...drafts.values()].flatMap(({ owner, state, value }) =>
+		owner.entities === entities && state.kind === 'conflict' && rows.some(row => row.id === owner.id)
+			? [{ owner, value, saved: state.saved }] : []
+	);
+}
+
+class DraftConflict extends Error {
+	constructor(readonly saved: string) {
+		super('This entry changed elsewhere. Open Wiki and choose which text to keep.');
+	}
+}
+
 export function entityField(entities: EntityStore, id: string, field?: string) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner = { entities, id, field, name: '', commitNow, cancel };
+	const owner = { entities, id, field, name: '', commitNow, cancel, keepDraft };
 	const row = () => get(entities).find(entry => entry.id === id);
 
-	async function write(value: string) {
+	async function write(value: string, base: string) {
 		const before = row();
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
+		const saved = field === undefined ? before.name : String(before.data[field] ?? '');
+		if (saved !== base && saved !== value) throw new DraftConflict(saved);
+		if (before.type === 'Note' && field === 'body' && 'applyNoteMutation' in entities) {
+			const response = await storyFetch(`/api/notes/entries/${id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ body: value, expectedBody: base })
+			}, { retryKey });
+			if (!response.ok && response.status !== 409) throw new Error('Could not save the note.');
+			const note = await response.json();
+			if (!drafts.has(key)) return;
+			notesStore.invalidateEntries();
+			await entities.applyNoteMutation({ saved: note });
+			if (!response.ok) throw new DraftConflict(String(note.data.body ?? ''));
+			return;
+		}
 		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
 		const request = entities.updateEntity(id, patch, retryKey);
 		const optimistic = row();
@@ -132,9 +166,10 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			if (drafts.get(key)?.value === value) await commitNow();
 			return;
 		}
+		if (state.kind === 'conflict') throw new DraftConflict(state.saved);
 		const sent = field === undefined ? value.trim() : value;
 		if (field === undefined && !sent) return dropDraft(key);
-		const done = write(sent).then(() => {
+		const done = write(sent, draft.base).then(() => {
 			const current = drafts.get(key);
 			if (current?.state !== attempt) return;
 			if (current.value === value) dropDraft(key);
@@ -142,12 +177,25 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		}, error => {
 			const current = drafts.get(key);
 			if (!current) return clearFailure(owner); // Deleted while saving.
-			if (current.state === attempt) setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
+			if (current.state === attempt) {
+				const state = error instanceof DraftConflict
+					? { kind: 'conflict' as const, saved: error.saved }
+					: { kind: 'failed' as const, sent: value };
+				setDraft(key, { ...current, state });
+			}
 			throw error;
 		});
 		const attempt = { kind: 'saving' as const, sent: value, done };
 		setDraft(key, { ...draft, state: attempt });
 		return done;
+	}
+
+	function keepDraft() {
+		const draft = drafts.get(key);
+		if (draft?.state.kind !== 'conflict') return;
+		// A further change since the comparison needs a new decision.
+		setDraft(key, { ...draft, base: draft.state.saved, state: { kind: 'typing' } });
+		void trackWrite(commitNow().catch(() => {}));
 	}
 
 	function cancel() {
@@ -164,6 +212,11 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 
 	return {
 		get draft() { return drafts.get(key); },
+		get conflict() {
+			const state = drafts.get(key)?.state;
+			return state?.kind === 'conflict' ? state : undefined;
+		},
+		keepDraft,
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, current: string) {
 			const draft = drafts.get(key);
@@ -175,7 +228,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		cancel,
 		save(retry = false) {
 			const draft = drafts.get(key);
-			if (!draft || (!retry && (failed(draft) || draft.owner !== owner))) return;
+			if (!draft || draft.state.kind === 'conflict' || (!retry && (failed(draft) || draft.owner !== owner))) return;
 			void trackWrite(commitNow().catch(() => {}));
 		}
 	};

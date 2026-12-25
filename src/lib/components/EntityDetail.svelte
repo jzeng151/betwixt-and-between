@@ -319,7 +319,14 @@
 					<span class="entity-detail-title-text">{entity.name}</span>
 				{/if}
 			</div>
-			{#if title?.failed}
+			{#if title?.conflict}
+				<p role="alert">This title changed elsewhere. {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
+				{#if mode === 'edit'}
+					<label>Saved text<input readonly value={title.conflict.saved} /></label>
+					<button type="button" onclick={title.cancel}>Use saved text</button>
+					<button type="button" onclick={title.keepDraft}>Save my draft</button>
+				{/if}
+			{:else if title?.failed}
 				<p role="alert">
 					Couldn't save the title.
 					{#if mode === 'edit'}

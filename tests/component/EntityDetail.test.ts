@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import EntityLink from '$lib/components/EntityLink.svelte';
 import { WIKI_NAV } from '$lib/contexts/wiki-nav.js';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
+import { relationships } from '$lib/stores/relationships.js';
 import { entities } from '$lib/stores/entities.js';
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -86,7 +87,12 @@ it('retains the second failed draft and retries its text after the first save su
   await waitFor(() => expect(patch).toHaveBeenCalledOnce());
   await type(ui.body(), 'Second');
   ui.body().blur();
-  release(Response.json({ ...alpha, data: { body: 'First' } }));
+  // The rollback read must return the first acknowledged save, not the older Mill.
+  const first = { ...alpha, data: { ...alpha.data, body: 'First' } };
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
+    ? Promise.resolve(Response.json([first, beta])) : original(url, init));
+  release(Response.json(first));
   const retry = await ui.retry();
   expect.soft(ui.body()).toHaveValue('Second');
   await fireEvent.click(retry);
@@ -401,4 +407,80 @@ it.each(['body', 'title'] as const)('keeps Retry for %s typed through a pending 
   expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', field === 'title'
     ? { name: 'Manuscript' } : { data: { ...alpha.data, body: 'Manuscript' } });
   expect(get(failedWrites)).toHaveLength(0);
+});
+
+it.each(['body', 'title'] as const)('asks before retrying %s over newer saved text', async field => {
+  const ui = openAlpha();
+  patch.mockResolvedValueOnce(failure());
+  await type(ui[field](), 'First');
+  ui[field]().blur();
+  await ui.retry();
+  const current = { ...get(entities)[0], name: 'Second', data: { ...alpha.data, body: 'Second' } };
+  await entities.applyNoteMutation({ saved: current });
+  await fireEvent.click(await ui.retry());
+  await expect.soft(drainPendingCommit(true)).rejects.toThrow(/changed elsewhere/);
+  expect.soft(patch).toHaveBeenCalledOnce();
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Second');
+  expect(ui[field]()).toHaveValue('First');
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
+  expect(ui[field]()).toHaveValue('Second');
+  await drainPendingCommit(true);
+  await flushPendingWrites();
+  expect(patch).toHaveBeenCalledOnce();
+});
+
+const note = { id: 'n', type: 'Note', name: 'Sketch', data: { body: 'Original' } };
+
+async function attachedNote() {
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+    if (!init?.method && url === '/api/entities') return Promise.resolve(Response.json([alpha, note]));
+    if (!init?.method && url === '/api/relationships') {
+      return Promise.resolve(Response.json([{ id: 'r', type: 'note_of', fromId: 'n', toId: 'a' }]));
+    }
+    return original(url, init);
+  });
+  await Promise.all([entities.load(), relationships.load()]);
+  const ui = openAlpha();
+  await fireEvent.click(ui.container.querySelector('.note-summary')!);
+  const body = ui.getByPlaceholderText('Write the note…');
+  await type(body, 'First');
+  body.blur();
+  return ui;
+}
+
+it('lets the writer resolve an attached Note conflict from Wiki after deleting its location', async () => {
+  patch.mockResolvedValueOnce(failure());
+  const ui = await attachedNote();
+  await ui.retry();
+  await confirmDelete(ui);
+  await waitFor(() => expect(ui.body()).toBeNull());
+  ui.unmount();
+  const second = { ...get(entities).find(row => row.id === note.id)!, data: { body: 'Second' } };
+  await entities.applyNoteMutation({ saved: second });
+  const wiki = render(Wiki, { entityId: null, windowId: 'wiki' });
+  await expect.soft(drainPendingCommit(true)).rejects.toThrow(/changed elsewhere/);
+  expect.soft(patch).toHaveBeenCalledOnce();
+  expect(wiki.getByLabelText('Saved text')).toHaveValue('Second');
+  expect(wiki.getByLabelText('My draft')).toHaveValue('First');
+  patch.mockResolvedValueOnce(Response.json({ ...note, data: { body: 'First' } }));
+  await fireEvent.click(wiki.getByRole('button', { name: 'Save my draft' }));
+  await flushPendingWrites();
+  expect(patch).toHaveBeenLastCalledWith('/api/notes/entries/n', { body: 'First', expectedBody: 'Second' });
+  expect(get(entities).find(row => row.id === note.id)?.data.body).toBe('First');
+  await drainPendingCommit(true);
+});
+
+it('keeps both texts on a note precondition conflict and never drains over the saved text', async () => {
+  patch.mockResolvedValueOnce(Response.json({ ...note, data: { body: 'Second' } }, { status: 409 }));
+  const ui = await attachedNote();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  expect.soft(patch).toHaveBeenCalledWith('/api/notes/entries/n', { body: 'First', expectedBody: 'Original' });
+  expect(await ui.findByLabelText('Saved text')).toHaveValue('Second');
+  expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('First');
+  await expect(drainPendingCommit(true)).rejects.toThrow(/changed elsewhere/);
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
+  await drainPendingCommit(true);
+  await flushPendingWrites();
+  expect(patch).toHaveBeenCalledOnce();
 });

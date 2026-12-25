@@ -372,7 +372,17 @@
 		</div>
 	{/if}
 
-	{#if editor.failed}
+	{#if editor.conflict}
+		<div class="field-error">
+			<p role="alert">This {entity?.type === 'Note' ? 'note' : 'entry'} changed elsewhere.
+				{readOnly ? 'Choose Edit to compare the texts.' : 'Compare the saved text with your draft and choose which to keep.'}</p>
+			{#if !readOnly}
+				<label>Saved text<textarea readonly value={editor.conflict.saved}></textarea></label>
+				<button type="button" onclick={editor.cancel}>Use saved text</button>
+				<button type="button" onclick={editor.keepDraft}>Save my draft</button>
+			{/if}
+		</div>
+	{:else if editor.failed}
 		<p class="field-error" role="alert">
 			Couldn't save this change.
 			{#if readOnly}
@@ -547,6 +557,7 @@
 		font-size: 12px;
 		margin-top: 4px;
 	}
+	.field-error textarea { display: block; width: 100%; box-sizing: border-box; }
 	.retry {
 		margin-left: 6px;
 		background: transparent;

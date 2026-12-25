@@ -10,7 +10,7 @@
 <script lang="ts">
 	import { setContext, onDestroy, tick } from 'svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
-	import { missingEntryDrafts } from '$lib/util/pending-commit.js';
+	import { conflictingDrafts, missingEntryDrafts } from '$lib/util/pending-commit.js';
 	import { entities, entityLoadStatus, entitySnapshotReady } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -214,10 +214,20 @@
 		}
 		return out;
 	});
+	const conflicts = $derived(conflictingDrafts(entities, $entities));
 	const missing = $derived(missingEntryDrafts(entities, $entities));
 </script>
 
 {#snippet recovery()}
+	{#each conflicts as { owner, value, saved } (owner)}
+		<section class="recovery" aria-label="Compare Wiki drafts">
+			<p role="alert">{owner.name} – {owner.field ?? 'title'} changed elsewhere. Compare the saved text with your draft below and choose which to keep.</p>
+			<label>Saved text<textarea readonly value={saved}></textarea></label>
+			<label>My draft<textarea readonly {value}></textarea></label>
+			<button type="button" onclick={owner.cancel}>Use saved text</button>
+			<button type="button" onclick={owner.keepDraft}>Save my draft</button>
+		</section>
+	{/each}
 	{#if missing.length}
 		<section class="recovery" aria-label="Unsaved Wiki drafts">
 			<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
