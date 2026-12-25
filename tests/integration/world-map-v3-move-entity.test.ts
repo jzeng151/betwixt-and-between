@@ -1,14 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { drizzle } from 'drizzle-orm/pglite';
-import { PGlite } from '@electric-sql/pglite';
-import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { createTestDb, type TestDb } from '../helpers/test-db.js';
 import * as schema from '../../src/lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { createMapEvent, undoLatestMapEvent, listMapEvents } from '../../src/lib/server/world-map-v3.js';
-import type { Db } from '../../src/lib/server/intervals.js';
 
 // Slice 4 PR-F (D5) — move_entity validator coverage.
 //
@@ -21,32 +15,7 @@ import type { Db } from '../../src/lib/server/intervals.js';
 //   - D-PRF-9 window: keyframe t_position must fall in the placement's active
 //     window [start, end); out-of-window is rejected at write.
 
-const __dirname = fileURLToPath(new URL('.', import.meta.url));
-const MIGRATIONS_DIR = join(__dirname, '..', '..', 'drizzle');
-
-function loadMigrations(): string[] {
-	const files = readdirSync(MIGRATIONS_DIR)
-		.filter((f) => f.endsWith('.sql'))
-		.sort();
-	const out: string[] = [];
-	for (const f of files) {
-		const sql = readFileSync(join(MIGRATIONS_DIR, f), 'utf8');
-		const parts = sql
-			.split('--> statement-breakpoint')
-			.map((s) => s.trim())
-			.filter(Boolean);
-		out.push(...parts);
-	}
-	return out;
-}
-
-// `db` keeps drizzle's inferred (loose-schema) type so direct .insert() calls
-// type-check; `serverDb()` casts it to the schema-bound `Db` the server fns
-// want. createMapEvent's signature is stricter than drizzle's runtime shape, so
-// the cast is a test-only bridge (same engine, PGlite).
-let db: ReturnType<typeof drizzle>;
-let client: PGlite;
-const serverDb = (): Db => db as unknown as Db;
+let db: TestDb;
 let userId: string;
 let otherUserId: string;
 let locationId: string;
@@ -75,12 +44,7 @@ async function newEntity(
 }
 
 beforeEach(async () => {
-	client = new PGlite({ extensions: { btree_gist } });
-	await client.waitReady;
-	db = drizzle(client, { schema });
-	for (const stmt of loadMigrations()) {
-		await client.exec(stmt);
-	}
+	db = await createTestDb();
 
 	userId = await newUser();
 	otherUserId = await newUser();
@@ -107,10 +71,6 @@ beforeEach(async () => {
 	placementId = p.id;
 });
 
-afterEach(async () => {
-	await client.close();
-});
-
 const validPayload = (pid: string) => ({
 	placement_id: pid,
 	position: { x: 0.25, y: 0.75 },
@@ -119,7 +79,7 @@ const validPayload = (pid: string) => ({
 
 describe('move_entity validator — happy path', () => {
 	it('accepts a valid keyframe for a default-window placement', async () => {
-		const ev = await createMapEvent(serverDb(), userId, worldMapId, {
+		const ev = await createMapEvent(db, userId, worldMapId, {
 			tPosition: 3,
 			kind: 'move_entity',
 			payloadJsonb: validPayload(placementId)
@@ -128,7 +88,7 @@ describe('move_entity validator — happy path', () => {
 	});
 
 	it('accepts ease_in_out tween', async () => {
-		const ev = await createMapEvent(serverDb(), userId, worldMapId, {
+		const ev = await createMapEvent(db, userId, worldMapId, {
 			tPosition: 3,
 			kind: 'move_entity',
 			payloadJsonb: { ...validPayload(placementId), tween: 'ease_in_out' }
@@ -140,7 +100,7 @@ describe('move_entity validator — happy path', () => {
 describe('move_entity validator — payload shape (400)', () => {
 	it('rejects a non-uuid placement_id', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: { placement_id: 'not-a-uuid', position: { x: 0.1, y: 0.1 }, tween: 'linear' }
@@ -150,7 +110,7 @@ describe('move_entity validator — payload shape (400)', () => {
 
 	it('rejects an unknown tween', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: { placement_id: placementId, position: { x: 0.1, y: 0.1 }, tween: 'bounce' }
@@ -160,7 +120,7 @@ describe('move_entity validator — payload shape (400)', () => {
 
 	it('rejects a non-finite position coordinate', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: { placement_id: placementId, position: { x: Number.NaN, y: 0.1 }, tween: 'linear' }
@@ -170,7 +130,7 @@ describe('move_entity validator — payload shape (400)', () => {
 
 	it('rejects a position coordinate outside [0,1]', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: { placement_id: placementId, position: { x: 1.5, y: 0.1 }, tween: 'linear' }
@@ -180,7 +140,7 @@ describe('move_entity validator — payload shape (400)', () => {
 
 	it('rejects a missing position object', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: { placement_id: placementId, tween: 'linear' }
@@ -197,7 +157,7 @@ describe('move_entity validator — cross-scope (D-PRF-8)', () => {
 			.values({ id: crypto.randomUUID(), storyId: userId, placeableId, locationId: otherLocation, x: 0.5, y: 0.5 })
 			.returning();
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(foreign.id)
@@ -213,7 +173,7 @@ describe('move_entity validator — cross-scope (D-PRF-8)', () => {
 			.values({ id: crypto.randomUUID(), storyId: otherUserId, placeableId, locationId, x: 0.5, y: 0.5 })
 			.returning();
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(foreign.id)
@@ -227,7 +187,7 @@ describe('move_entity validator — cross-scope (D-PRF-8)', () => {
 			.values({ storyId: userId, name: 'NoLoc' })
 			.returning();
 		await expect(
-			createMapEvent(serverDb(), userId, noLocMap.id, {
+			createMapEvent(db, userId, noLocMap.id, {
 				tPosition: 3,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(placementId)
@@ -257,7 +217,7 @@ describe('move_entity validator — window (D-PRF-9)', () => {
 	});
 
 	it('accepts a keyframe inside the window', async () => {
-		const ev = await createMapEvent(serverDb(), userId, worldMapId, {
+		const ev = await createMapEvent(db, userId, worldMapId, {
 			tPosition: 5,
 			kind: 'move_entity',
 			payloadJsonb: validPayload(windowedId)
@@ -266,7 +226,7 @@ describe('move_entity validator — window (D-PRF-9)', () => {
 	});
 
 	it('accepts a keyframe at the window start (inclusive)', async () => {
-		const ev = await createMapEvent(serverDb(), userId, worldMapId, {
+		const ev = await createMapEvent(db, userId, worldMapId, {
 			tPosition: 2,
 			kind: 'move_entity',
 			payloadJsonb: validPayload(windowedId)
@@ -276,7 +236,7 @@ describe('move_entity validator — window (D-PRF-9)', () => {
 
 	it('rejects a keyframe at the window end (exclusive)', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 8,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(windowedId)
@@ -286,7 +246,7 @@ describe('move_entity validator — window (D-PRF-9)', () => {
 
 	it('rejects a keyframe before the window', async () => {
 		await expect(
-			createMapEvent(serverDb(), userId, worldMapId, {
+			createMapEvent(db, userId, worldMapId, {
 				tPosition: 1,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(windowedId)
@@ -302,19 +262,19 @@ describe('move_entity validator — window (D-PRF-9)', () => {
 // live set, and undoing on an empty history is a clean no-op.
 describe('move_entity undo (D-PRF-11)', () => {
 	async function liveMoveCount(): Promise<number> {
-		const { rows } = await listMapEvents(serverDb(), userId, worldMapId, {});
+		const { rows } = await listMapEvents(db, userId, worldMapId, {});
 		return rows.filter((r) => r.kind === 'move_entity').length;
 	}
 
 	it('author then undo removes the keyframe from the live set', async () => {
-		await createMapEvent(serverDb(), userId, worldMapId, {
+		await createMapEvent(db, userId, worldMapId, {
 			tPosition: 3,
 			kind: 'move_entity',
 			payloadJsonb: validPayload(placementId)
 		});
 		expect(await liveMoveCount()).toBe(1);
 
-		const undone = await undoLatestMapEvent(serverDb(), userId, worldMapId);
+		const undone = await undoLatestMapEvent(db, userId, worldMapId);
 		expect(undone.map((e) => e.kind)).toContain('move_entity');
 		expect(await liveMoveCount()).toBe(0);
 	});
@@ -322,7 +282,7 @@ describe('move_entity undo (D-PRF-11)', () => {
 	it('undo of a middle keyframe leaves the others live (LIFO pop of the latest)', async () => {
 		// Three keyframes for the default-window placement at distinct T.
 		for (const t of [2, 4, 6]) {
-			await createMapEvent(serverDb(), userId, worldMapId, {
+			await createMapEvent(db, userId, worldMapId, {
 				tPosition: t,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(placementId)
@@ -332,7 +292,7 @@ describe('move_entity undo (D-PRF-11)', () => {
 		// Undo pops the most recently committed keyframe; the other two survive
 		// and the projection re-spans across them (verified at the fold in the
 		// projection-movement unit suite).
-		await undoLatestMapEvent(serverDb(), userId, worldMapId);
+		await undoLatestMapEvent(db, userId, worldMapId);
 		expect(await liveMoveCount()).toBe(2);
 	});
 });
@@ -353,7 +313,7 @@ describe('move_entity does not auto-anchor (D-PRF-1)', () => {
 	it('authoring several move_entity keyframes creates zero synthetic anchors', async () => {
 		expect(await syntheticAnchorCount()).toBe(0);
 		for (const t of [1, 2, 3, 4]) {
-			await createMapEvent(serverDb(), userId, worldMapId, {
+			await createMapEvent(db, userId, worldMapId, {
 				tPosition: t,
 				kind: 'move_entity',
 				payloadJsonb: validPayload(placementId)

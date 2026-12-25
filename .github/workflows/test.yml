@@ -16,10 +16,6 @@ jobs:
           POSTGRES_PASSWORD: disposable-deploy-test
         ports: ['127.0.0.1:5432:5432']
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
-    # `npm test` (vitest unit + PGlite-backed integration) now runs ~9.5 min in
-    # CI as the suite has grown; check+test+build+size was overrunning the old
-    # 10-min wall and cancelling `npm run build` mid-step. Match the e2e job's
-    # 20-min budget — the steps all pass, they just need the wall-clock.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -45,7 +41,14 @@ jobs:
   # fixed socket; no Postgres service needed). Do NOT set BETWIXT_E2E_PGLITE here —
   # the config supplies it to the preview subprocess; the prod deploy build in
   # deploy.yml is what must keep it empty.
+  #
+  # Specs share one database, so each runner keeps a single worker and the suite
+  # is split across runners instead. Every shard has its own build and PGlite.
   e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -56,4 +59,4 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npx playwright install --with-deps firefox
-      - run: npm run test:e2e
+      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}

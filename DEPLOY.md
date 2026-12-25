@@ -8,7 +8,7 @@ GitHub Actions use Node 24 and pin runners to Ubuntu 24.04. Upgrade the runner i
 
 ## Deploy pipeline
 
-On pushes to `main` and manual dispatches of `main`, [deploy.yml](.github/workflows/deploy.yml) runs Firefox E2E, type checks, Vitest, release tests and a production build. It checks the ref is still current, [verifies and migrates Neon](#migrations), then publishes the Worker. Main releases share one queue. A newer run does not cancel an active release; GitHub may replace a pending run.
+On pushes to `main` and manual dispatches of `main`, [deploy.yml](.github/workflows/deploy.yml) runs Firefox E2E (four shards) in parallel with type checks, Vitest and release tests. Once all pass, it creates a production build. It checks the ref is still current, [verifies and migrates Neon](#migrations), then publishes the Worker. Main releases share one queue. A newer run does not cancel an active release; GitHub may replace a pending run.
 
 `npm run deploy` uses an authenticated GitHub CLI to dispatch the workflow for **remote main**, not the current checkout. It needs Actions write access, not local production credentials. Run it without arguments, with `GH_REPO` unset. Treat this as a live command: npm can consume flags before they reach the script. The launcher rejects `--preview`, `--check` and `--dry-run`; for local checks use `npm run test:deploy` instead. Dispatch confirms submission only; check **Actions → deploy** for the result. Do not use a direct `wrangler deploy` to bypass the gate.
 

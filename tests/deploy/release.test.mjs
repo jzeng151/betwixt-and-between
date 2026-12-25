@@ -67,6 +67,23 @@ test('manual deploy propagates gh failure and fails if the CLI cannot start', as
   assert.throws(() => dispatch([], {}, () => ({ status: null, error: missing })), /gh ENOENT/);
 });
 
+test('a release waits for every gate, and no gate can pass without running its tests', () => {
+  const jobs = Object.fromEntries(workflow.slice(workflow.indexOf('\njobs:\n')).split(/^  (?=[\w-]+:\n)/m)
+    .slice(1).map(job => [job.slice(0, job.indexOf(':')), job]));
+  assert.deepEqual(Object.keys(jobs), ['e2e', 'verify', 'deploy']);
+  assert.match(jobs.deploy, /^    needs: \[e2e, verify\]$/m);
+  for (const command of ['check', 'test', 'test:deploy']) {
+    assert.ok(jobs.verify.includes(`      - run: npm ${command === 'test' ? '' : 'run '}${command}\n`), command);
+  }
+  // The total comes from the matrix, so adding a shard can't leave tests unrun.
+  assert.match(jobs.e2e, /^        shard: \[1, 2, 3, 4\]$/m);
+  assert.match(jobs.e2e, /run: npm run test:e2e -- --shard=\$\{\{ matrix\.shard \}\}\/\$\{\{ strategy\.job-total \}\}$/m);
+  assert.doesNotMatch(jobs.e2e + jobs.verify, /continue-on-error|always\(\)|\|\||secrets\./);
+  for (const job of Object.values(jobs)) {
+    assert.deepEqual(job.match(/^    if: .*$/gm), ["    if: github.ref == 'refs/heads/main'"]);
+  }
+});
+
 test('push and manual releases share one non-cancelling, fail-closed migration gate', () => {
   assert.match(workflow, /push:\n    branches: \[main\]/);
   assert.match(workflow, /group: deploy-\$\{\{ github.ref \}\}\n  cancel-in-progress: false/);
