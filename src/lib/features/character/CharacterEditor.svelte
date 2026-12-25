@@ -36,7 +36,10 @@
       : characters
   );
 
+  let creating = $state(false);
   async function createCharacter() {
+    if (creating) return;
+    creating = true;
     createError = '';
     try {
       const created = await entities.createEntity('Character', 'New Character');
@@ -56,6 +59,8 @@
       // network or 500 from the server — user gets a brief notice and can
       // retry. Self-clears on the next attempt.
       createError = "Couldn't create character.";
+    } finally {
+      creating = false;
     }
   }
 
@@ -228,7 +233,7 @@
         {/if}
       {:else}
         <button class="select-toggle-btn" onclick={() => (selecting = true)}>Select</button>
-        <button class="create-btn" onclick={createCharacter}>+ New</button>
+        <button class="create-btn" disabled={creating} onclick={createCharacter}>+ New</button>
       {/if}
     </div>
 

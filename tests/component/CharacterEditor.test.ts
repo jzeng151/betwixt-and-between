@@ -276,6 +276,22 @@ describe('CharacterEditor — list mode create', () => {
 		}) as unknown as typeof fetch;
 	});
 
+	it('only creates one character when + New is activated twice during a save', async () => {
+		let release!: (response: Response) => void;
+		const pending = new Promise<Response>(resolve => { release = resolve; });
+		vi.mocked(fetch).mockReturnValue(pending);
+		const { getByText } = render(CharacterEditor, { winId: 'w1', entityId: null });
+		const create = getByText('+ New');
+		create.click();
+		create.click();
+		await tick();
+		expect.soft(create).toBeDisabled();
+		release(makeResponse(newChar));
+		await waitFor(() => expect(create).toBeEnabled());
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(openEntity).toHaveBeenCalledTimes(1);
+	});
+
 	it('clicking "+ New" POSTs a new character and opens it', async () => {
 		const { getByText } = render(CharacterEditor, {
 			props: { winId: 'w1', entityId: null }
