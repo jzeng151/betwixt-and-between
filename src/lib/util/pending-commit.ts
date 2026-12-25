@@ -4,7 +4,7 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
-import { failedWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
 export interface EditableFieldHandle {
 	/** Commits the current draft (if dirty) to the entity store and
@@ -26,7 +26,13 @@ export function unregisterDirtyField(handle: EditableFieldHandle): void {
 // Drafts belong to this document, not the lifetime of a particular Wiki window.
 interface Draft {
 	value: string;
-	owner: EditableFieldHandle;
+	owner: EditableFieldHandle & {
+		entities: EntityStore;
+		id: string;
+		field?: string;
+		name: string;
+		cancel: () => void;
+	};
 	failedValue?: string;
 	saving?: Promise<void>;
 }
@@ -64,16 +70,32 @@ function entryKey(entities: EntityStore, id: string) {
 	return `${storeIds.get(entities)}:entity:${id}:`;
 }
 
+export function retireEntryDrafts(entities: EntityStore, id: string) {
+	for (const [key, { owner }] of drafts) {
+		if (owner.entities !== entities || owner.id !== id) continue;
+		submitted.delete(key);
+		owner.cancel();
+	}
+}
+
+// A missing row alone isn't evidence of deletion. Keep the text reachable
+// even when the last snapshot no longer has an editor to show it in.
+export function missingEntryDrafts(entities: EntityStore, rows: { id: string }[]) {
+	return [...drafts.values()].filter(({ owner, saving }) =>
+		owner.entities === entities && !saving && !rows.some(row => row.id === owner.id)
+	);
+}
+
 export function entityField(entities: EntityStore, id: string, field?: string) {
 	const suffix = field === undefined ? 'name' : `data:${field}`;
 	const key = entryKey(entities, id) + suffix;
 	const retryKey = `entity:${id}:${suffix}`;
-	const owner = { commitNow };
+	const owner = { entities, id, field, name: '', commitNow, cancel };
 
 	async function write(value: string) {
 		// Read siblings at dispatch, even for a retry after the editor has closed.
 		const entity = get(entities).find(row => row.id === id);
-		if (!entity) throw new Error('Could not find this entry. Check it before trying again.');
+		if (!entity) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 		if (field === undefined) {
 			const name = value.trim();
 			if (name) await entities.updateEntity(id, { name }, retryKey);
@@ -85,14 +107,19 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 	async function commitNow() {
 		const draft = drafts.get(key);
 		if (!draft || draft.saving) return draft?.saving;
-		const attempt = { owner, value: draft.value, saving: write(draft.value) };
+		const attempt = { owner: draft.owner, value: draft.value, saving: write(draft.value) };
 		submitted.set(key, attempt);
 		setDraft(key, attempt);
 		try {
 			await attempt.saving;
 			if (drafts.get(key) === attempt) setDraft(key);
 		} catch (error) {
-			if (drafts.get(key) === attempt) setDraft(key, { owner, value: attempt.value, failedValue: attempt.value });
+			// A PATCH can finish after its entry was successfully deleted.
+			if (!drafts.has(key)) {
+				cancel();
+				return;
+			}
+			if (drafts.get(key) === attempt) setDraft(key, { ...draft, failedValue: attempt.value });
 			throw error;
 		} finally {
 			if (submitted.get(key) === attempt) submitted.delete(key);
@@ -113,6 +140,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		},
 		edit(value: string, current: string) {
 			// When the rollback read fails, the store still shows the rejected edit.
+			owner.name ||= get(entities).find(row => row.id === id)?.name ?? '';
 			const failedValue = drafts.get(key)?.failedValue;
 			if (value === current && value !== failedValue) cancel();
 			else setDraft(key, { owner, value, failedValue });
@@ -121,7 +149,8 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		save(retry = false) {
 			const draft = drafts.get(key);
 			if (!draft || (!retry && (draft.failedValue === draft.value || draft.owner !== owner))) return;
-			void commitNow().catch(() => {}); // Failure stays on the field for Retry.
+			// Sign-out must wait for failure handling as well as the request.
+			void trackWrite(commitNow().catch(() => {}));
 		}
 	};
 }

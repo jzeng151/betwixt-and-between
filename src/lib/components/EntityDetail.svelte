@@ -42,7 +42,7 @@
 	import { onDestroy } from 'svelte';
 	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
-	import { entityField } from '$lib/util/pending-commit.js';
+	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
@@ -240,7 +240,9 @@
 		deleting = true;
 		deleteError = null;
 		try {
-			await persistedEntities.deleteEntity(entity.id);
+			const id = entity.id;
+			await persistedEntities.deleteEntity(id);
+			retireEntryDrafts(persistedEntities, id);
 			confirmingDelete = false;
 			onClose?.();
 		} catch (err) {

@@ -10,6 +10,7 @@
 <script lang="ts">
 	import { setContext, onDestroy, tick } from 'svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
+	import { missingEntryDrafts } from '$lib/util/pending-commit.js';
 	import { entities, entityLoadStatus, entitySnapshotReady } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -213,7 +214,24 @@
 		}
 		return out;
 	});
+	const missing = $derived(missingEntryDrafts(entities, $entities));
 </script>
+
+{#snippet recovery()}
+	{#if missing.length}
+		<section class="recovery" aria-label="Unsaved Wiki drafts">
+			<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
+			<button type="button" disabled={$entityLoadStatus === 'loading'} onclick={() => entities.load().catch(() => {})}>Reload entries</button>
+			{#each missing as { owner, value } (owner)}
+				<label>
+					{owner.name} – {owner.field ?? 'title'}
+					<textarea readonly {value}></textarea>
+				</label>
+				<button type="button" onclick={owner.cancel}>Discard draft</button>
+			{/each}
+		</section>
+	{/if}
+{/snippet}
 
 {#if !$entitySnapshotReady}
 	<div class="empty-state">
@@ -226,6 +244,7 @@
 	</div>
 {:else if totalSidebarEntities === 0}
 	<div class="empty-state">
+		{@render recovery()}
 		<p>Your wiki is empty. Start with a character or location.</p>
 		<div class="empty-actions">
 			<button disabled={creating} onclick={() => createEntry('Character')}>Create a character</button>
@@ -249,6 +268,7 @@
 			</div>
 
 			<div class="sidebar-list">
+				{@render recovery()}
 				{#each grouped as group (group.type)}
 					<div class="type-group" style="--type-color: {getEntityTypeColor(group.type)}">
 						<div class="type-divider">
@@ -318,6 +338,15 @@
 {/if}
 
 <style>
+	.recovery {
+		display: grid;
+		padding: 10px;
+		gap: 8px;
+		overflow: auto;
+		overflow-wrap: anywhere;
+	}
+	.recovery textarea { display: block; box-sizing: border-box; width: 100%; }
+
 	.wiki-layout {
 		display: flex;
 		height: 100%;

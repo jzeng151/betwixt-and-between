@@ -5,7 +5,8 @@ import EntityLink from '$lib/components/EntityLink.svelte';
 import { WIKI_NAV } from '$lib/contexts/wiki-nav.js';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
 import { entities } from '$lib/stores/entities.js';
-import { failedWrites } from '$lib/stores/pending-writes.js';
+import Wiki from '$lib/components/apps/Wiki.svelte';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { drainPendingCommit, _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
 
 const alpha = { id: 'a', type: 'Location', name: 'Alpha', data: { body: 'Mill', synopsis: 'Upstream' } };
@@ -254,4 +255,102 @@ it('keeps the failed value retryable when offline edits return to the optimistic
   }));
   await waitFor(() => expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true));
   expect(get(failedWrites)).toEqual([]);
+});
+
+async function failBody() {
+  const ui = openAlpha();
+  patch.mockResolvedValueOnce(failure());
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await ui.retry();
+  expect(get(failedWrites)).toHaveLength(1);
+  return ui;
+}
+
+async function confirmDelete(ui: ReturnType<typeof openAlpha>) {
+  await fireEvent.click(ui.getByRole('button', { name: 'Delete location' }));
+  await fireEvent.click(ui.getByRole('button', { name: 'Delete' }));
+}
+
+it('releases the deleted entry’s drafts for story switching and sign-out only after confirmation', async () => {
+  const ui = await failBody();
+  const closed = vi.fn();
+  await ui.rerender({ entityId: 'a', initialMode: 'edit', onClose: closed });
+  const online = fetch;
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+    init?.method === 'DELETE' ? pending : online(url, init));
+  await type(ui.title(), 'Last edit');
+  await confirmDelete(ui);
+  await waitFor(() => expect(ui.body()).toBeNull());
+  expect(get(failedWrites)).toHaveLength(1);
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  release(new Response(null, { status: 204 }));
+  await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+  expect.soft(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  expect.soft(get(failedWrites)).toEqual([]);
+  await expect(drainPendingCommit(true)).resolves.toBeUndefined();
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+  expect(patch).toHaveBeenCalledOnce();
+});
+
+it('keeps the draft and failure record when deletion rolls back', async () => {
+  const ui = await failBody();
+  const online = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+    init?.method === 'DELETE' ? Promise.resolve(failure()) : online(url, init));
+  await confirmDelete(ui);
+  await ui.findByText('Unavailable');
+  expect(ui.body()).toHaveValue('Waterwheel');
+  expect(get(failedWrites).some(failure => failure.retryKey === 'entity:a:data:body')).toBe(true);
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  await fireEvent.click(await ui.retry());
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+});
+
+it('lets the writer recover or discard a missing entry’s text even in an empty Wiki', async () => {
+  const ui = await failBody();
+  ui.unmount();
+  const online = fetch;
+  vi.stubGlobal('fetch', () => Promise.resolve(Response.json([])));
+  await entities.load();
+  const wiki = render(Wiki, { entityId: null, windowId: 'wiki' });
+  await expect(drainPendingCommit(true)).rejects.toThrow(/Wiki/);
+  expect(wiki.getByDisplayValue('Waterwheel')).toBeVisible();
+  vi.stubGlobal('fetch', online);
+  await fireEvent.click(wiki.getByRole('button', { name: 'Reload entries' }));
+  await waitFor(() => expect(wiki.queryByDisplayValue('Waterwheel')).toBeNull());
+  const restored = openAlpha();
+  expect(restored.body()).toHaveValue('Waterwheel');
+  restored.unmount();
+  vi.stubGlobal('fetch', () => Promise.resolve(Response.json([beta])));
+  await entities.load();
+  await fireEvent.click(wiki.getByRole('button', { name: 'Discard draft' }));
+  expect(wiki.queryByDisplayValue('Waterwheel')).toBeNull();
+  await drainPendingCommit(true);
+  await flushPendingWrites();
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+});
+
+it('ignores a late PATCH failure for a deleted entry without clearing another entry’s failure', async () => {
+  const ui = openAlpha();
+  const closed = vi.fn();
+  await ui.rerender({ entityId: 'a', initialMode: 'edit', onClose: closed });
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  const other = { message: 'Another failure', retryKey: 'entity:b:data:body' };
+  failedWrites.set([other]);
+  await confirmDelete(ui);
+  await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+  const reload = vi.fn().mockResolvedValue(Response.json([beta]));
+  vi.stubGlobal('fetch', reload);
+  release(failure());
+  await waitFor(() => expect(reload).toHaveBeenCalledWith('/api/entities'));
+  await waitFor(() => expect(get(failedWrites)).toEqual([other]));
+  await drainPendingCommit(true);
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
 });
