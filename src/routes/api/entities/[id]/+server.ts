@@ -131,6 +131,9 @@ export const PATCH: RequestHandler = async (event) => {
  * to reparent the act's scenes to another act before cascade-deleting
  * (D9/7B). Without the param, scenes cascade-delete via FK. Either way,
  * surviving intervals are recomputed.
+ * Optional expectedSceneIds=<comma-separated UUIDs> lists the scenes shown
+ * at confirmation (empty string means none). If supplied, either operation
+ * requires the same set under the story lock; omission skips this check.
  *
  * P2-3 fix: when reparenting, intervals' start_act_id / end_act_id are
  * updated for any interval anchored to a reparented scene.
@@ -139,6 +142,9 @@ export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
+	const shown = event.url.searchParams.get('expectedSceneIds');
+	const expected = new Set(shown ? shown.toLowerCase().split(',') : []);
+	if (![...expected].every(isUuid)) error(400, 'Invalid scene list. Review the act and try again.');
 	const requestedTarget = event.url.searchParams.get('moveScenesTo');
 	if (requestedTarget !== null && !isUuid(requestedTarget)) error(400, 'Choose a valid act for the scenes.');
 
@@ -158,6 +164,16 @@ export const DELETE: RequestHandler = async (event) => {
 			moveScenesTo = target.id;
 		}
 
+		const sourceScenes = entity.type === 'Act' && (moveScenesTo || shown !== null)
+			? await tx.select({ id: entities.id }).from(entities)
+				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, entity.id)))
+				.orderBy(entities.position, entities.createdAt)
+			: [];
+		if (entity.type === 'Act' && shown !== null &&
+			(sourceScenes.length !== expected.size || sourceScenes.some(s => !expected.has(s.id)))) {
+			error(409, 'The scenes in this act have changed. Nothing was deleted. Review the act and try again.');
+		}
+
 		const preSnapshot =
 			entity.type === 'Act' ? await snapshotActOrdering(tx, storyId) : undefined;
 
@@ -171,11 +187,6 @@ export const DELETE: RequestHandler = async (event) => {
 
 		if (moveScenesTo && entity.type === 'Act') {
 			// Count target's existing scenes to compute append offset.
-			const sourceScenes = await tx
-				.select()
-				.from(entities)
-				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, entity.id)))
-				.orderBy(entities.position, entities.createdAt);
 			const { count: offset } = await reserveTimelineSlot(tx, storyId, moveScenesTo, null);
 
 			targetSceneCount = offset + sourceScenes.length;

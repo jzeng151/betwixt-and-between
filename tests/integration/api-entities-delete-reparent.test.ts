@@ -361,6 +361,35 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		expect(await currentDb.select().from(entities).where(eq(entities.id, scene.id))).toEqual([scene]);
 	});
 
+	it.each(['cascade', 'reparent'])('protects scenes added after the delete prompt (%s)', async mode => {
+		const id = acts.act1;
+		const shown = await scene(id, 'Shown', 0);
+		const added = await scene(id, 'Added', 1);
+		const url = new URL(`http://localhost/api/entities/${id}`);
+		if (mode === 'reparent') url.searchParams.set('moveScenesTo', acts.act0);
+		const remove = (ids: string) => {
+			url.searchParams.set('expectedSceneIds', ids);
+			return idRoute.DELETE(mkEvent({ params: { id }, url }));
+		};
+		const before = await snapshot();
+		for (const seen of [shown, '', `${shown},${crypto.randomUUID()}`]) {
+			await expect(remove(seen)).rejects.toMatchObject({
+				status: 409, body: { message: expect.stringMatching(/scenes.*review/i) }
+			});
+			expect(await snapshot()).toEqual(before);
+		}
+		await expect(remove('invalid')).rejects.toMatchObject({ status: 400 });
+		expect((await remove(`${added.toUpperCase()},${shown}`)).status).toBe(204);
+		const scenes = await currentDb.select().from(entities).where(eq(entities.type, 'Scene'));
+		expect(scenes.map(s => s.parentId)).toEqual(mode === 'reparent' ? [acts.act0, acts.act0] : []);
+	});
+
+	it('accepts an explicitly empty list when the act still has no scenes', async () => {
+		const id = acts.act0;
+		const url = new URL(`http://localhost/api/entities/${id}?expectedSceneIds=`);
+		expect((await idRoute.DELETE(mkEvent({ params: { id }, url }))).status).toBe(204);
+	});
+
 	it('rejects moving scenes back into the deleted act regardless of ID case', async () => {
 		const [scene] = await currentDb.insert(entities).values({
 			storyId: userId, type: 'Scene', name: 'Keep', parentId: acts.act1
