@@ -424,9 +424,10 @@ export async function reserveTimelineSlot(
 }
 
 /**
- * Compare only collisions introduced by this scene edit. Existing overlaps in
- * the story must not block unrelated edits or cause silent cleanup. Include
- * siblings: changing the scene count can change their boundaries too.
+ * Only merge spans with the same dates AND the same anchors. A frozen
+ * fraction and a scene can coincide today but separate on the next move.
+ * Reject a new overlap or a new tie rather than lose either span. Leave
+ * unrelated historical overlaps alone, including those in sibling scenes.
  */
 export async function watchSceneOverlaps(db: Db, storyId: string, actIds: string[]) {
 	const other = alias(intervals, 'other');
@@ -438,18 +439,22 @@ export async function watchSceneOverlaps(db: Db, storyId: string, actIds: string
 			and(inArray(intervals.startActId, actIds), isNotNull(intervals.startSceneId)),
 			and(inArray(intervals.endActId, actIds), isNotNull(intervals.endSceneId))
 		)));
-	const before = new Set((await collisions()).map(({ range, sibling }) => `${range.id}:${sibling.id}`));
+	const before = new Map((await collisions()).map(({ range, sibling }) => [
+		`${range.id}:${sibling.id}`,
+		range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition
+	]));
 	return async () => {
 		const absorbed = new Set<string>();
 		for (const { range, sibling } of await collisions()) {
-			if (before.has(`${range.id}:${sibling.id}`)) continue;
-			// As in updateInterval, the edited range owns tied endpoints. Never
-			// absorb a different extent or discard a separate scene anchor.
-			if (range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition &&
-				!sibling.startSceneId && !sibling.endSceneId) {
-				absorbed.add(sibling.id);
+			const wasEqual = before.get(`${range.id}:${sibling.id}`);
+			const equal = range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition;
+			if (equal && range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
+				range.startSceneId === sibling.startSceneId && range.endSceneId === sibling.endSceneId) {
+				// The self-join can return both directions. Always keep the same row.
+				absorbed.add(range.id > sibling.id ? range.id : sibling.id);
 				continue;
 			}
+			if (wasEqual !== undefined && (!equal || wasEqual)) continue;
 			const [entity] = await db.select({ name: entities.name }).from(entities)
 				.where(and(eq(entities.storyId, storyId), eq(entities.id, range.entityId)));
 			error(409, `This move would give "${entity.name}" overlapping time spans. Nothing was saved. ` +

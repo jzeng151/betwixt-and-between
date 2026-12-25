@@ -262,10 +262,15 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		expect(row.endPosition).toBeCloseTo(earlier ? 1 : 1 + 2 / 3);
 	});
 
+	const snapshot = () => Promise.all([
+		currentDb.select().from(entities).orderBy(entities.id),
+		currentDb.select().from(intervals).orderBy(intervals.id)
+	]);
+
 	for (const action of ['move scene', 'move scenes on act deletion']) {
-		async function move(sceneId: string) {
+		async function move(sceneId: string, position = 0) {
 			if (action === 'move scene') {
-				return idRoute.PATCH(mkEvent({ params: { id: sceneId }, body: { parentId: acts.act0, position: 0 } }));
+				return idRoute.PATCH(mkEvent({ params: { id: sceneId }, body: { parentId: acts.act0, position } }));
 			}
 			const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
 			return idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }));
@@ -280,14 +285,49 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			}, userId);
 		}
 
-		it(`${action}: merges equal ranges, keeping the moved scene anchor and adjacent range`, async () => {
+		it(`${action}: protects a frozen range when a scene lands on the same dates`, async () => {
+			await scene(acts.act0, 'First', 0);
+			const second = await scene(acts.act0, 'Second', 1);
+			await writeInterval(currentDb, {
+				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: second, endSceneId: second
+			}, userId);
+			const moving = await seedMove();
+			await idRoute.DELETE(mkEvent({ params: { id: second } }));
+			const before = await snapshot();
+			expect(before[1]).toContainEqual(expect.objectContaining({
+				startPosition: 0.5, endPosition: 1, startSceneId: null, endSceneId: null
+			}));
+			await expect(move(moving.startSceneId!, 1)).rejects.toMatchObject({
+				status: 409, body: { message: expect.stringMatching(/overlap/i) }
+			});
+			expect(await snapshot()).toEqual(before);
+		});
+
+		it(`${action}: rejects equal dates with different anchors even after an earlier overlap`, async () => {
+			const s = await scene(acts.act0, 'S', 0);
+			const t = await scene(acts.act0, 'T', 1);
+			await scene(acts.act0, 'V', 2);
+			const u = await scene(acts.act1, 'U', 0);
+			const range = await writeInterval(currentDb, {
+				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: s, endSceneId: t
+			}, userId);
+			await timeline.splitInterval(currentDb, range.id, 1 / 3, userId);
+			await idRoute.DELETE(mkEvent({ params: { id: s } }));
+			const before = await snapshot();
+			expect(before[1].map(row => row.endPosition).sort()).toEqual([1 / 3, 1 / 2]);
+			await expect(move(u, 1)).rejects.toMatchObject({ status: 409 });
+			expect(await snapshot()).toEqual(before);
+		});
+
+		it(`${action}: merges only true duplicates and keeps adjacent time spans`, async () => {
 			const moved = await seedMove();
-			await writeInterval(currentDb, { entityId: ellie, startActId: acts.act0, endActId: acts.act0 }, userId);
+			const copy = crypto.randomUUID();
+			await currentDb.insert(intervals).values({ ...moved, id: copy });
 			const other = await writeInterval(currentDb, { entityId: ellie, startActId: acts.act2, endActId: acts.act2 }, userId);
 			await move(moved.startSceneId!);
 			const rows = await currentDb.select().from(intervals).orderBy(intervals.startPosition);
 			expect(rows).toMatchObject([
-				{ id: moved.id, startSceneId: moved.startSceneId, endSceneId: moved.endSceneId, startPosition: 0, endPosition: 1 },
+				{ startSceneId: moved.startSceneId, endSceneId: moved.endSceneId, startPosition: 0, endPosition: 1 },
 				{ id: other.id, startActId: acts.act2, endActId: acts.act2 }
 			]);
 		});
@@ -297,10 +337,6 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			await writeInterval(currentDb, {
 				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startPosition: 0.25, endPosition: 0.75
 			}, userId);
-			const snapshot = () => Promise.all([
-				currentDb.select().from(entities).orderBy(entities.id),
-				currentDb.select().from(intervals).orderBy(intervals.id)
-			]);
 			const before = await snapshot();
 			await expect(move(moved.startSceneId!)).rejects.toMatchObject({
 				status: 409, body: { message: expect.stringMatching(/overlap/i) }
