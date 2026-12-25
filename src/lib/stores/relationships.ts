@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { removalHistory } from '$lib/stores/pending-writes.js';
+import { removalHistory, rowWriteQueue } from '$lib/stores/pending-writes.js';
 import { writable } from 'svelte/store';
 import type { RelationshipType } from '$lib/server/db/schema.js';
 
@@ -21,30 +21,28 @@ export type Relationship = {
 function createRelationshipStore() {
 	const { subscribe, set, update } = writable<Relationship[]>([]);
 
-	// Monotonic load token. Structural Act/Scene edits each fire a load() after
-	// their PATCH; concurrent edits can have an earlier request resolve LAST and
-	// clobber newer positions with stale ones (the graph click-to-jump reads
-	// these bounds). Stamp each load and only commit if it's still the latest —
-	// out-of-order responses from superseded loads are dropped (Codex P2).
-	//
-	// Local mutations (create/update/delete) also bump the token: a mutation that
-	// commits while a structural-edit load() is still in flight would otherwise be
-	// overwritten when that older response lands and passes the staleness check.
-	// Bumping invalidates any in-flight load so the just-committed local state wins.
-	let loadSeq = 0;
+	const enqueue = rowWriteQueue();
 	const removals = removalHistory();
 	const deleting = new Set<string>();
-
+	// A confirmed edit supersedes only its own row. An unrelated edit must
+	// not cancel the read that restores a refused deletion.
+	let loading: Map<string, Relationship> | null = null;
 	async function load() {
-		const seq = ++loadSeq;
-		// The DELETE can finish before this snapshot arrives. Keep its omission
-		// local to this read so we can still install other refreshed rows.
-		const hidden = new Set(deleting);
-		const res = await storyFetch('/api/relationships');
-		if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
-		const data: Relationship[] = await res.json();
-		if (seq !== loadSeq) return; // a newer load() (or mutation) superseded this — drop it
-		set(data.filter((row) => !hidden.has(row.id)));
+		const changed = new Map<string, Relationship>();
+		loading = changed;
+		return removals.during(async (removed) => {
+			try {
+				const res = await storyFetch('/api/relationships');
+				if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
+				const data: Relationship[] = await res.json();
+				if (loading !== changed) return;
+				const rows = new Map(data.map((row) => [row.id, row]));
+				for (const [id, row] of changed) rows.set(id, row);
+				set([...rows.values()].filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
+			} finally {
+				if (loading === changed) loading = null;
+			}
+		});
 	}
 
 	async function createRelationship(
@@ -63,7 +61,7 @@ function createRelationshipStore() {
 			if (!res.ok) throw new Error(await res.text());
 			const created: Relationship = await res.json();
 			if (removed.has(created.id) || deleting.has(created.id)) return created;
-			loadSeq++; // invalidate any in-flight load so it can't clobber this insert
+			loading?.set(created.id, created);
 			update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 			return created;
 		});
@@ -81,20 +79,21 @@ function createRelationshipStore() {
 			revealedAtPosition?: number | null;
 		}
 	): Promise<Relationship> {
-		const res = await storyFetch(`/api/relationships/${id}`, {
-			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(fields)
+		return enqueue(id, async () => {
+			const res = await storyFetch(`/api/relationships/${id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(fields)
+			});
+			if (!res.ok) throw new Error(await res.text());
+			const updated: Relationship = await res.json();
+			loading?.set(id, updated);
+			update((all) => all.map((r) => (r.id === id ? updated : r)));
+			return updated;
 		});
-		if (!res.ok) throw new Error(await res.text());
-		const updated: Relationship = await res.json();
-		loadSeq++; // invalidate any in-flight load so it can't clobber this edit
-		update((all) => all.map((r) => (r.id === id ? updated : r)));
-		return updated;
 	}
 
 	async function deleteRelationship(id: string): Promise<void> {
-		loadSeq++; // invalidate any in-flight load so it can't restore this removal
 		deleting.add(id);
 		update((all) => all.filter((r) => r.id !== id));
 		try {

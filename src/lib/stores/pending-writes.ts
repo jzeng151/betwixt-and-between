@@ -5,6 +5,22 @@ const latest = new Map<symbol | string, Promise<unknown>>();
 const creations = new Map<string, Promise<unknown>>();
 export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string }>>([]);
 
+// Register the entire submission before its fetch starts. storyFetch owns
+// keyed failures, so a refusal unblocks the next save without double reporting.
+export function rowWriteQueue() {
+	const tails = new Map<string, Promise<void>>();
+	return function enqueue<T>(id: string, write: () => Promise<T>): Promise<T> {
+		const prior = tails.get(id) ?? Promise.resolve();
+		const run = prior.then(write);
+		const tail = trackWrite(run.then(() => {}, () => {}));
+		tails.set(id, tail);
+		void tail.then(() => {
+			if (tails.get(id) === tail) tails.delete(id);
+		});
+		return run;
+	};
+}
+
 // A list read can expose a new row before its POST returns. Remember
 // removals only while an overlapping request could still restore that row.
 export function removalHistory() {

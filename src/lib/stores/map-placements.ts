@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { pendingRowEdits, trackWrite } from '$lib/stores/pending-writes.js';
+import { pendingRowEdits, removalHistory, rowWriteQueue } from '$lib/stores/pending-writes.js';
 /**
  * Client-side store for /api/map-placements. Mirrors the world-map.ts store
  * shape (writable list + load/create/update/delete + JSON-error surfacing).
@@ -29,14 +29,8 @@ function createPlacementsStore() {
 		const current = new Map(get(placements).map((row) => [row.id, row]));
 		placements.set(data.map((row) => pending.refresh(row, current.get(row.id))));
 	}
-	// Per-placement PATCH chain. Multiple style edits to one placement (e.g. a
-	// color pick then a scale/opacity-slider drag) each send a full `data`
-	// object; if they raced on the wire they could reach the API out of order
-	// and the DATABASE would keep the older `data` even though the store shows
-	// the newer — the newer style then disappears on the next reload (Codex P2).
-	// Chain each PATCH behind the previous one for the same id so requests are
-	// submitted, and thus applied server-side, in call order.
-	const updateChains = new Map<string, Promise<unknown>>();
+	const enqueue = rowWriteQueue();
+	const removals = removalHistory();
 
 	async function load(filters?: {
 		locationId?: string;
@@ -49,11 +43,13 @@ function createPlacementsStore() {
 		if (filters?.placeableId) params.set('placeableId', filters.placeableId);
 		if (filters?.mapId) params.set('mapId', filters.mapId);
 		const qs = params.toString();
-		const res = await storyFetch(`/api/map-placements${qs ? `?${qs}` : ''}`);
-		if (!res.ok) throw new Error('Failed to load placements');
-		const data: MapPlacement[] = await res.json();
-		if (token !== loadToken) return;
-		install(data);
+		return removals.during(async (removed) => {
+			const res = await storyFetch(`/api/map-placements${qs ? `?${qs}` : ''}`);
+			if (!res.ok) throw new Error('Failed to load placements');
+			const data: MapPlacement[] = await res.json();
+			if (token !== loadToken) return;
+			install(data.filter((row) => !removed.has(row.id)));
+		});
 	}
 
 	async function create(payload: CreatePlacementPayload): Promise<MapPlacement> {
@@ -79,13 +75,7 @@ function createPlacementsStore() {
 		const edit = pending.queue(get(placements).find((row) => row.id === id), payload);
 		placements.update((all) => all.map((row) => row.id === id ? { ...row, ...payload } : row));
 
-		// Serialize the network write behind any in-flight PATCH for this same
-		// placement so requests reach the API in submission order (Codex P2 —
-		// see updateChains). The optimistic merge above already ran synchronously,
-		// so the UI stays instant; only the fetch is gated.
-		const prior = updateChains.get(id) ?? Promise.resolve();
-		const run = (async () => {
-			await prior.catch(() => {});
+		const run = enqueue(id, async () => {
 			const res = await storyFetch(`/api/map-placements/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -93,11 +83,7 @@ function createPlacementsStore() {
 			}, { retryKey });
 			if (!res.ok) throw new Error(await errorMessage(res));
 			return (await res.json()) as MapPlacement;
-		})();
-		// Navigation and the next edit both wait for the queued PATCH. Leave
-		// keyed failure tracking to storyFetch so retries clear the error once.
-		const tail = trackWrite(run.catch(() => {}));
-		updateChains.set(id, tail);
+		});
 		let saved: MapPlacement | undefined;
 		try {
 			saved = await run;
@@ -105,13 +91,13 @@ function createPlacementsStore() {
 		} finally {
 			const visible = edit.finish(saved);
 			if (visible) placements.update((all) => all.map((row) => row.id === id ? visible : row));
-			if (updateChains.get(id) === tail) updateChains.delete(id);
 		}
 	}
 
 	async function remove(id: string): Promise<void> {
 		const res = await storyFetch(`/api/map-placements/${id}`, { method: 'DELETE' });
 		if (!res.ok) throw new Error(await errorMessage(res));
+		removals.record(id);
 		placements.update((all) => all.filter((p) => p.id !== id));
 	}
 
@@ -142,13 +128,7 @@ function createPlacementsStore() {
 
 	function reset(): void {
 		loadToken++;
-		// Do NOT clear pending edits or updateChains here. An in-flight PATCH for a
-		// placement must keep gating a later edit to that SAME placement even
-		// across a context switch (map with no linked location → reset → return
-		// and re-edit the same placement), or the newer PATCH would be sent
-		// unchained and a stale earlier request could still reach the API last
-		// and overwrite the DB until reload (Codex P2). Each entry self-cleans in
-		// update()'s finally when its latest update settles.
+		// A return to the same placement must still queue behind its pending save.
 		placements.set([]);
 	}
 
