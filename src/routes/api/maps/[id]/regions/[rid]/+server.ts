@@ -4,7 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isSelfIntersecting } from '$lib/server/validation.js';
-import { ensurePartOf, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
+import { ensurePartOf, lockLocationHierarchy, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
 import {
 	fanOutRegionDelete,
 	fanOutRegionGeometryUpdate
@@ -99,6 +99,7 @@ export const PATCH: RequestHandler = async (event) => {
 	let updated: AnchorRegionRow;
 	try {
 		updated = await db.transaction(async (tx) => {
+			if (locationIdInPatch) await lockLocationHierarchy(tx, storyId);
 			// Slice 2 D2 PR-C (T6): write to anchor first so removeImpliedPartOf
 			// sees the post-update state.
 			await fanOutRegionGeometryUpdate(
@@ -154,6 +155,7 @@ export const DELETE: RequestHandler = async (event) => {
 	// JSON — if we removed the edge first and the anchor delete failed,
 	// we'd have a stranded region whose implied edge was already gone.
 	await db.transaction(async (tx) => {
+		await lockLocationHierarchy(tx, storyId);
 		await fanOutRegionDelete(tx, event.params.id!, storyId, event.params.rid!);
 		if (region.locationId) {
 			const [parentMap] = await tx

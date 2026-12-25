@@ -1019,6 +1019,39 @@ describe('region → implied part_of edge', () => {
 		[0, 100]
 	];
 
+	async function seedPlaces() {
+		return currentDb.insert(entities).values(['West', 'East', 'City'].map((name) => ({
+			storyId: userId, type: 'Location' as const, name
+		}))).returning();
+	}
+
+	it('locks the story before adding a parent and rolls back a reverse link', async () => {
+		const [a, b] = await seedPlaces();
+		const west = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'West', locationId: a.id } })));
+		const east = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'East', locationId: b.id } })));
+		// Create Neutral first so its foreign key doesn't lock the story for us.
+		await CREATE_REGION(mkEvent({ params: west, body: { polygon } }));
+		// PGlite serializes transactions on one connection. Check for a locking
+		// read inside the transaction, before the relationship is written.
+		await currentDb.$client.exec(`
+			CREATE FUNCTION require_story_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NOT EXISTS (SELECT FROM stories WHERE id = NEW.user_id
+					AND xmax::text::bigint = txid_current()) THEN
+					RAISE EXCEPTION 'missing story lock';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER check_lock BEFORE INSERT ON relationships
+			FOR EACH ROW EXECUTE FUNCTION require_story_lock();
+		`);
+		const draw = (id: string, locationId: string) => CREATE_REGION(mkEvent({ params: { id }, body: { locationId, polygon } }));
+		expect((await draw(west.id, b.id)).status).toBe(201);
+		await expect(draw(east.id, a.id)).rejects.toMatchObject({ status: 400 });
+		expect(await partOfRow(b.id, a.id)).not.toBeNull();
+		expect((await readJson(await mapIdRoute.GET(mkEvent({ params: east })))).regions).toEqual([]);
+	});
+
 	it('POST region with locationId upserts part_of(L, P)', async () => {
 		const [parent] = await currentDb
 			.insert(entities)

@@ -15,11 +15,18 @@
  * (a pre-existing cycle in the DB would otherwise loop forever).
  */
 import { error } from '@sveltejs/kit';
-import { and, eq, inArray } from 'drizzle-orm';
+import type { Db } from './intervals.js';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { entities, relationships } from './db/schema.js';
 import { isUuid } from './validation.js';
 
 const MAX_DEPTH = 64;
+
+// Opposite parent changes can pass the cycle check against the same old graph.
+// Take this lock before reading the hierarchy and hold it through the write.
+export async function lockLocationHierarchy(tx: Db, storyId: string): Promise<void> {
+	await tx.execute(sql`SELECT id FROM stories WHERE id = ${storyId} FOR NO KEY UPDATE`);
+}
 
 type DB = {
 	select: (...args: unknown[]) => {
@@ -156,7 +163,6 @@ export async function removeImpliedPartOf(
 	// post-T4 backfill. fanOutRegionGeometryUpdate keeps the locationId
 	// field in sync across all anchors on a PATCH, so reading from baseline
 	// alone is sound.
-	const { sql } = await import('drizzle-orm');
 	const result = await (db as ExecutableDB).execute(sql`
 		SELECT 1
 		FROM map_anchors ma

@@ -4,7 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isSelfIntersecting } from '$lib/server/validation.js';
-import { ensurePartOf } from '$lib/server/location-hierarchy.js';
+import { ensurePartOf, lockLocationHierarchy } from '$lib/server/location-hierarchy.js';
 import { fanOutRegionAdd } from '$lib/server/anchor-region-write-through.js';
 import { ensureNeutralFaction } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
@@ -93,6 +93,7 @@ export const POST: RequestHandler = async (event) => {
 	let created: { id: string; mapId: string; locationId: string | null; polygon: number[][] };
 	try {
 		created = await db.transaction(async (tx) => {
+			if (resolvedLocationId) await lockLocationHierarchy(tx, storyId);
 			// Slice 2 D1: ensure the user has a Neutral faction before the
 			// region's anchor entry needs to reference one. Idempotent.
 			const neutralFactionId = await ensureNeutralFaction(tx, storyId);
