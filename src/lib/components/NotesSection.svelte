@@ -56,11 +56,12 @@
 			openSet = new Set([...openSet, draft.addNote().id]);
 			return;
 		}
+		const targetId = entityId;
 		busy = true;
 		createError = '';
 		try {
 			const created = await persistedEntities.createEntity('Note', 'Untitled Note');
-			await relationships.createRelationship(created.id, entityId, 'note_of');
+			await relationships.createRelationship(created.id, targetId, 'note_of');
 			openSet = new Set([...openSet, created.id]);
 		} catch {
 			createError = "Couldn't add note.";
