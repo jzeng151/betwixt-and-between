@@ -23,8 +23,49 @@ test('Notes keeps the latest edit when immediately returning to the folder list'
     await notes.getByRole('button', { name: 'Back to notes' }).click();
     await notes.getByTitle('New note').click();
     await expect(notes.getByPlaceholder('Entry title')).toHaveValue('Untitled');
+    await expect(notes.getByPlaceholder('Start writing...')).toBeFocused();
+    await page.keyboard.type('A fresh start');
+    await expect(notes.getByPlaceholder('Start writing...')).toHaveValue('A fresh start');
+    await notes.getByRole('button', { name: 'Back to notes' }).click();
+    await expect(notes.getByTitle('New note')).toBeVisible();
     const rows = await (await request.get(`/api/notes/entries?folderId=${folder.id}`)).json();
     expect(rows.find((row: { id: string }) => row.id === entry.id).data.body).toBe('Mara arrives at the harbor.');
+  } finally {
+    await request.delete(`/api/notes/folders/${folder.id}`);
+  }
+});
+
+test('New folder keeps keyboard focus off the note and returns it to the opener', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Focus' } })).json();
+  try {
+    await request.post('/api/notes/entries', { data: { name: 'Safe text', body: 'Original', parentId: folder.id } });
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Notes', exact: true }).click();
+    const notes = page.locator('.notes-app');
+    await notes.getByText(folder.name, { exact: true }).click();
+    await notes.getByText('Safe text').click();
+    const open = notes.getByTitle('New folder');
+    await open.press('Enter');
+    const name = notes.getByLabel('Name', { exact: true });
+    await expect.soft(name).toBeFocused();
+    await name.fill('First draft');
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.type('x');
+    await expect(notes.getByPlaceholder('Start writing...')).toHaveValue('Original');
+    await expect(notes.getByRole('button', { name: 'Create', exact: true })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(name).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(open).toBeFocused();
+    await open.press('Enter');
+    await name.fill('New ideas');
+    await name.press('Enter');
+    await expect(notes.getByRole('button', { name: 'New ideas' })).toBeVisible();
+    await expect(open).toBeFocused();
+    const rows = await (await request.get('/api/notes/folders')).json();
+    const created = rows.find((row: { name: string }) => row.name === 'New ideas');
+    await request.delete(`/api/notes/folders/${created.id}`);
   } finally {
     await request.delete(`/api/notes/folders/${folder.id}`);
   }

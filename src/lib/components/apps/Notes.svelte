@@ -1,6 +1,7 @@
 <script lang="ts">
   import { notesStore, noteFolders, noteEntries, type NoteEntry } from '$lib/stores/notes.js';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { focusTrap } from '$lib/actions/focus-trap.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import { windowStore } from '$lib/os/windows-store.js';
   import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
@@ -21,6 +22,7 @@
   let newFolderName = $state('');
   let creatingFolder = $state(false);
   let creatingEntry = $state(false);
+  let bodyInput = $state<HTMLTextAreaElement>();
   let folderCreateError = $state(false);
   let entryCreateError = $state(false);
 
@@ -158,7 +160,6 @@
 
   function handleNewFolderKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') confirmNewFolder();
-    if (e.key === 'Escape') cancelNewFolder();
   }
 
   // Entries
@@ -171,6 +172,8 @@
       const entry = await notesStore.createEntry('Untitled', folderId);
       if (action === navigation && folderId === selectedFolderId && !selectedEntryId) {
         selectEntry(entry.id);
+        await tick();
+        if (selectedEntryId === entry.id && !showNewFolderDialog) bodyInput?.focus();
       }
     } catch {
       entryCreateError = true;
@@ -317,6 +320,7 @@
       />
       <textarea
         class="entry-body"
+        bind:this={bodyInput}
         value={draft?.body ?? selectedEntry.body}
         oninput={(event) => editField('body', event.currentTarget.value)}
         placeholder="Start writing..."
@@ -375,7 +379,8 @@
   <!-- New folder dialog -->
   {#if showNewFolderDialog}
     <div class="dialog-backdrop" role="presentation" onclick={cancelNewFolder}></div>
-    <div class="dialog">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="New folder" tabindex="-1"
+      use:focusTrap={{ onEscape: cancelNewFolder }}>
       <div class="dialog-title">New Folder</div>
       <label class="dialog-field">
         <span>Name</span>
