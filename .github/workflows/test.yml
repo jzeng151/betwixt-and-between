@@ -32,7 +32,20 @@ jobs:
       # client-only deps; a Worker-side import leak would double the
       # number. 1.2 MB gzipped initial; tune at end of Slice 1b.
       - run: npm run build
+      - run: node scripts/e2e-build.ts --check-production
       - run: npm run size
+
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.matrix.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - id: matrix
+        run: node scripts/e2e-shards.mjs >> "$GITHUB_OUTPUT"
 
   # Playwright E2E. Separate job (own runner + browser install) so it parallelizes
   # with unit tests. Gates PRs and pushes to main alongside the `test` job. The
@@ -45,10 +58,11 @@ jobs:
   # Specs share one database, so each runner keeps a single worker and the suite
   # is split across runners instead. Every shard has its own build and PGlite.
   e2e:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -59,4 +73,6 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npx playwright install --with-deps firefox
-      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+      - run: npm run test:e2e
+        env:
+          E2E_SHARD: ${{ matrix.shard }}

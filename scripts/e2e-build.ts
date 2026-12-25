@@ -2,6 +2,7 @@ import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import ts from 'typescript';
 
 // SvelteKit empties output before a build, including normal (non-E2E) builds.
 const marker = '.e2e-build.sha256';
@@ -38,7 +39,7 @@ function fingerprint(root: string, paths: string[], context: unknown = null) {
 	return { content: hash.digest('hex'), metadata: metadata.digest('hex') };
 }
 
-function inputs(root: string, env: NodeJS.ProcessEnv) {
+export function inputs(root: string, env: NodeJS.ProcessEnv) {
 	const tools = ['vite', 'svelte', 'typescript', '@sveltejs/kit', '@sveltejs/adapter-cloudflare',
 		'@sveltejs/vite-plugin-svelte', 'wrangler', 'rolldown'];
 	const paths = [
@@ -99,7 +100,50 @@ export function ensureE2EBuild(root: string, env: NodeJS.ProcessEnv, build: () =
 	return 'built';
 }
 
+function importsPixi(node: ts.Node): true | undefined {
+	let specifier: ts.Node | undefined;
+	if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+		specifier = node.moduleSpecifier;
+	} else if (ts.isCallExpression(node)) {
+		const callee = node.expression;
+		if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) {
+			specifier = node.arguments[0];
+		}
+	}
+	if (specifier && ts.isStringLiteralLike(specifier) && /^(?:pixi\.js|pixi-viewport|@pixi)(?:\/|$)/.test(specifier.text)) {
+		return true;
+	}
+	return ts.forEachChild(node, importsPixi);
+}
+
+// The Worker imports the server tree and adapter manifest. Browser assets in
+// cloudflare/_app legitimately include Pixi and are not Worker code.
+export function assertProductionBuild(root: string) {
+	const kit = join(root, '.svelte-kit');
+	const server = join(kit, 'output/server');
+	const files = readdirSync(server, { recursive: true, encoding: 'utf8' })
+		.filter(path => /\.[cm]?js$/.test(path));
+	if (!files.includes(join('entries', 'hooks.server.js'))) throw new Error('Missing production server hook');
+	for (const path of [
+		join(kit, 'cloudflare/_worker.js'), join(kit, 'cloudflare-tmp/manifest.js'),
+		...files.map(file => join(server, file))
+	]) {
+		const source = readFileSync(path, 'utf8');
+		if (/x-test-user-id/i.test(source)) throw new Error(`Unexpected x-test-user-id in production server file: ${path}`);
+		// The manifest also lists assets. Check JS dependencies and bundled module origins, not filenames.
+		const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+		const bundled = /^\s*\/\/\s*(?:#region\s+)?[^\n]*node_modules\/(?:pixi\.js|pixi-viewport|@pixi)\//m;
+		if (importsPixi(file) || bundled.test(source)) {
+			throw new Error(`Unexpected Pixi module in production server file: ${path}`);
+		}
+	}
+}
+
 if (process.argv[1] && basename(process.argv[1]) === 'e2e-build.ts') {
-	const status = ensureE2EBuild(process.cwd(), process.env, () => execSync('npm run build', { stdio: 'inherit' }));
-	console.log(`[e2e] Preview build: ${status}`);
+	if (process.argv[2] === '--check-production') {
+		assertProductionBuild(process.cwd());
+	} else {
+		const status = ensureE2EBuild(process.cwd(), process.env, () => execSync('npm run build', { stdio: 'inherit' }));
+		console.log(`[e2e] Preview build: ${status}`);
+	}
 }
