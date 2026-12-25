@@ -1,6 +1,8 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
 import { isUuid } from '$lib/server/validation.js';
+import { reserveTimelineSlot } from '$lib/server/intervals/crud.js';
+import { lockStory } from '../create.server.js';
 import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import {
@@ -11,7 +13,7 @@ import {
 	BULK_UPDATE_CHUNK
 } from '$lib/server/intervals.js';
 import { intervals as intervalsTable, relationships as relationshipsTable } from '$lib/server/db/schema.js';
-import { and, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { readJson } from '$lib/server/read-json.js';
 import { isExclusionViolation, isPgError, isUniqueViolation } from '$lib/server/pg-errors.js';
 import {
@@ -49,7 +51,7 @@ export const PATCH: RequestHandler = async (event) => {
 		name?: string;
 		data?: unknown;
 		parentId?: string | null;
-		position?: number;
+		position?: number | null;
 	};
 
 	// Validate scalar inputs before touching anything: a non-string name used
@@ -60,160 +62,50 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 	validateFields(body);
 
-	const [entity] = await db
-		.select()
-		.from(entities)
-		.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
-	if (!entity) error(404, 'Entity not found');
+	const updated = await db.transaction(async (tx) => {
+		if (parentId !== undefined || position !== undefined) await lockStory(tx, storyId);
+		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId));
+		const [entity] = await tx.select().from(entities).where(where);
+		if (!entity) error(404, 'Entity not found');
 
-	// updated_at is maintained by the bump_updated_at BEFORE UPDATE trigger
-	// — do not set it here. data is jsonb on pg; pass the object directly.
-	const updates: Record<string, unknown> = {};
-	if (name !== undefined) updates.name = name.trim();
-	if (data !== undefined) {
-		// Slice 3 T24 — validate data.style against the cascade whitelist.
-		// data itself stays free-form (per-entity-type field schema varies);
-		// the style sub-key is the closed-enum part the renderer trusts.
-		validateStyleInData(data, 'entity.data');
-		// Notes store long-form `body` in entities.data, so they get the roomier
-		// note cap — parity with /api/notes/entries (else a 16KB–256KB Note valid
-		// through the notes route is rejected through this generic PATCH).
-		if (entity.type === 'Note') {
-			validateNoteDataSize(data, 'entity.data');
-		} else {
-			validateEntityDataSize(data, 'entity.data');
+		const updates: Record<string, unknown> = {};
+		if (name !== undefined) updates.name = name.trim();
+		if (data !== undefined) {
+			validateStyleInData(data, 'entity.data');
+			if (entity.type === 'Note') validateNoteDataSize(data, 'entity.data');
+			else validateEntityDataSize(data, 'entity.data');
+			updates.data = data;
 		}
-		updates.data = data;
-	}
 
-	// parentId change for Scenes: delegate to moveSceneToAct. Wrap the whole
-	// "structural change + recompute cascade" in a single transaction per the
-	// WM3 design doc atomicity requirement: partial-failure mid-cascade must
-	// leave intervals + relationships + variants + placements + anchors +
-	// events ALL in pre-state OR ALL in post-state.
-	if (parentId !== undefined && parentId !== entity.parentId) {
-		if (entity.type !== 'Scene') {
-			error(400, 'parentId can only be changed for Scene entities');
-		}
-		if (!parentId) error(400, 'Choose an act for the scene.');
-		const { moveSceneToAct } = await import('$lib/server/intervals.js');
-		const newPos = typeof position === 'number' ? position : 0;
-		const refreshed = await db.transaction(async (tx) => {
-			await moveSceneToAct(tx, event.params.id, parentId as string, newPos, storyId);
-			if (name !== undefined || data !== undefined) {
-				await tx
-					.update(entities)
-					.set(updates)
-					.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
-			}
-			const [row] = await tx
-				.select()
-				.from(entities)
-				.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
-			return row;
-		}).catch((err) => {
-			if ((err as { status?: number }).status) throw err;
-			if (isUniqueViolation(err)) {
-				error(409, 'The move collides with an existing row (duplicate temporal bounds)');
-			}
-			if (isExclusionViolation(err)) {
-				error(409, 'The move would make two world-map variants for a Location overlap in story-time');
-			}
-			// moveSceneToAct throws plain validation Errors for bad client input
-			// (target isn't an Act, parentId resolves to a non-Scene, etc.) whose
-			// messages are safe, actionable strings — surface them as 400 (restoring
-			// the pre-audit behavior the blanket re-throw regressed to an opaque 500).
-			// Only true driver errors (PG SQLSTATE) stay opaque, per isPgError's contract.
-			if (!isPgError(err)) {
+		if (parentId !== undefined && (parentId?.toLowerCase() ?? null) !== entity.parentId) {
+			if (entity.type !== 'Scene') error(400, 'Only scenes can move to a different act.');
+			if (!parentId) error(400, 'Choose an act for the scene.');
+			const { moveSceneToAct } = await import('$lib/server/intervals.js');
+			try {
+				await moveSceneToAct(tx, entity.id, parentId, position ?? 0, storyId);
+			} catch (err) {
+				// Preserve actionable validation messages but never expose driver errors.
+				if ((err as { status?: number }).status || isPgError(err)) throw err;
 				error(400, (err as Error).message);
 			}
-			// Re-throw unmatched driver errors (opaque 500) instead of echoing the raw
-			// driver/cascade message — parity with the reorder/delete catches below.
-			throw err;
-		});
-		return json(refreshed);
-	}
-
-	if (position === undefined && name === undefined && data === undefined) return json(entity);
-
-	// Position change — cascade siblings if same parent context (D18/12A).
-	// storyId in WHERE: critical — User A's reorder must not bump User B's
-	// siblings (especially for Acts where parentId is null).
-	//
-	// Whole block runs inside db.transaction for cascade atomicity (WM3 design
-	// doc: intervals + relationships + variants + placements + anchors +
-	// events all-or-nothing). For Act reorders, the Act-ordering snapshot is
-	// captured INSIDE the tx — same transactional view as the subsequent
-	// entities.position UPDATE — so map_anchors / map_events can reproject
-	// their t_position from the pre-reorder Act indices (CMT-7 option A).
-	const willPositionCascade =
-		position !== undefined &&
-		position !== entity.position &&
-		(entity.type === 'Act' || entity.type === 'Scene');
-
-	// 23505 → 409 (2026-06 audit): the recompute cascade inside this tx can
-	// collide with relationships_temporal_dedup (a derived position landing on
-	// an unchanged row's tuple). Parity with the relationships/maps routes.
-	const updated = await db.transaction(async (tx) => {
-		let preSnapshot: Awaited<ReturnType<typeof snapshotActOrdering>> | undefined;
-
-		if (willPositionCascade && entity.type === 'Act') {
-			preSnapshot = await snapshotActOrdering(tx, storyId);
+			if (Object.keys(updates).length) await tx.update(entities).set(updates).where(where);
+			const [row] = await tx.select().from(entities).where(where);
+			return row;
 		}
 
-		if (willPositionCascade) {
-			const oldPos = entity.position;
-			const siblingFilter =
-				entity.type === 'Act'
-					? and(eq(entities.storyId, storyId), eq(entities.type, 'Act'), isNull(entities.parentId))
-					: and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, entity.parentId!));
-
-			if (oldPos === null) {
-				// Position was null — treat as appending at the end. Just set it.
-			} else if (position! < oldPos) {
-				await tx
-					.update(entities)
-					.set({ position: sql`${entities.position} + 1` as unknown as number })
-					.where(
-						and(
-							siblingFilter,
-							ne(entities.id, event.params.id),
-							gte(entities.position, position!),
-							lt(entities.position, oldPos)
-						)
-					);
-			} else {
-				await tx
-					.update(entities)
-					.set({ position: sql`${entities.position} - 1` as unknown as number })
-					.where(
-						and(
-							siblingFilter,
-							ne(entities.id, event.params.id),
-							gt(entities.position, oldPos),
-							lte(entities.position, position!)
-						)
-					);
-			}
-			updates.position = position!;
+		const reorder = position !== undefined && (entity.type === 'Act' || entity.type === 'Scene');
+		const snapshot = reorder && entity.type === 'Act' ? await snapshotActOrdering(tx, storyId) : undefined;
+		if (reorder) {
+			if (entity.type === 'Scene' && !entity.parentId) error(400, 'Choose an act for the scene.');
+			const slot = await reserveTimelineSlot(tx, storyId, entity.parentId, position, entity.id);
+			updates.position = slot.position;
 		} else if (position !== undefined) {
 			updates.position = position;
 		}
-
-		const [row] = await tx
-			.update(entities)
-			.set(updates)
-			.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)))
-			.returning();
-
-		if (willPositionCascade) {
-			if (entity.type === 'Act') {
-				await recomputeAllIntervals(tx, storyId, preSnapshot);
-			} else if (entity.type === 'Scene' && entity.parentId) {
-				await recomputeIntervalsForAct(tx, entity.parentId, storyId);
-			}
-		}
-
+		if (!Object.keys(updates).length) return entity;
+		const [row] = await tx.update(entities).set(updates).where(where).returning();
+		if (snapshot) await recomputeAllIntervals(tx, storyId, snapshot);
+		else if (reorder && entity.parentId) await recomputeIntervalsForAct(tx, entity.parentId, storyId);
 		return row;
 	}).catch((err) => {
 		if ((err as { status?: number }).status) throw err;
@@ -242,41 +134,25 @@ export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
-	const [entity] = await db
-		.select()
-		.from(entities)
-		.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
-	if (!entity) error(404, 'Entity not found');
+	const requestedTarget = event.url.searchParams.get('moveScenesTo');
+	if (requestedTarget !== null && !isUuid(requestedTarget)) error(400, 'Choose a valid act for the scenes.');
 
-	const moveScenesTo = event.url.searchParams.get('moveScenesTo');
-
-	if (moveScenesTo !== null && !isUuid(moveScenesTo)) error(400, 'Choose a valid act for the scenes.');
-
-	// Pre-tx validation of the moveScenesTo target so 400 surfaces before any
-	// mutation. Reads only — safe outside the transaction.
-	if (moveScenesTo && entity.type === 'Act') {
-		if (moveScenesTo === event.params.id) {
-			error(400, 'moveScenesTo target must differ from the act being deleted');
-		}
-		const [target] = await db
-			.select()
-			.from(entities)
-			.where(and(eq(entities.id, moveScenesTo), eq(entities.storyId, storyId)));
-		if (!target) {
-			error(400, `moveScenesTo target not found: ${moveScenesTo}`);
-		}
-		if (target.type !== 'Act') {
-			error(400, `moveScenesTo target must be an Act (got type='${target.type}')`);
-		}
-	}
-
-	// Wrap rescope + delete + recompute in a single transaction (WM3 design
-	// doc atomicity requirement). For Act deletes, capture the Act-ordering
-	// snapshot inside the tx BEFORE the entity row is removed so map_anchors
-	// / map_events can reproject their t_position from pre-delete indices
-	// (CMT-7 option A; anchors at floor(t_position) == deletedIdx are left
-	// unchanged — semantic drift accepted, U12 revisit in Slice 2).
 	await db.transaction(async (tx) => {
+		await lockStory(tx, storyId);
+		const [entity] = await tx.select().from(entities)
+			.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
+		if (!entity) error(404, 'Entity not found');
+
+		let moveScenesTo: string | null = null;
+		if (requestedTarget && entity.type === 'Act') {
+			const [target] = await tx.select().from(entities)
+				.where(and(eq(entities.id, requestedTarget), eq(entities.storyId, storyId)));
+			if (!target || target.type !== 'Act' || target.parentId || target.id === entity.id) {
+				error(400, 'Choose a different act in this story for the scenes.');
+			}
+			moveScenesTo = target.id;
+		}
+
 		const preSnapshot =
 			entity.type === 'Act' ? await snapshotActOrdering(tx, storyId) : undefined;
 
@@ -291,13 +167,9 @@ export const DELETE: RequestHandler = async (event) => {
 			const sourceScenes = await tx
 				.select()
 				.from(entities)
-				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, event.params.id)))
+				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, entity.id)))
 				.orderBy(entities.position, entities.createdAt);
-			const targetScenes = await tx
-				.select({ id: entities.id })
-				.from(entities)
-				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, moveScenesTo)));
-			const offset = targetScenes.length;
+			const { count: offset } = await reserveTimelineSlot(tx, storyId, moveScenesTo, null);
 
 			// Reparent each scene (per-row: each gets a distinct position).
 			for (let i = 0; i < sourceScenes.length; i++) {
@@ -360,7 +232,7 @@ export const DELETE: RequestHandler = async (event) => {
 				.from(entities)
 				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Act'), isNull(entities.parentId)))
 				.orderBy(entities.position, entities.createdAt);
-			const deletedIdx = allActs.findIndex((a) => a.id === event.params.id);
+			const deletedIdx = allActs.findIndex((a) => a.id === entity.id);
 			if (deletedIdx >= 0 && allActs.length > 1) {
 				const prevAct = deletedIdx > 0 ? allActs[deletedIdx - 1] : null;
 				const nextAct = deletedIdx < allActs.length - 1 ? allActs[deletedIdx + 1] : null;
@@ -372,8 +244,8 @@ export const DELETE: RequestHandler = async (event) => {
 						and(
 							eq(intervalsTable.storyId, storyId),
 							or(
-								eq(intervalsTable.startActId, event.params.id),
-								eq(intervalsTable.endActId, event.params.id)
+								eq(intervalsTable.startActId, entity.id),
+								eq(intervalsTable.endActId, entity.id)
 							)
 						)
 					);
@@ -387,8 +259,8 @@ export const DELETE: RequestHandler = async (event) => {
 					targetPreIdx >= 0 ? (targetPreIdx > deletedIdx ? targetPreIdx - 1 : targetPreIdx) : -1;
 
 				for (const iv of touched) {
-					const startInDeleted = iv.startActId === event.params.id;
-					const endInDeleted = iv.endActId === event.params.id;
+					const startInDeleted = iv.startActId === entity.id;
+					const endInDeleted = iv.endActId === entity.id;
 
 					// Both endpoints in the deleted act → no salvageable scope.
 					if (startInDeleted && endInDeleted) {
@@ -519,12 +391,14 @@ export const DELETE: RequestHandler = async (event) => {
 		// FK CASCADE removes remaining scenes and any fully-contained intervals already deleted above.
 		await tx
 			.delete(entities)
-			.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
+			.where(and(eq(entities.id, entity.id), eq(entities.storyId, storyId)));
 
 		// Recompute survivors. Act delete shifts every act's index; recompute all.
 		if (entity.type === 'Act') {
+			await reserveTimelineSlot(tx, storyId, null, null);
 			await recomputeAllIntervals(tx, storyId, preSnapshot);
 		} else if (entity.type === 'Scene' && entity.parentId) {
+			await reserveTimelineSlot(tx, storyId, entity.parentId, null);
 			await recomputeIntervalsForAct(tx, entity.parentId, storyId);
 		}
 	}).catch((err) => {

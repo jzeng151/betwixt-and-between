@@ -210,6 +210,26 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		).rejects.toMatchObject({ status: 400 });
 	});
 
+	it('rejects moving scenes back into the deleted act regardless of ID case', async () => {
+		const [scene] = await currentDb.insert(entities).values({
+			storyId: userId, type: 'Scene', name: 'Keep', parentId: acts.act1
+		}).returning();
+		const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act1.toUpperCase()}`);
+		await expect(idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url })))
+			.rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities).where(eq(entities.id, scene.id))).toEqual([scene]);
+	});
+
+	it('rescopes a surviving range when deleting an uppercase act ID', async () => {
+		const iv = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act1
+		}, userId);
+		await idRoute.DELETE(mkEvent({ params: { id: acts.act1.toUpperCase() } }));
+		expect(await currentDb.select().from(intervals)).toMatchObject([
+			{ id: iv.id, endActId: acts.act0, endPosition: 1 }
+		]);
+	});
+
 	it('rejects moveScenesTo with target = source (400)', async () => {
 		const url = new URL(
 			`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act1}`

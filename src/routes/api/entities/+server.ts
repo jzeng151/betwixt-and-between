@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
-import { validateFields, validateParents } from './input.server.js';
+import { insertEntities } from './create.server.js';
+import { validateFields } from './input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isUuid } from '$lib/server/validation.js';
@@ -10,12 +11,7 @@ import {
 	validateEntityDataSize,
 	validateNoteDataSize
 } from '$lib/server/style-validation.js';
-import {
-	recomputeAllIntervals,
-	recomputeIntervalsForAct,
-	snapshotActOrdering
-} from '$lib/server/intervals.js';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 
 const MAX_DRAFT_NOTES = 32;
@@ -111,88 +107,11 @@ export const POST: RequestHandler = async (event) => {
 		error(400, 'draftId must be a UUID for a Character draft');
 	}
 
-	// Insert-between cascade for Acts wrapped in a transaction so the sibling
-	// bump + insert + recompute are atomic. preSnapshot is captured BEFORE the
-	// sibling-position UPDATE so map_anchors / map_events can reproject from
-	// pre-insert Act indices (Codex P1 on PR #52 commit a9c550f, line 433:
-	// insert-between shifts indices identically to a reorder, but the
-	// pre-fix POST handler called recomputeAllIntervals WITHOUT a snapshot —
-	// anchors/events were silently skipped while intervals were rewritten).
-	// storyId in WHERE: critical for multi-tenant isolation.
 	let created: typeof entities.$inferSelect;
 	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
-			await validateParents(tx, storyId, [{ type, parentId }]);
-			let didActInsertBetween = false;
-			let preSnapshot: Awaited<ReturnType<typeof snapshotActOrdering>> | undefined;
-
-			// Insert-between bump for Scenes (2026-06 audit fix). The cascade
-			// previously ran for Acts only, so a Scene created at an occupied
-			// position left two siblings with equal positions — the createdAt
-			// tie-break then placed the new scene AFTER the existing one ("insert
-			// at k" landed at k+1) and later reorders shifted the wrong window.
-			// No act-ordering snapshot needed: scene positions don't shift any
-			// act index.
-			if (type === 'Scene' && typeof parentId === 'string' && typeof position === 'number') {
-				await tx
-					.update(entities)
-					.set({
-						position: sql`${entities.position} + 1` as unknown as number
-					})
-					.where(
-						and(
-							eq(entities.storyId, storyId),
-							eq(entities.type, 'Scene'),
-							eq(entities.parentId, parentId),
-							sql`${entities.position} >= ${position}`
-						)
-					);
-			}
-
-			if (type === 'Act' && parentId == null && typeof position === 'number') {
-				const existingAtOrAfter = await tx
-					.select({ id: entities.id })
-					.from(entities)
-					.where(
-						and(
-							eq(entities.storyId, storyId),
-							eq(entities.type, 'Act'),
-							isNull(entities.parentId),
-							sql`${entities.position} >= ${position}`
-						)
-					);
-				if (existingAtOrAfter.length > 0) {
-					didActInsertBetween = true;
-					preSnapshot = await snapshotActOrdering(tx, storyId);
-					await tx
-						.update(entities)
-						.set({
-							position: sql`${entities.position} + 1` as unknown as number
-						})
-						.where(
-							and(
-								eq(entities.storyId, storyId),
-								eq(entities.type, 'Act'),
-								isNull(entities.parentId),
-								sql`${entities.position} >= ${position}`
-							)
-						);
-				}
-			}
-
-			const insert = tx
-				.insert(entities)
-				.values({
-					id: draftId,
-					storyId,
-					type,
-					name: name.trim(),
-					data: (data ?? {}) as Record<string, unknown>,
-					parentId: typeof parentId === 'string' ? parentId : null,
-					position: typeof position === 'number' ? position : null
-				});
-			const [row] = await (draftId ? insert.onConflictDoNothing({ target: entities.id }) : insert).returning();
+			const [row] = await insertEntities(tx, storyId, [{ type, name, data, parentId, position }], draftId);
 			if (!row) {
 				// A concurrent or unacknowledged save already owns this primary key.
 				// Return only a Character from the authorized story; never attach notes twice.
@@ -212,13 +131,6 @@ export const POST: RequestHandler = async (event) => {
 				await tx.insert(relationships).values(notes.map(({ id }) => ({
 					storyId, type: 'note_of' as const, fromId: id, toId: row.id
 				})));
-			}
-
-			if (type === 'Scene' && row.parentId) {
-				await recomputeIntervalsForAct(tx, row.parentId, storyId);
-			}
-			if (didActInsertBetween) {
-				await recomputeAllIntervals(tx, storyId, preSnapshot);
 			}
 
 			return row;

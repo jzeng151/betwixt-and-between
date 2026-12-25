@@ -452,6 +452,16 @@ describe('WM — moveSceneToAct reanchors scene-anchored world_map variants (cod
 });
 
 describe('MRG — updateInterval overlap-merge is transactional', () => {
+	it('keeps the edited interval when merging through an uppercase ID', async () => {
+		const { act0, act1 } = await seedActs(db, userId);
+		const entityId = await seedCharacter('Ellie');
+		const a = await writeInterval(db, { entityId, startActId: act0, endActId: act0 }, userId);
+		const b = await writeInterval(db, { entityId, startActId: act1, endActId: act1 }, userId);
+		const res = await patchInterval(mkEvent({ params: { id: a.id.toUpperCase() }, body: { endActId: act1 } }));
+		expect(await res.json()).toMatchObject({ id: a.id, absorbed: [b.id] });
+		expect(await db.select().from(intervals)).toMatchObject([{ id: a.id, startPosition: 0, endPosition: 2 }]);
+	});
+
 	it('a failure after the absorbed-sibling DELETE rolls it back instead of silently dropping it', async () => {
 		const acts = await seedActs(db, userId);
 		const ellie = await seedCharacter('Ellie');

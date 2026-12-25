@@ -193,6 +193,64 @@ describe('PATCH /api/entities/[id] — Act position cascade (D18 / Issue 12A)', 
 		acts = await seedActs(currentDb, userId);
 	});
 
+	it('uses the order committed by another tab before this move starts its transaction', async () => {
+		// PGlite has one connection. Finish the other request in the gap before BEGIN.
+		const begin = currentDb.transaction.bind(currentDb);
+		const spy = vi.spyOn(currentDb, 'transaction').mockImplementationOnce(async (fn) => {
+			await idRoute.PATCH(mkEvent({ params: { id: acts.act2 }, body: { position: 0 } }));
+			return begin(fn);
+		});
+		try {
+			await idRoute.PATCH(mkEvent({ params: { id: acts.act1 }, body: { position: 0 } }));
+		} finally {
+			spy.mockRestore();
+		}
+		expect((await getActsOrdered()).map(a => [a.id, a.position])).toEqual([
+			[acts.act1, 0], [acts.act2, 1], [acts.act0, 2]
+		]);
+	});
+
+	it('closes the deleted slot before appending an act by list index', async () => {
+		await idRoute.DELETE(mkEvent({ params: { id: acts.act1 } }));
+		expect((await getActsOrdered()).map(a => a.position)).toEqual([0, 1]);
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail', position: 2 } }));
+		expect((await getActsOrdered()).map(a => a.name)).toEqual(['Act 0', 'Act 2', 'Tail']);
+	});
+
+	it('moves the first remaining act to the end across an old gap and a null position', async () => {
+		await currentDb.delete(entities).where(eq(entities.id, acts.act0));
+		await currentDb.update(entities).set({ position: null }).where(eq(entities.id, acts.act2));
+		await idRoute.PATCH(mkEvent({ params: { id: acts.act1 }, body: { position: 1 } }));
+		expect((await getActsOrdered()).map(a => [a.id, a.position])).toEqual([[acts.act2, 0], [acts.act1, 1]]);
+	});
+
+	it('appends after unnumbered acts without detaching their intervals', async () => {
+		await currentDb.update(entities).set({ position: null }).where(eq(entities.id, acts.act2));
+		const [c] = await currentDb.insert(entities).values({ type: 'Character', name: 'Ellie', storyId: userId }).returning();
+		await writeInterval(currentDb, { entityId: c.id, startActId: acts.act2, endActId: acts.act2 }, userId);
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail', position: 3 } }));
+		expect((await getActsOrdered()).map(a => a.name)).toEqual(['Act 0', 'Act 1', 'Act 2', 'Tail']);
+		expect(await currentDb.select().from(intervals)).toMatchObject([{ startPosition: 2, endPosition: 3 }]);
+	});
+
+	it('compacts both scene lists on departure, append and delete', async () => {
+		const [leave, stay, incoming, last] = await currentDb.insert(entities).values([
+			{ storyId: userId, type: 'Scene', name: 'Leave', parentId: acts.act0, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Stay', parentId: acts.act0, position: 1 },
+			{ storyId: userId, type: 'Scene', name: 'Incoming', parentId: acts.act2, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Last', parentId: acts.act1, position: null }
+		]).returning();
+		const list = async (parent: string) => (await currentDb.select().from(entities)
+			.where(eq(entities.parentId, parent)).orderBy(entities.position)).map(s => [s.id, s.position]);
+		await idRoute.PATCH(mkEvent({ params: { id: leave.id }, body: { parentId: acts.act1, position: 1 } }));
+		expect(await list(acts.act0)).toEqual([[stay.id, 0]]);
+		expect(await list(acts.act1)).toEqual([[last.id, 0], [leave.id, 1]]);
+		await idRoute.PATCH(mkEvent({ params: { id: incoming.id }, body: { parentId: acts.act0, position: 1 } }));
+		expect(await list(acts.act0)).toEqual([[stay.id, 0], [incoming.id, 1]]);
+		await idRoute.DELETE(mkEvent({ params: { id: stay.id } }));
+		expect(await list(acts.act0)).toEqual([[incoming.id, 0]]);
+	});
+
 	it('no-op when position is unchanged', async () => {
 		const before = await getActsOrdered();
 		const res = await idRoute.PATCH(

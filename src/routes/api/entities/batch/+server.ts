@@ -1,12 +1,11 @@
 import { json, error } from '@sveltejs/kit';
-import { and, eq, sql } from 'drizzle-orm';
 import { entities } from '$lib/server/db/schema.js';
 import { EntityType } from '$lib/server/db/schema.js';
-import { validateFields, validateParents } from '../input.server.js';
+import { insertEntities } from '../create.server.js';
+import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
-import { recomputeIntervalsForAct } from '$lib/server/intervals.js';
 import {
 	validateStyleInData,
 	validateEntityDataSize,
@@ -63,61 +62,9 @@ export const POST: RequestHandler = async (event) => {
 
 	if (items.length === 0) return json([], { status: 201 });
 
-	// Insert + recompute in a single transaction (WM3 design doc atomicity).
-	// A mid-batch FK violation must leave NO partial inserts behind. No
-	// preSnapshot needed — recomputeIntervalsForAct is per-Act and does not
-	// shift any Act index, so map_anchors / map_events t_positions are
-	// unaffected.
-	let created: (typeof entities.$inferSelect)[] = [];
+	let created: (typeof entities.$inferSelect)[];
 	try {
-		created = await db.transaction(async (tx) => {
-			await validateParents(tx, storyId, items);
-			const rows: (typeof entities.$inferSelect)[] = [];
-			const affectedParentActs = new Set<string>();
-			for (const item of items) {
-				// Scene insert-between bump (parity with POST /api/entities, 2026-06
-				// review): a Scene created at an occupied sibling position shifts the
-				// occupants up so the createdAt tie-break can't mis-order it. Per item
-				// so two batch scenes targeting the same slot resolve sequentially
-				// (last inserted wins the slot). No-op when positions don't collide.
-				if (
-					item.type === 'Scene' &&
-					typeof item.parentId === 'string' &&
-					typeof item.position === 'number'
-				) {
-					await tx
-						.update(entities)
-						.set({ position: sql`${entities.position} + 1` as unknown as number })
-						.where(
-							and(
-								eq(entities.storyId, storyId),
-								eq(entities.type, 'Scene'),
-								eq(entities.parentId, item.parentId),
-								sql`${entities.position} >= ${item.position}`
-							)
-						);
-				}
-				const [row] = await tx
-					.insert(entities)
-					.values({
-						storyId,
-						type: item.type,
-						name: item.name.trim(),
-						data: (item.data ?? {}) as Record<string, unknown>,
-						parentId: typeof item.parentId === 'string' ? item.parentId : null,
-						position: typeof item.position === 'number' ? item.position : null
-					})
-					.returning();
-				rows.push(row);
-				if (row.type === 'Scene' && row.parentId) {
-					affectedParentActs.add(row.parentId);
-				}
-			}
-			for (const actId of affectedParentActs) {
-				await recomputeIntervalsForAct(tx, actId, storyId);
-			}
-			return rows;
-		});
+		created = await db.transaction((tx) => insertEntities(tx, storyId, items));
 	} catch (err) {
 		// Parity with POST/PATCH /api/entities (2026-06 audit): preserve an
 		// HttpError's status (e.g. the recompute cascade's actionable 409), map a
