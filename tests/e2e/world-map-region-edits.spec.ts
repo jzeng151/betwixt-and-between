@@ -276,3 +276,58 @@ test('an act change retires an undone stroke rather than reposting its old date'
 	await expect(win.getByRole('alert')).toContainText(/redo.*act/i);
 	expect((await (await request.get(`/api/maps/${id}/events`)).json()).rows).toEqual([]);
 });
+
+async function location(request: APIRequestContext, name: string): Promise<string> {
+	const res = await request.post('/api/entities', { data: { type: 'Location', name } });
+	expect(res.ok()).toBe(true);
+	return (await res.json()).id;
+}
+
+test('refused linked location restores the saved choice and explains the conflict', async ({ page, request }) => {
+	await clearAll(request);
+	const port = await location(request, 'Port');
+	const coast = await location(request, 'Coast');
+	const first = await seedMap(request, 'Harbour');
+	const other = await seedMap(request, 'Shore');
+	for (const [id, locationId] of [[first, port], [other, coast]]) {
+		expect((await request.patch(`/api/maps/${id}`, { data: { locationId } })).ok()).toBe(true);
+	}
+	const win = await openMap(page);
+	await win.getByLabel('Active map').selectOption(first);
+	const picker = win.getByLabel('Linked location', { exact: true });
+	await expect(picker).toHaveValue(port);
+	const refused = page.waitForResponse((r) => r.url().endsWith(`/api/maps/${first}`) && r.request().method() === 'PATCH');
+	await picker.selectOption(coast);
+	expect((await refused).status()).toBe(409);
+	await expect.soft(picker).toHaveValue(port);
+	await expect(win.getByRole('alert')).toContainText(/default.*already|already.*default/i);
+	await picker.selectOption('');
+	await expect(picker).toHaveValue('');
+	await expect(win.getByRole('alert')).toBeHidden();
+});
+
+for (const action of ['relink', 'delete']) {
+	test(`refreshes parent locations after a successful map ${action}`, async ({ page, request }) => {
+		await clearAll(request);
+		const port = await location(request, 'Port');
+		const id = await seedMap(request, 'Harbour');
+		const win = await openMap(page);
+		const method = action === 'relink' ? 'PATCH' : 'DELETE';
+		let saved = false;
+		let refreshed = false;
+		page.on('response', (res) => {
+			if (res.ok() && res.url().endsWith(`/api/maps/${id}`) && res.request().method() === method) saved = true;
+		});
+		page.on('request', (req) => {
+			if (saved && req.method() === 'GET' && req.url().endsWith('/api/relationships')) refreshed = true;
+		});
+		if (action === 'relink') {
+			await win.getByLabel('Linked location', { exact: true }).selectOption(port);
+		} else {
+			await win.getByTitle('Delete map').click();
+			await page.getByRole('dialog', { name: 'Delete Harbour?' }).getByRole('button', { name: 'Delete Map' }).click();
+		}
+		await expect.poll(() => saved).toBe(true);
+		await expect.poll(() => refreshed).toBe(true);
+	});
+}

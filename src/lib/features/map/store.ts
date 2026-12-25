@@ -4,6 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
+import { mapWrite } from './map-write.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -180,11 +181,15 @@ function createWorldMapStore() {
 		}
 	): Promise<WorldMap> {
 		const write = async () => {
-			const res = await storyFetch(`/api/maps/${id}`, {
+			const url = `/api/maps/${id}`;
+			const init = {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(fields)
-			});
+			};
+			const res = 'locationId' in fields && Object.keys(fields).length === 1
+				? await mapWrite(url, init, `map-link:${id}`)
+				: await storyFetch(url, init);
 			if (!res.ok) throw new Error(await errorMessage(res));
 			const updated: WorldMap = await res.json();
 			commitMapMutation();

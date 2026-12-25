@@ -185,7 +185,13 @@
 				title="Linked location — what this map depicts"
 				aria-label="Linked location"
 				value={activeMap.locationId ?? ''}
-				onchange={(e) => onChangeLinkedLocation((e.target as HTMLSelectElement).value)}
+				aria-disabled={toolbarNewLocationBusy}
+				onchange={(e) => {
+					const choice = e.currentTarget.value;
+					// Keep the saved value until the map store confirms the change.
+					e.currentTarget.value = activeMap?.locationId ?? '';
+					if (!toolbarNewLocationBusy) onChangeLinkedLocation(choice);
+				}}
 			>
 				<option value="">(no linked location)</option>
 				{#each locations as loc}
@@ -194,6 +200,7 @@
 			</select>
 			<button
 				class="btn-icon"
+				disabled={toolbarNewLocationBusy}
 				onclick={onStartCreateToolbarLocation}
 				title="Create a new Location and link it to this map"
 				aria-label="New location"

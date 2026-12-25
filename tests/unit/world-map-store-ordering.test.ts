@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import {
 	worldMapStore,
 	worldMaps,
@@ -50,6 +51,12 @@ beforeEach(() => {
 });
 
 describe('map edits', () => {
+	it('does not block leaving after a refused location link', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({ message: 'Default already exists' }, false, 409));
+		await expect(worldMapStore.updateMap('A', { locationId: 'taken' })).rejects.toThrow('Default already exists');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
 	it('keeps a region visible when the delete cannot reach the server', async () => {
 		const row = region('r', 'A');
 		mapRegions.set([row]);

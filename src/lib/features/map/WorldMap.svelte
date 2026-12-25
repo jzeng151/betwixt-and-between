@@ -618,6 +618,10 @@
 		const id = activeMapId;
 		const switching = previousMapId !== id;
 		const actsChanged = previousActOrder !== undefined && previousActOrder !== actOrder;
+		if (switching) {
+			historyError = '';
+			toolbarNewLocationError = '';
+		}
 		previousMapId = id;
 		previousActOrder = actOrder;
 		if (actsChanged) {
@@ -1998,10 +2002,31 @@
 		}
 	}
 
+	// Relinking or deleting a map can change the parent of every place on it.
+	// A failed refresh must not invite a second write after a successful save.
+	function refreshMapParents(mapId: string) {
+		invalidateCycleCache(mapId);
+		void relationships.load().catch(() => {
+			placementError = 'Map changes saved. Reload to refresh parent locations.';
+		});
+	}
+
 	async function changeLinkedLocation(value: string) {
-		if (!activeMapId) return;
-		const next = value === '' ? null : value;
-		await worldMapStore.updateMap(activeMapId, { locationId: next });
+		if (!activeMapId || toolbarNewLocationBusy) return;
+		const mapId = activeMapId;
+		toolbarNewLocationBusy = true;
+		toolbarNewLocationError = '';
+		try {
+			await worldMapStore.updateMap(mapId, { locationId: value || null });
+			refreshMapParents(mapId);
+		} catch (err) {
+			if (mapId !== activeMapId) return;
+			toolbarNewLocationError = err instanceof Error && /default/i.test(err.message)
+				? 'This location already has a default map. Choose another location or unlink its default map first.'
+				: "Couldn't change the linked location. Choose another location or try again.";
+		} finally {
+			toolbarNewLocationBusy = false;
+		}
 	}
 
 	// Inline "+ New Location" for the toolbar picker (T2). Closes the chicken-
@@ -2087,6 +2112,7 @@
 				pendingLink = { mapId, name, locationId: created.id };
 			}
 			await worldMapStore.updateMap(mapId, { locationId: pendingLink.locationId });
+			refreshMapParents(mapId);
 			cancelCreateToolbarLocation();
 		} catch {
 			toolbarNewLocationError = pendingLink
@@ -2137,6 +2163,7 @@
 		// Delete succeeded — the dialog is done. Switching maps and
 		// loading the next map's regions are post-delete UX; failures
 		// there are not delete failures and must not resurrect the dialog.
+		refreshMapParents(oldId);
 		deleteConfirm = null;
 		const nextId = $worldMaps.find((m) => m.id !== oldId)?.id ?? null;
 		activeMapId = nextId;
@@ -2429,7 +2456,7 @@
 		{#if toolbarNewLocationError}
 			<div class="placement-error" role="alert">
 				{toolbarNewLocationError}
-				<button type="button" onclick={() => (toolbarNewLocationError = '')}>✕</button>
+				<button type="button" aria-label="Dismiss location error" onclick={() => (toolbarNewLocationError = '')}>✕</button>
 			</div>
 		{/if}
 		<!-- Slice 3 T8' drop target. Wraps PixiStage so palette chip drags
