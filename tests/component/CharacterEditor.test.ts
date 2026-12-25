@@ -481,7 +481,7 @@ describe('EntityDetail — character deletion', () => {
 		await fireEvent.click(getByRole('button', { name: 'Delete character' }));
 		expect(onClose).not.toHaveBeenCalled();
 		expect(fetch).not.toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method: 'DELETE' }));
-		await fireEvent.click(getByRole('button', { name: 'Delete', exact: true }));
+		await fireEvent.click(getByRole('button', { name: 'Delete' }));
 		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
 		expect(fetch).toHaveBeenCalledWith('/api/entities/char-1', expect.objectContaining({ method: 'DELETE' }));
 	});

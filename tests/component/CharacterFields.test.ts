@@ -17,7 +17,7 @@ beforeEach(async () => {
 		const { data } = JSON.parse(String(init.body));
 		patches.push(data);
 		if (patches.length === 1 && !(await gate)) return new Response('Offline', { status: 503 });
-		return Response.json({ ...character, data: { ...data, role: 'Hero' } });
+		return Response.json({ ...character, data: { ...data, role: 'Ally' } });
 	});
 	await entities.load();
 });
@@ -39,14 +39,14 @@ it.each([true, false])('keeps typing in Motivation while Affiliation settles (su
 	await waitFor(() => expect(patches).toHaveLength(1));
 	await fireEvent.input(motivation, { target: { value: 'Find her brother' } });
 	respond(success);
-	if (success) await waitFor(() => expect(get(entities)[0].data.role).toBe('Hero'));
-	else await ui.findByText(/couldn’t save|couldn't save/i);
+	if (success) await waitFor(() => expect(get(entities)[0].data.role).toBe('Ally'));
+	else await ui.findByText(/couldn't save/i);
 	expect(motivation).toHaveFocus();
 	expect(motivation).toHaveValue('Find her brother');
 	expect(affiliation).toHaveValue('Rebels');
 	motivation.blur();
 	await waitFor(() => expect(patches[1]).toMatchObject({
-		affiliation: 'Rebels', motivation: 'Find her brother', role: success ? 'Hero' : ''
+		affiliation: 'Rebels', motivation: 'Find her brother', role: success ? 'Ally' : ''
 	}));
 });
 
@@ -58,7 +58,7 @@ it('keeps rejected Motivation text for retry', async () => {
 	motivation.blur();
 	await waitFor(() => expect(patches).toHaveLength(1));
 	respond(false);
-	await ui.findByText(/couldn’t save|couldn't save/i);
+	await ui.findByText(/couldn't save/i);
 	expect(motivation).toHaveValue('Win back the throne');
 	await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
 	await waitFor(() => expect(patches[1].motivation).toBe('Win back the throne'));
@@ -84,6 +84,6 @@ it.each([true, false])('moving focus to Cancel leaves Motivation unsaved until l
 		ui.getByRole('button', { name: 'Done editing' }).focus();
 		await waitFor(() => expect(patches[0].motivation).toBe('A change of heart'));
 		respond(true);
-		await waitFor(() => expect(get(entities)[0].data.role).toBe('Hero'));
+		await waitFor(() => expect(get(entities)[0].data.role).toBe('Ally'));
 	}
 });
