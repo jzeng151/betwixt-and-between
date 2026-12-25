@@ -43,7 +43,7 @@
      * render — the act boundaries this bar crosses. Empty for single-act bars.
      */
     internalBoundaries?: number[];
-    /** Used by event bars to pick the neutral-gray treatment. */
+    /** Keep the event outline distinct on both light and dark tracks. */
     isEvent?: boolean;
     /** Click on an internal hairline → split the interval at that fraction. */
     onSplit?: (fraction: number, origin: Element) => void;
@@ -135,8 +135,8 @@
       ry="4"
       fill={color}
       fill-opacity="0.18"
-      stroke={color}
-      stroke-opacity="0.5"
+      stroke={isEvent ? `color-mix(in srgb, ${color} 38%, ${textColor})` : color}
+      stroke-opacity={isEvent ? 1 : 0.5}
       stroke-width="1"
     />
 
