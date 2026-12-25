@@ -33,31 +33,39 @@ interface Draft {
 		name: string;
 		cancel: () => void;
 	};
-	failedValue?: string;
-	saving?: Promise<void>;
+	base: string;
+	state:
+		| { kind: 'typing' }
+		| { kind: 'saving'; sent: string; done: Promise<void> }
+		| { kind: 'failed'; sent: string };
 }
 const drafts = new SvelteMap<string, Draft>();
-// Cancelling new typing must not cancel an earlier, already submitted save.
-const submitted = new Map<string, Draft>();
-
 function warnAboutDrafts(event: BeforeUnloadEvent) {
 	event.preventDefault();
 	event.returnValue = '';
 }
 
-function setDraft(key: string, next?: Draft) {
+function setDraft(key: string, next: Draft) {
 	const previous = drafts.get(key);
 	if (previous) unregisterDirtyField(previous.owner);
-	if (next) {
-		drafts.set(key, next);
-		registerDirtyField(next.owner);
-	} else {
-		drafts.delete(key);
-	}
-	if (typeof window !== 'undefined') {
-		if (drafts.size) window.addEventListener('beforeunload', warnAboutDrafts);
-		else window.removeEventListener('beforeunload', warnAboutDrafts);
-	}
+	drafts.set(key, next);
+	registerDirtyField(next.owner);
+	if (typeof window !== 'undefined') window.addEventListener('beforeunload', warnAboutDrafts);
+}
+
+function dropDraft(key: string) {
+	const draft = drafts.get(key);
+	if (!draft) return;
+	unregisterDirtyField(draft.owner);
+	drafts.delete(key);
+	if (!drafts.size && typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
+	clearFailure(draft.owner);
+}
+
+function clearFailure({ entities, id, field }: Draft['owner']) {
+	if ('id' in entities) return;
+	const retryKey = fieldKey(id, field);
+	failedWrites.update(errors => errors.filter(failure => failure.retryKey !== retryKey));
 }
 
 type EntityStore = ReturnType<typeof editorEntities>;
@@ -65,91 +73,109 @@ const storeIds = new WeakMap<EntityStore, number>();
 let nextStoreId = 0;
 
 // A new character keeps its draft ID when it becomes a saved entry.
-function entryKey(entities: EntityStore, id: string) {
+function storeKey(entities: EntityStore) {
 	if (!storeIds.has(entities)) storeIds.set(entities, ++nextStoreId);
-	return `${storeIds.get(entities)}:entity:${id}:`;
+	return storeIds.get(entities);
+}
+
+function fieldKey(id: string, field?: string) {
+	return `entity:${id}:${field === undefined ? 'name' : `data:${field}`}`;
 }
 
 export function retireEntryDrafts(entities: EntityStore, id: string) {
 	for (const [key, { owner }] of drafts) {
 		if (owner.entities !== entities || owner.id !== id) continue;
-		submitted.delete(key);
-		owner.cancel();
+		dropDraft(key);
 	}
 }
 
 // A missing row alone isn't evidence of deletion. Keep the text reachable
 // even when the last snapshot no longer has an editor to show it in.
 export function missingEntryDrafts(entities: EntityStore, rows: { id: string }[]) {
-	return [...drafts.values()].filter(({ owner, saving }) =>
-		owner.entities === entities && !saving && !rows.some(row => row.id === owner.id)
+	return [...drafts.values()].filter(({ owner, state }) =>
+		owner.entities === entities && state.kind !== 'saving' && !rows.some(row => row.id === owner.id)
 	);
 }
 
 export function entityField(entities: EntityStore, id: string, field?: string) {
-	const suffix = field === undefined ? 'name' : `data:${field}`;
-	const key = entryKey(entities, id) + suffix;
-	const retryKey = `entity:${id}:${suffix}`;
+	const retryKey = fieldKey(id, field);
+	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', commitNow, cancel };
+	const row = () => get(entities).find(entry => entry.id === id);
 
 	async function write(value: string) {
-		// Read siblings at dispatch, even for a retry after the editor has closed.
-		const entity = get(entities).find(row => row.id === id);
-		if (!entity) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
-		if (field === undefined) {
-			const name = value.trim();
-			if (name) await entities.updateEntity(id, { name }, retryKey);
-		} else {
-			await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, retryKey);
+		const before = row();
+		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
+		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
+		const request = entities.updateEntity(id, patch, retryKey);
+		const optimistic = row();
+		try {
+			await request;
+		} catch (error) {
+			// A failed rollback read can leave our optimistic row in the store.
+			// Restore only that exact row, never a refresh or someone else's edit.
+			if ('applyNoteMutation' in entities && optimistic !== before && row() === optimistic) {
+				await entities.applyNoteMutation({ saved: before });
+			}
+			throw error;
 		}
 	}
 
-	async function commitNow() {
+	async function commitNow(): Promise<void> {
 		const draft = drafts.get(key);
-		if (!draft || draft.saving) return draft?.saving;
-		const attempt = { owner: draft.owner, value: draft.value, saving: write(draft.value) };
-		submitted.set(key, attempt);
-		setDraft(key, attempt);
-		try {
-			await attempt.saving;
-			if (drafts.get(key) === attempt) setDraft(key);
-		} catch (error) {
-			// A PATCH can finish after its entry was successfully deleted.
-			if (!drafts.has(key)) {
-				cancel();
-				return;
-			}
-			if (drafts.get(key) === attempt) setDraft(key, { ...draft, failedValue: attempt.value });
-			throw error;
-		} finally {
-			if (submitted.get(key) === attempt) submitted.delete(key);
+		if (!draft) return;
+		const { state, value } = draft;
+		if (state.kind === 'saving') {
+			if (state.sent === value) return state.done;
+			// Wait for the previous outcome, but never send text typed since blur.
+			await state.done.catch(() => {});
+			if (drafts.get(key)?.value === value) await commitNow();
+			return;
 		}
+		const sent = field === undefined ? value.trim() : value;
+		if (field === undefined && !sent) return dropDraft(key);
+		const done = write(sent).then(() => {
+			const current = drafts.get(key);
+			if (current?.state !== attempt) return;
+			if (current.value === value) dropDraft(key);
+			else setDraft(key, { ...current, base: sent, state: { kind: 'typing' } });
+		}, error => {
+			const current = drafts.get(key);
+			if (!current) return clearFailure(owner); // Deleted while saving.
+			if (current.state === attempt) setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
+			throw error;
+		});
+		const attempt = { kind: 'saving' as const, sent: value, done };
+		setDraft(key, { ...draft, state: attempt });
+		return done;
 	}
 
 	function cancel() {
-		setDraft(key, submitted.get(key));
-		if (submitted.has(key) || 'id' in entities) return;
-		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== retryKey));
+		const draft = drafts.get(key);
+		if (draft?.state.kind === 'saving') {
+			// Escape cancels only typing after submission, not the request.
+			setDraft(key, { ...draft, value: draft.state.sent });
+		} else dropDraft(key);
+	}
+
+	function failed(draft?: Draft) {
+		return draft?.state.kind === 'failed' && draft.value === draft.state.sent;
 	}
 
 	return {
 		get draft() { return drafts.get(key); },
-		get failed() {
-			const draft = drafts.get(key);
-			return draft && draft.failedValue === draft.value;
-		},
+		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, current: string) {
-			// When the rollback read fails, the store still shows the rejected edit.
-			owner.name ||= get(entities).find(row => row.id === id)?.name ?? '';
-			const failedValue = drafts.get(key)?.failedValue;
-			if (value === current && value !== failedValue) cancel();
-			else setDraft(key, { owner, value, failedValue });
+			const draft = drafts.get(key);
+			owner.name ||= row()?.name ?? '';
+			const base = draft?.base ?? current;
+			if (value === base && value === current && draft?.state.kind !== 'saving') return cancel();
+			setDraft(key, { owner, value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
 		cancel,
 		save(retry = false) {
 			const draft = drafts.get(key);
-			if (!draft || (!retry && (draft.failedValue === draft.value || draft.owner !== owner))) return;
-			// Sign-out must wait for failure handling as well as the request.
+			if (!draft || (!retry && (failed(draft) || draft.owner !== owner))) return;
 			void trackWrite(commitNow().catch(() => {}));
 		}
 	};
@@ -170,7 +196,6 @@ export async function drainPendingCommit(requireSuccess = false): Promise<void> 
 export function _resetPendingCommitRegistry(): void {
 	REGISTRY.clear();
 	drafts.clear();
-	submitted.clear();
 	if (typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 }
 

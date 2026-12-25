@@ -241,7 +241,8 @@ it('keeps the failed value retryable when offline edits return to the optimistic
   await ui.retry();
   expect(offline).toHaveBeenCalledWith('/api/entities/a', expect.objectContaining({ method: 'PATCH' }));
   expect(offline).toHaveBeenCalledWith('/api/entities');
-  expect(get(entities)[0].data.body).toBe('New wheel');
+  expect(ui.body()).toHaveValue('New wheel');
+  expect(get(entities)[0].data.body).toBe('Mill');
   await type(ui.body(), 'New wheel!');
   await type(ui.body(), 'New wheel');
   ui.body().blur();
@@ -353,4 +354,51 @@ it('ignores a late PATCH failure for a deleted entry without clearing another en
   await waitFor(() => expect(get(failedWrites)).toEqual([other]));
   await drainPendingCommit(true);
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+});
+
+it('Escape restores the saved value before a sibling field sends its data after offline failure', async () => {
+  const ui = openAlpha();
+  const online = fetch;
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Offline')));
+  await type(ui.body(), 'Manuscript');
+  ui.body().blur();
+  await ui.retry();
+  await fireEvent.keyDown(ui.body(), { key: 'Escape' });
+  expect.soft(ui.body()).toHaveValue('Mill');
+  expect.soft(get(entities)[0].data.body).toBe('Mill');
+  vi.stubGlobal('fetch', online);
+  const synopsis = ui.container.querySelector<HTMLTextAreaElement>('[data-field="synopsis"] textarea')!;
+  await type(synopsis, 'North');
+  synopsis.blur();
+  await drainPendingCommit(true);
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' } });
+});
+
+it.each(['body', 'title'] as const)('keeps Retry for %s typed through a pending offline failure', async field => {
+  const ui = openAlpha();
+  const online = fetch;
+  const input = ui[field]();
+  let reject!: (error: Error) => void;
+  const offline = vi.fn().mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+    .mockRejectedValue(new TypeError('Offline'));
+  vi.stubGlobal('fetch', offline);
+  await type(input, 'Manuscript');
+  input.blur();
+  await waitFor(() => expect(offline).toHaveBeenCalledOnce());
+  await type(input, 'Manuscript!');
+  reject(new TypeError('Offline'));
+  await waitFor(() => expect(offline).toHaveBeenCalledWith('/api/entities'));
+  await expect(flushPendingWrites()).rejects.toThrow();
+  expect(input).toHaveValue('Manuscript!');
+  await type(input, 'Manuscript');
+  input.blur();
+  expect.soft(get(failedWrites)).toHaveLength(1);
+  expect.soft(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  const retry = await ui.retry();
+  vi.stubGlobal('fetch', online);
+  await fireEvent.click(retry);
+  await flushPendingWrites();
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', field === 'title'
+    ? { name: 'Manuscript' } : { data: { ...alpha.data, body: 'Manuscript' } });
+  expect(get(failedWrites)).toHaveLength(0);
 });
