@@ -536,6 +536,27 @@ describe('entities.updateEntity', () => {
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
 	});
 
+	it('keeps an unsettled field in the next full data save across a background refresh', async () => {
+		const first = Promise.withResolvers<Response>();
+		const refreshed = entity({ id: 'e1', name: 'Renamed', data: { age: 10 } });
+		const send = vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([refreshed, entity({ id: 'e2', name: 'Other' })]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...refreshed, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		const saving = entities.updateEntity('e1', { data: { age: 11 } }, 'entity:e1:data:age');
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		await entities.load();
+		const rows = get(entities);
+		const next = entities.updateEntity('e1', { data: { ...rows[0].data, role: 'Lead' } }, 'entity:e1:data:role');
+		first.resolve(makeResponse({ ...refreshed, data: { age: 11 } }));
+		await Promise.all([saving, next]);
+		expect(rows.map((row) => row.name)).toEqual(['Renamed', 'Other']);
+		expect(JSON.parse(send.mock.calls[2][1].body)).toEqual({ data: { age: 11, role: 'Lead' } });
+		expect(get(entities)[0].data).toEqual({ age: 11, role: 'Lead' });
+	});
+
 	it('applies optimistic data as object in the store (jsonb shape post-T8a)', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(
 			makeResponse(entity({ id: 'e1', name: 'Old', type: 'Character', data: { age: 99 } }))

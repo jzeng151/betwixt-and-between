@@ -40,6 +40,11 @@ function createEntityStore() {
 	// apply the server row / roll back if our call is still the latest for it.
 	let updateSeq = 0;
 	const latestUpdate = new Map<string, number>();
+	const pendingUpdates = new Map<string, Set<Partial<Entity>>>();
+	function overlayUpdates(entity: Entity): Entity {
+		const edits = pendingUpdates.get(entity.id);
+		return edits ? Object.assign({}, entity, ...edits) : entity;
+	}
 	// Per-entity PATCH chain. Like the placement store, multiple edits to one
 	// entity's `data` (e.g. a style save then an adjacent is_asset toggle) each
 	// send a full `data` object; the latestUpdate guard only suppresses applying
@@ -76,7 +81,9 @@ function createEntityStore() {
 			if (!res.ok) throw new Error(`entities.load failed: ${res.status} ${await res.text()}`);
 			const data: Entity[] = await res.json();
 			if (generation !== loadGeneration) return;
-			set(data);
+			// Editors build the next full data object from this snapshot. Keep
+			// submitted fields visible while accepting unrelated server changes.
+			set(data.map(overlayUpdates));
 			entitySnapshotReady.set(true);
 			entityLoadStatus.set('ready');
 		})().catch((error) => {
@@ -271,24 +278,22 @@ function createEntityStore() {
 		},
 		retryKey?: string
 	): Promise<Entity> {
-		const optimistic = patch;
 		const seq = ++updateSeq;
 		latestUpdate.set(id, seq);
-		update((all) =>
-			all.map((e) =>
-				e.id === id
-					? {
-							...e,
-							...(optimistic.name !== undefined ? { name: optimistic.name } : {}),
-							...(optimistic.data !== undefined
-								? { data: optimistic.data as Record<string, unknown> }
-								: {}),
-							...(optimistic.parentId !== undefined ? { parentId: optimistic.parentId } : {}),
-							...(optimistic.position !== undefined ? { position: optimistic.position } : {})
-						}
-					: e
-			)
-		);
+		const optimistic: Partial<Entity> = {
+			...(patch.name !== undefined ? { name: patch.name } : {}),
+			...(patch.data !== undefined ? { data: patch.data as Entity['data'] } : {}),
+			...(patch.parentId !== undefined ? { parentId: patch.parentId } : {}),
+			...(patch.position !== undefined ? { position: patch.position } : {})
+		};
+		const edits = pendingUpdates.get(id) ?? new Set<Partial<Entity>>();
+		edits.add(optimistic);
+		pendingUpdates.set(id, edits);
+		function retireEdit() {
+			edits.delete(optimistic);
+			if (!edits.size) pendingUpdates.delete(id);
+		}
+		update((all) => all.map((row) => row.id === id ? { ...row, ...optimistic } : row));
 
 		// Serialize the network write behind any in-flight PATCH for this same
 		// entity so requests reach the API in submission order (see updateChains).
@@ -314,6 +319,7 @@ function createEntityStore() {
 			updated = await run;
 			if (updated.type === 'Note') notesStore.invalidateEntries();
 		} catch (err) {
+			retireEdit();
 			// Only roll back via load() if a newer edit hasn't superseded ours —
 			// otherwise the reload would discard the newer optimistic value too.
 			if (latestUpdate.get(id) === seq) {
@@ -324,6 +330,7 @@ function createEntityStore() {
 			throw err;
 		}
 		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
+		retireEdit();
 		// Whether THIS patch was a structural Act/Scene change that the server
 		// recomputes interval bounds for. Captured before the supersede check so a
 		// later non-structural edit (e.g. a rename) can't make us skip the refresh.
