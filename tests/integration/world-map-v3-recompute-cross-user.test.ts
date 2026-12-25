@@ -197,14 +197,7 @@ describe('World Map v3 recompute — cross-user JOIN scoping', () => {
 		expect(allAfter.every((r) => Math.abs(r.tPosition) < 1e10)).toBe(true);
 	});
 
-	it('deleting an Act drops anchors in that Act and reprojects later-Act anchors without collision', async () => {
-		// Regression for the P1 Codex flagged on PR #52 commit a9c550f
-		// (line 637): during Act deletion, an anchor at t=1.5 in the deleted
-		// Act 1 was left at t=1.5 by the old "skip" branch. A later-Act
-		// anchor at t=2.5 in Act 2 shifts down to t=1.5 (Act 2 → newIdx=1
-		// after the delete). Both targeting t=1.5 → UNIQUE index collision
-		// → cascade transaction aborts. The fix: pre-pass DELETEs anchors
-		// whose Act no longer exists, vacating the slot before phase 2.
+	it('keeps both snapshots when a later act shifts onto a deleted act’s snapshot time', async () => {
 		const user = await seedTestUser(db, { email: 'del@test.com' });
 		const acts = await seedActs(db, user.id);
 		const [map] = await db
@@ -243,12 +236,14 @@ describe('World Map v3 recompute — cross-user JOIN scoping', () => {
 
 		await expect(recomputeAllIntervals(db, user.id, preSnapshot)).resolves.not.toThrow();
 
-		// anchorInDeletedAct dropped.
+		// The earlier snapshot is already visible at the new start of Act 2.
 		const deletedRow = await db
 			.select()
 			.from(mapAnchors)
 			.where(eq(mapAnchors.id, anchorInDeletedAct.id));
-		expect(deletedRow).toHaveLength(0);
+		expect(deletedRow).toHaveLength(1);
+		expect(deletedRow[0].tPosition).toBeLessThanOrEqual(1);
+		expect(deletedRow[0].stateJsonb).toEqual(anchorInDeletedAct.stateJsonb);
 
 		// anchorInLaterAct survives, reprojected to t=1.5 (Act 2 shifted to idx 1, frac 0.5).
 		const [survivor] = await db

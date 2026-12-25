@@ -24,7 +24,7 @@
  */
 
 import { error } from '@sveltejs/kit';
-import { sql, eq, and, isNull, inArray } from 'drizzle-orm';
+import { sql, eq, and, isNull } from 'drizzle-orm';
 import { entities, intervals, relationships, mapAnchors, mapEvents, worldMaps } from '../db/schema.js';
 // Pure math (actRange, sceneRange, smartSnap) lives in
 // $lib/features/timeline/timeline-helpers so non-server code (drag-preview snap) can import it
@@ -617,8 +617,7 @@ export async function recomputeAllIntervals(
 			WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
 				AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
 		`);
-		await recomputeMapAnchors(db, storyId, preSnapshot, cache);
-		await recomputeMapEvents(db, storyId, preSnapshot, cache);
+		await recomputeMapHistory(db, storyId, preSnapshot, cache);
 	}
 
 	return updated;
@@ -896,84 +895,111 @@ async function recomputeRelationshipBoundsAll(
 // and it goes stale the moment entities.position changes. The pre-cascade
 // `ActOrderingSnapshot` is the bridge.
 //
-// Slice 1a semantic (CMT-7 option A — "t_position-only recompute"):
-//   oldIdx = floor(t_position) → snapshot[oldIdx] → actId
-//   newIdx = cache.actIndex.get(actId)
-//   new t_position = newIdx + (t_position - oldIdx)
-//
-// This preserves the fractional offset within the Act — mirroring how the
-// intervals recompute treats fraction-positioned rows (lines 345-356 above).
-// Sub-act position drifts within the Act when scene composition changes;
-// that drift is the "semantic drift" CMT-7 explicitly defers to Slice 2.
-// U12 in TODOS captures the revisit (option B: add a scene_id FK).
-//
-// Three classifications per row in classifyTPosition:
-//   - REPROJECT — finite t inside the snapshot, Act still exists in cache.
-//                 New t computed.
-//   - DELETE    — finite t in a now-deleted Act (snapshot has actId, cache
-//                 doesn't). Per Codex P1 on PR #52 commit a9c550f: leaving
-//                 the row at its old t_position causes UNIQUE-index
-//                 collisions with shifted-up anchors from later Acts (e.g.,
-//                 anchor at t=1.5 in deleted Act 1 collides with anchor at
-//                 old-t=2.5 from Act 2 whose new-t=1.5). The Act delete
-//                 transaction would abort. Resolution: drop the row. Slice 2
-//                 may layer a snap-to-neighbor or warn-before-delete policy.
-//   - SKIP      — `-Infinity` / `+Infinity` (initial-anchor sentinel), or
-//                 `floor(t)` outside the snapshot entirely (no oldIdx
-//                 mapping). Leave unchanged.
-//
-// Cross-story scoping: queries scope through worldMaps.storyId via JOIN +
-// inArray defense-in-depth per CLAUDE.md. `map_anchors` and `map_events`
-// carry no user_id.
-// =============================================================================
+// One slot per distinct time on one map, including undone events. Keeping
+// ties intact preserves snapshot wins, gesture chunks and (created_at, id)
+// ordering without rewriting any payload. See ADR 0016.
+type MapTime = { id: string; worldMapId: string; tPosition: number };
+type MapUpdate = { id: string; newT: number };
 
-// Immediately preceding double for a positive position. A fixed epsilon can
-// skip over an authored time, or round straight back to the same boundary.
-function previousPosition(t: number): number {
+// Adjacent non-negative double. A fixed epsilon can skip an authored time or
+// round straight back to the same boundary. Only step down from positive times.
+function adjacentPosition(t: number, direction: 1 | -1): number {
 	const bits = new DataView(new ArrayBuffer(8));
 	bits.setFloat64(0, t);
-	bits.setBigUint64(0, bits.getBigUint64(0) - 1n);
+	bits.setBigUint64(0, bits.getBigUint64(0) + BigInt(direction));
 	return bits.getFloat64(0);
 }
 
-type TPositionAction =
-	| { kind: 'reproject'; newT: number }
-	| { kind: 'delete' }
-	| { kind: 'skip' };
-
-function classifyTPosition(
-	t: number,
+function reprojectTimes(
+	times: Map<number, number>,
 	preSnapshot: ActOrderingSnapshot,
 	cache: RecomputeCache
-): TPositionAction {
-	if (!Number.isFinite(t)) return { kind: 'skip' };
-	const oldIdx = t === preSnapshot.size ? t - 1 : Math.floor(t);
-	const actId = preSnapshot.get(oldIdx);
-	if (!actId) return { kind: 'skip' };
-	const newIdx = cache.actIndex.get(actId);
-	if (newIdx === undefined) return { kind: 'delete' };
-	const frac = t - oldIdx;
-	// A moved ending belongs just inside its act, not at the next opening.
-	const end = newIdx + 1;
-	const atStoryEnd = frac === 1 && end === cache.actIndex.size;
-	const newT = newIdx + frac;
-	return { kind: 'reproject', newT: newT < end || atStoryEnd ? newT : previousPosition(end) };
+) {
+	const actCount = cache.actIndex.size;
+	const byAct = new Map<number, number[]>();
+	for (const t of times.keys()) {
+		// The right endpoint belongs to the final act, not an extra act.
+		const oldIdx = t === preSnapshot.size ? t - 1 : Math.floor(t);
+		const actId = preSnapshot.get(oldIdx);
+		let index: number;
+		if (actId) {
+			const newIdx = cache.actIndex.get(actId);
+			// A delete closes one gap. Pack its history at the end of the
+			// preceding act, or at the opening if there is no preceding act.
+			index = newIdx ?? Math.max(0, oldIdx - 1);
+			times.set(t, newIdx === undefined ? oldIdx : newIdx + (t - oldIdx));
+		} else {
+			// An insert can extend the axis over an already occupied slot.
+			if (t > actCount) continue;
+			index = Math.min(Math.floor(t), actCount - 1);
+		}
+		const group = byAct.get(index);
+		if (group) group.push(t);
+		else byAct.set(index, [t]);
+	}
+	for (const [index, group] of byAct) {
+		group.sort((a, b) => a - b);
+		// Separate opening times and any fractions that round to the same
+		// double when moving to a larger act index.
+		let previous = -1;
+		for (const t of group) {
+			const target = times.get(t)!;
+			previous = target > previous ? target : adjacentPosition(previous, 1);
+			times.set(t, previous);
+		}
+		// Pack overflow backwards, leaving the next act's opening free.
+		// Only the final act includes its right endpoint.
+		let next = index + 1 === actCount ? Infinity : index + 1;
+		for (let i = group.length - 1; i >= 0; i--) {
+			const t = group[i];
+			const target = Math.min(times.get(t)!, actCount);
+			next = target < next ? target : adjacentPosition(next, -1);
+			times.set(t, next);
+		}
+	}
 }
 
-// Defense-in-depth helper. The SELECT JOIN through worldMaps.storyId scopes
-// reads correctly, but the per-row UPDATE targets only by id — relying on the
-// caller to keep both inside the same transaction. If a future caller invokes
-// recomputeAllIntervals on `db` outside a tx (or someone refactors the SELECT
-// JOIN away), the UPDATE alone would not block a cross-story write. Pre-
-// collecting userMapIds and gating the UPDATE with inArray(...) makes the
-// scoping self-enforcing — the UPDATE physically cannot touch another user's
-// rows even if the SELECT becomes stale or unscoped.
-async function loadUserMapIds(db: Db, storyId: string): Promise<string[]> {
-	const maps = await db
-		.select({ id: worldMaps.id })
-		.from(worldMaps)
+async function recomputeMapHistory(
+	db: Db,
+	storyId: string,
+	preSnapshot: ActOrderingSnapshot,
+	cache: RecomputeCache
+): Promise<void> {
+	// With no acts left, idle viewing still uses the latest authored time.
+	if (!cache.actIndex.size) return;
+	const anchors = await db
+		.select({ id: mapAnchors.id, worldMapId: mapAnchors.worldMapId, tPosition: mapAnchors.tPosition })
+		.from(mapAnchors)
+		.innerJoin(worldMaps, eq(mapAnchors.worldMapId, worldMaps.id))
 		.where(eq(worldMaps.storyId, storyId));
-	return maps.map((m) => m.id);
+	const events = await db
+		.select({ id: mapEvents.id, worldMapId: mapEvents.worldMapId, tPosition: mapEvents.tPosition })
+		.from(mapEvents)
+		.innerJoin(worldMaps, eq(mapEvents.worldMapId, worldMaps.id))
+		.where(eq(worldMaps.storyId, storyId));
+
+	const timesByMap = new Map<string, Map<number, number>>();
+	function collect({ worldMapId, tPosition }: MapTime) {
+		if (!Number.isFinite(tPosition) || tPosition < 0) return;
+		const times = timesByMap.get(worldMapId);
+		if (times) times.set(tPosition, tPosition);
+		else timesByMap.set(worldMapId, new Map([[tPosition, tPosition]]));
+	}
+	anchors.forEach(collect);
+	events.forEach(collect);
+
+	for (const times of timesByMap.values()) reprojectTimes(times, preSnapshot, cache);
+
+	function changes(rows: MapTime[]): MapUpdate[] {
+		const updates: MapUpdate[] = [];
+		for (const { id, worldMapId, tPosition } of rows) {
+			const newT = timesByMap.get(worldMapId)?.get(tPosition);
+			if (newT !== undefined && newT !== tPosition) updates.push({ id, newT });
+		}
+		return updates;
+	}
+	await recomputeMapAnchors(db, storyId, changes(anchors));
+	await recomputeMapEvents(db, storyId, changes(events));
 }
 
 // Phase-1 parking base for the two-phase anchor write below. Each parked
@@ -1014,80 +1040,9 @@ export function chunked<T>(arr: T[], size: number): T[][] {
 	return out;
 }
 
-async function recomputeMapAnchors(
-	db: Db,
-	storyId: string,
-	preSnapshot: ActOrderingSnapshot,
-	cache: RecomputeCache
-): Promise<number> {
-	const userMapIds = await loadUserMapIds(db, storyId);
-	if (userMapIds.length === 0) return 0;
-	const rows = await db
-		.select({ id: mapAnchors.id, tPosition: mapAnchors.tPosition })
-		.from(mapAnchors)
-		.where(inArray(mapAnchors.worldMapId, userMapIds));
-
-	const updates: { id: string; newT: number }[] = [];
-	const deletes: string[] = [];
-	for (const row of rows) {
-		const action = classifyTPosition(row.tPosition, preSnapshot, cache);
-		if (action.kind === 'delete') {
-			deletes.push(row.id);
-			continue;
-		}
-		if (action.kind === 'skip') continue;
-		if (Math.abs(action.newT - row.tPosition) <= POSITION_EPSILON) continue;
-		updates.push({ id: row.id, newT: action.newT });
-	}
-
-	// Pre-pass: drop anchors whose Act was deleted. Must run BEFORE the
-	// two-phase write so the deleted-Act t_positions vacate UNIQUE index
-	// slots that shifted-up anchors are about to move into. Without this,
-	// an Act delete with same-fraction anchors across acts aborts the
-	// cascade transaction (Codex P1 on PR #52 commit a9c550f, line 637).
-	if (deletes.length > 0) {
-		// Chunked (2026-06 follow-up): a heavily-painted map being collapsed by an
-		// Act delete can have more rows to drop than the 65535 bind-param ceiling
-		// allows in one inArray — same reason the bulk UPDATEs below are chunked.
-		for (const slice of chunked(deletes, BULK_UPDATE_CHUNK)) {
-			await db
-				.delete(mapAnchors)
-				.where(and(inArray(mapAnchors.id, slice), inArray(mapAnchors.worldMapId, userMapIds)));
-		}
-	}
-
-	if (updates.length === 0) return 0;
-
-	// Two-phase write to avoid violating the (world_map_id, t_position) UNIQUE
-	// index on intermediate row states. Per-row UPDATE to final values fails
-	// when two anchors swap slots (e.g., anchor at t=1.5 in Act 1 and anchor
-	// at t=2.5 in Act 2 after a 1↔2 reorder — each is destined for the
-	// other's current value, and the first UPDATE collides on the unique
-	// index).
-	//
-	// Phase 1: park each to-be-updated row to its OWN unique parked value
-	// (ANCHOR_PARK_BASE - i, see the constant docstring). Distinctness is by
-	// construction so no two parked rows collide; the negative magnitude is
-	// outside any user-authored t_position so no parked row collides with a
-	// non-updated existing row either. Per-row write is safe.
-	//
-	// Phase 2: write each row's final value. The positive t_position range
-	// is now empty of to-be-updated rows (they're all parked at negatives)
-	// AND of deleted-Act rows (the pre-pass above removed them), so no two
-	// final values collide. Per-row write is safe.
-	//
-	// Codex (chatgpt-codex-connector) flagged the underlying swap collision
-	// as a P1 on PR #52 commit 23077b60; the deleted-Act collision as a
-	// follow-on P1 on commit a9c550f; the IEEE-754 collapse of the original
-	// constant-offset parking (1e15) as a third P1 on commit adb43e0.
-	//
-	// 2026-06 perf audit: each phase is ONE VALUES-join UPDATE instead of one
-	// statement per row — an Act reorder over a map with N anchors previously
-	// issued 2N sequential round trips inside the cascade transaction. The
-	// user scope joins world_maps.user_id directly (same self-enforcing
-	// posture as loadUserMapIds, without an array parameter).
-	// Phase 1: park (chunked). The park magnitude uses the GLOBAL index
-	// (start + local) so parked values stay unique across chunk boundaries.
+async function recomputeMapAnchors(db: Db, storyId: string, updates: MapUpdate[]) {
+	// Park every changed snapshot before writing any final times. This frees
+	// occupied slots even for swaps that cross chunk boundaries.
 	for (let start = 0; start < updates.length; start += BULK_UPDATE_CHUNK) {
 		const slice = updates.slice(start, start + BULK_UPDATE_CHUNK);
 		const parkValues = sql.join(
@@ -1125,53 +1080,8 @@ async function recomputeMapAnchors(
 	return updates.length;
 }
 
-async function recomputeMapEvents(
-	db: Db,
-	storyId: string,
-	preSnapshot: ActOrderingSnapshot,
-	cache: RecomputeCache
-): Promise<number> {
-	const userMapIds = await loadUserMapIds(db, storyId);
-	if (userMapIds.length === 0) return 0;
-	const rows = await db
-		.select({ id: mapEvents.id, tPosition: mapEvents.tPosition })
-		.from(mapEvents)
-		.where(inArray(mapEvents.worldMapId, userMapIds));
-
-	const updates: { id: string; newT: number }[] = [];
-	const deletes: string[] = [];
-	for (const row of rows) {
-		const action = classifyTPosition(row.tPosition, preSnapshot, cache);
-		if (action.kind === 'delete') {
-			deletes.push(row.id);
-			continue;
-		}
-		if (action.kind === 'skip') continue;
-		if (Math.abs(action.newT - row.tPosition) <= POSITION_EPSILON) continue;
-		updates.push({ id: row.id, newT: action.newT });
-	}
-
-	// Drop events whose Act was deleted. map_events has no UNIQUE index on
-	// (world_map_id, t_position) so this isn't a correctness fix — it's a
-	// semantic fix: an event referencing a no-longer-existing Act slot is
-	// orphaned history. Matches the policy applied to anchors above.
-	if (deletes.length > 0) {
-		// Chunked (2026-06 follow-up): every paint stroke is a map_events row, so a
-		// painted map can exceed the 65535 bind-param ceiling on a single inArray —
-		// same reason the bulk UPDATE below is chunked.
-		for (const slice of chunked(deletes, BULK_UPDATE_CHUNK)) {
-			await db
-				.delete(mapEvents)
-				.where(and(inArray(mapEvents.id, slice), inArray(mapEvents.worldMapId, userMapIds)));
-		}
-	}
-
-	// map_events has no unique index; a single VALUES-join UPDATE is safe and
-	// avoids one round trip per row (2026-06 perf audit — every paint stroke
-	// is a map_events row, so this loop dominated Act-reorder latency on
-	// painted maps).
-	// Chunked single-phase UPDATE (map_events has no unique index, so no parking
-	// is needed; chunking only bounds the bind-parameter count per statement).
+async function recomputeMapEvents(db: Db, storyId: string, updates: MapUpdate[]) {
+	// Event times need not be unique, so a single pass is enough.
 	for (const slice of chunked(updates, BULK_UPDATE_CHUNK)) {
 		const eventValues = sql.join(
 			slice.map((u) => sql`(${u.id}::uuid, ${u.newT}::double precision)`),
