@@ -14,7 +14,7 @@
  * The walk depth is capped at MAX_DEPTH as defence against malformed data
  * (a pre-existing cycle in the DB would otherwise loop forever).
  */
-import { error } from '@sveltejs/kit';
+import { error, isHttpError } from '@sveltejs/kit';
 import type { Db } from './intervals.js';
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { entities, mapAnchors, relationships, worldMaps } from './db/schema.js';
@@ -148,13 +148,22 @@ export async function removeImpliedPartOf(
 			sql`${mapAnchors.stateJsonb}->'regions' @> ${JSON.stringify([{ locationId: fromId }])}::jsonb`
 		));
 	if (parents.some((parent) => parent.id === toId)) return;
-	const [removed] = await db.delete(relationships).where(and(
+	await db.delete(relationships).where(and(
 		eq(relationships.storyId, storyId), eq(relationships.type, 'part_of'),
 		eq(relationships.fromId, fromId), eq(relationships.toId, toId), plainParent
-	)).returning();
-	if (removed && parents.length === 1) {
-		await ensurePartOf(db, storyId, fromId, parents[0].id);
+	));
+	// An earlier deletion may have left several drawings and no parent.
+	// Restore only a unique, valid parent, never replace an existing link.
+	if (parents.length !== 1 || !parents[0].id) return;
+	const parentId = parents[0].id;
+	try {
+		await assertPartOfInvariants(db, storyId, fromId, parentId);
+	} catch (err) {
+		// A conflicting parent or a cycle must not block removing a region.
+		if (isHttpError(err, 400)) return;
+		throw err;
 	}
+	await db.insert(relationships).values({ storyId, fromId, toId: parentId, type: 'part_of' });
 }
 
 /**
