@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
 import { sceneRange } from '$lib/features/timeline/timeline-helpers.js';
 import { isUuid } from '$lib/server/validation.js';
-import { reserveTimelineSlot, watchSceneOverlaps } from '$lib/server/intervals/crud.js';
+import { anchorSingleScene, reserveTimelineSlot, watchSceneOverlaps } from '$lib/server/intervals/crud.js';
 import { lockStory } from '../create.server.js';
 import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -100,6 +100,7 @@ export const PATCH: RequestHandler = async (event) => {
 			? await watchSceneOverlaps(tx, storyId, [entity.parentId]) : undefined;
 		if (reorder) {
 			if (entity.type === 'Scene' && !entity.parentId) error(400, 'Choose an act for the scene.');
+			if (entity.type === 'Scene' && entity.parentId) await anchorSingleScene(tx, storyId, entity.id, entity.parentId);
 			const slot = await reserveTimelineSlot(tx, storyId, entity.parentId, position, entity.id);
 			updates.position = slot.position;
 		} else if (position !== undefined) {

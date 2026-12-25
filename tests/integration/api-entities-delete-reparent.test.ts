@@ -210,6 +210,34 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		).rejects.toMatchObject({ status: 400 });
 	});
 
+	async function scene(parentId: string, name: string, position: number) {
+		const [row] = await currentDb.insert(entities).values({
+			storyId: userId, type: 'Scene', name, parentId, position
+		}).returning();
+		return row.id;
+	}
+
+	it.each(['first', 'last'])('keeps a one-scene range on the %s scene when moving into a gap', async side => {
+		const pine = acts.act0, quartz = acts.act1;
+		await scene(pine, 'P1', 0);
+		const p2 = await scene(pine, 'P2', 1);
+		await scene(pine, 'P3', 2);
+		const q1 = await scene(quartz, 'Q1', 0);
+		const q2 = await scene(quartz, 'Q2', 1);
+		await idRoute.DELETE(mkEvent({ params: { id: p2 } }));
+		const id = side === 'first' ? q1 : q2;
+		const iv = await writeInterval(currentDb, {
+			entityId: ellie, startActId: quartz, endActId: quartz,
+			...(side === 'first' ? { endSceneId: id } : { startSceneId: id })
+		}, userId);
+		await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: pine, position: 1 } }));
+		const [row] = await currentDb.select().from(intervals);
+		expect(row).toMatchObject({
+			id: iv.id, startActId: pine, endActId: pine, startSceneId: id, endSceneId: id,
+			startPosition: 1 / 3, endPosition: 2 / 3
+		});
+	});
+
 	it.each(['earlier', 'later'])('moves a mixed scene and act range %s in the story', async direction => {
 		const earlier = direction === 'earlier';
 		const source = earlier ? acts.act2 : acts.act0;
