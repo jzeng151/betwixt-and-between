@@ -203,3 +203,29 @@ it('explains a failed rename after Done and retries the title only on its own en
   await waitFor(() => expect(get(failedWrites)).toEqual([]));
   expect(reopened.queryByRole('alert')).toBeNull();
 });
+
+it('isolates a new character from the saved editor with the same draftId', async () => {
+  const saved = vi.fn();
+  const local = render(EntityDetail, { entityId: null, characterDraft: true, onDraftSaved: saved });
+  const localTitle = local.container.querySelector<HTMLInputElement>('.inline-edit-input')!;
+  const originalFetch = fetch;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST') return originalFetch(url, init);
+    const { draftId, name, type, data } = JSON.parse(String(init.body));
+    return Response.json({ id: draftId, name, type, data });
+  });
+  await type(localTitle, 'Mara');
+  await fireEvent.click(local.getByRole('button', { name: 'Done editing' }));
+  await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+  const id = saved.mock.calls[0][0];
+  const real = render(EntityDetail, { entityId: id, initialMode: 'edit' });
+  const savedTitle = real.container.querySelector<HTMLInputElement>('.inline-edit-input')!;
+  expect(savedTitle).toHaveValue('Mara');
+  await type(savedTitle, 'Mara North');
+  expect.soft(localTitle).toHaveValue('Mara');
+  await fireEvent.input(localTitle, { target: { value: 'Local only' } });
+  expect.soft(savedTitle).toHaveValue('Mara North');
+  await drainPendingCommit(true);
+  expect(patch).toHaveBeenCalledExactlyOnceWith(`/api/entities/${id}`, { name: 'Mara North' });
+  expect(localTitle).toHaveValue('Local only');
+});

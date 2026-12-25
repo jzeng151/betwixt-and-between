@@ -54,8 +54,20 @@ function setDraft(key: string, next?: Draft) {
 	}
 }
 
-export function entityField(entities: ReturnType<typeof editorEntities>, id: string, field?: string) {
-	const key = field === undefined ? `entity:${id}:name` : `entity:${id}:data:${field}`;
+type EntityStore = ReturnType<typeof editorEntities>;
+const storeIds = new WeakMap<EntityStore, number>();
+let nextStoreId = 0;
+
+// A new character keeps its draft ID when it becomes a saved entry.
+function entryKey(entities: EntityStore, id: string) {
+	if (!storeIds.has(entities)) storeIds.set(entities, ++nextStoreId);
+	return `${storeIds.get(entities)}:entity:${id}:`;
+}
+
+export function entityField(entities: EntityStore, id: string, field?: string) {
+	const suffix = field === undefined ? 'name' : `data:${field}`;
+	const key = entryKey(entities, id) + suffix;
+	const retryKey = `entity:${id}:${suffix}`;
 	const owner = { commitNow };
 
 	async function write(value: string) {
@@ -64,9 +76,9 @@ export function entityField(entities: ReturnType<typeof editorEntities>, id: str
 		if (!entity) throw new Error('Could not find this entry. Check it before trying again.');
 		if (field === undefined) {
 			const name = value.trim();
-			if (name) await entities.updateEntity(id, { name }, key);
+			if (name) await entities.updateEntity(id, { name }, retryKey);
 		} else {
-			await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, key);
+			await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, retryKey);
 		}
 	}
 
@@ -89,8 +101,8 @@ export function entityField(entities: ReturnType<typeof editorEntities>, id: str
 
 	function cancel() {
 		setDraft(key, submitted.get(key));
-		if (submitted.has(key)) return;
-		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== key));
+		if (submitted.has(key) || 'id' in entities) return;
+		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== retryKey));
 	}
 
 	return {
