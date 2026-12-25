@@ -551,3 +551,8 @@ describe('Slice 3 T24 — style whitelist on placement endpoints', () => {
 		).rejects.toMatchObject({ status: 400 });
 	});
 });
+
+it.each(['GET', 'PATCH', 'DELETE'] as const)('rejects a malformed placement ID on %s', async (method) => {
+	await expect(placementIdRoute[method](mkEvent({ params: { id: 'invalid' }, body: { x: 0.2 } })))
+		.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/placement/i) } });
+});

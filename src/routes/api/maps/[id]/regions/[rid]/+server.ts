@@ -2,8 +2,9 @@ import { json, error } from '@sveltejs/kit';
 import { worldMaps, entities } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { readJson } from '$lib/server/read-json.js';
-import { isSelfIntersecting } from '$lib/server/validation.js';
+import { isSelfIntersecting, isUuid } from '$lib/server/validation.js';
 import { ensurePartOf, lockLocationHierarchy, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
 import {
 	fanOutRegionDelete,
@@ -33,6 +34,7 @@ async function assertOwnedRegion(
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 	const initial = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
 	if (!initial) error(404, 'Region not found');
 
@@ -45,6 +47,7 @@ export const PATCH: RequestHandler = async (event) => {
 		patch.locationId = null;
 		locationIdInPatch = true;
 	} else if (typeof body.locationId === 'string') {
+		if (!isUuid(body.locationId)) error(400, 'Choose a location from this story.');
 		// Verify locationId belongs to user AND is type='Location'.
 		// codex PR review iter 4: anchor JSON stores locationId verbatim;
 		// use `loc.id` (PG-canonical lowercase) so later string-equality
@@ -151,6 +154,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 
 	// Anchor DELETE + implied edge cleanup are atomic. Order: anchor delete
 	// must run BEFORE removeImpliedPartOf because the latter reads anchor

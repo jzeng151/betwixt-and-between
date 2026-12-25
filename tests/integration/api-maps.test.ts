@@ -19,6 +19,9 @@ let userId: string;
 const { GET: LIST_MAPS, POST: CREATE_MAP } = await import(
 	'../../src/routes/api/maps/+server.js'
 );
+const projectionRoute = await import('../../src/routes/api/maps/[id]/projection-context/+server.js');
+const provenanceRoute = await import('../../src/routes/api/maps/[id]/provenance/+server.js');
+
 const mapIdRoute = await import('../../src/routes/api/maps/[id]/+server.js');
 const { POST: CREATE_REGION } = await import(
 	'../../src/routes/api/maps/[id]/regions/+server.js'
@@ -157,6 +160,33 @@ describe('/api/maps/[id]', () => {
 		currentDb = await createTestDb();
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
+	});
+
+	it('rejects a blank rename without changing the map', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		await expect(mapIdRoute.PATCH(mkEvent({ params, body: { name: '   ' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/name/i) } });
+		expect((await readJson(await mapIdRoute.GET(mkEvent({ params })))).name).toBe('Atlas');
+	});
+
+	it('rejects a blank layer name', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		const layer = { id: 'art', name: '   ', opacity: 1, blendMode: 'normal' };
+		await expect(mapIdRoute.PATCH(mkEvent({ params, body: { artLayersJsonb: [layer] } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/layer name/i) } });
+	});
+
+	it.each([
+		['read', mapIdRoute.GET], ['rename', mapIdRoute.PATCH], ['delete', mapIdRoute.DELETE],
+		['duplicate', DUPLICATE_MAP], ['upload', uploadImageRoute.POST],
+		['draw', CREATE_REGION], ['edit region', regionIdRoute.PATCH], ['erase', regionIdRoute.DELETE],
+		['events', LIST_EVENTS], ['anchors', LIST_ANCHORS],
+		['projection', projectionRoute.GET], ['provenance', provenanceRoute.GET]
+	] as const)('rejects a malformed map ID on %s', async (_, handler) => {
+		const rid = crypto.randomUUID();
+		const url = new URL(`http://localhost/?regionId=${rid}&t=0`);
+		await expect(handler(mkEvent({ url, params: { id: 'invalid', rid }, body: { name: 'M' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/map/i) } });
 	});
 
 	it('GET returns map with empty regions', async () => {
@@ -1118,6 +1148,15 @@ describe('region → implied part_of edge', () => {
 		await regionIdRoute.PATCH(event);
 		expect(await partOfRow(east.id, west.id)).toBeNull();
 		expect(await partOfRow(city.id, west.id)).toBeNull();
+	});
+
+	it('rejects malformed location IDs on region add and edit', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		const region = await readJson(await CREATE_REGION(mkEvent({ params, body: { polygon } })));
+		const body = { polygon, locationId: 'invalid' };
+		await expect.soft(CREATE_REGION(mkEvent({ params, body }))).rejects.toMatchObject({ status: 400 });
+		await expect.soft(regionIdRoute.PATCH(mkEvent({ params: { id: params.id, rid: region.id }, body })))
+			.rejects.toMatchObject({ status: 400 });
 	});
 
 	it('POST region with locationId upserts part_of(L, P)', async () => {

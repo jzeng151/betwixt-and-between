@@ -4,6 +4,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import {
+	assertMapId,
 	assertLocationIdIsLocation,
 	assertWorldMapVariantBounds,
 	resolveWorldMapVariantBounds
@@ -16,6 +17,7 @@ import type { RequestHandler } from './$types';
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 	const [map] = await db
 		.select()
 		.from(worldMaps)
@@ -35,6 +37,7 @@ export const GET: RequestHandler = async (event) => {
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
 
@@ -45,7 +48,10 @@ export const PATCH: RequestHandler = async (event) => {
 	if (!existing) error(404, 'Map not found');
 
 	const updates: Record<string, unknown> = {};
-	if (typeof body.name === 'string') updates.name = body.name.trim();
+	if ('name' in body) {
+		if (typeof body.name !== 'string' || !body.name.trim()) error(400, 'Enter a name for this map.');
+		updates.name = body.name.trim();
+	}
 	if (typeof body.baseImageUrl === 'string') updates.baseImageUrl = body.baseImageUrl;
 	for (const dimension of ['width', 'height']) {
 		if (!(dimension in body)) continue;
@@ -103,7 +109,10 @@ export const PATCH: RequestHandler = async (event) => {
 	// artLayersValidationError — jsonb has no CHECK constraint backing it.
 	if ('artLayersJsonb' in body) {
 		const layersError = artLayersValidationError(body.artLayersJsonb);
-		if (layersError) error(400, layersError);
+		if (layersError) error(400, 'The layer list is invalid. Check the layer names and settings and try again.');
+		if (body.artLayersJsonb.some((layer: { name: string }) => !layer.name.trim())) {
+			error(400, 'Enter a layer name before saving.');
+		}
 		// F10: persist ONLY the four known fields. The validator tolerates extra
 		// keys (forward-compat), but storing body.artLayersJsonb verbatim would
 		// let a scripted client persist arbitrary junk per layer, served back on
@@ -344,6 +353,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 	await db.transaction(async (tx) => {
 		await lockLocationHierarchy(tx, storyId);
 		const owned = and(eq(worldMaps.id, event.params.id), eq(worldMaps.storyId, storyId));

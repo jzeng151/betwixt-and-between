@@ -24,6 +24,7 @@ import {
 	worldMapLayerPrefs
 } from './db/schema.js';
 import { assertSourceEventIdIsEvent } from './intervals/polymorphic-fk.js';
+import { assertMapId } from './world-maps.js';
 import type { Db } from './intervals.js';
 import {
 	ANCHOR_MAX_STROKES,
@@ -377,7 +378,7 @@ export async function countFactionDependents(
 // ── Map ownership gate ──────────────────────────────────────────────────────
 
 async function assertMapOwnership(db: Db, storyId: string, worldMapId: string): Promise<void> {
-	assertUuid(worldMapId, 'map id');
+	assertMapId(worldMapId);
 	const [row] = await db
 		.select({ id: worldMaps.id })
 		.from(worldMaps)
@@ -1188,7 +1189,7 @@ export async function createMapEvent(
 		} catch (err) {
 			const msg = (err as Error).message ?? 'source_event_id is invalid';
 			if (/Entity not found|Polymorphic FK violation/.test(msg)) {
-				error(400, msg);
+				error(400, 'Choose an event from this story or remove the link.');
 			}
 			throw err;
 		}
@@ -1818,10 +1819,10 @@ export async function upsertWorldMapLayerPref(
 	// assertMapOwnership which 404s on non-owned maps.
 	await assertMapOwnership(db, storyId, worldMapId);
 	if (typeof layerKey !== 'string' || layerKey.length === 0 || layerKey.length > 64) {
-		error(400, 'layerKey must be a non-empty string ≤ 64 chars');
+		error(400, 'Choose a valid layer and try again.');
 	}
 	if (visible !== 0 && visible !== 1) {
-		error(400, 'visible must be 0 or 1 (CLAUDE.md integer convention)');
+		error(400, 'Choose whether to show or hide this layer.');
 	}
 	const [row] = await db
 		.insert(worldMapLayerPrefs)
