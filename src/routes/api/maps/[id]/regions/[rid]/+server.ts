@@ -21,7 +21,7 @@ import type { RequestHandler } from './$types';
  * Cross-user access returns 404 (no existence leak).
  */
 async function assertOwnedRegion(
-	db: App.Locals['db'],
+	db: import('$lib/server/intervals.js').Db,
 	mapId: string,
 	regionId: string,
 	storyId: string
@@ -33,8 +33,8 @@ async function assertOwnedRegion(
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const region = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
-	if (!region) error(404, 'Region not found');
+	const initial = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
+	if (!initial) error(404, 'Region not found');
 
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
@@ -100,6 +100,10 @@ export const PATCH: RequestHandler = async (event) => {
 	try {
 		updated = await db.transaction(async (tx) => {
 			if (locationIdInPatch) await lockLocationHierarchy(tx, storyId);
+			const region = locationIdInPatch
+				? await assertOwnedRegion(tx, event.params.id, event.params.rid, storyId)
+				: initial;
+			if (!region) error(404, 'Region not found');
 			// Slice 2 D2 PR-C (T6): write to anchor first so removeImpliedPartOf
 			// sees the post-update state.
 			await fanOutRegionGeometryUpdate(
@@ -147,8 +151,6 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const region = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
-	if (!region) error(404, 'Region not found');
 
 	// Anchor DELETE + implied edge cleanup are atomic. Order: anchor delete
 	// must run BEFORE removeImpliedPartOf because the latter reads anchor
@@ -156,6 +158,8 @@ export const DELETE: RequestHandler = async (event) => {
 	// we'd have a stranded region whose implied edge was already gone.
 	await db.transaction(async (tx) => {
 		await lockLocationHierarchy(tx, storyId);
+		const region = await assertOwnedRegion(tx, event.params.id, event.params.rid, storyId);
+		if (!region) error(404, 'Region not found');
 		await fanOutRegionDelete(tx, event.params.id!, storyId, event.params.rid!);
 		if (region.locationId) {
 			const [parentMap] = await tx

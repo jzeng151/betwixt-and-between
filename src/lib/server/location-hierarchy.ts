@@ -16,8 +16,8 @@
  */
 import { error } from '@sveltejs/kit';
 import type { Db } from './intervals.js';
-import { and, eq, inArray, sql } from 'drizzle-orm';
-import { entities, relationships } from './db/schema.js';
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { entities, mapAnchors, relationships, worldMaps } from './db/schema.js';
 import { isUuid } from './validation.js';
 
 const MAX_DEPTH = 64;
@@ -32,14 +32,6 @@ type DB = {
 	select: (...args: unknown[]) => {
 		from: (...args: unknown[]) => {
 			where: (...args: unknown[]) => Promise<Array<Record<string, unknown>>>;
-		};
-	};
-	insert: (...args: unknown[]) => {
-		values: (...args: unknown[]) => Promise<unknown>;
-	};
-	update: (...args: unknown[]) => {
-		set: (...args: unknown[]) => {
-			where: (...args: unknown[]) => Promise<unknown>;
 		};
 	};
 };
@@ -129,68 +121,40 @@ export async function assertPartOfInvariants(
 	error(400, 'part_of chain exceeded max hierarchy depth');
 }
 
-/**
- * Drop the part_of edge from `fromId` → `toId` ONLY if no region on ANY map
- * whose anchor location is `toId` still links to `fromId`. The "region
- * implies part_of" semantic is implied by *at least one* polygon assignment
- * on *any* map anchored at the parent — Step 3 variants mean a single
- * parent Location may have multiple maps, and the implication holds as long
- * as any sibling variant still draws the child.
- *
- * Cross-map check is required: scoping the orphan check to a single mapId
- * would wrongly delete the edge when the user removes a polygon on variant
- * A even though variant B of the same parent still draws the child.
- */
+// Region links never set a label, bounds or reveal. Don't rewrite a writer's
+// details. Timeless unlabelled links have no provenance in the current schema.
+const plainParent = and(
+	isNull(relationships.label), isNull(relationships.revealedAtPosition),
+	isNull(relationships.startActId), isNull(relationships.endActId),
+	isNull(relationships.startSceneId), isNull(relationships.endSceneId),
+	isNull(relationships.startPosition), isNull(relationships.endPosition)
+);
+
 export async function removeImpliedPartOf(
-	db: unknown,
+	db: Db,
 	storyId: string,
-	fromId: string | null | undefined,
-	toId: string | null | undefined
+	fromId: string,
+	toId: string
 ): Promise<void> {
-	if (!fromId || !toId) return;
-
-	type ExecutableDB = {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		execute: (q: unknown) => Promise<{ rows?: any[] } | any[]>;
-		delete: (...args: unknown[]) => {
-			where: (...args: unknown[]) => Promise<unknown>;
-		};
-	};
-
-	// Slice 2 D2 PR-B: cross-map sibling check now reads from anchor JSON
-	// rather than map_regions. The baseline anchor (t_position = -Infinity)
-	// is the canonical snapshot whose regions[] match map_regions content
-	// post-T4 backfill. fanOutRegionGeometryUpdate keeps the locationId
-	// field in sync across all anchors on a PATCH, so reading from baseline
-	// alone is sound.
-	const result = await (db as ExecutableDB).execute(sql`
-		SELECT 1
-		FROM map_anchors ma
-		INNER JOIN world_maps wm ON wm.id = ma.world_map_id
-		CROSS JOIN LATERAL jsonb_array_elements(
-			COALESCE(ma.state_jsonb->'regions', '[]'::jsonb)
-		) AS r
-		WHERE wm.user_id = ${storyId}
-			AND wm.location_id = ${toId}
-			AND r->>'locationId' = ${fromId}
-			AND ma.t_position = '-Infinity'::float8
-		LIMIT 1
-	`);
-	// drizzle-orm's execute returns either an array (postgres-js) or
-	// { rows } (pglite). Normalize both shapes.
-	const rows = Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? []);
-	if (rows.length > 0) return;
-
-	await (db as ExecutableDB)
-		.delete(relationships)
-		.where(
-			and(
-				eq(relationships.storyId, storyId),
-				eq(relationships.fromId, fromId),
-				eq(relationships.toId, toId),
-				eq(relationships.type, 'part_of')
-			)
-		);
+	if (fromId === toId) return;
+	// Only baseline geometry is authoritative. A sibling variant may still
+	// draw the child, or a different map may now be its sole parent.
+	const parents = await db.selectDistinct({ id: worldMaps.locationId })
+		.from(worldMaps)
+		.innerJoin(mapAnchors, eq(mapAnchors.worldMapId, worldMaps.id))
+		.where(and(
+			eq(worldMaps.storyId, storyId), ne(worldMaps.locationId, fromId),
+			sql`${mapAnchors.tPosition} = '-Infinity'::float8`,
+			sql`${mapAnchors.stateJsonb}->'regions' @> ${JSON.stringify([{ locationId: fromId }])}::jsonb`
+		));
+	if (parents.some((parent) => parent.id === toId)) return;
+	const [removed] = await db.delete(relationships).where(and(
+		eq(relationships.storyId, storyId), eq(relationships.type, 'part_of'),
+		eq(relationships.fromId, fromId), eq(relationships.toId, toId), plainParent
+	)).returning({ id: relationships.id });
+	if (removed && parents.length === 1) {
+		await ensurePartOf(db, storyId, fromId, parents[0].id);
+	}
 }
 
 /**
@@ -204,45 +168,29 @@ export async function removeImpliedPartOf(
  * assertPartOfInvariants. No-op when fromId/toId match or either is missing.
  */
 export async function ensurePartOf(
-	db: unknown,
+	db: Db,
 	storyId: string,
 	fromId: string | null | undefined,
 	toId: string | null | undefined
 ): Promise<void> {
 	if (!fromId || !toId || fromId === toId) return;
 
-	const existing = (await (db as DB)
-		.select({ id: relationships.id, toId: relationships.toId })
+	const [existing] = await db.select({ id: relationships.id, toId: relationships.toId })
 		.from(relationships)
-		.where(
-			and(
-				eq(relationships.storyId, storyId),
-				eq(relationships.fromId, fromId),
-				eq(relationships.type, 'part_of')
-			)
-		)) as Array<{ id: string; toId: string }>;
-
-	if (existing.length > 0 && existing[0].toId === toId) return;
-
-	if (existing.length > 0) {
-		await assertPartOfInvariants(db, storyId, fromId, toId, existing[0].id);
-		await (db as DB)
-			.update(relationships)
-			.set({
-				toId,
-				startActId: null,
-				startSceneId: null,
-				endActId: null,
-				endSceneId: null,
-				startPosition: null,
-				endPosition: null
-			})
-			.where(eq(relationships.id, existing[0].id));
+		.where(and(
+			eq(relationships.storyId, storyId), eq(relationships.fromId, fromId),
+			eq(relationships.type, 'part_of')
+		));
+	if (existing?.toId === toId) return;
+	if (existing) {
+		await assertPartOfInvariants(db, storyId, fromId, toId, existing.id);
+		await db.update(relationships).set({ toId })
+			.where(and(eq(relationships.id, existing.id), eq(relationships.storyId, storyId), plainParent));
 		return;
 	}
 
 	await assertPartOfInvariants(db, storyId, fromId, toId);
-	await (db as DB).insert(relationships).values({
+	await db.insert(relationships).values({
 		storyId,
 		fromId,
 		toId,

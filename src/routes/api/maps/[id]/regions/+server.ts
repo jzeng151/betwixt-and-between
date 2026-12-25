@@ -97,8 +97,11 @@ export const POST: RequestHandler = async (event) => {
 			// Slice 2 D1: ensure the user has a Neutral faction before the
 			// region's anchor entry needs to reference one. Idempotent.
 			const neutralFactionId = await ensureNeutralFaction(tx, storyId);
-			if (resolvedLocationId && map.locationId) {
-				await ensurePartOf(tx, storyId, resolvedLocationId, map.locationId);
+			if (resolvedLocationId) {
+				const [current] = await tx.select({ locationId: worldMaps.locationId }).from(worldMaps)
+					.where(and(eq(worldMaps.id, map.id), eq(worldMaps.storyId, storyId)));
+				if (!current) error(404, 'Map not found');
+				await ensurePartOf(tx, storyId, resolvedLocationId, current.locationId);
 			}
 			await fanOutRegionAdd(tx, event.params.id!, storyId, {
 				id: newRegionId,

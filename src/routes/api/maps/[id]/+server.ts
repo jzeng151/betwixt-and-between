@@ -9,6 +9,7 @@ import {
 	resolveWorldMapVariantBounds
 } from '$lib/server/world-maps.js';
 import { readBaselineRegions } from '$lib/server/world-map-v3.js';
+import { ensurePartOf, lockLocationHierarchy, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
 import { artLayersValidationError, normalizeArtLayers } from '$lib/features/map/projection.js';
 import type { RequestHandler } from './$types';
 
@@ -187,6 +188,14 @@ export const PATCH: RequestHandler = async (event) => {
 	let updated;
 	try {
 		updated = await db.transaction(async (tx) => {
+			let oldParent: string | null = null;
+			if ('locationId' in updates) {
+				await lockLocationHierarchy(tx, storyId);
+				const [current] = await tx.select({ locationId: worldMaps.locationId }).from(worldMaps)
+					.where(and(eq(worldMaps.id, event.params.id), eq(worldMaps.storyId, storyId)));
+				if (!current) error(404, 'Map not found');
+				oldParent = current.locationId;
+			}
 			// codex P2 (PR #58): grid edits READ terrain (the guards below) then
 			// WRITE the grid columns. Without a lock, a concurrent paint_cells
 			// POST — which takes SELECT ... FOR UPDATE on this world_maps row in
@@ -290,6 +299,17 @@ export const PATCH: RequestHandler = async (event) => {
 				.set(updates)
 				.where(and(eq(worldMaps.id, event.params.id), eq(worldMaps.storyId, storyId)))
 				.returning();
+			if (row && 'locationId' in updates && row.locationId !== oldParent) {
+				const regions = await readBaselineRegions(tx, row.id);
+				for (const child of new Set(regions.map((region) => region.locationId))) {
+					if (!child) continue;
+					if (row.locationId && row.locationId !== child) {
+						await ensurePartOf(tx, storyId, child, row.locationId);
+					} else if (oldParent) {
+						await removeImpliedPartOf(tx, storyId, child, oldParent);
+					}
+				}
+			}
 			return row;
 		});
 	} catch (err) {
@@ -324,11 +344,17 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const [deleted] = await db
-		.delete(worldMaps)
-		.where(and(eq(worldMaps.id, event.params.id), eq(worldMaps.storyId, storyId)))
-		.returning();
-
-	if (!deleted) error(404, 'Map not found');
+	await db.transaction(async (tx) => {
+		await lockLocationHierarchy(tx, storyId);
+		const owned = and(eq(worldMaps.id, event.params.id), eq(worldMaps.storyId, storyId));
+		const [map] = await tx.select({ locationId: worldMaps.locationId }).from(worldMaps).where(owned);
+		if (!map) error(404, 'Map not found');
+		// Deletion cascades to the baseline, so collect the children first.
+		const regions = map.locationId ? await readBaselineRegions(tx, event.params.id) : [];
+		await tx.delete(worldMaps).where(owned);
+		for (const child of new Set(regions.map((region) => region.locationId))) {
+			if (child && map.locationId) await removeImpliedPartOf(tx, storyId, child, map.locationId);
+		}
+	});
 	return new Response(null, { status: 204 });
 };

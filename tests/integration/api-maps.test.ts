@@ -1052,6 +1052,74 @@ describe('region → implied part_of edge', () => {
 		expect((await readJson(await mapIdRoute.GET(mkEvent({ params: east })))).regions).toEqual([]);
 	});
 
+	async function draw(parent: string, child: string) {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M', locationId: parent } })));
+		const region = await readJson(await CREATE_REGION(mkEvent({ params: { id }, body: { polygon, locationId: child } })));
+		return { id, rid: region.id };
+	}
+
+	it.each(['remove region', 'unlink map', 'delete map'])(
+		'restores the parent still drawn on the first map after %s', async (action) => {
+			const [west, east, city] = await seedPlaces();
+			await draw(west.id, city.id);
+			const params = await draw(east.id, city.id);
+			expect(await partOfRow(city.id, east.id)).not.toBeNull();
+			if (action === 'remove region') await regionIdRoute.DELETE(mkEvent({ params }));
+			if (action === 'unlink map') await mapIdRoute.PATCH(mkEvent({ params, body: { locationId: null } }));
+			if (action === 'delete map') await mapIdRoute.DELETE(mkEvent({ params }));
+			expect(await partOfRow(city.id, west.id)).not.toBeNull();
+			expect(await partOfRow(city.id, east.id)).toBeNull();
+		}
+	);
+
+	it('moves a drawn parent when relinking the map and removes it with the last map', async () => {
+		const [west, east, city] = await seedPlaces();
+		const params = await draw(west.id, city.id);
+		await mapIdRoute.PATCH(mkEvent({ params, body: { locationId: east.id } }));
+		expect(await partOfRow(city.id, west.id)).toBeNull();
+		expect(await partOfRow(city.id, east.id)).not.toBeNull();
+		await mapIdRoute.DELETE(mkEvent({ params }));
+		expect(await partOfRow(city.id, east.id)).toBeNull();
+	});
+
+	it('keeps a writer-labelled parent when drawing and erasing on either map', async () => {
+		const [west, east, city] = await seedPlaces();
+		const [edge] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: city.id, toId: west.id, type: 'part_of', label: 'Home'
+		}).returning();
+		for (const parent of [west, east]) {
+			const params = await draw(parent.id, city.id);
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+			await regionIdRoute.DELETE(mkEvent({ params }));
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+		}
+	});
+
+	it('uses the current map parent if the map was relinked while drawing', async () => {
+		const [west, east, city] = await seedPlaces();
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M', locationId: west.id } })));
+		const event = mkEvent({ params });
+		event.request.json = async () => {
+			await mapIdRoute.PATCH(mkEvent({ params, body: { locationId: east.id } }));
+			return { locationId: city.id, polygon };
+		};
+		await CREATE_REGION(event);
+		expect(await partOfRow(city.id, east.id)).not.toBeNull();
+	});
+
+	it('cleans up the current parent when a second edit unlinks a region', async () => {
+		const [west, east, city] = await seedPlaces();
+		const params = await draw(west.id, city.id);
+		const event = mkEvent({ params });
+		event.request.json = async () => {
+			await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: east.id } }));
+			return { locationId: null };
+		};
+		await regionIdRoute.PATCH(event);
+		expect(await partOfRow(east.id, west.id)).toBeNull();
+		expect(await partOfRow(city.id, west.id)).toBeNull();
+	});
+
 	it('POST region with locationId upserts part_of(L, P)', async () => {
 		const [parent] = await currentDb
 			.insert(entities)
