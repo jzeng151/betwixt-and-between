@@ -211,16 +211,17 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 });
 
 describe('layerPrefs prefetch / applyPrefetched', () => {
-	it('prefetch returns prefs on ok, empty on 404, and THROWS on other failures (#859)', async () => {
+	it('uses defaults for empty layer prefs but rejects a missing map and other failures', async () => {
 		globalThis.fetch = vi
 			.fn()
 			.mockResolvedValue(resp([{ layerKey: 'regions', visible: 0 }])) as unknown as typeof fetch;
 		const prefs = await layerPrefs.prefetch('A');
 		expect(prefs.get('regions')).toBe(false);
 
-		// 404 (map has no prefs row) is a genuine empty → defaults-visible.
-		globalThis.fetch = vi.fn().mockResolvedValue(resp('nope', false, 404)) as unknown as typeof fetch;
+		globalThis.fetch = vi.fn().mockResolvedValue(resp([]));
 		await expect(layerPrefs.prefetch('A')).resolves.toEqual(new Map());
+		globalThis.fetch = vi.fn().mockResolvedValue(resp('nope', false, 404));
+		await expect(layerPrefs.prefetch('A')).rejects.toThrow('404');
 
 		// A transient failure must NOT be masked as authoritative defaults — it throws so
 		// the cycle bundle fails and holds/retries instead of turning hidden layers on.
