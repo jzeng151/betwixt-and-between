@@ -132,6 +132,33 @@ describe('entities.load', () => {
 // =============================================================================
 
 describe('entities.createEntity', () => {
+	it.each([false, true])('does not resurrect a deleted entry when creation returns late (batch: %s)', async (batch) => {
+		const created = entity({ id: 'new', name: 'New' });
+		const post = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise).mockResolvedValueOnce(makeResponse([created]))
+			.mockResolvedValueOnce(makeResponse({}, true, 204)).mockResolvedValue(makeResponse([]));
+		const saving = batch ? entities.createEntities([{ type: 'Character', name: 'New' }])
+			: entities.createEntity('Character', 'New');
+		await entities.load();
+		await entities.deleteEntity('new');
+		post.resolve(makeResponse(batch ? [created] : created));
+		await saving;
+		expect(get(entities)).toEqual([]);
+	});
+
+	it.each(['Act', 'Scene'] as const)('refreshes renumbered siblings after adding a %s', async (type) => {
+		const old = entity({ id: 'old', name: 'Old', type, position: 10 });
+		const added = entity({ id: 'new', name: 'New', type, position: 1 });
+		const ordered = [{ ...old, position: 0 }, added];
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse([old]))
+			.mockResolvedValueOnce(makeResponse(type === 'Act' ? added : [added]))
+			.mockResolvedValueOnce(makeResponse(ordered));
+		await entities.load();
+		if (type === 'Act') await entities.createEntity(type, 'New', { position: 1 });
+		else await entities.createEntities([{ type, name: 'New', position: 1 }]);
+		expect(get(entities)).toEqual(ordered);
+	});
+
 	it('POSTs to /api/entities and appends the returned entity', async () => {
 		const created = entity({ id: 'new1', name: 'Ellie', type: 'Character' });
 		const fetchMock = vi.fn().mockResolvedValue(makeResponse(created));
@@ -536,6 +563,49 @@ describe('entities.updateEntity', () => {
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
 	});
 
+	it('rebases a queued age edit without a refused role or superseded biography and style', async () => {
+		const initial = entity({ id: 'e1', name: 'Old', data: { biography: 'before', style: { color: 'red' } } });
+		const refreshed = { ...initial, data: { biography: 'after' } };
+		const first = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([initial])).mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([refreshed]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...refreshed, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		await entities.load();
+		const role = entities.updateEntity('e1', { data: { ...initial.data, role: 'Lead' } }, 'entity:e1:data:role');
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { interval: 1 });
+		await entities.load();
+		const visible = get(entities)[0].data;
+		const age = entities.updateEntity('e1', { data: { ...visible, age: 12 } }, 'entity:e1:data:age');
+		first.resolve(makeResponse('refused', false, 503));
+		await expect(role).rejects.toThrow('refused');
+		await age;
+		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { biography: 'after', age: 12 } });
+		expect(visible).toEqual({ biography: 'after', role: 'Lead' });
+		expect(get(entities)[0].data).toEqual({ biography: 'after', age: 12 });
+		expect(get(failedWrites).map((error) => error.retryKey)).toEqual(['entity:e1:data:role']);
+	});
+
+	it('clears the character form failure after retry and a queued successful change', async () => {
+		const key = 'entity:e1:character-form';
+		const initial = get(entities)[0];
+		const saved = { ...initial, data: { role: 'Lead' } };
+		const latest = { ...initial, data: { role: 'Lead', age: 12 } };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse('refused', false, 503))
+			.mockResolvedValueOnce(makeResponse([initial])).mockResolvedValueOnce(makeResponse(saved))
+			.mockResolvedValueOnce(makeResponse(latest));
+		await expect(entities.updateEntity('e1', { data: saved.data }, key)).rejects.toThrow('refused');
+		expect(get(failedWrites).map((error) => error.retryKey)).toEqual([key]);
+		const retry = entities.updateEntity('e1', { data: saved.data }, key);
+		const queued = entities.updateEntity('e1', { data: latest.data }, key);
+		await Promise.all([retry, queued]);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		expect(get(failedWrites)).toEqual([]);
+		expect(get(entities)).toEqual([latest]);
+	});
+
 	it('keeps an unsettled field in the next full data save across a background refresh', async () => {
 		const first = Promise.withResolvers<Response>();
 		const refreshed = entity({ id: 'e1', name: 'Renamed', data: { age: 10 } });
@@ -870,6 +940,26 @@ describe('entities.deleteEntity', () => {
 		expect(send.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
 		expect(send.mock.calls.filter(([url]) => url === '/api/intervals')).toHaveLength(2);
 		expect(get(entityLoadStatus)).toBe('ready');
+	});
+
+	it('restores a refused second delete while Retry is still refreshing related rows', async () => {
+		const remaining = entity({ id: 'd2', name: 'B' });
+		const related = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204))
+			.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(makeResponse([]))
+			.mockResolvedValueOnce(makeResponse([remaining])).mockReturnValueOnce(related.promise)
+			.mockResolvedValueOnce(makeResponse([])).mockResolvedValueOnce(makeResponse('refused', false, 400))
+			.mockResolvedValueOnce(makeResponse([remaining]));
+		globalThis.fetch = send;
+		await entities.deleteEntity('d1');
+		const retry = entities.load();
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(6), { interval: 1 });
+		const removal = entities.deleteEntity('d2').catch((error) => error);
+		await vi.waitFor(() => expect(get(failedWrites)).toHaveLength(1), { interval: 1 });
+		related.resolve(makeResponse([]));
+		await retry;
+		expect(await removal).toEqual(new Error('refused'));
+		expect(get(entities)).toEqual([remaining]);
 	});
 
 	it('restores an offline deletion without rolling back another edit when the reload fails', async () => {
