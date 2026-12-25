@@ -117,7 +117,8 @@ test('push and manual releases share one non-cancelling, fail-closed migration g
   const migrate = steps.findIndex(step => step.run === 'node scripts/deploy/migrate.mjs');
   const build = steps.findIndex(step => step.run === 'npm run build');
   const publish = steps.findIndex(step => step.uses?.startsWith('cloudflare/wrangler-action@'));
-  assert.ok(build >= 0 && build < migrate && migrate < publish);
+  const guard = steps.findIndex(step => step.run === 'node scripts/e2e-build.ts --check-production');
+  assert.ok(build >= 0 && build < guard && guard < migrate && migrate < publish);
   assert.match(steps[migrate - 1].run, /git\/ref\/heads\/main.*GITHUB_SHA/);
   for (const key of ['DATABASE_URL_PROD', 'NEON_API_KEY']) {
     assert.equal(steps[migrate].env[key], '${{ secrets.' + key + ' }}');

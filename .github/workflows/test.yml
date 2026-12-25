@@ -32,6 +32,7 @@ jobs:
       # client-only deps; a Worker-side import leak would double the
       # number. 1.2 MB gzipped initial; tune at end of Slice 1b.
       - run: npm run build
+      - run: node scripts/e2e-build.ts --check-production
       - run: npm run size
 
   plan:

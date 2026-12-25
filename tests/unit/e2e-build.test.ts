@@ -2,7 +2,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, write
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { ensureE2EBuild, inputs } from '../../scripts/e2e-build.js';
+import { assertProductionBuild, ensureE2EBuild, inputs } from '../../scripts/e2e-build.js';
 
 vi.mock('node:fs', async (original) => {
 	const fs = await original<typeof import('node:fs')>();
@@ -219,4 +219,25 @@ it('rejects an input edited and restored while building', () => {
 		emit();
 		write('src/app.html');
 	})).toThrow(/changed/);
+});
+
+it('keeps the test login and Pixi out of the Worker, not the browser assets', () => {
+	const { emit, root, write, remove } = fixture();
+	const worker = '.svelte-kit/cloudflare/_worker.js';
+	const lazy = `${output}/server/chunks/lazy.js`;
+	emit();
+	write(worker);
+	write('.svelte-kit/cloudflare-tmp/manifest.js');
+	write(chunk, 'pixi.js');
+	const check = () => assertProductionBuild(root);
+	expect(check).toThrow(/x-test-user-id/);
+	write(hook, 'production');
+	expect(check).not.toThrow();
+	write(lazy, 'import "pixi.js"');
+	expect(check).toThrow(/pixi/i);
+	write(lazy, 'production');
+	write(worker, 'x-test-user-id');
+	expect(check).toThrow(/x-test-user-id/);
+	remove(worker);
+	expect(check).toThrow();
 });

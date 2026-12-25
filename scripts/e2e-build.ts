@@ -99,7 +99,27 @@ export function ensureE2EBuild(root: string, env: NodeJS.ProcessEnv, build: () =
 	return 'built';
 }
 
+// The Worker imports the server tree and adapter manifest. Browser assets in
+// cloudflare/_app legitimately include Pixi and are not Worker code.
+export function assertProductionBuild(root: string) {
+	const kit = join(root, '.svelte-kit');
+	const server = join(kit, 'output/server');
+	const files = readdirSync(server, { recursive: true }).filter(path => /\.[cm]?js$/.test(path));
+	if (!files.includes(join('entries', 'hooks.server.js'))) throw new Error('Missing production server hook');
+	for (const path of [
+		join(kit, 'cloudflare/_worker.js'), join(kit, 'cloudflare-tmp/manifest.js'),
+		...files.map(file => join(server, file))
+	]) {
+		const match = readFileSync(path, 'utf8').match(/x-test-user-id|pixi/i);
+		if (match) throw new Error(`Unexpected ${match[0]} in production server file: ${path}`);
+	}
+}
+
 if (process.argv[1] && basename(process.argv[1]) === 'e2e-build.ts') {
-	const status = ensureE2EBuild(process.cwd(), process.env, () => execSync('npm run build', { stdio: 'inherit' }));
-	console.log(`[e2e] Preview build: ${status}`);
+	if (process.argv[2] === '--check-production') {
+		assertProductionBuild(process.cwd());
+	} else {
+		const status = ensureE2EBuild(process.cwd(), process.env, () => execSync('npm run build', { stdio: 'inherit' }));
+		console.log(`[e2e] Preview build: ${status}`);
+	}
 }
