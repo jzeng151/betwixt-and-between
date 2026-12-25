@@ -183,13 +183,12 @@ export function migrateAndMerge(parsed: unknown): Preferences {
 	}
 
 	let current: unknown = parsed;
-	let migrationsCompleted = true;
+	let reachedVersion = storedVersion;
 	for (let v = storedVersion; v < PREFERENCES_CODE_MAX_VERSION; v++) {
 		const migrate = MIGRATIONS[v + 1];
 		if (!migrate) {
 			// No migration registered for this step — gap in the chain. Don't
 			// claim we reached code-max when we didn't.
-			migrationsCompleted = false;
 			break;
 		}
 		let next: unknown;
@@ -205,15 +204,10 @@ export function migrateAndMerge(parsed: unknown): Preferences {
 			return { ...PREFERENCES_DEFAULTS };
 		}
 		current = next;
+		reachedVersion = v + 1;
 	}
 
 	const merged = deepMerge(PREFERENCES_DEFAULTS as Preferences, current);
-	// Only claim code-max version if every migration step actually ran. A
-	// missing migration entry means the persisted shape is at the version
-	// where the chain stopped — recording it accurately is what lets the
-	// next code release (which adds the missing migration) pick up the
-	// chain from the right step.
-	const reachedVersion = migrationsCompleted ? PREFERENCES_CODE_MAX_VERSION : storedVersion;
 	return { ...merged, schemaVersion: reachedVersion };
 }
 

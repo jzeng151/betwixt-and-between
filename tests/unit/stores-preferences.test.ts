@@ -133,11 +133,6 @@ describe('preferences load path', () => {
 
 	it('falls back to defaults when a migration THROWS — does not brick the app', () => {
 		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target === 0) {
-			// No migrations to run — this test is moot at code-max version 0. Skip.
-			expect(true).toBe(true);
-			return;
-		}
 		const original = { ...MIGRATIONS };
 		try {
 			MIGRATIONS[target] = () => {
@@ -157,10 +152,6 @@ describe('preferences load path', () => {
 
 	it('falls back to defaults when a migration returns a NON-OBJECT', () => {
 		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target === 0) {
-			expect(true).toBe(true);
-			return;
-		}
 		const original = { ...MIGRATIONS };
 		try {
 			MIGRATIONS[target] = () => 'not an object' as unknown;
@@ -176,13 +167,7 @@ describe('preferences load path', () => {
 		}
 	});
 
-	it('reports stored version (not code-max) when migration chain has a gap', () => {
-		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target < 2) {
-			// Cannot exercise a missing-link gap when there's only one step (or zero).
-			expect(true).toBe(true);
-			return;
-		}
+	it('reports the last completed step when migration chain has a gap', () => {
 		const original = { ...MIGRATIONS };
 		try {
 			// Pretend stored is at version 0; register migration for step 1 but not for step 2.
@@ -191,9 +176,7 @@ describe('preferences load path', () => {
 			const storage = makeStubStorage();
 			storage._data.set(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: 0 }));
 			const loaded = loadFromStorage(storage);
-			// Stored version should be 0 (where it actually was) since the chain is broken.
-			// We do NOT claim code-max — that would lie about reaching it.
-			expect(loaded.schemaVersion).toBe(0);
+			expect(loaded.schemaVersion).toBe(1);
 		} finally {
 			delete MIGRATIONS[1];
 			delete MIGRATIONS[2];
