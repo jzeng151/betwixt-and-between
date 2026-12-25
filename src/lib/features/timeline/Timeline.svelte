@@ -51,6 +51,7 @@
 
 	onDestroy(() => {
 		playhead.pause();
+		timelineFilter.clear();
 	});
 
 	// ── Interaction lock — blocks palette drops while edge-resize is active ──
@@ -477,7 +478,11 @@
 	<!-- ── Main timeline ──────────────────────────────────────────────── -->
 	<div class="timeline" style="--tl-gutter: {gutterPx}px">
 		<div class="timeline-controls">
-			<span class="ctrl-spacer"></span>
+			<div class="ctrl-spacer">
+				{#if $timelineFilter.entityId !== null}
+					<button type="button" class="show-all" onclick={timelineFilter.clear}>Show all rows</button>
+				{/if}
+			</div>
 			<div class="ctrl-center">
 				<button
 					class="scrub-toggle"
@@ -517,7 +522,7 @@
 						>
 							<p class="spotlight-help-title">Spotlight a moment in story-time.</p>
 							<p>Story Graph dims characters and events not present at this moment.</p>
-							<p>World Map dims locations no one is at.</p>
+							<p>World Map dims locations unless you give them a timeline range that covers this moment.</p>
 							<p>Drag the amber line on the timeline to move.</p>
 						</div>
 					{/if}
@@ -670,8 +675,12 @@
 		background: var(--color-surface-2, #1c1f28);
 		gap: 8px;
 	}
-	.ctrl-spacer {
-		display: block;
+	.show-all {
+		color: var(--color-text);
+		background: transparent;
+		border: 1px solid var(--color-border);
+		border-radius: 4px;
+		cursor: pointer;
 	}
 	.ctrl-center {
 		display: inline-flex;

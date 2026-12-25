@@ -2,9 +2,15 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Timeline from '$lib/features/timeline/Timeline.svelte';
 import { timelineFilter } from '$lib/features/timeline/filter-store.js';
+import { get } from 'svelte/store';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
 
 vi.mock('$lib/components/EntityDetail.svelte', () => ({ pendingEditMode: new Set() }));
+
+vi.mock('$lib/os/windows-store.js', async () => {
+	const { writable } = await import('svelte/store');
+	return { windowStore: { ...writable([]), focusedWindow: () => ({ id: 'tl', appId: 'timeline' }) } };
+});
 
 const entries = [
 	{ id: 'a', type: 'Act', name: 'Setup' },
@@ -42,4 +48,28 @@ it('shows the chosen event color on its bar and palette dot', async () => {
 	const { container } = await openTimeline();
 	expect(container.querySelector('.interval-bar.event .bar-activate rect')).toHaveAttribute('fill', '#2dd4bf');
 	expect(container.querySelector('[data-entity-id="storm"] .palette-dot')).toHaveStyle({ background: '#2dd4bf' });
+});
+
+it('lets the writer show all rows again without closing the focused timeline', async () => {
+	timelineFilter.focus('storm');
+	const view = await openTimeline();
+	expect(view.container.querySelector('.row-dimmed [data-entity-id="town"]')).toBeInTheDocument();
+	await fireEvent.click(view.getByRole('button', { name: 'Show all rows' }));
+	expect(view.container.querySelector('.row-dimmed')).toBeNull();
+	expect(get(timelineFilter).entityId).toBeNull();
+});
+
+it('does not carry a focused row into a reopened timeline', async () => {
+	timelineFilter.focus('storm');
+	const view = await openTimeline();
+	expect(view.container.querySelector('.row-dimmed')).toBeInTheDocument();
+	view.unmount();
+	const reopened = await openTimeline();
+	expect(reopened.container.querySelector('.row-dimmed')).toBeNull();
+});
+
+it('explains how to keep a location bright at the current moment', async () => {
+	const view = await openTimeline();
+	await fireEvent.click(view.getByRole('button', { name: 'What is Spotlight?' }));
+	expect(view.getByRole('dialog')).toHaveTextContent(/World Map dims locations.*timeline range.*this moment/i);
 });

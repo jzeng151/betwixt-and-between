@@ -31,7 +31,7 @@ export function deriveScope(
 
 /**
  * Derived store: the set of entities whose intervals contain the current
- * playhead position. Empty when playhead is null (idle = show everything).
+ * playhead position. Includes every entity when the playhead is idle.
  */
 const currentScope = derived(
 	[playhead, intervals, entities],
