@@ -409,8 +409,14 @@ export function applyPreferencePatch(patch: { set?: Record<string, unknown>; uns
 		set: { schemaVersion: PREFERENCES_CODE_MAX_VERSION, ...(patch.set ?? {}) },
 		unset: patch.unset ?? []
 	};
-	// Optimistic local apply (drives UI + CSS vars + localStorage via the store).
-	const next = applyUnset(deepMerge(get(preferences), norm.set), norm.unset);
+	const current = get(preferences);
+	// Keep individual resets too. A quick swatch edit cancels its parent reset
+	// in accumulate(), but must not bring back the other colors on the server.
+	if (norm.unset.length) {
+		const colors = leafPaths({ appearance: current.appearance });
+		norm.unset = norm.unset.flatMap((path) => [path, ...colors.filter((p) => p.startsWith(`${path}.`))]);
+	}
+	const next = applyUnset(deepMerge(current, norm.set), norm.unset);
 	preferences.set(next);
 	// Queue for the server.
 	accumulate(norm);
@@ -489,11 +495,7 @@ function requireHydrated(): void {
 export async function flushPendingPreferences(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
-	if (get(_status) === 'stale-app') {
-		if (!hasPending()) return;
-		throw new Error('This tab cannot save your settings. Note your changes, then update the app and reload this tab. Unsaved settings will be lost.');
-	}
-	if (!get(_resolved)) {
+	if (!get(_resolved) && get(_status) !== 'stale-app') {
 		throw new Error('Preferences are still loading; try again.');
 	}
 	if (timer) {
@@ -516,6 +518,9 @@ export async function flushPendingPreferences(): Promise<void> {
 	// the CURRENT profile, and the scheduled retry delivers it once the server
 	// recovers (codex). On a clean flush `pending` is already empty — no-op.
 	if (hasPending()) {
+		if (get(_status) === 'stale-app') {
+			throw new Error('This tab cannot save your settings. Note your changes, then update the app and reload this tab. Unsaved settings will be lost.');
+		}
 		throw new Error('could not save pending preference changes; try again');
 	}
 }

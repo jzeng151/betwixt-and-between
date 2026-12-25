@@ -9,6 +9,8 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { applyPreset } from '../../src/lib/os/preferences-presets-client.js';
+import { applyUnset, deepMerge } from '../../src/lib/preferences-merge.js';
 import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import {
 	preferences,
@@ -943,6 +945,28 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		expect(get(preferencesProfileId)).toBe(null);
 	});
 
+	it.each([false, true])('a reset followed by one color edit keeps its neighbors reset after reload (retry: %s)', async (retry) => {
+		let data = {
+			schemaVersion: PREFERENCES_CODE_MAX_VERSION,
+			appearance: { entityTypeColors: { Character: '#222222', Location: '#333333' } }
+		};
+		let writes = 0;
+		mockFetch((c) => {
+			if (c.method === 'GET') return fakeRes(200, { data, version: writes + 1, initialized: true });
+			if (++writes === 1 && retry) return fakeRes(409, { message: 'version changed' });
+			data = applyUnset(deepMerge(data, c.body.set), c.body.unset);
+			return fakeRes(200, { version: writes + 1 });
+		});
+		await hydratePreferences();
+		applyPreset(get(preferences).appearance, { theme: 'light', accentColor: '#123456' });
+		applyPreferencePatch({ set: { appearance: { entityTypeColors: { Character: '#abcdef' } } } });
+		expect(get(preferences).appearance.entityTypeColors).toEqual({ Character: '#abcdef' });
+		await flushPendingPreferences();
+		expect(writes).toBe(retry ? 2 : 1);
+		await hydratePreferences();
+		expect(get(preferences).appearance.entityTypeColors).toEqual({ Character: '#abcdef' });
+	});
+
 	// codex PR #69: an apply-preset whole-subtree unset queued beneath a later
 	// descendant set must be canceled, or the server (set-then-unset) wipes the edit.
 	it('a later descendant set cancels a queued ancestor unset', async () => {
@@ -1125,6 +1149,16 @@ it('keeps a second explicit drain waiting for the first save', async () => {
 	expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(1);
 });
 
+
+it('explains how to recover when a sign-out flush discovers a newer version', async () => {
+	mockFetch(({ method, index }) => method === 'PATCH'
+		? fakeRes(409, { message: 'version changed' })
+		: fakeRes(200, { data: index ? { schemaVersion: 99 } : {}, version: 1 }));
+	await hydratePreferences();
+	applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+	await expect(flushPendingPreferences()).rejects.toThrow(/update.*reload.*unsaved.*lost/i);
+	expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'GET']);
+});
 
 it.each([false, true])('stale-app sign-out requires a clean preference queue (pending: %s)', async (dirty) => {
 	mockFetch(() => fakeRes(200, { data: { schemaVersion: PREFERENCES_CODE_MAX_VERSION + 1 }, version: 1 }));
