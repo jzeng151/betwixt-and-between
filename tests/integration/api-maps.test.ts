@@ -2652,6 +2652,17 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		expect(result).toBe(winner.id);
 	});
 
+	it('projects the saved snapshot at story time zero after reloading the map', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
+		const cells = [{ x: 1, y: 2, biome: 'plains' }];
+		await CREATE_ANCHOR(mkEvent({ params, body: { tPosition: 0, stateJsonb: { regions: [], cells } } }));
+		const { rows } = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const ctx = { allowedFactions: new Map(), allowedRegions: new Set<string>() };
+		expect(projectState(0, rows, [], ctx).cells).toEqual(cells);
+		expect(projectState(1, rows, [], ctx).cells).toEqual(cells);
+	});
+
 	it('P1 #3: -Infinity tPosition cursor encodes/decodes cleanly', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		await currentDb.insert(mapAnchors).values({
@@ -2670,12 +2681,7 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		);
 		const body1 = await readJson(res1);
 		expect(body1.rows).toHaveLength(1);
-		// JSON.stringify(-Infinity) is `null` — preserved as the
-		// existing wire-format quirk (pre-existing behavior, not part
-		// of this hardening). The cursor still needs to round-trip
-		// the actual -Infinity value through the encoder; the next
-		// LIST call below proves that.
-		expect(body1.rows[0].tPosition).toBeNull();
+		expect(body1.rows[0].tPosition).toBeLessThan(0);
 		expect(body1.next_cursor).not.toBeNull();
 
 		// Pre-fix: the next request would 400 because cursor.t decoded as

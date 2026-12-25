@@ -10,7 +10,13 @@ export const GET: RequestHandler = async (event) => {
 	const after = event.url.searchParams.get('after');
 	const limitRaw = event.url.searchParams.get('limit');
 	const limit = limitRaw != null ? Number(limitRaw) : null;
-	return json(await listMapAnchors(db, storyId, event.params.id, { after, limit }));
+	const page = await listMapAnchors(db, storyId, event.params.id, { after, limit });
+	// JSON turns -Infinity into null, which compares like time zero. All authored
+	// times are non-negative. Keep the database value for the cursor only.
+	return json({
+		...page,
+		rows: page.rows.map((row) => row.tPosition === -Infinity ? { ...row, tPosition: -1 } : row)
+	});
 };
 
 export const POST: RequestHandler = async (event) => {
