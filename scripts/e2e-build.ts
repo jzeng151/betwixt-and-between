@@ -2,6 +2,7 @@ import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import ts from 'typescript';
 
 // SvelteKit empties output before a build, including normal (non-E2E) builds.
 const marker = '.e2e-build.sha256';
@@ -111,8 +112,15 @@ export function assertProductionBuild(root: string) {
 		join(kit, 'cloudflare/_worker.js'), join(kit, 'cloudflare-tmp/manifest.js'),
 		...files.map(file => join(server, file))
 	]) {
-		const match = readFileSync(path, 'utf8').match(/x-test-user-id|pixi/i);
-		if (match) throw new Error(`Unexpected ${match[0]} in production server file: ${path}`);
+		const source = readFileSync(path, 'utf8');
+		if (/x-test-user-id/i.test(source)) throw new Error(`Unexpected x-test-user-id in production server file: ${path}`);
+		// The manifest also lists assets. Check JS dependencies and bundled module origins, not filenames.
+		const imports = ts.preProcessFile(source, true, true).importedFiles;
+		const pixi = /^(?:pixi\.js|pixi-viewport|@pixi)(?:\/|$)/;
+		const bundled = /^\s*\/\/\s*(?:#region\s+)?[^\n]*node_modules\/(?:pixi\.js|pixi-viewport|@pixi)\//m;
+		if (imports.some(({ fileName }) => pixi.test(fileName)) || bundled.test(source)) {
+			throw new Error(`Unexpected Pixi module in production server file: ${path}`);
+		}
 	}
 }
 

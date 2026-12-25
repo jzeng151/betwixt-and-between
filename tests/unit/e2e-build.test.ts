@@ -227,14 +227,21 @@ it('keeps the test login and Pixi out of the Worker, not the browser assets', ()
 	const lazy = `${output}/server/chunks/lazy.js`;
 	emit();
 	write(worker);
-	write('.svelte-kit/cloudflare-tmp/manifest.js');
+	write('.svelte-kit/cloudflare-tmp/manifest.js', `new Set(['pixie.png', 'pixi.js', 'icons/pixi.svg'])`);
 	write(chunk, 'pixi.js');
 	const check = () => assertProductionBuild(root);
 	expect(check).toThrow(/x-test-user-id/);
 	write(hook, 'production');
 	expect(check).not.toThrow();
-	write(lazy, 'import "pixi.js"');
-	expect(check).toThrow(/pixi/i);
+	write(lazy, `const caption = "A pixie named Pixi";`);
+	expect(check).not.toThrow();
+	for (const source of [
+		'import "pixi.js"', 'import { Viewport } from "pixi-viewport"', 'export * from "@pixi/core"',
+		'import("pixi.js/app")', 'require("pixi.js")', '//#region node_modules/pixi.js/lib/app/index.mjs'
+	]) {
+		write(lazy, source);
+		expect(check, source).toThrow(/pixi/i);
+	}
 	write(lazy, 'production');
 	write(worker, 'x-test-user-id');
 	expect(check).toThrow(/x-test-user-id/);
