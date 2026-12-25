@@ -90,6 +90,20 @@ describe('radialLayout', () => {
     }
   });
 
+  it.each([[1, 12], [0, 32], [8, 24], [30, 3]])(
+    'keeps %i focal cards and %i neighbours apart at rendered size', (inner, outer) => {
+      const ids = Array.from({ length: inner + outer }, (_, i) => String(i));
+      const positions = radialLayout(new Set(ids.slice(0, inner)), ids);
+      for (const [i, id] of ids.entries()) {
+        const a = positions[id];
+        for (const other of ids.slice(i + 1)) {
+          const b = positions[other];
+          expect(Math.abs(a.x - b.x) >= 142 || Math.abs(a.y - b.y) >= 42, `${id} and ${other}`).toBe(true);
+        }
+      }
+    }
+  );
+
   it('empty input → empty output', () => {
     expect(radialLayout(new Set(), [])).toEqual({});
   });

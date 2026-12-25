@@ -50,15 +50,12 @@ export function radialLayout(
   const focals = displayIds.filter((id) => focalIds.has(id));
   const peripheral = displayIds.filter((id) => !focalIds.has(id));
 
-  // ~22 canvas units of arc per node gives ~1.4× NODE_W of spacing.
-  // Clamped to [MIN_RING_R, 280].
-  const ringR = Math.max(
-    MIN_RING_R,
-    Math.min(280, peripheral.length * 22)
-  );
-  // Inner ring (only used with 2+ focals); kept small relative to
-  // outer ring so the cluster reads as "the central group."
-  const focalR = focals.length > 1 ? Math.max(40, focals.length * 18) : 0;
+  // Neighbouring centres need a chord at least one card diagonal long,
+  // regardless of angle. Leave the same clearance between the two rings.
+  const clearance = Math.hypot(NODE_W, NODE_H) + 8;
+  const radius = (count: number) => count > 1 ? clearance / (2 * Math.sin(Math.PI / count)) : 0;
+  const focalR = radius(focals.length);
+  const ringR = Math.max(MIN_RING_R, radius(peripheral.length), focalR + clearance);
 
   // Half-π offset so the first node sits at the top of the circle.
   const ringOffset = -Math.PI / 2;
