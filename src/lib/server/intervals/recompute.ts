@@ -607,6 +607,16 @@ export async function recomputeAllIntervals(
 	// and Act deletes). Scene reorders within an Act don't shift any Act
 	// index, so they never need this. See snapshotActOrdering docstring.
 	if (preSnapshot) {
+		// A checkpoint bakes events in the old order. Serialize with paints and
+		// undo on the same map rows so neither can publish a stale bake mid-move.
+		await db.execute(sql`
+			SELECT id FROM ${worldMaps} WHERE ${worldMaps.storyId} = ${storyId} ORDER BY id FOR UPDATE
+		`);
+		await db.execute(sql`
+			DELETE FROM ${mapAnchors} USING ${worldMaps}
+			WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
+				AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
+		`);
 		await recomputeMapAnchors(db, storyId, preSnapshot, cache);
 		await recomputeMapEvents(db, storyId, preSnapshot, cache);
 	}
