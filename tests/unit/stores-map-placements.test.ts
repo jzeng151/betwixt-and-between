@@ -91,6 +91,28 @@ describe('mapPlacements.update — optimistic', () => {
 		expect(row?.data).toEqual({}); // reverted to the pre-edit row
 	});
 
+	it('restores the saved placement when both edits are rejected', async () => {
+		const saved = get(mapPlacements)[0];
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse('bad', false, 400));
+		const first = mapPlacements.update('p1', { x: 0.2 });
+		const second = mapPlacements.update('p1', { x: 0.3 });
+		expect(get(mapPlacements)[0].x).toBe(0.3);
+		const results = await Promise.allSettled([first, second]);
+		expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+		expect(get(mapPlacements)).toEqual([saved]);
+	});
+
+	it('restores the first saved response, not its optimistic input, when the next edit fails', async () => {
+		const saved = placement({ id: 'p1', x: 0.2, updatedAt: '2026-01-01T00:00:00Z' });
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse(saved))
+			.mockResolvedValueOnce(makeResponse('bad', false, 400));
+		const first = mapPlacements.update('p1', { x: 0.2 });
+		const second = mapPlacements.update('p1', { x: 0.3 });
+		await expect(first).resolves.toEqual(saved);
+		await expect(second).rejects.toThrow();
+		expect(get(mapPlacements)).toEqual([saved]);
+	});
+
 	it('replaces the optimistic row with the server response on success', async () => {
 		const server = placement({ id: 'p1', data: { style: { color: '#111111' } }, x: 0.9 });
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(server)) as unknown as typeof fetch;

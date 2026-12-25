@@ -32,6 +32,8 @@ function createPlacementsStore() {
 	// server row / revert if our call is still the latest for that id (Codex P2).
 	let updateSeq = 0;
 	const latestUpdate = new Map<string, number>();
+	// A queued edit starts from an optimistic row, not a safe rollback target.
+	const confirmed = new Map<string, MapPlacement>();
 	// Per-placement PATCH chain. Multiple style edits to one placement (e.g. a
 	// color pick then a scale/opacity-slider drag) each send a full `data`
 	// object; if they raced on the wire they could reach the API out of order
@@ -88,12 +90,13 @@ function createPlacementsStore() {
 		// store ahead of the server.
 		const seq = ++updateSeq;
 		latestUpdate.set(id, seq);
-		let prev: MapPlacement | undefined;
+		let optimistic: MapPlacement | undefined;
 		placements.update((all) =>
 			all.map((p) => {
 				if (p.id !== id) return p;
-				prev = p;
-				return { ...p, ...payload } as MapPlacement;
+				if (!confirmed.has(id)) confirmed.set(id, p);
+				optimistic = { ...p, ...payload };
+				return optimistic;
 			})
 		);
 
@@ -118,6 +121,7 @@ function createPlacementsStore() {
 
 		try {
 			const updated = await run;
+			confirmed.set(id, updated);
 			// Only install the server row if no newer edit to this row was issued
 			// meanwhile — otherwise an earlier queued response would clobber it.
 			if (latestUpdate.get(id) === seq) {
@@ -125,17 +129,17 @@ function createPlacementsStore() {
 			}
 			return updated;
 		} catch (err) {
-			// Same guard on revert: if a newer edit superseded ours, leave its
-			// optimistic value in place rather than reverting to our stale prev.
-			if (latestUpdate.get(id) === seq && prev) {
-				const restore = prev;
-				placements.update((all) => all.map((p) => (p.id === id ? restore : p)));
+			// A reload may already have replaced the optimistic row.
+			const restore = confirmed.get(id);
+			if (latestUpdate.get(id) === seq && restore) {
+				placements.update((all) => all.map((p) => (p === optimistic ? restore : p)));
 			}
 			throw err;
 		} finally {
-			// Whoever is still the latest owns cleanup of both maps for this id.
+			// Whoever is still the latest owns cleanup for this id.
 			if (latestUpdate.get(id) === seq) {
 				latestUpdate.delete(id);
+				confirmed.delete(id);
 				updateChains.delete(id);
 			}
 		}
