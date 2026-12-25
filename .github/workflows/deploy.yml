@@ -14,6 +14,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.matrix.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - id: matrix
+        run: node scripts/e2e-shards.mjs >> "$GITHUB_OUTPUT"
+
   # Playwright e2e gate for production. Self-contained (mirrors test.yml's e2e
   # job, same as the check/test mirroring below) so an accidental change to
   # test.yml can't silently let a deploy skip e2e. Deliberately does NOT set
@@ -23,9 +36,11 @@ jobs:
   # empty so the bypass is tree-shaken out. `deploy` waits for every shard.
   e2e:
     if: github.ref == 'refs/heads/main'
+    needs: plan
     strategy:
+      fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -36,7 +51,9 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npx playwright install --with-deps firefox
-      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+      - run: npm run test:e2e
+        env:
+          E2E_SHARD: ${{ matrix.shard }}
 
   # CI gates — same as .github/workflows/test.yml. Mirrored here (not
   # delegated via workflow_run) so this workflow is self-contained and
