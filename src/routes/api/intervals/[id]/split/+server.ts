@@ -1,12 +1,14 @@
 import { json, error } from '@sveltejs/kit';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
+import { isUuid } from '$lib/server/validation.js';
 import { splitInterval } from '$lib/server/intervals.js';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid interval ID.');
 	const body = await readJson(event);
 	const atPosition = body.atPosition ?? body.at_position;
 	if (typeof atPosition !== 'number' || !Number.isFinite(atPosition)) {
@@ -23,6 +25,12 @@ export const POST: RequestHandler = async (event) => {
 		);
 		return json({ left, right });
 	} catch (err) {
-		error(400, (err as Error).message);
+		if (err instanceof Error && err.message === `Interval not found: ${event.params.id}`) {
+			error(404, 'Interval not found.');
+		}
+		if (err instanceof Error && err.message.startsWith('splitInterval:')) {
+			error(400, 'Choose a split point inside the interval.');
+		}
+		throw err;
 	}
 };

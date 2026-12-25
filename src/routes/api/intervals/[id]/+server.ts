@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { intervals } from '$lib/server/db/schema.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
+import { isUuid } from '$lib/server/validation.js';
 import { isPgError } from '$lib/server/pg-errors.js';
 import { updateInterval } from '$lib/server/intervals.js';
 import type { RequestHandler } from './$types';
@@ -10,6 +11,7 @@ import type { RequestHandler } from './$types';
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid interval ID.');
 	const [row] = await db
 		.select()
 		.from(intervals)
@@ -21,6 +23,7 @@ export const GET: RequestHandler = async (event) => {
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid interval ID.');
 	const [existing] = await db
 		.select()
 		.from(intervals)
@@ -45,6 +48,15 @@ export const PATCH: RequestHandler = async (event) => {
 		end_position,
 		endPosition
 	} = body;
+	if ([entityId, entity_id, startActId, start_act_id, endActId, end_act_id].some(id => id !== undefined && !isUuid(id))) {
+		error(400, 'Invalid entity or act ID.');
+	}
+	if ([startSceneId, start_scene_id, endSceneId, end_scene_id].some(id => id != null && !isUuid(id))) {
+		error(400, 'Invalid scene ID.');
+	}
+	if ([startPosition, start_position, endPosition, end_position].some(p => p !== undefined && !Number.isFinite(p))) {
+		error(400, 'Use numbers for the start and end positions.');
+	}
 
 	try {
 		// Transaction (2026-06 audit fix): updateInterval's overlap-merge path
@@ -86,6 +98,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid interval ID.');
 	const [deleted] = await db
 		.delete(intervals)
 		.where(and(eq(intervals.id, event.params.id), eq(intervals.storyId, storyId)))

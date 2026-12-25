@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { intervals } from '$lib/server/db/schema.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
+import { isUuid } from '$lib/server/validation.js';
 import { isPgError } from '$lib/server/pg-errors.js';
 import { writeInterval } from '$lib/server/intervals.js';
 import type { RequestHandler } from './$types';
@@ -11,7 +12,8 @@ export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	const entityId = event.url.searchParams.get('entity_id');
-	if (entityId) {
+	if (entityId !== null) {
+		if (!isUuid(entityId)) error(400, 'Invalid entity ID.');
 		const rows = await db
 			.select()
 			.from(intervals)
@@ -57,9 +59,11 @@ export const POST: RequestHandler = async (event) => {
 	const sPos = startPosition ?? start_position;
 	const ePos = endPosition ?? end_position;
 
-	if (!eId) error(400, 'entity_id is required');
-	if (!sActId) error(400, 'start_act_id is required');
-	if (!eActId) error(400, 'end_act_id is required');
+	if (!isUuid(eId) || !isUuid(sActId) || !isUuid(eActId)) error(400, 'Invalid entity or act ID.');
+	if ([sSceneId, eSceneId].some(id => id != null && !isUuid(id))) error(400, 'Invalid scene ID.');
+	if ([startPosition, start_position, endPosition, end_position].some(p => p !== undefined && !Number.isFinite(p))) {
+		error(400, 'Use numbers for the start and end positions.');
+	}
 
 	try {
 		const created = await writeInterval(
