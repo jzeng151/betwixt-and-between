@@ -22,8 +22,7 @@ export interface TraversalOptions {
 	structuralIds?: Set<string>;
 	/**
 	 * If true, every edge is walked in both directions regardless of its
-	 * type's `DIRECTION` policy. Useful for "everything connected to me
-	 * somehow" views (e.g. FocusedGraph's `reachable` mode), where a
+	 * type's `DIRECTION` policy. In all focused graph views, a
 	 * focal Character should reach a Scene that points AT them via any
 	 * directed edge, not just nodes the Character points AT.
 	 *
@@ -121,35 +120,4 @@ export function sharedNeighbors(
 		if (inAll) result.add(candidate);
 	}
 	return result;
-}
-
-/**
- * All ids reachable from any id in focalSet via cycle-safe BFS.
- * Includes focal ids themselves in the result.
- */
-export function reachable(
-	focalSet: Set<string>,
-	edges: Edge[],
-	opts?: TraversalOptions
-): Set<string> {
-	const visited = new Set<string>();
-	if (focalSet.size === 0) return visited;
-	const adj = buildAdjacency(edges, opts);
-	const queue: string[] = [];
-	for (const id of focalSet) {
-		visited.add(id);
-		queue.push(id);
-	}
-	while (queue.length > 0) {
-		const id = queue.shift()!;
-		const neighbors = adj.get(id);
-		if (!neighbors) continue;
-		for (const n of neighbors) {
-			if (!visited.has(n)) {
-				visited.add(n);
-				queue.push(n);
-			}
-		}
-	}
-	return visited;
 }

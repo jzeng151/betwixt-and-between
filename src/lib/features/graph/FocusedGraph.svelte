@@ -740,7 +740,7 @@
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
     try {
-      const name = `Focused graph: ${focalSet.map(nameOf).join(', ')} (${viewMode === 'their_worlds' ? 'Immediate connections' : viewMode === 'shared' ? 'Intersections' : 'All'})`;
+      const name = `Focused graph: ${focalSet.map(nameOf).join(', ')} (${viewMode === 'their_worlds' ? 'Immediate connections' : viewMode === 'shared' ? 'Intersections' : 'Within two hops'})`;
       const graph = canvas.capture();
       if (!graph.nodes.length) throw new Error('This graph has no visible entities to add.');
       boardImport.set({ kind, name, graph, caption: graphCaption(name, { time: $playhead, hardFilter, hideOutOfScope: $hideOutOfScope,
@@ -788,7 +788,7 @@
       >
         <option value="their_worlds">Immediate connections</option>
         <option value="shared">Intersections</option>
-        <option value="reachable">All</option>
+        <option value="reachable">Within two hops</option>
       </select>
     </label>
     <div class="fg-chips">

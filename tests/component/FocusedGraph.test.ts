@@ -62,3 +62,16 @@ it('saves a moved card before sign-out if the window still exists at unmount', a
 	await vi.runAllTimersAsync();
 	expect(writes).toEqual(['PUT']);
 });
+
+it('names the two-hop view and stops before a third connection', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	render(FocusedGraph, { windowId });
+	await screen.findByRole('button', { name: /Open B/ });
+	expect(screen.queryByRole('button', { name: /Open C/ })).toBeNull();
+	const view = screen.getByRole('combobox', { name: 'View' });
+	await fireEvent.change(view, { target: { value: 'reachable' } });
+	expect(view).toHaveDisplayValue('Within two hops');
+	expect(screen.getByRole('button', { name: /Open B/ })).toBeVisible();
+	expect(screen.getByRole('button', { name: /Open C/ })).toBeVisible();
+	expect(screen.queryByRole('button', { name: /Open D/ })).toBeNull();
+});
