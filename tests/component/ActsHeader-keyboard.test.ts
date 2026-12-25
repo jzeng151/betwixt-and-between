@@ -48,8 +48,8 @@ describe('ActsHeader keyboard controls', () => {
 		})) as Entity[];
 		const scene = { id: 'scene-1', type: 'Scene', name: 'Opening', parentId: 'act-1' } as Entity;
 		const patches: Array<Record<string, unknown>> = [];
-		globalThis.fetch = vi.fn(async (_url, options) => {
-			if (options?.method === 'PATCH') patches.push(JSON.parse(String(options.body)));
+		globalThis.fetch = vi.fn(async (url, options) => {
+			if (options?.method === 'PATCH') patches.push({ url: String(url), ...JSON.parse(String(options.body)) });
 			return { ok: true, json: async () => [] } as Response;
 		}) as unknown as typeof fetch;
 		const view = render(ActsHeader, {
@@ -71,10 +71,11 @@ describe('ActsHeader keyboard controls', () => {
 
 		await waitFor(() => expect(patches).toHaveLength(4));
 		expect(patches.filter((patch) => !('parentId' in patch))).toEqual([
-			{ position: 1 }, { position: 2 }
+			{ url: '/api/entities/act-1', position: 1 }, { url: '/api/entities/act-1', position: 2 }
 		]);
 		expect(patches.filter((patch) => 'parentId' in patch)).toEqual([
-			{ parentId: 'act-2', position: 0 }, { parentId: 'act-3', position: 0 }
+			{ url: '/api/entities/scene-1', parentId: 'act-2', position: 0 },
+			{ url: '/api/entities/scene-1', parentId: 'act-3', position: 0 }
 		]);
 	});
 
@@ -159,9 +160,9 @@ describe('ActsHeader keyboard controls', () => {
 		})) as Entity[];
 		const patchResolvers: Array<(response: Response) => void> = [];
 		const patches: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn((_url, options) => {
+		const fetchMock = vi.fn((url, options) => {
 			if (options?.method !== 'PATCH') return Promise.resolve({ ok: true, json: async () => [] } as Response);
-			patches.push(JSON.parse(String(options.body)));
+			patches.push({ url: String(url), ...JSON.parse(String(options.body)) });
 			return new Promise<Response>((resolve) => patchResolvers.push(resolve));
 		});
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -180,7 +181,10 @@ describe('ActsHeader keyboard controls', () => {
 		await waitFor(() => expect(patchResolvers).toHaveLength(1));
 		patchResolvers[0]({ ok: true, json: async () => ({}) } as Response);
 		await waitFor(() => expect(patchResolvers).toHaveLength(2));
-		expect(patches).toEqual([{ position: 1 }, { position: 1 }]);
+		expect(patches).toEqual([
+			{ url: '/api/entities/act-1', position: 1 },
+			{ url: '/api/entities/act-2', position: 1 }
+		]);
 		patchResolvers[1]({ ok: true, json: async () => ({}) } as Response);
 	});
 
@@ -212,7 +216,7 @@ describe('ActsHeader keyboard controls', () => {
 		resolveFirst({ ok: true, json: async () => ({}) } as Response);
 		await waitFor(() => expect(patches).toHaveLength(2));
 
-		expect(patches[1].body).toEqual({ parentId: 'act-2', position: 0 });
+		expect(patches[1]).toEqual({ url: '/api/entities/scene-1', body: { parentId: 'act-2', position: 0 } });
 	});
 
 	it('serializes sibling scene moves from one optimistic order', async () => {
@@ -222,9 +226,9 @@ describe('ActsHeader keyboard controls', () => {
 		})) as Entity[];
 		const patchResolvers: Array<(response: Response) => void> = [];
 		const patches: Array<Record<string, unknown>> = [];
-		globalThis.fetch = vi.fn((_url, options) => {
+		globalThis.fetch = vi.fn((url, options) => {
 			if (options?.method !== 'PATCH') return Promise.resolve({ ok: true, json: async () => [] } as Response);
-			patches.push(JSON.parse(String(options.body)));
+			patches.push({ url: String(url), ...JSON.parse(String(options.body)) });
 			return new Promise<Response>((resolve) => patchResolvers.push(resolve));
 		}) as unknown as typeof fetch;
 		const view = render(ActsHeader, {
@@ -237,8 +241,8 @@ describe('ActsHeader keyboard controls', () => {
 		patchResolvers[0]({ ok: true, json: async () => ({}) } as Response);
 		await waitFor(() => expect(patchResolvers).toHaveLength(2));
 		expect(patches).toEqual([
-			{ parentId: 'act-1', position: 1 },
-			{ parentId: 'act-1', position: 1 }
+			{ url: '/api/entities/scene-1', parentId: 'act-1', position: 1 },
+			{ url: '/api/entities/scene-2', parentId: 'act-1', position: 1 }
 		]);
 		patchResolvers[1]({ ok: true, json: async () => ({}) } as Response);
 	});
@@ -377,7 +381,7 @@ describe('ActsHeader keyboard controls', () => {
 		const patches: Array<Record<string, unknown>> = [];
 		const fetchMock = vi.fn((url, options) => {
 			if (options?.method === 'PATCH') {
-				patches.push(JSON.parse(String(options.body)));
+				patches.push({ url: String(url), ...JSON.parse(String(options.body)) });
 				if (patches.length === 1) return new Promise<Response>((resolve) => { resolveFirst = resolve; });
 			}
 			return Promise.resolve({ ok: true, json: async () => [] } as Response);
@@ -412,7 +416,30 @@ describe('ActsHeader keyboard controls', () => {
 		resolveFirst({ ok: true, json: async () => ({}) } as Response);
 
 		await waitFor(() => expect(patches).toHaveLength(2));
-		expect(patches[1]).toEqual({ position: 0 });
+		expect(patches[1]).toEqual({ url: '/api/entities/act-3', position: 0 });
+	});
+
+	it('cancels an act width drag without saving it or blocking the keyboard', async () => {
+		const acts = ['One', 'Two'].map((name) => ({ id: name, type: 'Act', name })) as Entity[];
+		const onWeightPreview = vi.fn();
+		const onWeightCommit = vi.fn();
+		const props = {
+			acts, scenesByActId: new Map(), weights: [1, 1], trackWidthPx: 600,
+			onWeightPreview, onWeightCommit
+		};
+		const view = render(ActsHeader, { props });
+		const slider = view.getByRole('slider', { name: /Width of One/ });
+		slider.setPointerCapture = vi.fn();
+		await fireEvent.pointerDown(slider, { pointerId: 1, clientX: 0 });
+		await fireEvent.pointerMove(slider, { pointerId: 1, clientX: 60 });
+		expect(onWeightPreview).toHaveBeenCalledWith({ One: 1.2, Two: 0.8 });
+		await view.rerender({ ...props, weights: [1.2, 0.8] });
+		await fireEvent.pointerCancel(slider, { pointerId: 1 });
+		expect(onWeightPreview).toHaveBeenLastCalledWith({ One: 1, Two: 1 });
+		await view.rerender(props);
+		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		await waitFor(() => expect(onWeightCommit).toHaveBeenCalledOnce());
+		expect(onWeightCommit).toHaveBeenCalledWith({ One: 1.05, Two: 0.95 });
 	});
 
 	it('preserves keyboard width updates from adjacent handles', async () => {
@@ -422,20 +449,23 @@ describe('ActsHeader keyboard controls', () => {
 			{ id: 'act-3', type: 'Act', name: 'Three' }
 		] as Entity[];
 		const onWeightCommit = vi.fn();
-		const view = render(ActsHeader, {
-			props: {
-				acts, scenesByActId: new Map(), weights: [1, 1, 1], trackWidthPx: 600,
-				onWeightCommit
-			}
-		});
+		const onWeightPreview = vi.fn();
+		const weights = [1, 1, 1];
+		const props = {
+			acts, scenesByActId: new Map(), weights, trackWidthPx: 600,
+			onWeightPreview, onWeightCommit
+		};
+		const view = render(ActsHeader, { props });
 
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Width of One/ }), { key: 'ArrowRight' });
+		const preview = onWeightPreview.mock.calls[0][0];
+		await view.rerender({ ...props, weights: acts.map(({ id }, i) => preview[id] ?? weights[i]) });
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Width of Two/ }), { key: 'ArrowRight' });
 
 		await waitFor(() => expect(onWeightCommit).toHaveBeenCalledOnce());
 		expect(onWeightCommit).toHaveBeenCalledWith({
 			'act-1': 1.075,
-			'act-2': 1.075,
+			'act-2': 1,
 			'act-3': 0.925
 		});
 	});

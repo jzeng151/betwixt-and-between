@@ -490,17 +490,19 @@
 	   flex weight from the right neighbor to this act (or vice versa).
 	   Total weight is preserved so other acts don't reflow. */
 	let widthDrag: {
+		pointerId: number;
 		idx: number;
 		startX: number;
 		startWeights: number[];
 	} | null = $state(null);
 
 	function startWidthDrag(e: PointerEvent, idx: number) {
-		if (!weights || idx >= weights.length - 1) return;
+		if (widthDrag || !weights || idx >= weights.length - 1) return;
 		flushKeyboardWeightCommit();
 		e.preventDefault();
 		e.stopPropagation();
 		widthDrag = {
+			pointerId: e.pointerId,
 			idx,
 			startX: e.clientX,
 			startWeights: [...weights]
@@ -516,7 +518,7 @@
 	const MIN_ACT_PX = 60;
 
 	function moveWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights || trackWidthPx === 0) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights || trackWidthPx === 0) return;
 		const dx = e.clientX - widthDrag.startX;
 		const totalWeight = widthDrag.startWeights.reduce((a, b) => a + b, 0);
 		// One pixel of drag = totalWeight / trackWidthPx in weight units.
@@ -534,8 +536,18 @@
 		});
 	}
 
+	function cancelWidthDrag(e: PointerEvent) {
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId) return;
+		const { idx, startWeights } = widthDrag;
+		widthDrag = null;
+		onWeightPreview?.({
+			[acts[idx].id]: startWeights[idx],
+			[acts[idx + 1].id]: startWeights[idx + 1]
+		});
+	}
+
 	function endWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights) return;
 		const i = widthDrag.idx;
 		const updates: Record<string, number> = {};
 		if (Math.abs(weights[i] - widthDrag.startWeights[i]) > 1e-6) {
@@ -648,6 +660,7 @@
 						onpointerdown={(e) => startWidthDrag(e, actIdx)}
 						onpointermove={moveWidthDrag}
 						onpointerup={endWidthDrag}
+						onpointercancel={cancelWidthDrag}
 						onkeydown={(e) => resizeActWithKeyboard(e, actIdx)}
 					></div>
 			{/if}
