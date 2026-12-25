@@ -10,7 +10,7 @@
 	font-display: swap;
 	src: url('$lib/assets/springtide/dm-sans-normal.woff2') format('woff2');
 }
-/* Respect the browser font preference without resizing the workspace or login screen. */
+/* Respect the browser font preference on public pages without resizing the workspace. */
 html:has(.springtide) {
 	font-size: 100%;
 }
@@ -19,6 +19,12 @@ html:has(.springtide) {
 	--paper: #fdfbf2;
 	--poppy: #9e352c;
 	--rule: #bdcfc0;
+	--text: #294940;
+	--muted: #46655c;
+	--panel: #f3f2e6;
+	--canvas: #fffdf5;
+	--accent: #81362c;
+	--halo: #18332526;
 	--serif: 'Blossom', Georgia, serif;
 	--ease: cubic-bezier(0.22, 0.7, 0.26, 1);
 	--gutter: clamp(18px, 6.35vw, 160px);
@@ -29,6 +35,19 @@ html:has(.springtide) {
 		Arial,
 		sans-serif;
 	color-scheme: light;
+}
+.springtide.night {
+	--pine: #fff8e9;
+	--paper: #101e20;
+	--text: #e0ece7;
+	--panel: #17292b;
+	--canvas: #203538;
+	--rule: #39575a;
+	--muted: #b9cfcb;
+	--poppy: #ffb197;
+	--accent: #ffce81;
+	--halo: #0004;
+	color-scheme: dark;
 }
 .springtide :where(button, a) {
 	color: inherit;
@@ -74,6 +93,14 @@ html:has(.springtide) {
 	line-height: 1.4;
 	font-weight: 630;
 	font-size: clamp(15px, 1.17vw, 22px);
+}
+.springtide.night .primary {
+	background: var(--poppy);
+	color: #172829;
+	text-shadow: none;
+}
+.springtide.night .primary:hover {
+	background: #ffc8ac;
 }
 .springtide .text-link {
 	text-decoration: underline;

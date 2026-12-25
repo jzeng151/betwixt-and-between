@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import favicon from '$lib/assets/favicon.svg';
+	import { setPublicTheme } from '$lib/features/landing/theme.js';
 	import '../app.css';
 	import { preferences } from '$lib/os/preferences-store.js';
 	import { applyPaletteVars, serializePaletteCookie } from '$lib/palette-vars.js';
@@ -12,6 +13,8 @@
 	import { PALETTE_COOKIE } from '$lib/palette-cookie.js';
 
 	let { children } = $props();
+	const publicTheme = $state({ night: true });
+	setPublicTheme(publicTheme);
 
 	// Activate server sync on app load: pull the user's saved preferences from
 	// /api/preferences (401 → anonymous, localStorage-only). This is what makes

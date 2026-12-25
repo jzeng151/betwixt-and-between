@@ -1,4 +1,15 @@
 <script lang="ts">
+	import { tick } from 'svelte';
+	import { Mail, MailCheck } from 'lucide-svelte';
+	import '$lib/features/landing/springtide.css';
+	import Mode from '$lib/features/landing/Mode.svelte';
+	import { getPublicTheme } from '$lib/features/landing/theme.js';
+	import day from '$lib/assets/springtide/dusk.webp';
+	import nightfall from '$lib/assets/springtide/dark/end.webp';
+	import logo from '$lib/assets/springtide/logo.svg';
+	import reverse from '$lib/assets/springtide/logo-reverse.svg';
+	import symbol from '$lib/assets/springtide/symbol.svg';
+	import symbolReverse from '$lib/assets/springtide/symbol-reverse.svg';
 	import { authClient } from '$lib/auth-client';
 	import { page } from '$app/state';
 	import type { PageData } from './$types.js';
@@ -10,6 +21,8 @@
 	// with server config and hide the button while the backend was enabled.
 	let { data }: { data: PageData } = $props();
 
+	const theme = getPublicTheme();
+	let field = $state<HTMLInputElement>();
 	let email = $state('');
 	let loading = $state(false);
 	let error = $state('');
@@ -19,20 +32,29 @@
 
 	async function handleMagicLink(e: Event) {
 		e.preventDefault();
+		if (loading) return;
 		loading = true;
 		error = '';
 
-		const result = await authClient.signIn.magicLink({
-			email,
-			callbackURL: '/app',
-		});
-
-		if (result.error) {
-			error = result.error.message ?? 'Failed to send magic link';
+		try {
+			const result = await authClient.signIn.magicLink({ email, callbackURL: '/app' });
+			if (result.error) {
+				error = result.error.message || 'We couldn’t send the link. Try again.';
+			} else {
+				sent = true;
+			}
+		} catch {
+			error = 'We couldn’t send the link. Try again.';
+		} finally {
 			loading = false;
-		} else {
-			sent = true;
 		}
+	}
+
+	async function changeEmail() {
+		sent = false;
+		await tick();
+		field?.focus();
+		field?.select();
 	}
 
 	async function handleGoogle() {
@@ -45,153 +67,113 @@
 
 <svelte:head>
 	<title>{signOutUnconfirmed ? 'Sign-out not confirmed' : 'Sign in'} — Betwixt &amp; Between</title>
+	<link rel="icon" type="image/svg+xml" href={theme.night ? symbolReverse : symbol} />
 </svelte:head>
 
-<div class="login-card">
-	<h1>Welcome to Betwixt</h1>
-	<p class="subtitle">Sign in to your writing workspace</p>
-
-	{#if signOutUnconfirmed}
-		<p class="error" role="alert">Your workspaces were closed, but sign-out could not be confirmed. You may still be signed in. <a href="/app">Return to the workspace</a> to try again.</p>
-	{/if}
-
-	{#if error}
-		<p class="error">{error}</p>
-	{/if}
-
-	{#if sent}
-		<div class="sent">
-			<p>Check your email for a sign-in link.</p>
-			<p class="hint">Click the link in the email to continue.</p>
+<main class="springtide login" class:night={theme.night}>
+	<img class="scene" src={theme.night ? nightfall : day} alt="" width="1344" height="768" />
+	<div class="page">
+		<header>
+			<a href="/" class="brand"><img src={theme.night ? reverse : logo} alt="Betwixt &amp; Between" width="710" height="100" /></a>
+			<Mode bind:night={theme.night} compact />
+		</header>
+		<div class="entry">
+			{#if signOutUnconfirmed}
+				<p class="error" role="alert">Your workspaces were closed, but sign-out could not be confirmed. You may still be signed in. <a href="/app">Return to the workspace</a> to try again.</p>
+			{/if}
+			{#if sent}
+				<div role="status">
+					<MailCheck size={36} strokeWidth={1.5} aria-hidden="true" />
+					<h1>Check your email</h1>
+					<p>Open the link we sent to <strong>{email}</strong> to sign in to your workspace.</p>
+				</div>
+				<button class="text-link" onclick={changeEmail}>Use a different email</button>
+			{:else}
+				<h1>Welcome to Betwixt</h1>
+				<p>We’ll email you a link to sign in to your writing workspace. No password needed.</p>
+				<form onsubmit={handleMagicLink}>
+					<label for="email">Email</label>
+					<input id="email" type="email" autocomplete="email" bind:this={field} bind:value={email}
+						placeholder="you@example.com" required disabled={loading} />
+					{#if error}<p class="error" role="alert">{error}</p>{/if}
+					<button class="primary" type="submit" disabled={loading || !email}>
+						<Mail size={18} aria-hidden="true" />{loading ? 'Sending…' : 'Send magic link'}
+					</button>
+				</form>
+				{#if showGoogle}
+					<div class="divider">or</div>
+					<button class="google" onclick={handleGoogle} disabled={loading}>Sign in with Google</button>
+				{/if}
+			{/if}
 		</div>
-	{:else}
-		<form onsubmit={handleMagicLink}>
-			<label for="email">Email</label>
-			<input
-				id="email"
-				type="email"
-				bind:value={email}
-				placeholder="you@example.com"
-				required
-				disabled={loading}
-			/>
-			<button type="submit" disabled={loading || !email}>
-				{loading ? 'Sending...' : 'Send Magic Link'}
-			</button>
-		</form>
-
-		{#if showGoogle}
-			<div class="divider"><span>or</span></div>
-			<button class="google-btn" onclick={handleGoogle} disabled={loading}>
-				Sign in with Google
-			</button>
-		{/if}
-	{/if}
-</div>
+	</div>
+</main>
 
 <style>
-	.login-card {
-		background: var(--color-surface, #1a1a2e);
-		border-radius: 12px;
-		padding: 2rem;
-		width: 100%;
-		max-width: 400px;
-		color: var(--color-text, #e0e0e0);
-	}
-
-	h1 {
-		margin: 0 0 0.25rem;
-		font-size: 1.5rem;
-	}
-
-	.subtitle {
-		margin: 0 0 1.5rem;
-		opacity: 0.7;
-		font-size: 0.9rem;
-	}
-
-	label {
-		display: block;
-		margin-bottom: 0.25rem;
-		font-size: 0.85rem;
-	}
-
-	input {
-		width: 100%;
-		padding: 0.75rem;
-		border: 1px solid var(--color-border, #333);
-		border-radius: 8px;
-		background: var(--color-bg, #0f0f23);
-		color: inherit;
-		font-size: 1rem;
-		margin-bottom: 1rem;
-		box-sizing: border-box;
-	}
-
-	button {
-		width: 100%;
-		padding: 0.75rem;
-		border: none;
-		border-radius: 8px;
-		background: var(--color-accent, #6c63ff);
-		color: white;
-		font-size: 1rem;
-		cursor: pointer;
-	}
-
-	button:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-
-	.error {
-		color: var(--color-danger);
-		margin-bottom: 1rem;
-	}
-
-	.error a {
-		color: inherit;
-	}
-
-	.sent {
-		text-align: center;
-		padding: 1rem 0;
-	}
-
-	.hint {
-		opacity: 0.7;
-		font-size: 0.85rem;
-	}
-
-	.divider {
-		text-align: center;
-		margin: 1rem 0;
+	.login {
 		position: relative;
+		display: grid;
+		grid-template-columns: 1fr max(46%, 30rem);
+		min-height: 100dvh;
+		font-size: 1rem;
 	}
-
-	.divider::before,
-	.divider::after {
-		content: '';
+	.scene {
 		position: absolute;
-		top: 50%;
-		width: 40%;
-		height: 1px;
-		background: var(--color-border, #333);
+		grid-column: 1 / 2;
+		width: 110%;
+		height: 100%;
+		object-fit: cover;
+		object-position: left 80%;
+		mask-image: linear-gradient(to right, black 50%, transparent 95%);
 	}
-
-	.divider::before { left: 0; }
-	.divider::after { right: 0; }
-
-	.divider span {
-		background: var(--color-surface, #1a1a2e);
-		padding: 0 0.5rem;
-		font-size: 0.85rem;
-		opacity: 0.7;
+	.page {
+		grid-column: 2;
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		width: min(100%, 33rem);
+		padding: clamp(20px, 5vh, 64px) 2.5rem;
+		justify-self: center;
+		overflow-wrap: anywhere;
 	}
-
-	.google-btn {
-		background: var(--color-bg, #0f0f23);
-		border: 1px solid var(--color-border, #333);
-		color: inherit;
+	header, .divider { display: flex; align-items: center; gap: 1rem; }
+	header { justify-content: space-between; }
+	.brand { width: min(68%, 16rem); }
+	.brand img { width: 100%; height: auto; }
+	.entry { margin-block: auto; padding: 3rem 0 5.5rem; }
+	h1 {
+		font: 440 clamp(2.5rem, 4.6vw, 4.25rem)/1.04 var(--serif);
+		letter-spacing: -.04em;
+		text-wrap: balance;
+		margin-bottom: 1rem;
+	}
+	p { color: var(--text); line-height: 1.6; text-wrap: pretty; }
+	form { margin-top: 1.75rem; }
+	label { font-weight: 650; }
+	input, .google, .primary { width: 100%; min-height: 3.25rem; }
+	input, .google { color: inherit; font: inherit; border: 1px solid var(--muted); }
+	input { margin: .45rem 0 1rem; padding: .8rem 1rem; background: var(--canvas); border-radius: .7rem; }
+	input::placeholder { color: var(--muted); }
+	.login .primary:disabled { background: var(--panel); color: var(--muted); cursor: not-allowed; }
+	.google { border-radius: 3rem; font-weight: 600; }
+	.google:hover { background: var(--canvas); }
+	.divider { color: var(--muted); font-size: .9rem; margin-block: .9rem; }
+	.divider::before, .divider::after { content: ''; flex: 1; border-top: 1px solid var(--rule); }
+	.error { color: var(--poppy); margin-bottom: 1.25rem; }
+	.error a { display: inline; text-decoration: underline; text-underline-offset: 3px; }
+	.text-link { margin-top: 1.25rem; }
+	[role='status'] :global(svg) { color: var(--accent); margin-bottom: 1rem; }
+	@media (max-width: 52.5rem) {
+		.login { display: flex; flex-direction: column; }
+		.page { margin-inline: auto; padding: 1.4rem clamp(20px, 6vw, 40px) 0; }
+		.entry { padding: clamp(2rem, 7vh, 5rem) 0 1.5rem; }
+		.scene {
+			position: static;
+			order: 1;
+			flex: 1 0 auto;
+			width: 100%;
+			height: 52vw;
+			mask-image: linear-gradient(to bottom, transparent, black 38%);
+		}
 	}
 </style>

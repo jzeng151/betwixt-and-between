@@ -15,9 +15,11 @@
 	import symbolReverse from '$lib/assets/springtide/symbol-reverse.svg';
 	import Petals from '$lib/features/landing/Petals.svelte';
 	import Mode from '$lib/features/landing/Mode.svelte';
+	import { getPublicTheme } from '$lib/features/landing/theme.js';
 	import Tour from '$lib/features/landing/Tour.svelte';
 
-	let night = $state(true);
+	const theme = getPublicTheme();
+	const night = $derived(theme.night);
 	let tour: { start(): void };
 </script>
 
@@ -55,7 +57,7 @@
 			<div class="sky"></div>
 			<Petals {night} />
 			<header>{@render brand(night)}</header>
-			<div class="lightbox"><Mode bind:night /></div>
+			<div class="lightbox"><Mode bind:night={theme.night} /></div>
 			<div class="title">
 				<h1 id="hero-title">A planner for fiction writers</h1>
 				<p>
@@ -73,7 +75,7 @@
 				</div>
 			</div>
 		</section>
-		<Tour bind:night bind:this={tour} />
+		<Tour bind:night={theme.night} bind:this={tour} />
 
 		<section class="ending" aria-labelledby="ending-title">
 			<img
@@ -299,40 +301,11 @@
 		}
 	}
 
-	.springtide {
-		--text: #294940;
-		--muted: #46655c;
-		--panel: #f3f2e6;
-		--canvas: #fffdf5;
-		--accent: #81362c;
-		--halo: #18332526;
-	}
-	.springtide.night {
-		--pine: #fff8e9;
-		--paper: #101e20;
-		--text: #e0ece7;
-		--panel: #17292b;
-		--canvas: #203538;
-		--rule: #39575a;
-		--muted: #b9cfcb;
-		--poppy: #ffb197;
-		--accent: #ffce81;
-		--halo: #0004;
-		color-scheme: dark;
-	}
 	.night .opening {
 		background: #0f2844;
 	}
 	.night footer {
 		background: #0c181a;
-	}
-	.night :global(.primary) {
-		background: #ffb197;
-		color: #172829;
-		text-shadow: none;
-	}
-	.night :global(.primary:hover) {
-		background: #ffc8ac;
 	}
 	.night .title {
 		text-shadow: 0 0.08em 0.42em #092031ab;
