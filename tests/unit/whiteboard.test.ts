@@ -1,7 +1,7 @@
 import { expect, it, vi, afterEach } from 'vitest';
 import { get } from 'svelte/store';
 import { documentError, emptyDocument, assignFrame, moveElements, deleteSelected, duplicateSelected, alignmentRoots, alignElements, isElementLocked, connectorGeometry, type BoardElement } from '$lib/features/whiteboard/model.js';
-import { boardDrafts, boardList, loadBoards, loadBoard, editBoard, saveBoard, flushBoards, undoBoard, deleteBoard, uploadBoardImage } from '$lib/features/whiteboard/store.js';
+import { boardDrafts, boardList, loadBoards, loadBoard, createBoard, editBoard, saveBoard, flushBoards, undoBoard, deleteBoard, uploadBoardImage } from '$lib/features/whiteboard/store.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 const element = (extra: Partial<BoardElement> = {}): BoardElement => ({ id: crypto.randomUUID(), type: 'sticky', x: 20, y: 50, width: 100, height: 100, color: '#c8942a', ...extra });
 afterEach(() => { vi.unstubAllGlobals(); boardDrafts.set({}); failedWrites.set([]); });
@@ -146,6 +146,69 @@ it('fits the actual quadratic and cubic curves rather than their invisible contr
     }
   }
 });
+it('shares a pending board load and saves edits with undo intact when both callers finish', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const late = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockImplementation(async (_url, init) =>
+    init?.method === 'PUT' ? Response.json({ ...board, revision: 2 }) : late.promise);
+  vi.stubGlobal('fetch', fetcher);
+  const opening = loadBoard(id), sending = loadBoard(id);
+  await opening;
+  const document = { ...board.document, elements: [element({ text: 'Key' })] };
+  editBoard(id, document);
+  late.resolve(Response.json(board)); await sending;
+  expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, document, undo: [{ document: board.document }] });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await flushBoards();
+  expect(JSON.parse(fetcher.mock.calls[1][1].body)).toMatchObject({ revision: 1, document });
+  expect(get(boardDrafts)[id]).toMatchObject({ dirty: false, revision: 2 });
+});
+
+it('keeps edits made during a discard request but lets the writer discard again', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const reload = Promise.withResolvers<Response>();
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(board))
+    .mockReturnValueOnce(reload.promise).mockResolvedValueOnce(Response.json(board)));
+  await loadBoard(id);
+  editBoard(id, board.document, 'Old draft');
+  const discarding = loadBoard(id, true);
+  editBoard(id, board.document, 'New draft');
+  reload.resolve(Response.json(board)); await discarding;
+  expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, name: 'New draft' });
+  await loadBoard(id, true);
+  expect(get(boardDrafts)[id]).toMatchObject({ dirty: false, name: 'Clues', undo: [] });
+});
+
+it.each(['GET', 'POST'])('keeps edits when %s finishes last while creating and opening a board', async late => {
+  const creation = Promise.withResolvers<Response>(), pending = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockReturnValueOnce(creation.promise).mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce(Response.json({ revision: 1, name: 'New title' }));
+  vi.stubGlobal('fetch', fetcher);
+  const creating = createBoard('Clues');
+  const { id } = JSON.parse(fetcher.mock.calls[0][1].body);
+  const board = { id, name: 'Clues', revision: 0, document: emptyDocument() };
+  const loading = loadBoard(id);
+  if (late === 'GET') { creation.resolve(Response.json(board)); await creating; }
+  else { pending.resolve(Response.json(board)); await loading; }
+  editBoard(id, board.document, 'New title'); await saveBoard(id);
+  if (late === 'GET') pending.resolve(Response.json(board));
+  else creation.resolve(Response.json(board));
+  await Promise.all([creating, loading]);
+  expect(get(boardDrafts)[id]).toMatchObject({ name: 'New title', revision: 1, dirty: false });
+});
+
+it('allows a fresh load after a shared failure', async () => {
+  const id = crypto.randomUUID();
+  const fetcher = vi.fn().mockRejectedValueOnce(new Error('Offline'))
+    .mockResolvedValueOnce(Response.json({ id, name: 'Clues', revision: 1, document: emptyDocument() }));
+  vi.stubGlobal('fetch', fetcher);
+  const results = await Promise.allSettled([loadBoard(id), loadBoard(id)]);
+  expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+  await loadBoard(id);
+  expect(get(boardDrafts)[id].name).toBe('Clues');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
 it('keeps edits made during a save, retries failed drafts, and allows saving after a clean flush', async () => {
   const id = crypto.randomUUID(), document = emptyDocument();
   const pending = Promise.withResolvers<Response>();

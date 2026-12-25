@@ -13,6 +13,7 @@ activeBoardId.subscribe(id => {
   if (id && typeof window !== 'undefined') try { sessionStorage.setItem(selectionKey(), id); } catch { /* Storage may be disabled. */ }
 });
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const loads = new Map<string, Promise<void>>();
 const saves = new Map<string, Promise<boolean>>();
 const uploads = new Set<Promise<void>>();
 const key = (id: string) => `whiteboard:${id}`;
@@ -42,19 +43,29 @@ export async function loadBoards() {
   activeBoardId.set(boards.some(b => b.id === selected) ? selected : boards[0]?.id ?? null);
 }
 export async function loadBoard(id: string, discard = false) {
-  if (get(boardDrafts)[id] && !discard) return;
+  const pending = loads.get(id);
+  if (pending) return pending;
+  const draft = get(boardDrafts)[id];
+  if (draft && !discard) return;
   clearTimeout(timers.get(id));
-  if (saves.has(id)) await saves.get(id);
-  const board: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`));
-  patch(id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
-  if (discard) failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+  const task = (async () => {
+    if (saves.has(id)) await saves.get(id);
+    const board: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`));
+    // Even a confirmed discard applies only to the draft the writer saw.
+    if (get(boardDrafts)[id] !== draft) return;
+    patch(id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
+    if (discard) failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+  })().finally(() => loads.delete(id));
+  loads.set(id, task);
+  return task;
 }
 export async function createBoard(name: string) {
   const board: Board = await trackCreation(writeRetryKey('whiteboard:create', { name }), async id => responseData(await storyFetch('/api/whiteboards', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, name })
   }, { required: false })));
-  boardList.update(all => [...all.filter(b => b.id !== board.id), { id: board.id, name: board.name }]);
-  patch(board.id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
+  const draft = get(boardDrafts)[board.id];
+  boardList.update(all => [...all.filter(b => b.id !== board.id), { id: board.id, name: draft?.name ?? board.name }]);
+  if (!draft) patch(board.id, { ...board, dirty: false, saving: false, error: '', undo: [], redo: [] });
   activeBoardId.set(board.id);
   return board.id;
 }
