@@ -91,6 +91,43 @@ describe('mapPlacements.update — optimistic', () => {
 		expect(row?.data).toEqual({}); // reverted to the pre-edit row
 	});
 
+	it('rolls back to the refreshed placement when both edits fail', async () => {
+		const refreshed = placement({ id: 'p1', x: 0.6 });
+		mapPlacements.applyPrefetched([placement({ id: 'p1', x: 0.1 })]);
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(reply.promise).mockResolvedValueOnce(makeResponse([refreshed]))
+			.mockResolvedValueOnce(makeResponse('bad', false, 400));
+		globalThis.fetch = send;
+		const first = mapPlacements.update('p1', { x: 0.2 });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		await mapPlacements.load();
+		const second = mapPlacements.update('p1', { x: 0.3 });
+		reply.resolve(makeResponse('bad', false, 400));
+		const results = await Promise.allSettled([first, second]);
+		expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+		expect(get(mapPlacements)).toEqual([refreshed]);
+	});
+
+	it('sends only the new style field over the latest saved style after a refusal', async () => {
+		const first = Promise.withResolvers<Response>();
+		const fresh = placement({ id: 'p1', data: { style: { opacity: 0.8 } } });
+		const send = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(makeResponse([fresh]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...fresh, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		const painting = mapPlacements.update('p1', { data: { style: { color: 'red' } } });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		await mapPlacements.load();
+		const { data } = get(mapPlacements)[0];
+		const resizing = mapPlacements.update('p1', { data: { style: { ...data.style as object, size: 2 } } });
+		first.resolve(makeResponse('bad', false, 400));
+		await expect(painting).rejects.toThrow();
+		await resizing;
+		expect(data.style).toEqual({ opacity: 0.8, color: 'red' });
+		expect(get(mapPlacements)[0].data.style).toEqual({ opacity: 0.8, size: 2 });
+	});
+
 	it('restores the saved placement when both edits are rejected', async () => {
 		const saved = get(mapPlacements)[0];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse('bad', false, 400));

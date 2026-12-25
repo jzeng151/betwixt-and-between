@@ -33,6 +33,62 @@ export function newerRow<T extends Versioned>(current: T, incoming: T, preferInc
 	return delta > 0 || (!delta && preferIncoming) ? incoming : current;
 }
 
+type Data = Record<string, unknown>;
+
+// Editors submit whole JSON objects, including siblings copied from another
+// optimistic edit. Keep just this change, including explicit key removals.
+function dataEdit(before: Data, after: Data): (base: Data) => Data {
+	const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+	const changes = [...keys].filter((key) => before[key] !== after[key] &&
+		JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+	// The style picker edits individual keys inside the override object.
+	const style = changes.includes('style') && after.style && typeof after.style === 'object'
+		? dataEdit((before.style ?? {}) as Data, after.style as Data) : null;
+	const values = Object.fromEntries(changes.map((key) => [key, after[key]]));
+	return (base) => {
+		const result = { ...base, ...values };
+		for (const key of changes) {
+			if (!Object.hasOwn(after, key) || after[key] === undefined) delete result[key];
+		}
+		if (style) result.style = style((base.style ?? {}) as Data);
+		return result;
+	};
+}
+
+// Only keep a confirmed base while edits are queued. A refresh can advance
+// that base, but it must not erase local edits or adopt a refused one.
+export function pendingRowEdits<T extends Versioned & { id: string; data: Data }>() {
+	type Edit = (base: T) => Partial<T>;
+	const rows = new Map<string, { saved: T; edits: Set<Edit> }>();
+	function refresh(row: T, previous?: T): T {
+		const pending = rows.get(row.id);
+		if (!pending) return previous ? newerRow(previous, row) : row;
+		pending.saved = newerRow(pending.saved, row);
+		let visible = pending.saved;
+		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };
+		return visible;
+	}
+	function queue(visible: T | undefined, patch: Partial<T>) {
+		if (!visible) return { body: () => patch, finish: (saved?: T) => saved };
+		const { id } = visible;
+		const pending = rows.get(id) ?? { saved: visible, edits: new Set<Edit>() };
+		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data) : null;
+		const edit: Edit = (base) => data ? { ...patch, data: data(base.data ?? {}) } : patch;
+		pending.edits.add(edit);
+		rows.set(id, pending);
+		return {
+			body: () => edit(pending.saved),
+			finish(saved?: T) {
+				pending.edits.delete(edit);
+				const result = refresh(saved ?? pending.saved);
+				if (!pending.edits.size) rows.delete(id);
+				return result;
+			}
+		};
+	}
+	return { queue, refresh };
+}
+
 // Retry identity follows JSON values, independent of object insertion order.
 export function writeRetryKey(operation: string, payload: unknown): string {
 	return `${operation}:${JSON.stringify(payload, (_key, value) =>

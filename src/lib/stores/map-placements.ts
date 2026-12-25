@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { pendingRowEdits, trackWrite } from '$lib/stores/pending-writes.js';
 /**
  * Client-side store for /api/map-placements. Mirrors the world-map.ts store
  * shape (writable list + load/create/update/delete + JSON-error surfacing).
@@ -8,7 +8,7 @@ import { trackWrite } from '$lib/stores/pending-writes.js';
  * Location subtree, or one map) should pass filters to load() so the wire
  * payload stays small at scene-change time.
  */
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import type {
 	MapPlacement,
 	CreatePlacementPayload,
@@ -24,16 +24,11 @@ function createPlacementsStore() {
 	// longer matches the latest load(), and treat reset() as a load too so
 	// a quick locId → null → locId swap can't be resurrected by a stale fetch.
 	let loadToken = 0;
-	// Per-placement update sequence. update() applies an optimistic merge then
-	// installs the PATCH response; without sequencing, two edits to the same row
-	// racing on the wire can land out of order — an earlier PATCH resolving after
-	// a later one, or failing after the later one succeeded — and revert the newer
-	// edit until reload. Track the newest in-flight seq per id and only apply the
-	// server row / revert if our call is still the latest for that id (Codex P2).
-	let updateSeq = 0;
-	const latestUpdate = new Map<string, number>();
-	// A queued edit starts from an optimistic row, not a safe rollback target.
-	const confirmed = new Map<string, MapPlacement>();
+	const pending = pendingRowEdits<MapPlacement>();
+	function install(data: MapPlacement[]) {
+		const current = new Map(get(placements).map((row) => [row.id, row]));
+		placements.set(data.map((row) => pending.refresh(row, current.get(row.id))));
+	}
 	// Per-placement PATCH chain. Multiple style edits to one placement (e.g. a
 	// color pick then a scale/opacity-slider drag) each send a full `data`
 	// object; if they raced on the wire they could reach the API out of order
@@ -58,7 +53,7 @@ function createPlacementsStore() {
 		if (!res.ok) throw new Error('Failed to load placements');
 		const data: MapPlacement[] = await res.json();
 		if (token !== loadToken) return;
-		placements.set(data);
+		install(data);
 	}
 
 	async function create(payload: CreatePlacementPayload): Promise<MapPlacement> {
@@ -81,24 +76,8 @@ function createPlacementsStore() {
 	}
 
 	async function update(id: string, payload: UpdatePlacementPayload, retryKey?: string): Promise<MapPlacement> {
-		// Optimistic merge: apply the payload to the matching row before the
-		// PATCH resolves so consumers — and the NEXT edit's merge base — see the
-		// change immediately. Without this, rapid multi-field edits from the
-		// StyleEditor (e.g. pick a color, then move a slider before the first
-		// PATCH returns) re-derived from a stale row and dropped the earlier key
-		// (Codex P2). Revert on failure so a rejected PATCH doesn't leave the
-		// store ahead of the server.
-		const seq = ++updateSeq;
-		latestUpdate.set(id, seq);
-		let optimistic: MapPlacement | undefined;
-		placements.update((all) =>
-			all.map((p) => {
-				if (p.id !== id) return p;
-				if (!confirmed.has(id)) confirmed.set(id, p);
-				optimistic = { ...p, ...payload };
-				return optimistic;
-			})
-		);
+		const edit = pending.queue(get(placements).find((row) => row.id === id), payload);
+		placements.update((all) => all.map((row) => row.id === id ? { ...row, ...payload } : row));
 
 		// Serialize the network write behind any in-flight PATCH for this same
 		// placement so requests reach the API in submission order (Codex P2 —
@@ -110,38 +89,23 @@ function createPlacementsStore() {
 			const res = await storyFetch(`/api/map-placements/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
+				body: JSON.stringify(edit.body())
 			}, { retryKey });
 			if (!res.ok) throw new Error(await errorMessage(res));
 			return (await res.json()) as MapPlacement;
 		})();
 		// Navigation and the next edit both wait for the queued PATCH. Leave
 		// keyed failure tracking to storyFetch so retries clear the error once.
-		updateChains.set(id, trackWrite(run.catch(() => {})));
-
+		const tail = trackWrite(run.catch(() => {}));
+		updateChains.set(id, tail);
+		let saved: MapPlacement | undefined;
 		try {
-			const updated = await run;
-			confirmed.set(id, updated);
-			// Only install the server row if no newer edit to this row was issued
-			// meanwhile — otherwise an earlier queued response would clobber it.
-			if (latestUpdate.get(id) === seq) {
-				placements.update((all) => all.map((p) => (p.id === id ? updated : p)));
-			}
-			return updated;
-		} catch (err) {
-			// A reload may already have replaced the optimistic row.
-			const restore = confirmed.get(id);
-			if (latestUpdate.get(id) === seq && restore) {
-				placements.update((all) => all.map((p) => (p === optimistic ? restore : p)));
-			}
-			throw err;
+			saved = await run;
+			return saved;
 		} finally {
-			// Whoever is still the latest owns cleanup for this id.
-			if (latestUpdate.get(id) === seq) {
-				latestUpdate.delete(id);
-				confirmed.delete(id);
-				updateChains.delete(id);
-			}
+			const visible = edit.finish(saved);
+			if (visible) placements.update((all) => all.map((row) => row.id === id ? visible : row));
+			if (updateChains.get(id) === tail) updateChains.delete(id);
 		}
 	}
 
@@ -173,12 +137,12 @@ function createPlacementsStore() {
 	}
 	function applyPrefetched(rows: MapPlacement[]): void {
 		loadToken++;
-		placements.set(rows);
+		install(rows);
 	}
 
 	function reset(): void {
 		loadToken++;
-		// Do NOT clear updateChains/latestUpdate here. An in-flight PATCH for a
+		// Do NOT clear pending edits or updateChains here. An in-flight PATCH for a
 		// placement must keep gating a later edit to that SAME placement even
 		// across a context switch (map with no linked location → reset → return
 		// and re-edit the same placement), or the newer PATCH would be sent
