@@ -1,0 +1,164 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import EntityLink from '$lib/components/EntityLink.svelte';
+import { WIKI_NAV } from '$lib/contexts/wiki-nav.js';
+import EntityDetail from '$lib/components/EntityDetail.svelte';
+import { entities } from '$lib/stores/entities.js';
+import { failedWrites } from '$lib/stores/pending-writes.js';
+import { drainPendingCommit, _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
+
+const alpha = { id: 'a', type: 'Location', name: 'Alpha', data: { body: 'Mill', synopsis: 'Upstream' } };
+const beta = { id: 'b', type: 'Location', name: 'Beta', data: { body: 'Bridge' } };
+const patch = vi.fn<(url: string, change: Partial<typeof alpha>) => Promise<Response>>();
+const failure = () => new Response('Unavailable', { status: 503 });
+
+beforeEach(async () => {
+  patch.mockReset().mockImplementation(async (_, change) => Response.json({ ...alpha, ...change }));
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH') return patch(url, JSON.parse(String(init.body)));
+    return Response.json(url === '/api/entities' ? [alpha, beta] : []);
+  });
+  await entities.load();
+});
+
+afterEach(() => {
+  cleanup();
+  _resetPendingCommitRegistry();
+  failedWrites.set([]);
+  vi.unstubAllGlobals();
+});
+
+function openAlpha() {
+  const ui = render(EntityDetail, { entityId: 'a', initialMode: 'edit' });
+  return {
+    ...ui,
+    body: () => ui.container.querySelector<HTMLTextAreaElement>('[data-field="body"] textarea')!,
+    retry: () => ui.findByRole('button', { name: 'Retry' })
+  };
+}
+
+async function type(input: HTMLElement, value: string) {
+  input.focus();
+  await fireEvent.input(input, { target: { value } });
+}
+
+it('drains the failed body to the original entry after switching to another entry', async () => {
+  const ui = openAlpha();
+  patch.mockResolvedValueOnce(failure());
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await ui.retry();
+  await ui.rerender({ entityId: 'b', initialMode: 'view' });
+  await drainPendingCommit(true);
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' } });
+});
+
+it('keeps a slow save out of the next entry and restores the failure on return', async () => {
+  const ui = openAlpha();
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await ui.rerender({ entityId: 'b', initialMode: 'edit' });
+  expect.soft(ui.body()).toHaveValue('Bridge');
+  ui.body().focus();
+  ui.body().blur();
+  release(failure());
+  await ui.rerender({ entityId: 'a', initialMode: 'edit' });
+  await ui.retry();
+  expect(ui.body()).toHaveValue('Waterwheel');
+  await fireEvent.click(await ui.retry());
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' } });
+});
+
+it('retains the second failed draft and retries its text after the first save succeeds', async () => {
+  const ui = openAlpha();
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; })).mockResolvedValueOnce(failure());
+  await type(ui.body(), 'First');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await type(ui.body(), 'Second');
+  ui.body().blur();
+  release(Response.json({ ...alpha, data: { body: 'First' } }));
+  const retry = await ui.retry();
+  expect.soft(ui.body()).toHaveValue('Second');
+  await fireEvent.click(retry);
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(3));
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Second', synopsis: 'Upstream' } });
+});
+
+it('restores failed text on remount and only offers Retry while editing', async () => {
+  const ui = openAlpha();
+  patch.mockResolvedValueOnce(failure());
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await ui.retry();
+  await fireEvent.click(ui.getByRole('button', { name: 'Done editing' }));
+  expect.soft(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
+  ui.unmount();
+  const reopened = openAlpha();
+  expect(reopened.body()).toHaveValue('Waterwheel');
+  expect(patch).toHaveBeenCalledOnce();
+  await fireEvent.click(await reopened.retry());
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+});
+
+it('warns on unload while typing, saving and after failure, but not after Escape or success', async () => {
+  const ui = openAlpha();
+  const warned = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  expect(warned()).toBe(false);
+  await type(ui.body(), 'Cancel');
+  expect.soft(warned()).toBe(true);
+  await fireEvent.keyDown(ui.body(), { key: 'Escape' });
+  expect(warned()).toBe(false);
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  expect.soft(warned()).toBe(true);
+  release(failure());
+  await ui.retry();
+  expect.soft(warned()).toBe(true);
+  await drainPendingCommit(true);
+  expect(warned()).toBe(false);
+});
+
+it('Escape cancels the next edit without dropping the save still in flight', async () => {
+  const ui = openAlpha();
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'First');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await type(ui.body(), 'Second');
+  await fireEvent.keyDown(ui.body(), { key: 'Escape' });
+  expect.soft(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  release(failure());
+  await ui.retry();
+  expect(ui.body()).toHaveValue('First');
+  expect(patch).toHaveBeenCalledOnce();
+});
+
+it('waits for the existing save before following an entry link, without another PATCH', async () => {
+  const ui = openAlpha();
+  const navigate = vi.fn();
+  const link = render(EntityLink, {
+    props: { id: 'b', name: 'Beta' },
+    context: new Map([[WIKI_NAV, { navigate }]])
+  });
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'Waterwheel');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await fireEvent.click(link.getByRole('button', { name: 'Beta' }));
+  expect(navigate).not.toHaveBeenCalled();
+  release(Response.json({ ...alpha, data: { body: 'Waterwheel' } }));
+  await waitFor(() => expect(navigate).toHaveBeenCalledExactlyOnceWith('b'));
+  expect(patch).toHaveBeenCalledOnce();
+});

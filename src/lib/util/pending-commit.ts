@@ -1,6 +1,11 @@
 /** Drafts and queued saves drain before navigation changes their context.
  * Story switching requires every commit to succeed before leaving the document. */
 
+import { SvelteMap } from 'svelte/reactivity';
+import { get } from 'svelte/store';
+import type { editorEntities } from '$lib/features/character/character-draft.js';
+import { failedWrites } from '$lib/stores/pending-writes.js';
+
 export interface EditableFieldHandle {
 	/** Commits the current draft (if dirty) to the entity store and
 	 *  resolves once the PATCH settles. No-op if draft is clean. Errors
@@ -18,6 +23,86 @@ export function unregisterDirtyField(handle: EditableFieldHandle): void {
 	REGISTRY.delete(handle);
 }
 
+// Drafts belong to this document, not the lifetime of a particular Wiki window.
+interface Draft {
+	value: string;
+	owner: EditableFieldHandle;
+	failed?: boolean;
+	saving?: Promise<void>;
+}
+const drafts = new SvelteMap<string, Draft>();
+// Cancelling new typing must not cancel an earlier, already submitted save.
+const submitted = new Map<string, Draft>();
+
+function warnAboutDrafts(event: BeforeUnloadEvent) {
+	event.preventDefault();
+	event.returnValue = '';
+}
+
+function setDraft(key: string, next?: Draft) {
+	const previous = drafts.get(key);
+	if (previous) unregisterDirtyField(previous.owner);
+	if (next) {
+		drafts.set(key, next);
+		registerDirtyField(next.owner);
+	} else {
+		drafts.delete(key);
+	}
+	if (typeof window !== 'undefined') {
+		if (drafts.size) window.addEventListener('beforeunload', warnAboutDrafts);
+		else window.removeEventListener('beforeunload', warnAboutDrafts);
+	}
+}
+
+export function entityField(entities: ReturnType<typeof editorEntities>, id: string, field: string) {
+	const key = `entity:${id}:data:${field}`;
+	const owner = { commitNow };
+
+	async function write(value: string) {
+		// Read siblings at dispatch, even for a retry after the editor has closed.
+		const entity = get(entities).find(row => row.id === id);
+		if (!entity) throw new Error('Could not find this entry. Check it before trying again.');
+		await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, key);
+	}
+
+	async function commitNow() {
+		const draft = drafts.get(key);
+		if (!draft || draft.saving) return draft?.saving;
+		const attempt = { owner, value: draft.value, saving: write(draft.value) };
+		submitted.set(key, attempt);
+		setDraft(key, attempt);
+		try {
+			await attempt.saving;
+			if (drafts.get(key) === attempt) setDraft(key);
+		} catch (error) {
+			if (drafts.get(key) === attempt) setDraft(key, { owner, value: attempt.value, failed: true });
+			throw error;
+		} finally {
+			if (submitted.get(key) === attempt) submitted.delete(key);
+		}
+	}
+
+	function cancel() {
+		setDraft(key, submitted.get(key));
+		if (submitted.has(key)) return;
+		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== key));
+	}
+
+	return {
+		get draft() { return drafts.get(key); },
+		edit(value: string, current: string) {
+			if (value === current) cancel();
+			else setDraft(key, { owner, value });
+		},
+		cancel,
+		save(retry = false) {
+			const draft = drafts.get(key);
+			if (!draft || (!retry && (draft.failed || draft.owner !== owner))) return;
+			void commitNow().catch(() => {}); // Failure stays on the field for Retry.
+		}
+	};
+}
+
 /** Entity-link navigation tolerates failures; story switching requires success. */
 export async function drainPendingCommit(requireSuccess = false): Promise<void> {
 	if (REGISTRY.size === 0) return;
@@ -32,6 +117,9 @@ export async function drainPendingCommit(requireSuccess = false): Promise<void> 
 /** Test helper: clear all registered handles. */
 export function _resetPendingCommitRegistry(): void {
 	REGISTRY.clear();
+	drafts.clear();
+	submitted.clear();
+	if (typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 }
 
 /** Test helper: how many handles are currently registered. */

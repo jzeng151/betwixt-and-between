@@ -24,18 +24,13 @@
 -->
 
 <script lang="ts">
-	import { failedWrites } from '$lib/stores/pending-writes.js';
+	import { entityField } from '$lib/util/pending-commit.js';
 	import { editorEntities } from '$lib/features/character/character-draft.js';
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
 	import type { Entity } from '$lib/stores/entities.js';
 	import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
 	import WikiLinkText from './WikiLinkText.svelte';
-	import {
-		registerDirtyField,
-		unregisterDirtyField,
-		type EditableFieldHandle
-	} from '$lib/util/pending-commit.js';
 	import { parseWikiLinks } from '$lib/wiki-links.js';
 	import { preferences } from '$lib/os/preferences-store.js';
 	import { ENTITY_TYPE_COLOR_VAR } from '$lib/entity-type-colors.js';
@@ -111,89 +106,19 @@
 		typeof data[field] === 'string' ? (data[field] as string) : ''
 	);
 
-	// Draft: synced from store when not focused.
-	let draft = $state('');
-	let focused = $state(false);
+	const editor = $derived(entityField(entities, entityId, field));
+	const draft = $derived(editor.draft?.value ?? currentValue);
 	let saveError = $state<string | null>(null);
-	let lastAttempt = $state<string | null>(null);
-	const retryKey = $derived(`entity:${entityId}:data:${field}`);
 
+	// Firefox can remove a focused input without firing blur (e.g. Ctrl+W).
 	$effect(() => {
-		if (!focused && lastAttempt === null) draft = currentValue;
+		if (readOnly) return;
+		const active = editor;
+		return () => active.save();
 	});
-
-	/* Pending-commit handle: lets EntityLink chip clicks (slice 7) drain
-	   in-flight textarea drafts BEFORE swapping EntityDetail context.
-	   Without this, the navigate-then-blur sequence commits AGAINST the
-	   wrong entity reference. The handle is stable across re-renders so
-	   the registry Set dedupes correctly.
-
-	   Captures draft at call time to eliminate theoretical race where
-	   draft changes between the dirty check and commitText's local capture. */
-	const fieldHandle: EditableFieldHandle = {
-		commitNow: async () => {
-			const valueToCommit = focused ? draft : (lastAttempt ?? draft);
-			if (valueToCommit !== currentValue) {
-				const value = valueToCommit;
-				lastAttempt = value;
-				saveError = null;
-				const existing = entity ? (entity.data ?? {}) : {};
-				try {
-					await entities.updateEntity(entityId, {
-						data: { ...existing, [field]: value }
-					}, retryKey);
-					lastAttempt = null;
-				} catch (err) {
-					saveError = (err as Error).message || 'Save failed';
-					throw err;
-				}
-			}
-		}
-	};
-
-	$effect(() => {
-		const isDirty = lastAttempt !== null || (focused && draft !== currentValue);
-		if (isDirty) {
-			registerDirtyField(fieldHandle);
-		} else {
-			unregisterDirtyField(fieldHandle);
-		}
-		return () => unregisterDirtyField(fieldHandle);
-	});
-
-	async function commitText() {
-		const value = draft;
-		lastAttempt = value;
-		saveError = null;
-		const existing = entity ? (entity.data ?? {}) : {};
-		try {
-			await entities.updateEntity(entityId, {
-				data: { ...existing, [field]: value }
-			}, retryKey);
-			lastAttempt = null;
-		} catch (err) {
-			saveError = (err as Error).message || 'Save failed';
-		}
-	}
-
-	async function retry() {
-		if (lastAttempt == null) return;
-		const value = lastAttempt;
-		saveError = null;
-		const existing = entity ? (entity.data ?? {}) : {};
-		try {
-			await entities.updateEntity(entityId, {
-				data: { ...existing, [field]: value }
-			}, retryKey);
-			lastAttempt = null;
-		} catch (err) {
-			saveError = (err as Error).message || 'Save failed';
-		}
-	}
 
 	function onTextBlur() {
-		focused = false;
-		if (draft !== currentValue) commitText();
+		if (!readOnly) editor.save();
 	}
 
 	// ── Edit-mode preview pane ────────────────────────────────────────
@@ -254,33 +179,19 @@
 
 	function onTextKeydown(e: KeyboardEvent, allowEnter: boolean) {
 		if (e.key === 'Escape') {
-			failedWrites.update((errors) => errors.filter((failure) => failure.retryKey !== retryKey));
-			lastAttempt = null;
-			saveError = null;
-			draft = currentValue;
-			focused = false;
+			editor.cancel();
 			(e.target as HTMLElement).blur();
 		} else if (allowEnter && e.key === 'Enter') {
 			e.preventDefault();
-			focused = false;
+			onTextBlur();
 			(e.target as HTMLElement).blur();
-			if (draft !== currentValue) commitText();
 		}
 	}
 
 	// Picklist / swatches: commit on change.
-	async function commitValue(value: string) {
-		const existing = entity ? (entity.data ?? {}) : {};
-		try {
-			await entities.updateEntity(entityId, {
-				data: { ...existing, [field]: value }
-			}, retryKey);
-			saveError = null;
-			lastAttempt = null;
-		} catch (err) {
-			saveError = (err as Error).message || 'Save failed';
-			lastAttempt = value;
-		}
+	function commitValue(value: string) {
+		editor.edit(value, currentValue);
+		editor.save();
 	}
 
 	// Derive linked ids from relationships unless currentIds was explicitly provided.
@@ -378,8 +289,7 @@
 			placeholder={placeholder}
 			rows={rows}
 			value={draft}
-			oninput={(e) => (draft = (e.target as HTMLTextAreaElement).value)}
-			onfocus={() => (focused = true)}
+			oninput={(e) => editor.edit(e.currentTarget.value, currentValue)}
 			onblur={onTextBlur}
 			onkeydown={(e) => onTextKeydown(e, false)}
 		></textarea>
@@ -404,8 +314,7 @@
 			class="field-input"
 			placeholder={placeholder}
 			value={draft}
-			oninput={(e) => (draft = (e.target as HTMLInputElement).value)}
-			onfocus={() => (focused = true)}
+			oninput={(e) => editor.edit(e.currentTarget.value, currentValue)}
 			onblur={onTextBlur}
 			onkeydown={(e) => onTextKeydown(e, true)}
 		/>
@@ -463,11 +372,17 @@
 		</div>
 	{/if}
 
-	{#if saveError}
-		<p class="field-error">
-			{saveError}
-			<button type="button" class="retry" onclick={retry}>Retry</button>
+	{#if editor.draft?.failed}
+		<p class="field-error" role="alert">
+			Couldn't save this change.
+			{#if readOnly}
+				Choose Edit to retry.
+			{:else}
+				<button type="button" class="retry" onclick={() => !readOnly && editor.save(true)}>Retry</button>
+			{/if}
 		</p>
+	{:else if saveError}
+		<p class="field-error" role="alert">{saveError}</p>
 	{/if}
 </div>
 

@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { writable, get } from 'svelte/store';
-import { render, fireEvent, waitFor } from '@testing-library/svelte';
+import { cleanup, render, fireEvent, waitFor } from '@testing-library/svelte';
 import type { Entity } from '../../src/lib/stores/entities.js';
 
 // Tests for the EditableField atom locked by D13 / Issue 10A.
@@ -83,6 +83,8 @@ function seedEntity(
 	entitiesWritable.set([e]);
 }
 
+afterEach(cleanup);
+
 beforeEach(async () => {
 	_resetPendingCommitRegistry();
 	failedWrites.set([]);
@@ -138,8 +140,13 @@ describe('EditableField — kind=textarea', () => {
 			props: { entityId: 'act-1', field: 'synopsis', label: 'Synopsis', kind: 'textarea' }
 		});
 		const ta = container.querySelector('textarea.field-textarea') as HTMLTextAreaElement;
+		ta.focus();
 		await fireEvent.input(ta, { target: { value: 'discarded draft' } });
+		expect(ta.value).toBe('discarded draft');
 		await fireEvent.keyDown(ta, { key: 'Escape' });
+		expect(ta.value).toBe('old');
+		ta.blur();
+		await drainPendingCommit(true);
 
 		expect(updateEntityMock).not.toHaveBeenCalled();
 	});
@@ -185,6 +192,9 @@ describe('EditableField — kind=textarea', () => {
 
 		await waitFor(() => expect(updateEntityMock).toHaveBeenCalledTimes(3));
 		expect(updateEntityMock.mock.calls[1][1].data.synopsis).toBe('attempt-1');
+		expect(updateEntityMock).toHaveBeenLastCalledWith(
+			'act-1', { data: { synopsis: 'attempt-1' } }, 'entity:act-1:data:synopsis'
+		);
 	});
 });
 
@@ -223,8 +233,13 @@ describe('EditableField — kind=single-line', () => {
 			props: { entityId: 'sc-1', field: 'goal', label: 'Goal', kind: 'single-line' }
 		});
 		const input = container.querySelector('input.field-input') as HTMLInputElement;
+		input.focus();
 		await fireEvent.input(input, { target: { value: 'never-saved' } });
+		expect(input.value).toBe('never-saved');
 		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(input.value).toBe('old');
+		input.blur();
+		await drainPendingCommit(true);
 		expect(updateEntityMock).not.toHaveBeenCalled();
 	});
 });
