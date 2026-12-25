@@ -17,7 +17,13 @@ for (const type of ['Act', 'Scene', 'Event', 'Location']) {
     // Keep even the shortest fields scrollable with the larger default editor.
     await page.setViewportSize({ width: 1280, height: 540 });
     const name = `Keyboard ${type} ${Date.now()}`;
-    const response = await request.post('/api/entities', { data: { name, type } });
+    let parentId: string | undefined;
+    if (type === 'Scene') {
+      const act = await request.post('/api/entities', { data: { type: 'Act', name: 'Opening' } });
+      expect(act.status()).toBe(201);
+      parentId = (await act.json()).id;
+    }
+    const response = await request.post('/api/entities', { data: { name, type, parentId } });
     expect(response.ok()).toBeTruthy();
     await page.goto('/app');
     await page.getByRole('button', { name: 'Search/command palette', exact: true }).click();
