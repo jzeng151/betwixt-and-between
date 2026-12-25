@@ -49,6 +49,35 @@ beforeEach(() => {
 	globalThis.fetch = vi.fn().mockResolvedValue(makeResponse([])) as unknown as typeof fetch;
 });
 
+describe('map edits', () => {
+	it('keeps a region visible when the delete cannot reach the server', async () => {
+		const row = region('r', 'A');
+		mapRegions.set([row]);
+		globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('offline'));
+		await expect(worldMapStore.deleteRegion('A', 'r')).rejects.toThrow('offline');
+		expect(get(mapRegions)).toEqual([row]);
+	});
+
+	it('keeps the map and its regions when the delete cannot reach the server', async () => {
+		worldMaps.set([{ id: 'A', name: 'Harbor' } as never]);
+		mapRegions.set([region('r', 'A')]);
+		globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('offline'));
+		await expect(worldMapStore.deleteMap('A')).rejects.toThrow('offline');
+		expect(get(worldMaps).map((m) => m.name)).toEqual(['Harbor']);
+		expect(get(mapRegions)).toHaveLength(1);
+	});
+
+	it('updates the derived positions with a variant scope without reverting a rename', async () => {
+		worldMaps.set([{ id: 'A', name: 'Harbor', startPosition: null, endPosition: null } as never]);
+		const scope = { startActId: 'a', endActId: 'b' };
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({
+			id: 'A', name: 'Old', ...scope, startPosition: 1, endPosition: 3
+		}));
+		await worldMapStore.updateMap('A', scope);
+		expect(get(worldMaps)[0]).toMatchObject({ name: 'Harbor', ...scope, startPosition: 1, endPosition: 3 });
+	});
+});
+
 describe('loadMaps status', () => {
 	it('deduplicates overlapping map-list loads', async () => {
 		let resolveLoad!: (response: Response) => void;

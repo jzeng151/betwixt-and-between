@@ -203,6 +203,10 @@ function createWorldMapStore() {
 				for (const k of changed) {
 					(merged as Record<string, unknown>)[k] = (updated as Record<string, unknown>)[k];
 				}
+				if ('startActId' in fields || 'startSceneId' in fields || 'endActId' in fields || 'endSceneId' in fields) {
+					merged.startPosition = updated.startPosition;
+					merged.endPosition = updated.endPosition;
+				}
 				return upsertMap(all, merged);
 			});
 			return updated;
@@ -212,14 +216,8 @@ function createWorldMapStore() {
 	}
 
 	async function deleteMap(id: string): Promise<void> {
-		let removed: WorldMap | undefined;
-		maps.update((all) => {
-			removed = all.find((m) => m.id === id);
-			return all.filter((m) => m.id !== id);
-		});
 		const res = await storyFetch(`/api/maps/${id}`, { method: 'DELETE' });
 		if (!res.ok) {
-			if (removed) maps.update((all) => upsertMap(all, removed!));
 			await loadMaps();
 			throw new Error('Failed to delete map');
 		}
@@ -257,12 +255,9 @@ function createWorldMapStore() {
 	}
 
 	async function deleteRegion(mapId: string, regionId: string): Promise<void> {
-		regions.update((all) => all.filter((r) => r.id !== regionId));
 		const res = await storyFetch(`/api/maps/${mapId}/regions/${regionId}`, { method: 'DELETE' });
-		if (!res.ok) {
-			await loadMapRegions(mapId);
-			throw new Error('Failed to delete region');
-		}
+		if (!res.ok) throw new Error('Failed to delete region');
+		regions.update((all) => all.filter((r) => r.id !== regionId));
 	}
 
 	async function duplicateMap(mapId: string): Promise<WorldMap> {
