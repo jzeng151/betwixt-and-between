@@ -133,6 +133,19 @@ describe('relationships.createRelationship', () => {
 		expect(get(relationships)).toEqual([created]);
 	});
 
+	it('ignores a late create response for a link already deleted', async () => {
+		const post = Promise.withResolvers<Response>();
+		const row = rel({ id: 'r1' });
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise)
+			.mockResolvedValueOnce(makeResponse([row])).mockResolvedValueOnce(makeResponse({}, true, 204));
+		const creating = relationships.createRelationship('a', 'b', 'other');
+		await relationships.load();
+		await relationships.deleteRelationship(row.id);
+		post.resolve(makeResponse(row));
+		await creating;
+		expect(get(relationships)).toEqual([]);
+	});
+
 	it('defaults label to null when omitted', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(makeResponse(rel({ id: 'n' })));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;

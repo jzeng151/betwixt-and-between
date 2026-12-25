@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { removalHistory } from '$lib/stores/pending-writes.js';
 import { writable } from 'svelte/store';
 import type { RelationshipType } from '$lib/server/db/schema.js';
 
@@ -31,6 +32,7 @@ function createRelationshipStore() {
 	// overwritten when that older response lands and passes the staleness check.
 	// Bumping invalidates any in-flight load so the just-committed local state wins.
 	let loadSeq = 0;
+	const removals = removalHistory();
 	const deleting = new Set<string>();
 
 	async function load() {
@@ -52,16 +54,19 @@ function createRelationshipStore() {
 		label?: string,
 		opts?: { startActId?: string; endActId?: string; revealedAtPosition?: number | null }
 	): Promise<Relationship> {
-		const res = await storyFetch('/api/relationships', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ fromId, toId, type, label: label ?? null, ...opts })
+		return removals.during(async (removed) => {
+			const res = await storyFetch('/api/relationships', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ fromId, toId, type, label: label ?? null, ...opts })
+			});
+			if (!res.ok) throw new Error(await res.text());
+			const created: Relationship = await res.json();
+			if (removed.has(created.id) || deleting.has(created.id)) return created;
+			loadSeq++; // invalidate any in-flight load so it can't clobber this insert
+			update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
+			return created;
 		});
-		if (!res.ok) throw new Error(await res.text());
-		const created: Relationship = await res.json();
-		loadSeq++; // invalidate any in-flight load so it can't clobber this insert
-		update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
-		return created;
 	}
 
 	async function updateRelationship(
@@ -100,6 +105,7 @@ function createRelationshipStore() {
 			await load();
 			throw err;
 		}
+		removals.record(id);
 		deleting.delete(id);
 	}
 
