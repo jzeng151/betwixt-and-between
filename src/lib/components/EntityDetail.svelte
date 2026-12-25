@@ -42,6 +42,7 @@
 	import { onDestroy } from 'svelte';
 	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
+	import { entityField } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
@@ -204,14 +205,8 @@
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`);
 	}
 
-	async function rename(newName: string) {
-		if (!entity) return;
-		try {
-			await entities.updateEntity(entity.id, { name: newName });
-		} catch {
-			// store handles rollback via load()
-		}
-	}
+	const titleId = $derived(entity?.id);
+	const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
 	let confirmingDelete = $state(false);
 	let deleting = $state(false);
@@ -316,12 +311,22 @@
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
 			<div class="entity-detail-title">
-				{#if mode === 'edit'}
-					<InlineEdit value={entity.name} onSave={rename} forceEditing />
+				{#if mode === 'edit' && title}
+					<InlineEdit value={entity.name} editor={title} forceEditing />
 				{:else}
 					<span class="entity-detail-title-text">{entity.name}</span>
 				{/if}
 			</div>
+			{#if title?.draft?.failed}
+				<p role="alert">
+					Couldn't save the title.
+					{#if mode === 'edit'}
+						<button type="button" onclick={() => title?.save(true)}>Retry</button>
+					{:else}
+						Choose Edit to retry.
+					{/if}
+				</p>
+			{/if}
 		</div>
 
 		{#if entity.type === 'Act'}

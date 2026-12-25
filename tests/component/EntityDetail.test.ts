@@ -1,3 +1,4 @@
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import EntityLink from '$lib/components/EntityLink.svelte';
@@ -33,6 +34,7 @@ function openAlpha() {
   return {
     ...ui,
     body: () => ui.container.querySelector<HTMLTextAreaElement>('[data-field="body"] textarea')!,
+    title: () => ui.container.querySelector<HTMLInputElement>('.inline-edit-input')!,
     retry: () => ui.findByRole('button', { name: 'Retry' })
   };
 }
@@ -161,4 +163,43 @@ it('waits for the existing save before following an entry link, without another 
   release(Response.json({ ...alpha, data: { body: 'Waterwheel' } }));
   await waitFor(() => expect(navigate).toHaveBeenCalledExactlyOnceWith('b'));
   expect(patch).toHaveBeenCalledOnce();
+});
+
+it('keeps a focused title when the body save returns, then commits the trimmed rename', async () => {
+  const ui = openAlpha();
+  let release!: (response: Response) => void;
+  patch.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await type(ui.body(), 'Waterwheel');
+  await type(ui.title(), '  Alpha Keep  ');
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  release(Response.json({ ...alpha, data: { body: 'Waterwheel', synopsis: 'Returned' } }));
+  await waitFor(() => expect(get(entities)[0].data.synopsis).toBe('Returned'));
+  expect(ui.title()).toHaveFocus();
+  expect(ui.title()).toHaveValue('  Alpha Keep  ');
+  expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+  await fireEvent.keyDown(ui.title(), { key: 'Enter' });
+  ui.title().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep' });
+});
+
+it('explains a failed rename after Done and retries the title only on its own entry', async () => {
+  const ui = openAlpha();
+  patch.mockResolvedValueOnce(failure());
+  await type(ui.title(), 'Alpha Keep');
+  ui.title().blur();
+  await fireEvent.click(ui.getByRole('button', { name: 'Done editing' }));
+  expect(await ui.findByRole('alert')).toHaveTextContent(/title/i);
+  expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
+  await ui.rerender({ entityId: 'b', initialMode: 'edit' });
+  expect(ui.title()).toHaveValue('Beta');
+  expect(ui.queryByRole('alert')).toBeNull();
+  ui.unmount();
+  const reopened = openAlpha();
+  expect(reopened.title()).toHaveValue('Alpha Keep');
+  await fireEvent.click(await reopened.retry());
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep' });
+  await waitFor(() => expect(get(failedWrites)).toEqual([]));
+  expect(reopened.queryByRole('alert')).toBeNull();
 });

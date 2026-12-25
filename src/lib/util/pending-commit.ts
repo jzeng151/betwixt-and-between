@@ -54,15 +54,20 @@ function setDraft(key: string, next?: Draft) {
 	}
 }
 
-export function entityField(entities: ReturnType<typeof editorEntities>, id: string, field: string) {
-	const key = `entity:${id}:data:${field}`;
+export function entityField(entities: ReturnType<typeof editorEntities>, id: string, field?: string) {
+	const key = field === undefined ? `entity:${id}:name` : `entity:${id}:data:${field}`;
 	const owner = { commitNow };
 
 	async function write(value: string) {
 		// Read siblings at dispatch, even for a retry after the editor has closed.
 		const entity = get(entities).find(row => row.id === id);
 		if (!entity) throw new Error('Could not find this entry. Check it before trying again.');
-		await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, key);
+		if (field === undefined) {
+			const name = value.trim();
+			if (name) await entities.updateEntity(id, { name }, key);
+		} else {
+			await entities.updateEntity(id, { data: { ...entity.data, [field]: value } }, key);
+		}
 	}
 
 	async function commitNow() {
