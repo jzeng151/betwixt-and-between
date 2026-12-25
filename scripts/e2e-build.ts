@@ -104,7 +104,8 @@ export function ensureE2EBuild(root: string, env: NodeJS.ProcessEnv, build: () =
 export function assertProductionBuild(root: string) {
 	const kit = join(root, '.svelte-kit');
 	const server = join(kit, 'output/server');
-	const files = readdirSync(server, { recursive: true }).filter(path => /\.[cm]?js$/.test(path));
+	const files = readdirSync(server, { recursive: true, encoding: 'utf8' })
+		.filter(path => /\.[cm]?js$/.test(path));
 	if (!files.includes(join('entries', 'hooks.server.js'))) throw new Error('Missing production server hook');
 	for (const path of [
 		join(kit, 'cloudflare/_worker.js'), join(kit, 'cloudflare-tmp/manifest.js'),
