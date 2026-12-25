@@ -1,0 +1,44 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { cleanup, render } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import Settings from '$lib/components/apps/Settings.svelte';
+import { versionError, PreferencesMigrationError } from '$lib/os/preferences-store.js';
+import { __resetSyncForTesting, __setFetchForTesting, hydratePreferences } from '$lib/os/preferences-sync.js';
+
+vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  versionError.set(null);
+  __resetSyncForTesting();
+});
+
+it('warns when the saved settings could not be upgraded', () => {
+  vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
+  versionError.set(new PreferencesMigrationError());
+  const ui = render(Settings);
+  expect(ui.getByRole('alert')).toHaveTextContent(/update the app and reload/i);
+});
+
+it('fetches profiles once per active ID, even when the list reflects another tab', async () => {
+  let profileId = 'local';
+  __setFetchForTesting(async () => Response.json({ data: {}, version: 1, profileId }));
+  await hydratePreferences();
+  let requests = 0;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!url.endsWith('/profiles')) return Response.json({ builtins: [], user: [] });
+    // Bound a runaway refresh so the failing case cannot starve the test runner.
+    if (++requests > 2) return new Promise<Response>(() => {});
+    return Response.json({ profiles: [{ profileId: 'other', isActive: true, name: `Remote ${requests}` }] });
+  });
+  const ui = render(Settings);
+  await ui.findByText('Profile: Remote 1');
+  await tick();
+  expect(requests).toBe(1);
+  profileId = 'next';
+  await hydratePreferences();
+  await ui.findByText('Profile: Remote 2');
+  await tick();
+  expect(requests).toBe(2);
+});

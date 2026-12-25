@@ -5,7 +5,7 @@
   import AccountSettings from './AccountSettings.svelte';
   import Stories from './Stories.svelte';
   import StoryExport from './StoryExport.svelte';
-  import { preferences, setPreference, getPreference } from '$lib/os/preferences-store.js';
+  import { preferences, setPreference, getPreference, versionError } from '$lib/os/preferences-store.js';
   import {
     applyPreferencePatch,
     switchProfile,
@@ -128,11 +128,16 @@
     profiles.find((p) => p.isActive)?.name ?? 'Default'
   );
 
+  let profileRequest = 0;
   async function loadProfiles() {
+    const request = ++profileRequest;
     try {
-      profiles = await fetchProfiles();
+      const result = await fetchProfiles();
+      if (request !== profileRequest) return;
+      profiles = result;
       profilesError = null;
     } catch (e) {
+      if (request !== profileRequest) return;
       profilesError = e instanceof Error ? e.message : 'failed to load profiles';
     }
   }
@@ -301,23 +306,16 @@
     }
   }
 
-  onMount(() => {
-    void loadProfiles();
-    void loadPresets();
-  });
+  onMount(() => { void loadPresets(); });
 
-  // Cross-tab: another tab can switch the active profile, which reaches this tab
-  // via the prefs hydrate (preferencesProfileId updates) without touching our
-  // cached list. Refetch when the active id changes from what the list reflects,
-  // so the header + switcher don't keep showing the old profile as active while
-  // the store edits the new one (codex). Skip null (transient post-activate).
+  // A list response can reflect another tab before this tab hydrates. Only
+  // the local ID should trigger a refresh, never the response itself.
+  let requestedProfile: string | null | undefined;
   $effect(() => {
     const pid = $preferencesProfileId;
-    if (!pid) return;
-    const listActive = profiles.find((p) => p.isActive)?.profileId;
-    if (listActive !== undefined && listActive !== pid) {
-      void loadProfiles();
-    }
+    if (requestedProfile !== undefined && (!pid || pid === requestedProfile)) return;
+    requestedProfile = pid;
+    void loadProfiles();
   });
 </script>
 
@@ -349,6 +347,9 @@
     <button class="sidebar-item" class:active={activeSection === 'export'} disabled={busy} onclick={() => (activeSection = 'export')}>Export</button>
   </nav>
   <div class="panel">
+    {#if $versionError}
+      <p class="inline-error" role="alert">{$versionError.message}</p>
+    {/if}
     {#if activeSection === 'account'}
       <AccountSettings user={$page.data.user} />
     {:else if activeSection === 'stories'}
