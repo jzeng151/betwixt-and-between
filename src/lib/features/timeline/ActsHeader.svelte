@@ -718,7 +718,7 @@
 							Map history stays. You can still see the latest map without any acts.
 						{:else}
 							{#if deleteCount > 0}
-								{deleteCount} timeline range{deleteCount === 1 ? '' : 's'} may move, shorten or disappear.
+								{deleteCount} interval{deleteCount === 1 ? '' : 's'} on the timeline may move, shorten or disappear.
 							{/if}
 							Map history stays at this point in the story{deletingSceneCount ? ', even if you move the scenes' : ''}.
 						{/if}

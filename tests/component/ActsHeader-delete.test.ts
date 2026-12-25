@@ -23,7 +23,7 @@ async function confirmDelete(onlyAct: boolean) {
 
 it('explains range changes and retained map history for either scene choice', async () => {
 	const view = await confirmDelete(false);
-	expect(view.container).toHaveTextContent(/1 timeline range.*shorten/i);
+	expect(view.container).toHaveTextContent(/1 interval on the timeline may move, shorten or disappear/i);
 	expect(view.container).toHaveTextContent(/map history stays/i);
 	expect(view.getByRole('radio', { name: 'Two' })).toBeChecked();
 	await fireEvent.click(view.getByRole('radio', { name: /delete.*scene/i }));
