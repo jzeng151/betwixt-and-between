@@ -1,17 +1,16 @@
-import { beforeAll, afterAll, expect, it } from 'vitest';
+import { beforeEach, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
-import { entities, stories, whiteboards } from '../../src/lib/server/db/schema.js';
+import { entities, stories, whiteboards, worldMaps } from '../../src/lib/server/db/schema.js';
 import { GET as LIST, POST as CREATE } from '../../src/routes/api/whiteboards/+server.js';
 import { GET, PUT, DELETE } from '../../src/routes/api/whiteboards/[id]/+server.js';
 import { POST as UPLOAD } from '../../src/routes/api/whiteboards/[id]/upload-image/+server.js';
 import { emptyDocument, type BoardDocument } from '../../src/lib/features/whiteboard/model.js';
 let db: Awaited<ReturnType<typeof createTestDb>>, user: Awaited<ReturnType<typeof seedTestUser>>, otherStory: string;
-beforeAll(async () => {
+beforeEach(async () => {
   db = await createTestDb(); user = await seedTestUser(db);
   const [story] = await db.insert(stories).values({ userId: user.id, name: 'Other story' }).returning(); otherStory = story.id;
 });
-afterAll(async () => { await db.$client.close(); });
 function event(id = '', body: unknown = {}, story = user.id): any {
   return { locals: { db, user }, params: { id }, url: new URL('http://localhost/api/whiteboards'), request: new Request('http://localhost/api/whiteboards', { method: 'POST', headers: { 'x-story-id': story, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) };
 }
@@ -37,6 +36,24 @@ it('rejects stale saves and foreign references while preserving references whose
   await db.delete(entities).where(eq(entities.id, own.id));
   expect((await (await PUT(event(id, { name: 'Kept', revision: 1, document }))).json()).revision).toBe(2);
   await DELETE(event(id)); expect(await db.select().from(whiteboards).where(eq(whiteboards.id, id))).toEqual([]);
+});
+it('leaves the saved board untouched when a tab submits revision 1 after revision 2', async () => {
+  const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Plot' }));
+  const first = await (await PUT(event(id, { name: 'Act I', revision: 0, document: emptyDocument() }))).json();
+  expect(first.revision).toBe(1);
+  const document = { ...emptyDocument(), viewport: { x: 12, y: 34, zoom: 2 } };
+  const latest = await (await PUT(event(id, { name: 'Act II', revision: 1, document }))).json();
+  expect(latest).toMatchObject({ name: 'Act II', revision: 2, document });
+  await expect(PUT(event(id, { name: 'Stale', revision: 1, document: first.document }))).rejects.toMatchObject({ status: 409 });
+  expect(await (await GET(event(id))).json()).toEqual(latest);
+});
+it('accepts a map from this story but rejects a map from another story', async () => {
+  const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Places' }));
+  const [own, foreign] = await db.insert(worldMaps).values([{ storyId: user.id, name: 'Home' }, { storyId: otherStory, name: 'Away' }]).returning();
+  const document: BoardDocument = { ...emptyDocument(), elements: [{ id: crypto.randomUUID(), type: 'reference', x: 0, y: 0, width: 200, height: 90, color: '#123456', target: { kind: 'map', id: foreign.id } }] };
+  await expect(PUT(event(id, { name: 'Places', revision: 0, document }))).rejects.toMatchObject({ status: 400 });
+  document.elements[0].target!.id = own.id;
+  expect(await (await PUT(event(id, { name: 'Places', revision: 0, document }))).json()).toMatchObject({ revision: 1, document });
 });
 it('rejects malformed drawings before saving and enforces the story board limit', async () => {
   const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Bounds' }));
