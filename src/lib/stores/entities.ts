@@ -31,6 +31,23 @@ function createEntityStore() {
 	let replacementPromise: Promise<void> | null = null;
 	let mutationRefreshPromise: Promise<void> | null = null;
 	let loadGeneration = 0;
+	// The workspace's refresh warning has a read-only Retry action. A saved
+	// move or deletion must not turn into a failed write if a read fails.
+	let snapshotStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+	let relatedRefreshFailed = false;
+	let relatedGeneration = 0;
+	function setSnapshotStatus(status: typeof snapshotStatus) {
+		snapshotStatus = status;
+		entityLoadStatus.set(status === 'ready' && relatedRefreshFailed ? 'error' : status);
+	}
+	async function refreshRelated() {
+		const generation = ++relatedGeneration;
+		const results = await Promise.allSettled([intervalsStore.load(), relationships.load()]);
+		if (generation !== relatedGeneration) return;
+		relatedRefreshFailed = results.some((result) => result.status === 'rejected');
+		setSnapshotStatus(snapshotStatus);
+	}
+
 	// Per-entity update sequence. updateEntity applies an optimistic merge then
 	// installs the PATCH response; without sequencing, two edits to the same row
 	// racing on the wire can land out of order — e.g. a style save and an
@@ -56,12 +73,12 @@ function createEntityStore() {
 	function invalidateLoadAfterMutation() {
 		loadGeneration++;
 		loadPromise = null;
-		entityLoadStatus.set(get(entitySnapshotReady) ? 'ready' : 'idle');
+		setSnapshotStatus(get(entitySnapshotReady) ? 'ready' : 'idle');
 	}
 	function markMutationReady() {
 		invalidateLoadAfterMutation();
 		entitySnapshotReady.set(true);
-		entityLoadStatus.set('ready');
+		setSnapshotStatus('ready');
 	}
 
 	function load({ fresh = false, rollback = false, replacement = false }: {
@@ -75,7 +92,7 @@ function createEntityStore() {
 		if (fresh && !replacement && replacementPromise) return replacementPromise;
 		if (loadPromise && !fresh) return loadPromise;
 		const generation = ++loadGeneration;
-		entityLoadStatus.set('loading');
+		setSnapshotStatus('loading');
 		const request = (async () => {
 			const res = await storyFetch('/api/entities');
 			if (!res.ok) throw new Error(`entities.load failed: ${res.status} ${await res.text()}`);
@@ -85,9 +102,10 @@ function createEntityStore() {
 			// submitted fields visible while accepting unrelated server changes.
 			set(data.map(overlayUpdates));
 			entitySnapshotReady.set(true);
-			entityLoadStatus.set('ready');
+			if (!fresh && relatedRefreshFailed) await refreshRelated();
+			if (generation === loadGeneration) setSnapshotStatus('ready');
 		})().catch((error) => {
-			if (generation === loadGeneration) entityLoadStatus.set('error');
+			if (generation === loadGeneration) setSnapshotStatus('error');
 			throw error;
 		});
 		loadPromise = request;
@@ -353,7 +371,7 @@ function createEntityStore() {
 			// (Slice 5 PR-D), and the graph click-to-jump reads $relationships,
 			// so a stale store would jump to the old scene fraction (Codex P2).
 			const replacement = needsFreshSnapshot ? replaceSnapshot().catch(() => {}) : null;
-			if (wasStructural) await Promise.all([intervalsStore.load(), relationships.load()]);
+			if (wasStructural) await refreshRelated();
 			if (replacement) await replacement;
 			return updated;
 		}
@@ -366,7 +384,7 @@ function createEntityStore() {
 		// scene-anchored relationship positions (Slice 5 PR-D). Keep both stores
 		// in sync so the timeline bars and the graph click-to-jump agree.
 		if (wasStructural) {
-			await Promise.all([intervalsStore.load(), relationships.load()]);
+			await refreshRelated();
 		}
 		return updated;
 	}
@@ -401,7 +419,7 @@ function createEntityStore() {
 		// on an Act delete (incl. ?moveScenesTo). Both stores are separate
 		// writables, so reload both — otherwise survivor bars render at pre-delete
 		// positions and the graph keeps phantom or stale-positioned edges.
-		await Promise.all([intervalsStore.load(), relationships.load()]);
+		await refreshRelated();
 	}
 
 	return { subscribe, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };

@@ -730,19 +730,26 @@ describe('entities.updateEntity', () => {
 		let resolveRecovery!: (response: Response) => void;
 		let entityLoads = 0;
 		let patches = 0;
+		const order: string[] = [];
 		const reorderServer = entity({ id: 'a1', name: 'Act', type: 'Act', position: 2, data: {} });
 		const renameServer = entity({ id: 'a1', name: 'Renamed', type: 'Act', position: 2, data: {} });
 		globalThis.fetch = vi.fn((url: string) => {
 			if (url === '/api/entities') {
 				entityLoads++;
 				if (entityLoads === 1) return new Promise<Response>((resolve) => { resolveActive = resolve; });
-				if (entityLoads === 2) return new Promise<Response>((resolve) => { resolveRecovery = resolve; });
+				if (entityLoads === 2) {
+					order.push('snapshot recovery');
+					return new Promise<Response>((resolve) => { resolveRecovery = resolve; });
+				}
 				return Promise.resolve(makeResponse([renameServer]));
 			}
 			return Promise.resolve(makeResponse(patches++ === 0 ? reorderServer : renameServer));
 		}) as unknown as typeof fetch;
 		const intervalsLoad = vi.spyOn(intervalsStore, 'load')
-			.mockRejectedValueOnce(new Error('interval refresh failed'))
+			.mockImplementationOnce(async () => {
+				order.push('interval refresh failed');
+				throw new Error('interval refresh failed');
+			})
 			.mockResolvedValue(undefined);
 		const relationshipsLoad = vi.spyOn(relationships, 'load').mockResolvedValue(undefined);
 
@@ -753,13 +760,32 @@ describe('entities.updateEntity', () => {
 		resolveActive(makeResponse('recovery unavailable', false, 503));
 
 		await expect(active).rejects.toThrow();
-		await expect(reorder).rejects.toThrow('interval refresh failed');
-		expect(entityLoads).toBeGreaterThanOrEqual(2);
+		await vi.waitFor(() => expect(order).toHaveLength(2), { interval: 1 });
 		resolveRecovery(makeResponse([renameServer]));
+		await expect(reorder).resolves.toEqual(reorderServer);
 		await rename;
+		expect(order).toEqual(['snapshot recovery', 'interval refresh failed']);
+		expect(get(entities)).toEqual([renameServer]);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
 
 		intervalsLoad.mockRestore();
 		relationshipsLoad.mockRestore();
+	});
+
+	it('keeps a saved scene move when the relationship refresh fails', async () => {
+		const scene = entity({ id: 's1', name: 'Scene', type: 'Scene', parentId: 'a1' });
+		const moved = { ...scene, parentId: 'a2' };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse([scene]))
+			.mockResolvedValueOnce(makeResponse(moved))
+			.mockResolvedValueOnce(makeResponse([]))
+			.mockResolvedValueOnce(makeResponse('unavailable', false, 503));
+		await entities.load();
+		await expect(entities.updateEntity('s1', { parentId: 'a2' })).resolves.toEqual(moved);
+		expect(get(entities)).toEqual([moved]);
+		expect(get(entitySnapshotReady)).toBe(true);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
 	});
 
 	it('refreshes relationships after a structural Scene PATCH (so click-to-jump reads fresh positions)', async () => {
@@ -828,6 +854,22 @@ describe('entities.deleteEntity', () => {
 			'/api/entities/d1',
 			expect.objectContaining({ method: 'DELETE' })
 		);
+	});
+
+	it('warns about a failed refresh after a saved deletion and retries only reads', async () => {
+		const send = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204))
+			.mockRejectedValueOnce(new TypeError('offline'))
+			.mockResolvedValue(makeResponse([]));
+		globalThis.fetch = send;
+		await expect(entities.deleteEntity('d1')).resolves.toBeUndefined();
+		expect(get(entities).map((row) => row.id)).toEqual(['d2']);
+		expect(get(entitySnapshotReady)).toBe(true);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		await entities.load();
+		expect(send.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
+		expect(send.mock.calls.filter(([url]) => url === '/api/intervals')).toHaveLength(2);
+		expect(get(entityLoadStatus)).toBe('ready');
 	});
 
 	it('restores an offline deletion without rolling back another edit when the reload fails', async () => {
