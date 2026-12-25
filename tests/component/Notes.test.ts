@@ -125,6 +125,41 @@ it('keeps typing in a newly listed note when its creation refresh finishes', asy
   }
 });
 
+it.each(['folder', 'note'])('submits one new %s at a time and allows retry after failure', async (kind) => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  await ui.findByText('Opening');
+  const isFolder = kind === 'folder';
+  if (isFolder) {
+    await fireEvent.click(ui.getByTitle('New folder'));
+    await fireEvent.input(ui.getByLabelText('Name'), { target: { value: 'Ideas' } });
+  }
+  const button = isFolder ? ui.getByText('Create') : ui.getByTitle('New note');
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { release = resolve; });
+  const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+  const posts: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method !== 'POST') return normalFetch(url, init);
+    posts.push(String(url));
+    return posts.length === 1 ? pending : Response.json(isFolder
+      ? { ...folders[0], id: 'ideas', name: 'Ideas' }
+      : { ...saved, id: 'created', name: 'Untitled', data: { body: '' } });
+  });
+  await fireEvent.click(button);
+  if (isFolder) await fireEvent.keyDown(ui.getByLabelText('Name'), { key: 'Enter' });
+  else await fireEvent.click(button);
+  release(new Response('', { status: 503 }));
+  expect(posts).toHaveLength(1);
+  expect(await ui.findByRole('alert')).toHaveTextContent(`Couldn't create the ${kind}`);
+  if (isFolder) expect(ui.getByLabelText('Name')).toHaveValue('Ideas');
+  await fireEvent.click(button);
+  if (isFolder) await ui.findByRole('button', { name: 'Ideas' });
+  else expect(await ui.findByPlaceholderText('Entry title')).toHaveValue('Untitled');
+  expect(posts).toHaveLength(2);
+  expect(ui.queryByRole('alert')).not.toBeInTheDocument();
+});
+
 describe('Notes editing', () => {
   it('saves the current draft before immediate folder navigation and provides a way back to the list', async () => {
     const ui = await openNote();

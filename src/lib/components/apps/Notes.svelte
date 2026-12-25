@@ -17,6 +17,10 @@
   // Tweak 1: New folder dialog
   let showNewFolderDialog = $state(false);
   let newFolderName = $state('');
+  let creatingFolder = $state(false);
+  let creatingEntry = $state(false);
+  let folderCreateError = $state(false);
+  let entryCreateError = $state(false);
 
   // Tweak 2: Context menu
   let contextMenu = $state<{ folderId: string; x: number; y: number } | null>(null);
@@ -111,20 +115,33 @@
   // Tweak 1: New folder dialog
   function openNewFolderDialog() {
     newFolderName = '';
+    folderCreateError = false;
     showNewFolderDialog = true;
   }
 
   async function confirmNewFolder() {
     const name = newFolderName.trim();
-    if (!name) return;
-    if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) return;
-    const folder = await notesStore.createFolder(name);
-    showNewFolderDialog = false;
-    newFolderName = '';
-    selectFolder(folder.id);
+    if (!name || creatingFolder) return;
+    creatingFolder = true;
+    folderCreateError = false;
+    try {
+      if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) {
+        folderCreateError = true;
+        return;
+      }
+      const folder = await notesStore.createFolder(name);
+      showNewFolderDialog = false;
+      newFolderName = '';
+      void selectFolder(folder.id);
+    } catch {
+      folderCreateError = true;
+    } finally {
+      creatingFolder = false;
+    }
   }
 
   function cancelNewFolder() {
+    if (creatingFolder) return;
     showNewFolderDialog = false;
     newFolderName = '';
   }
@@ -136,11 +153,19 @@
 
   // Entries
   async function addEntryInFolder(folderId: string) {
-    if (folderId !== selectedFolderId) return;
+    if (folderId !== selectedFolderId || creatingEntry) return;
     const request = loadRequest;
-    const entry = await notesStore.createEntry('Untitled', folderId);
-    if (request === loadRequest && folderId === selectedFolderId && !selectedEntryId) {
-      selectEntry(entry.id);
+    creatingEntry = true;
+    entryCreateError = false;
+    try {
+      const entry = await notesStore.createEntry('Untitled', folderId);
+      if (request === loadRequest && folderId === selectedFolderId && !selectedEntryId) {
+        selectEntry(entry.id);
+      }
+    } catch {
+      entryCreateError = true;
+    } finally {
+      creatingEntry = false;
     }
   }
 
@@ -243,6 +268,9 @@
     {#if loadError}
       <div role="alert">Couldn't load notes. <button onclick={loadNotes}>Retry loading</button></div>
     {/if}
+    {#if entryCreateError}
+      <div role="alert">Couldn't create the note. Check the folder and try again.</div>
+    {/if}
     <div class="save-status" role="status">
       {#if $saveState === 'error'}
         Couldn't save. Your draft is kept in this session.
@@ -272,7 +300,7 @@
     {:else if viewMode === 'entries-list'}
       <div class="entries-list-header">
         <span class="entries-list-title">{selectedFolderName}</span>
-        <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note">+</button>
+        <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note" disabled={creatingEntry}>+</button>
       </div>
       <div class="content-entry-list">
         {#each folderEntries as entry (entry.id)}
@@ -312,12 +340,16 @@
         <input
           type="text"
           bind:value={newFolderName}
+          disabled={creatingFolder}
           onkeydown={handleNewFolderKeydown}
         />
       </label>
+      {#if folderCreateError}
+        <div role="alert">Couldn't create the folder. Check your connection and try again.</div>
+      {/if}
       <div class="dialog-actions">
-        <button class="dialog-btn" onclick={cancelNewFolder}>Cancel</button>
-        <button class="dialog-btn primary" onclick={confirmNewFolder} disabled={!newFolderName.trim()}>Create</button>
+        <button class="dialog-btn" onclick={cancelNewFolder} disabled={creatingFolder}>Cancel</button>
+        <button class="dialog-btn primary" onclick={confirmNewFolder} disabled={creatingFolder || !newFolderName.trim()}>Create</button>
       </div>
     </div>
   {/if}
