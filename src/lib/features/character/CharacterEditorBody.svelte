@@ -95,6 +95,8 @@
 			}, { once: true });
 			return;
 		}
+		// An untouched field can blur when the writer closes a blank draft.
+		if (draft && !Object.keys(edits).length) return;
 		await saveFields();
 	}
 

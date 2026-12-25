@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Bookmark, Minus, Maximize2, Minimize2, X } from 'lucide-svelte';
   import { onMount } from 'svelte';
+  import { provideDraftWindow } from '$lib/features/character/draft-window.svelte.js';
   import { takeNextFocusReturn } from '$lib/actions/focus-trap.js';
   import { windowStore, PIN_Z_BASE, readTaskbarHeight } from '$lib/os/windows-store.js';
   import { SNAP_LABELS, fitWindow, snapZone, snapBounds, type SnapZone, type WindowBounds } from './window-snap.js';
@@ -89,6 +90,36 @@
       document.activeElement instanceof HTMLElement || document.activeElement instanceof SVGElement ? document.activeElement : null
     );
     return restoreFocus;
+  });
+
+  const draft = provideDraftWindow();
+  let discardDialog = $state<HTMLDialogElement>();
+
+  function requestClose() {
+    if (closeDisabled) return;
+    if (draft.edited) discardDialog?.showModal();
+    else windowStore.close(id);
+  }
+
+  $effect(() => {
+    if (!draft.edited) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    // Intercept the manager's Close shortcut, not the editor's explicit Cancel.
+    function closeShortcut(event: KeyboardEvent) {
+      if (!event.ctrlKey || event.key !== 'w' || windowStore.focusedWindow()?.id !== id) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      requestClose();
+    }
+    window.addEventListener('beforeunload', warn);
+    window.addEventListener('keydown', closeShortcut, true);
+    return () => {
+      window.removeEventListener('beforeunload', warn);
+      window.removeEventListener('keydown', closeShortcut, true);
+    };
   });
 
   function minimizeWindow() {
@@ -338,7 +369,7 @@
           class="win-control close"
           aria-label="Close"
           disabled={closeDisabled}
-          onclick={(e) => { e.stopPropagation(); windowStore.close(id); }}
+          onclick={(e) => { e.stopPropagation(); requestClose(); }}
           title="Close"
         ><X size={17} aria-hidden="true" /></button>
         <button
@@ -355,9 +386,18 @@
         >{#if maximized}<Minimize2 size={15} aria-hidden="true" />{:else}<Maximize2 size={15} aria-hidden="true" />{/if}</button>
       </div>
     </div>
-    <div class="win-content" class:bare>
+    <div class="win-content" class:bare oninputcapture={draft.markEdited}>
       {@render children?.()}
     </div>
+    {#if draft.edited}
+      <dialog class="discard-draft" bind:this={discardDialog} role="alertdialog"
+        aria-label="Discard this character draft?" onkeydown={(event) => event.stopPropagation()}>
+        <strong>Discard this character draft?</strong>
+        <p>Your edits and any attached notes will be lost.</p>
+        <button type="button" onclick={() => discardDialog?.close()}>Keep editing</button>
+        <button type="button" class="danger" onclick={() => windowStore.close(id)}>Discard draft</button>
+      </dialog>
+    {/if}
     <!-- Resize handles. Top edge intentionally omitted (per UX spec —
          use the title bar to move). Edges + bottom corners only. -->
     <div class="resize resize-l" onmousedown={(e) => onResizeMousedown(e, 'l')} role="presentation"></div>
@@ -394,6 +434,24 @@
     min-width: 280px;
     min-height: 200px;
   }
+
+  .discard-draft {
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    padding: 20px;
+    background: var(--color-surface);
+    color: var(--color-text);
+  }
+  .discard-draft::backdrop { background: rgb(0 0 0 / 45%); }
+  .discard-draft button {
+    padding: 8px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 6px;
+    background: var(--color-surface-2);
+    color: inherit;
+    cursor: pointer;
+  }
+  .discard-draft .danger { color: var(--color-danger); }
 
   .window[hidden] { display: none; }
 

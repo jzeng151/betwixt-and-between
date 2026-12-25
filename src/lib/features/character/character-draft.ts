@@ -2,12 +2,14 @@ import { getContext, setContext } from 'svelte';
 import { get, writable } from 'svelte/store';
 import { entities, type Entity } from '$lib/stores/entities.js';
 import { failedWrites } from '$lib/stores/pending-writes.js';
+import { registerDraft } from './draft-window.svelte.js';
 
 const key = Symbol('first-character draft');
 
 // Only this editor subtree sees the working copies. In particular the desktop,
 // Wiki, export, and session window snapshot never see a draft entity or note.
 function createDraft() {
+	const markEdited = registerDraft();
 	function entry(type: 'Character' | 'Note', name: string): Entity {
 		return {
 			id: crypto.randomUUID(), type, name, data: {}, parentId: null, position: null,
@@ -21,9 +23,11 @@ function createDraft() {
 		id: character.id,
 		subscribe: rows.subscribe,
 		updateEntity(id: string, patch: Partial<Pick<Entity, 'name' | 'data'>>) {
+			markEdited?.();
 			rows.update(all => all.map(e => e.id === id ? { ...e, ...patch } : e));
 		},
 		addNote() {
+			markEdited?.();
 			const note = entry('Note', 'Untitled Note');
 			rows.update(all => [...all, note]);
 			return note;

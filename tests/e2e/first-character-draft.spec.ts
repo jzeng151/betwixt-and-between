@@ -95,18 +95,55 @@ test('Cancel with a blurred edit and an attached note needs neither autosave nor
 	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
 });
 
-test('Close and reload drop the draft, its notes, and its window metadata', async ({ page, request }) => {
+test('Close offers to keep an unfinished character, but closes an untouched draft immediately', async ({ page, request }) => {
 	const { win, name, launcher, writes } = await openDraft(page);
+	const close = win.getByRole('button', { name: 'Close', exact: true });
 	await name.fill('Ephemeral');
 	await win.getByRole('button', { name: '+ Add note' }).click();
-	await win.getByRole('button', { name: 'Close', exact: true }).click();
+	const note = win.getByPlaceholder('Write the note…');
+	await note.fill('Do not lose me');
+	await close.focus();
+	await close.press('Enter');
+	const prompt = page.getByRole('alertdialog', { name: 'Discard this character draft?' });
+	const keep = prompt.getByRole('button', { name: 'Keep editing' });
+	await expect(keep).toBeFocused();
+	await page.keyboard.press('Escape');
+	await expect(close).toBeFocused();
+	await close.dispatchEvent('keydown', { key: 'w', ctrlKey: true, bubbles: true });
+	await keep.click();
+	await expect(name).toHaveValue('Ephemeral');
+	await expect(note).toHaveValue('Do not lose me');
+	await close.click();
+	await prompt.getByRole('button', { name: 'Discard draft' }).click();
 	await expect(launcher).toBeFocused();
 	await launcher.click();
 	await expect(name).toHaveValue('New Character');
 	await expect(win.getByText('No notes yet.')).toBeVisible();
+	await close.click();
+	await expect(launcher).toBeFocused();
 	await page.reload();
 	await expect(launcher).toBeVisible();
 	await expect(page.getByRole('dialog')).toHaveCount(0);
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+});
+
+test('leaving warns for an unblurred draft and a parked note, but not after Cancel', async ({ page, request }) => {
+	const { win, name, launcher, writes } = await openDraft(page);
+	const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+	expect(await warns()).toBe(false);
+	await name.fill('Aster');
+	expect(await warns()).toBe(true);
+	await win.getByRole('button', { name: 'Cancel' }).click();
+	await expect(launcher).toBeFocused();
+	expect(await warns()).toBe(false);
+	await launcher.click();
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	expect(await warns()).toBe(true);
+	await win.getByPlaceholder('Write the note…').fill('Keep this too');
+	await win.getByRole('button', { name: 'Minimize' }).click();
+	await expect(win).toBeHidden();
+	expect(await warns()).toBe(true);
 	expect(writes).toEqual([]);
 	await expectEmpty(request);
 });
@@ -150,7 +187,12 @@ test('a minimized draft does not appear in another story or on return', async ({
 	await win.getByRole('button', { name: 'Minimize' }).click();
 	const original = page.url();
 	const other = await (await request.post('/api/stories', { data: { name: 'Isolated draft' } })).json();
-	await page.goto(`/app?story=${other.id}`);
+	const warning = page.waitForEvent('dialog');
+	const leaving = page.goto(`/app?story=${other.id}`);
+	const dialog = await warning;
+	expect(dialog.type()).toBe('beforeunload');
+	await dialog.accept();
+	await leaving;
 	await launcher.click();
 	await expect(name).toHaveValue('New Character');
 	await expect(win.getByText('No notes yet.')).toBeVisible();
@@ -186,6 +228,7 @@ test('failed Done retains fields and note; retry saves both and their link once'
 	await done.click();
 	const saved = page.getByRole('dialog', { name: 'Aster', exact: true });
 	await expect(saved.locator('summary.note-summary')).toContainText('Clue');
+	expect(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
 	await page.reload();
 	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Aster');
 	await expect(saved.getByText('The watch', { exact: true })).toBeVisible();
