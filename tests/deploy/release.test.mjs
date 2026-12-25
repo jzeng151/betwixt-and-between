@@ -124,7 +124,8 @@ test('push and manual releases share one non-cancelling, fail-closed migration g
   const publish = steps.findIndex(step => step.uses?.startsWith('cloudflare/wrangler-action@'));
   const guard = steps.findIndex(step => step.run === 'node scripts/e2e-build.ts --check-production');
   assert.ok(build >= 0 && build < guard && guard < migrate && migrate < publish);
-  assert.match(steps[migrate - 1].run, /git\/ref\/heads\/main.*GITHUB_SHA/);
+  assert.equal(steps[migrate - 1].run,
+    'test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"');
   for (const key of ['DATABASE_URL_PROD', 'NEON_API_KEY']) {
     assert.equal(steps[migrate].env[key], '${{ secrets.' + key + ' }}');
   }
