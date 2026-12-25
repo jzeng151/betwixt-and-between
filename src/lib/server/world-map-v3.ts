@@ -1295,15 +1295,9 @@ export async function createMapEvent(
 			);
 		}
 
-		// #4 (Codex adversarial): a paint_stroke authored at EXACTLY an authored
-		// (non-synthetic) anchor's t_position is silently lost. projectState's
-		// same-T rule (CMT-5) excludes events at anchorT, and maybeWriteAutoAnchor
-		// won't overwrite an authored anchor, so the stroke row persists but never
-		// renders or bakes into any snapshot. Reject with a 409 so the user paints
-		// at a different position or updates the snapshot, instead of losing work.
-		// Scoped to paint_stroke (one event per stroke, no chunk amplification);
-		// synthetic anchors at this T are cache rows, invalidated just below.
-		if (input.kind === 'paint_stroke') {
+		// Snapshots hide changes folded at the same time. Movement is replayed
+		// separately, and automatic checkpoints are invalidated below.
+		if (input.kind !== 'move_entity') {
 			const [authoredAtT] = await tx
 				.select({ id: mapAnchors.id })
 				.from(mapAnchors)
@@ -1318,7 +1312,7 @@ export async function createMapEvent(
 			if (authoredAtT) {
 				error(
 					409,
-					'An authored snapshot exists at this story-time; paint at a different position or update the snapshot'
+					'A snapshot already exists at this time. Choose another time or update the snapshot.'
 				);
 			}
 		}
