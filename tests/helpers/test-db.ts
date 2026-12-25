@@ -6,59 +6,44 @@
  * with no Docker, no Testcontainers, no external service. Replaces the
  * sqlite better-sqlite3-in-memory pattern from the pre-T8a era.
  *
- * Each call returns a fresh DB with the production schema applied via
- * the same `drizzle/0000_*.sql` migration that runs against Neon in prod.
- * That keeps tests honest: if a migration drifts from `schema.ts`, tests
- * catch it; the test DDL is no longer a hand-maintained mirror.
+ * Migrate once per integration run, then boot a fresh PGlite from the
+ * pristine image for every call. Tests can commit transactions and even
+ * change the schema without affecting another test.
  *
- * createTestDb() is async (PGlite boot + migration apply). Update callers:
- *   const db = await createTestDb();
- *   let db: Awaited<ReturnType<typeof createTestDb>>;
+ * Tests and beforeEach hooks get automatic cleanup. Suite-scoped fixtures
+ * and concurrent tests must close their own clients.
  */
 
 import { PGlite } from '@electric-sql/pglite';
 import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
 import { drizzle } from 'drizzle-orm/pglite';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { inject, TestRunner } from 'vitest';
 import * as schema from '../../src/lib/server/db/schema.js';
+import { migrateTemplate } from './db-template.js';
 
-const MIGRATIONS_DIR = join(__dirname, '..', '..', 'drizzle');
-
-/**
- * Read all .sql migration files in order and return the concatenated DDL.
- * drizzle-kit's `--> statement-breakpoint` markers are split into separate
- * exec() calls because PGlite executes one statement per exec.
- */
-function loadMigrations(): string[] {
-	const files = readdirSync(MIGRATIONS_DIR)
-		.filter((f) => f.endsWith('.sql'))
-		.sort();
-	const statements: string[] = [];
-	for (const file of files) {
-		const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
-		// Drizzle splits statements with `--> statement-breakpoint`. Split
-		// on that marker; trim; drop empties.
-		const parts = sql
-			.split('--> statement-breakpoint')
-			.map((s) => s.trim())
-			.filter((s) => s.length > 0);
-		statements.push(...parts);
-	}
-	return statements;
+async function loadTemplate() {
+	const path = inject('testDbTemplate');
+	// Unit-only runs have no integration setup. Migrate lazily for the one
+	// unit file that needs Postgres, not for every unit or component run.
+	return path ? new Blob([await readFile(path)]) : migrateTemplate();
 }
 
-const MIGRATION_STATEMENTS = loadMigrations();
+// Share the initialization promise too, including simultaneous first calls.
+let template: Promise<Blob> | undefined;
 
 export async function createTestDb() {
-	// btree_gist is needed for the world_maps variant EXCLUDE constraint
-	// (migration 0009). PGlite ships the extension bundle but only loads
-	// it when explicitly registered here.
-	const client = new PGlite({ extensions: { btree_gist } });
-	await client.waitReady;
-	for (const stmt of MIGRATION_STATEMENTS) {
-		await client.exec(stmt);
+	const test = TestRunner.getCurrentTest();
+	template ??= loadTemplate();
+	const client = new PGlite({ extensions: { btree_gist }, loadDataDir: await template });
+	// Vitest's current test is ambiguous in concurrent suites. Never bind
+	// one client's lifetime to another test or to the first test of a suite.
+	if (test && !test.concurrent) {
+		test.context.onTestFinished(async () => {
+			if (!client.closed) await client.close();
+		});
 	}
+	await client.waitReady;
 	return drizzle(client, { schema });
 }
 

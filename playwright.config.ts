@@ -11,10 +11,9 @@ import { PGLITE_URL } from './tests/e2e/pglite-config.js';
 export default defineConfig({
 	globalSetup: './tests/e2e/global-setup.ts',
 	webServer: {
-		// Migrations were already applied to the PGlite DB in globalSetup,
-		// so the webServer command skips db:migrate. The build is
-		// essential — preview serves the static build artifacts.
-		command: 'npm run build && npm run preview',
+		// Only the verified E2E build can be reused locally. CI and
+		// BETWIXT_E2E_REBUILD=1 always rebuild; preview always starts fresh.
+		command: 'node --import tsx scripts/e2e-build.ts && npm run preview',
 		port: 4173,
 		// Always boot fresh: the PGlite instance dies at process exit,
 		// so reusing a stale preview from a previous run would point at

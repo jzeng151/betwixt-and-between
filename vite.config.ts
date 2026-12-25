@@ -1,6 +1,8 @@
 import { defineConfig } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
 
+const e2e = process.env.BETWIXT_E2E_PGLITE === '1';
+
 /**
  * Vitest config — split into three named projects: `unit`, `integration`, `component`.
  *
@@ -13,6 +15,8 @@ import { sveltekit } from '@sveltejs/kit/vite';
  */
 export default defineConfig({
 	plugins: [sveltekit()],
+	// Playwright needs the bundles, not a gzip size estimate for each one.
+	build: { reportCompressedSize: !e2e },
 	// Build-time gate for the x-test-user-id bypass in src/hooks.server.ts.
 	// True only when BETWIXT_E2E_PGLITE=1 is set in the build process env
 	// (npm run dev:pglite, the Playwright preview subprocess). False for
@@ -20,7 +24,7 @@ export default defineConfig({
 	// production worker bundle entirely — a runtime `wrangler secret put
 	// BETWIXT_E2E_PGLITE 1` cannot resurrect deleted code.
 	define: {
-		__E2E_BYPASS__: JSON.stringify(process.env.BETWIXT_E2E_PGLITE === '1')
+		__E2E_BYPASS__: JSON.stringify(e2e)
 	},
 	test: {
 		expect: { requireAssertions: true },
@@ -42,8 +46,8 @@ export default defineConfig({
 					name: 'integration',
 					environment: 'node',
 					include: ['tests/integration/**/*.{test,spec}.{js,ts}'],
-					// PGlite WASM boot + 5 migrations exceeds the 10s default under
-					// parallel load (~25 files × concurrent worker forks).
+					globalSetup: ['./tests/helpers/db-template.ts'],
+					// PGlite WASM boot can exceed the default under parallel load.
 					hookTimeout: 30000
 				}
 			},

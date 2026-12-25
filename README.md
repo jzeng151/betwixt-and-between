@@ -80,6 +80,10 @@ npm run cf:preview    # build and serve through Wrangler
 
 Playwright browsers need a one-time install: `npx playwright install firefox`.
 
+For a focused run, use `npm run test:e2e -- character-layout.spec.ts`. Local reruns reuse the last E2E build when the app inputs and built files still match. Editing only a spec or touching unchanged source files doesn't require a rebuild. Dotenv and credential files are tracked by metadata only. Every run still starts a fresh preview and test database. CI always rebuilds; set `BETWIXT_E2E_REBUILD=1` to force a local rebuild. Only E2E builds skip Vite's compressed-size report.
+
+Vitest runs migrations once per integration run and shares a temporary database image across workers. Each `createTestDb()` call restores a fresh in-memory database. Watch reruns refresh the image if migration SQL changes. Unit-only runs build an image in memory only if needed. Databases created in a regular test or `beforeEach` close automatically. Close suite-scoped and concurrent fixtures explicitly.
+
 ## Engineering docs
 
 - [CLAUDE.md](CLAUDE.md) — project conventions, doc index, maintenance protocol.
