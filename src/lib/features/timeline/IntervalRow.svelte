@@ -8,7 +8,7 @@
 -->
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import IntervalBar from '$lib/features/timeline/IntervalBar.svelte';
 	import { tooltip } from '$lib/actions/tooltip.js';
 	import {
@@ -245,6 +245,9 @@
 			?.focus();
 	}
 
+	let cancelResize: (() => void) | null = null;
+	onDestroy(() => cancelResize?.());
+
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
 		if (keyboardResizes.size > 0 || splittingIntervals.size > 0 || resizing || translating) return;
 		e.preventDefault();
@@ -262,7 +265,7 @@
 		onLockAcquire();
 
 		function onMove(ev: PointerEvent) {
-			if (!resizing) return;
+			if (!resizing || ev.pointerId !== e.pointerId) return;
 			const rawPos = fracToPos((ev.clientX - trackLeft) / trackWidthPx);
 			const clamped = Math.max(0, Math.min(rawPos, actCount));
 			// Default: free-fraction. Hold Alt to snap to act/scene grid.
@@ -279,11 +282,23 @@
 			}
 		}
 
-		async function onUp() {
+		function detach() {
 			window.removeEventListener('pointermove', onMove);
 			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onCancel);
+			cancelResize = null;
 			onLockRelease();
+		}
 
+		function onCancel(ev?: PointerEvent) {
+			if (ev && ev.pointerId !== e.pointerId) return;
+			detach();
+			resizing = null;
+		}
+
+		async function onUp(ev: PointerEvent) {
+			if (ev.pointerId !== e.pointerId) return;
+			detach();
 			if (!resizing) return;
 			const { intervalId, previewStart, previewEnd } = resizing;
 
@@ -318,6 +333,8 @@
 
 		window.addEventListener('pointermove', onMove);
 		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onCancel);
+		cancelResize = onCancel;
 	}
 
 	// ── Bar translation (T5) ──────────────────────────────────────────────
@@ -434,6 +451,8 @@
 		{@const widthPx = pxForRange(previewStart, previewEnd)}
 		{@const ariaStart = keyboardResize?.start ?? iv.startPosition}
 		{@const ariaEnd = keyboardResize?.end ?? iv.endPosition}
+		{@const tooltipText = tooltipFor(entity, iv)}
+		{@const rangeLabel = tooltipText.split('\n', 1)[0]}
 		<!-- svelte-ignore a11y_click_events_have_key_events -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
@@ -442,7 +461,7 @@
 			class:resizing={resizing?.intervalId === iv.id}
 			class:translating={translating?.intervalId === iv.id && translating.moved}
 			style="left: {leftPct}%; width: {widthPct}%;"
-			use:tooltip={{ text: tooltipFor(entity, iv), maxWidth: trackWidthPx * 0.6 }}
+			use:tooltip={{ text: tooltipText, maxWidth: trackWidthPx * 0.6 }}
 			onpointerdown={(e) => startTranslate(e, iv)}
 			onpointermove={moveTranslate}
 			onpointerup={endTranslate}
@@ -451,7 +470,7 @@
 			<IntervalBar
 				name={entity.name}
 				note={dataNoteSnippet(entity)}
-				tooltipText={tooltipFor(entity, iv)}
+				{tooltipText}
 				color={colorFor(entity, idx)}
 				{widthPx}
 				internalBoundaries={(() => {
@@ -486,7 +505,7 @@
 			<div
 				class="resize-handle resize-handle--left"
 				role="slider"
-				aria-label="Interval start. Use Left and Right Arrow keys to resize"
+				aria-label="Interval start: {rangeLabel}. Use Left and Right Arrow keys to resize"
 				aria-orientation="horizontal"
 				aria-valuemin={0}
 				aria-valuemax={Math.max(ariaStart, previousStoryStop(ariaEnd))}
@@ -499,7 +518,7 @@
 			<div
 				class="resize-handle resize-handle--right"
 				role="slider"
-				aria-label="Interval end. Use Left and Right Arrow keys to resize"
+				aria-label="Interval end: {rangeLabel}. Use Left and Right Arrow keys to resize"
 				aria-orientation="horizontal"
 				aria-valuemin={Math.min(ariaEnd, nextStoryStop(ariaStart))}
 				aria-valuemax={actCount}

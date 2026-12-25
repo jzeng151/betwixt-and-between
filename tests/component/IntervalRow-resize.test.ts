@@ -30,7 +30,7 @@ describe('IntervalRow resize handles', () => {
 				scenesByActId: new Map(),
 				colorFor: () => '#c8942a',
 				dataNoteSnippet: () => null,
-				tooltipFor: () => 'Mara interval',
+				tooltipFor: () => 'Mara · 20–40% of Act One\nA note',
 				posToFrac: (position: number) => position,
 				fracToPos: (fraction: number) => fraction,
 				pxForRange: () => 10,
@@ -41,6 +41,8 @@ describe('IntervalRow resize handles', () => {
 		});
 		const [start, end] = getAllByRole('slider');
 
+		expect(start).toHaveAccessibleName(/Interval start.*Mara · 20–40% of Act One/);
+		expect(end).toHaveAccessibleName(/Interval end.*Mara · 20–40% of Act One/);
 		expect(start).toHaveAttribute('aria-valuenow', '0.2');
 		expect(start).toHaveAttribute('aria-valuemax', '0.3');
 		expect(end).toHaveAttribute('aria-valuenow', '0.4');
@@ -110,6 +112,41 @@ describe('IntervalRow resize handles', () => {
 			expect(event.defaultPrevented).toBe(false);
 		}
 		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it('discards a canceled resize, releases the lock and accepts the next keyboard edit', async () => {
+		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
+		const interval = {
+			id: 'interval-1', entityId: 'character-1', startActId: act.id, endActId: act.id,
+			startSceneId: null, endSceneId: null, startPosition: 0, endPosition: 1
+		} as Interval;
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ ...interval, startPosition: 0.1 }));
+		globalThis.fetch = fetchMock;
+		const onLockAcquire = vi.fn();
+		const onLockRelease = vi.fn();
+		const { getAllByRole, container } = render(IntervalRow, {
+			props: {
+				entity: { id: 'character-1', type: 'Character', name: 'Mara' } as Entity,
+				intervals: [interval], idx: 0, trackWidthPx: 100, actCount: 1, acts: [act],
+				scenesByActId: new Map(), colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+				tooltipFor: () => 'Mara interval', posToFrac: (value: number) => value,
+				fracToPos: (value: number) => value, pxForRange: () => 100,
+				onLockAcquire, onLockRelease, onError: vi.fn()
+			}
+		});
+		const start = getAllByRole('slider')[0];
+		const bar = container.querySelector('.bar-wrapper');
+		await fireEvent.pointerDown(start, { pointerId: 1, clientX: 0 });
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 25 });
+		expect(bar).toHaveStyle({ left: '25%' });
+		await fireEvent.pointerCancel(window, { pointerId: 1 });
+		expect(onLockRelease).toHaveBeenCalledOnce();
+		expect(bar).toHaveStyle({ left: '0%' });
+		await fireEvent.pointerUp(window, { pointerId: 1 });
+		expect(fetchMock).not.toHaveBeenCalled();
+		await fireEvent.keyDown(start, { key: 'ArrowRight' });
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+		expect(fetchMock.mock.calls[0][1].body).toContain('"startPosition":0.1');
 	});
 
 	it('serializes repeated resize keys from the requested position', async () => {
