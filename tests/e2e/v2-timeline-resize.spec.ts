@@ -152,7 +152,7 @@ test.describe('Timeline resize', () => {
 		page,
 		request
 	}) => {
-		const { a0, a1, ellie } = await seedTwoActStory(request);
+		const { a0, ellie } = await seedTwoActStory(request);
 		// Break Act A into 4 scenes via API to set up scene boundaries at 0.25, 0.5, 0.75
 		for (let i = 0; i < 4; i++) {
 			await request.post('/api/entities', {
@@ -177,11 +177,9 @@ test.describe('Timeline resize', () => {
 		await page.mouse.move(targetX, box.y + box.height / 2, { steps: 8 });
 		await page.mouse.up();
 		await page.keyboard.up('Alt');
-		await page.waitForTimeout(200);
-
-		const ints = await (await request.get('/api/intervals')).json();
-		const iv = ints.find((i: any) => i.entityId === ellie.id);
-		// With Alt + 4 scenes in Act A, snap targets are 0, 0.25, 0.5, 0.75, 1
-		expect([0, 0.25, 0.5, 0.75, 1]).toContain(iv.endPosition);
+		await expect.poll(async () => {
+			const ints = await (await request.get('/api/intervals')).json();
+			return ints.find((i: any) => i.entityId === ellie.id)?.endPosition;
+		}).toBe(0.5);
 	});
 });

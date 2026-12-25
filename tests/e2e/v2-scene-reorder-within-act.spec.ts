@@ -100,9 +100,9 @@ test.describe('V2 Scene reorder within an act (T3-pulled-in + D18)', () => {
 		await expect(async () => {
 			const ents = await (await request.get('/api/entities')).json();
 			const scenes = ents.filter((e: any) => e.type === 'Scene');
-			expect(scenes.every((s: any) => s.parentId === a0.id)).toBe(true);
+			expect(scenes).toHaveLength(2);
+			expect(scenes.find((s: any) => s.id === sc2.id)).toMatchObject({ parentId: a0.id, position: 0 });
+			expect(scenes.find((s: any) => s.id === sc1.id)).toMatchObject({ parentId: a0.id, position: 1 });
 		}).toPass({ timeout: 3000 });
-		// silence unused lint
-		void sc1;
 	});
 });

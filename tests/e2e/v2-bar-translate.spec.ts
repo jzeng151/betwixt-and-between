@@ -83,15 +83,15 @@ test.describe('V2 Bar translation (T5 — drag whole bar to shift temporally)', 
 	});
 
 	test('translation clamps so the bar does not exit the track', async ({ page, request }) => {
-		const a = await (
-			await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } })
+		await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } });
+		const b = await (
+			await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } })
 		).json();
-		await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } });
 		const ellie = await (
 			await request.post('/api/entities', { data: { type: 'Character', name: 'Ellie' } })
 		).json();
 		await request.post('/api/intervals', {
-			data: { entity_id: ellie.id, start_act_id: a.id, end_act_id: a.id }
+			data: { entity_id: ellie.id, start_act_id: b.id, end_act_id: b.id }
 		});
 
 		const win = await openTimeline(page);
@@ -100,12 +100,12 @@ test.describe('V2 Bar translation (T5 — drag whole bar to shift temporally)', 
 		const barBox = await bar.boundingBox();
 		if (!rowsBox || !barBox) throw new Error('boxes');
 
-		// Drag wildly far to the LEFT — should clamp to startPosition = 0.
+		// Start in B and drag past the beginning of A.
 		const fromX = barBox.x + barBox.width / 2;
 		const fromY = barBox.y + barBox.height / 2;
 		await page.mouse.move(fromX, fromY);
 		await page.mouse.down();
-		await page.mouse.move(fromX - rowsBox.width * 2, fromY, { steps: 6 });
+		await page.mouse.move(rowsBox.x + 4, fromY, { steps: 6 });
 		await page.mouse.up();
 
 		await expect(async () => {
