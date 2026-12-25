@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { and, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/pglite';
 import { entities, relationships, mapAnchors, mapEvents, factions, worldMaps } from '../../src/lib/server/db/schema.js';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -1097,8 +1098,20 @@ describe('region → implied part_of edge', () => {
 			CREATE TRIGGER check_lock BEFORE INSERT ON relationships
 			FOR EACH ROW EXECUTE FUNCTION require_story_lock();
 		`);
-		const draw = (id: string, locationId: string) => CREATE_REGION(mkEvent({ params: { id }, body: { locationId, polygon } }));
+		// xmax alone also matches a shared lock, which won't serialize writers.
+		const queries: string[] = [];
+		const db = drizzle(currentDb.$client, { logger: { logQuery: (query) => queries.push(query) } });
+		const draw = (id: string, locationId: string) => {
+			const event = mkEvent({ params: { id }, body: { locationId, polygon } });
+			event.locals.db = db;
+			return CREATE_REGION(event);
+		};
 		expect((await draw(west.id, b.id)).status).toBe(201);
+		const firstRead = queries.findIndex((q) => /from "?relationships"?\s/i.test(q));
+		expect(firstRead).toBeGreaterThan(0);
+		expect(queries.slice(0, firstRead)).toContainEqual(
+			expect.stringMatching(/from "?stories"?\s.*for (no key )?update\b/i)
+		);
 		await expect(draw(east.id, a.id)).rejects.toMatchObject({ status: 400 });
 		expect(await partOfRow(b.id, a.id)).not.toBeNull();
 		expect((await readJson(await mapIdRoute.GET(mkEvent({ params: east })))).regions).toEqual([]);
