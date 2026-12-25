@@ -29,6 +29,20 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		await clearAll(request);
 	});
 
+	test('deleting the final act brings Spotlight back to the new story end', async ({ page, request }) => {
+		await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } });
+		await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } });
+		const win = await openTimeline(page);
+		await win.locator('button.scrub-toggle').click();
+		const line = win.getByRole('slider', { name: 'Spotlight position' });
+		await line.press('End');
+		await expect(line).toHaveAttribute('aria-valuenow', '2');
+		await clickDelete(win, 'B');
+		await win.locator('.delete-confirm button.btn-danger').click();
+		await expect(line).toHaveAttribute('aria-valuemax', '1');
+		await expect(line).toHaveAttribute('aria-valuenow', '1');
+	});
+
 	test('confirm dialog grows a "Move scenes to" picker when the act has scenes', async ({
 		page,
 		request
