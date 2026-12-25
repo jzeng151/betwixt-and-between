@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import { mapAnchorsStore, type MapAnchor } from '../../src/lib/features/map/map-anchors-store.js';
 import { mapEventsStore, type MapEvent } from '../../src/lib/features/map/map-events-store.js';
 import { layerPrefs } from '../../src/lib/features/map/layer-prefs-store.js';
@@ -96,6 +97,36 @@ describe('mapAnchorsStore prefetch / applyPrefetched', () => {
 });
 
 describe('mapEventsStore prefetch / applyPrefetched', () => {
+
+	it.each(['paint_cells', 'paint_stroke'] as const)('refused %s rolls back without blocking story changes', async (kind) => {
+		failedWrites.set([]);
+		mapEventsStore.applyPrefetched('A', []);
+		const delayed = deferredFetch();
+		const saving = mapEventsStore.create('A', { tPosition: 1, kind, payloadJsonb: {} });
+		await vi.waitFor(() => expect(get(mapEventsStore)).toHaveLength(1));
+		let left = false;
+		const leaving = flushPendingWrites().then(() => { left = true; }, () => {});
+		await Promise.resolve();
+		expect(left).toBe(false);
+		delayed.resolve(resp({ message: 'A snapshot exists here. Paint at another time.' }, false, 409));
+		await expect(saving).rejects.toThrow(/snapshot/);
+		await leaving;
+		expect(get(mapEventsStore)).toEqual([]);
+		expect(get(failedWrites)).toEqual([]);
+		expect(left).toBe(true);
+	});
+
+	it('still blocks leaving for an uncertain paint write until the same request succeeds', async () => {
+		failedWrites.set([]);
+		const paint = { tPosition: 1, kind: 'paint_cells' as const, payloadJsonb: {} };
+		globalThis.fetch = vi.fn().mockRejectedValueOnce(new Error('Offline'))
+			.mockResolvedValueOnce(resp(event('paint', 'A')));
+		await expect(mapEventsStore.create('A', paint)).rejects.toThrow('Offline');
+		await expect(flushPendingWrites()).rejects.toThrow();
+		await mapEventsStore.create('A', paint);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
 	it('never restores a failed redo to a different map', async () => {
 		const row = { ...event('paint', 'A'), kind: 'paint_stroke', payloadJsonb: {} };
 		mapEventsStore.applyPrefetched('A', [row]);

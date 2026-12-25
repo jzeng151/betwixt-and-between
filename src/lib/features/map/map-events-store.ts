@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { mapWrite } from './map-write.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
 // store.
@@ -155,11 +156,12 @@ function createMapEventsStore() {
 		}
 		let res: Response;
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events`, {
+			const body = JSON.stringify(input);
+			res = await mapWrite(`/api/maps/${mapId}/events`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(input)
-			});
+				body
+			}, `map-event:${mapId}:${body}`);
 		} catch (err) {
 			// Network failure — roll back the optimistic row.
 			if (lastLoadedMapId === mapId) {
