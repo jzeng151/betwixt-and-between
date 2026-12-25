@@ -16,12 +16,8 @@
     - CharacterWikiEditor.svelte (used by EntityDetail, which provides
       its own header/footer chrome)
 
-  Both wrappers control view/edit via the `readOnly` prop. When readOnly
-  transitions false → true (Cancel or Done), an effect re-syncs local
-  state from the entity so any unsaved drafts are discarded; saveAll()
-  bails when readOnly is true so a focus-shift blur from the Cancel
-  button cannot commit a draft just before the wrapper flips back to
-  view mode.
+  Local field edits take precedence over store updates until their save
+  succeeds. Cancel drops only changes that haven't been submitted.
 -->
 
 <script lang="ts">
@@ -48,116 +44,85 @@
 	const entity = $derived($entities.find((e) => e.id === entityId));
 
 	let saveError = $state('');
-	let role = $state('');
-	let affiliation = $state('');
-	let motivation = $state('');
-	let notes = $state('');
-	let avatar = $state('');
-	let icon = $state<string>('');
 	let iconPickerOpen = $state(false);
-	let color = $state<string | null>(null);
-	let timelineLabel = $state<TimelineLabelMode>({ mode: 'name-and-note' });
+	let saveFailed = $state(false);
 
-	function syncFromEntity() {
-		if (!entity) return;
-		const d = readData(entity.data);
-		role = d.role ?? '';
-		affiliation = d.affiliation ?? '';
-		motivation = d.motivation ?? '';
-		notes = d.notes ?? '';
-		avatar = d.avatar ?? '';
-		icon = d.icon ?? '';
-		iconPickerOpen = false;
-		const rawColor = (d as Record<string, unknown>).color;
-		color = typeof rawColor === 'string' && HEX_COLOR_RE.test(rawColor) ? rawColor : null;
-		const rawLabel = (d as Record<string, unknown>).timelineLabel as TimelineLabelMode | undefined;
-		if (rawLabel && typeof rawLabel === 'object' && 'mode' in rawLabel) {
-			if (rawLabel.mode === 'name-only' || rawLabel.mode === 'name-and-note') {
-				timelineLabel = { mode: rawLabel.mode };
-			} else if (rawLabel.mode === 'custom') {
-				timelineLabel = { mode: 'custom', field: typeof rawLabel.field === 'string' ? rawLabel.field : '' };
-			} else {
-				timelineLabel = { mode: 'name-and-note' };
-			}
-		} else {
-			timelineLabel = { mode: 'name-and-note' };
+	function storedFields(data: Record<string, unknown> | undefined) {
+		const d = readData(data);
+		const rawLabel = data?.timelineLabel as TimelineLabelMode | undefined;
+		let timelineLabel: TimelineLabelMode = { mode: 'name-and-note' };
+		if (rawLabel?.mode === 'name-only') timelineLabel = { mode: 'name-only' };
+		if (rawLabel?.mode === 'custom') {
+			timelineLabel = { mode: 'custom', field: typeof rawLabel.field === 'string' ? rawLabel.field : '' };
 		}
+		return {
+			role: d.role ?? '', affiliation: d.affiliation ?? '', motivation: d.motivation ?? '',
+			notes: d.notes ?? '', avatar: d.avatar ?? '', icon: d.icon ?? '',
+			color: typeof d.color === 'string' && HEX_COLOR_RE.test(d.color) ? d.color : null,
+			timelineLabel
+		};
 	}
 
+	type Edits = Partial<ReturnType<typeof storedFields>>;
+	let edits = $state<Edits>({});
+	let submitted: Edits | undefined;
+	const fields = $derived({ ...storedFields(entity?.data), ...edits });
+	let editingId: string | undefined;
 	$effect(() => {
-		if (entity) syncFromEntity();
-	});
-
-	// Cancel-revert + transient-state-reset on edit → view transition.
-	// Tracking with a plain `let` (not $state) so the effect doesn't track
-	// it and avoids a redundant re-run cycle.
-	// svelte-ignore state_referenced_locally
-	let _prevReadOnly = readOnly;
-	$effect(() => {
-		const next = readOnly;
-		if (next && !_prevReadOnly) {
-			// Wrapper just flipped us into view (Done or Cancel). Discard
-			// any unsaved drafts, close the icon picker, and clear any
-			// stale save error — the draft that produced the error is
-			// gone, so the error message would mislead. The relationships
-			// section closes its own picker via the same readOnly
-			// transition.
-			syncFromEntity();
+		if (editingId !== entityId) {
+			editingId = entityId;
+			submitted = undefined;
+			saveFailed = false;
+			edits = {};
+		}
+		if (readOnly) {
+			edits = { ...submitted };
 			iconPickerOpen = false;
 			saveError = '';
 		}
-		_prevReadOnly = next;
 	});
 
 	async function saveAll() {
-		if (!entityId) return;
-		// Bail when in view mode. The wrapper Cancel button flips readOnly
-		// on mousedown, ahead of the focused input's blur. Without this
-		// guard, saveAll would PATCH the draft just before the cancel-revert
-		// $effect runs, leaving the discarded text in the entity store.
 		if (readOnly) return;
+		await saveFields();
+	}
+
+	async function saveFields() {
+		if (!entityId) return;
+		saveFailed = false;
 		saveError = '';
-		const existing = entity ? readData(entity.data) : {};
-		const data: Record<string, unknown> = {
-			...existing,
-			role,
-			affiliation,
-			motivation,
-			notes,
-			avatar,
-			timelineLabel
-		};
-		if (color) {
-			data.color = color;
-		} else {
-			delete data.color;
-		}
-		if (icon) {
-			data.icon = icon;
-		} else {
-			delete data.icon;
-		}
+		const attempt = { ...edits };
+		submitted = attempt;
+		const data: Record<string, unknown> = { ...entity?.data, ...fields };
+		if (!fields.color) delete data.color;
+		if (!fields.icon) delete data.icon;
 		try {
 			await entities.updateEntity(entityId, { data }, `entity:${entityId}:character-form`);
+			if (submitted !== attempt) return;
+			submitted = undefined;
+			// An acknowledgement only covers the values sent, not subsequent typing.
+			for (const key of Object.keys(attempt) as (keyof Edits)[]) {
+				if (edits[key] === attempt[key]) delete edits[key];
+			}
 		} catch {
-			saveError = "Couldn't save.";
+			if (submitted === attempt) saveFailed = true;
 		}
 	}
 
 	async function onAvatarChange(dataUrl: string) {
-		avatar = dataUrl;
-		icon = '';
+		edits.avatar = dataUrl;
+		edits.icon = '';
 		await saveAll();
 	}
 
 	async function pickIcon(id: string) {
-		icon = id;
-		avatar = '';
+		edits.icon = id;
+		edits.avatar = '';
 		iconPickerOpen = false;
 		await saveAll();
 	}
 	async function clearIcon() {
-		icon = '';
+		edits.icon = '';
 		iconPickerOpen = false;
 		await saveAll();
 	}
@@ -167,10 +132,10 @@
 	<div class="char-detail" class:view-mode={readOnly}>
 		<CharacterHeader
 			entityName={entity.name}
-			{avatar}
-			{icon}
-			bind:role
-			bind:affiliation
+			avatar={fields.avatar}
+			icon={fields.icon}
+			bind:role={() => fields.role, value => edits.role = value}
+			bind:affiliation={() => fields.affiliation, value => edits.affiliation = value}
 			{readOnly}
 			{iconPickerOpen}
 			onSaveAll={saveAll}
@@ -180,12 +145,18 @@
 
 		{#if iconPickerOpen && !readOnly}
 			<CharacterIconPicker
-				selectedIcon={icon}
+				selectedIcon={fields.icon}
 				onPick={pickIcon}
 				onClear={clearIcon}
 			/>
 		{/if}
 
+		{#if saveFailed}
+			<p class="save-error" role="alert">
+				Couldn't save these character details. Your edits are still here.
+				<button type="button" onclick={saveFields}>Retry</button>
+			</p>
+		{/if}
 		{#if saveError}<p class="save-error">{saveError}</p>{/if}
 
 		{#if draft}
@@ -198,7 +169,11 @@
 
 		<div class="details">
 			{#snippet timelineFields()}
-				<CharacterTimelinePrefs {entityId} bind:color bind:timelineLabel bind:notes {readOnly} onSaveAll={saveAll} />
+				<CharacterTimelinePrefs {entityId} {readOnly} onSaveAll={saveAll}
+					bind:color={() => fields.color, value => edits.color = value}
+					bind:timelineLabel={() => fields.timelineLabel, value => edits.timelineLabel = value}
+					bind:notes={() => fields.notes, value => edits.notes = value}
+				/>
 			{/snippet}
 			{#if readOnly}
 				<details class="timeline-fields">
@@ -215,14 +190,14 @@
 					id={motivationId}
 					class="field-textarea"
 					placeholder="What drives this character?"
-					bind:value={motivation}
+					bind:value={() => fields.motivation, value => edits.motivation = value}
 					onblur={saveAll}
 					rows="3"
 				></textarea>
 			{:else}
 				<span class="field-label">Motivation</span>
-				<p class="field-display" class:field-empty={!motivation}>
-					{motivation || 'Not set.'}
+				<p class="field-display" class:field-empty={!fields.motivation}>
+					{fields.motivation || 'Not set.'}
 				</p>
 			{/if}
 			<!-- saveError renders once near the top of the body (line ~187,
