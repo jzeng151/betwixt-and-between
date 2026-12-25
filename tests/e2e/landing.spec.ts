@@ -126,7 +126,7 @@ test.describe('App route migration', () => {
     await page.getByRole('link', { name: 'Open the workspace' }).last().click();
     await expect(page).toHaveURL(/\/app$/);
     await expect(page.locator('.app-shell')).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Start with one true thing.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Who’s in your story?' })).toBeVisible();
 
     const createCharacter = page.getByRole('button', { name: 'Create a character' });
     await createCharacter.click();

@@ -29,6 +29,9 @@
 		readOnly,
 		onSaveAll
 	}: Props = $props();
+	const instanceId = $props.id();
+	const modeName = `${instanceId}-timelineLabelMode`;
+	const notesId = `${instanceId}-notes`;
 
 	let customHex = $state('');
 	let customHexError = $state('');
@@ -195,7 +198,7 @@
 		<label class="radio-row">
 			<input
 				type="radio"
-				name="timelineLabelMode"
+				name={modeName}
 				value="name-only"
 				checked={timelineLabel.mode === 'name-only'}
 				onchange={() => setTimelineMode('name-only')}
@@ -206,7 +209,7 @@
 		<label class="radio-row">
 			<input
 				type="radio"
-				name="timelineLabelMode"
+				name={modeName}
 				value="name-and-note"
 				checked={timelineLabel.mode === 'name-and-note'}
 				onchange={() => setTimelineMode('name-and-note')}
@@ -217,7 +220,7 @@
 		<label class="radio-row">
 			<input
 				type="radio"
-				name="timelineLabelMode"
+				name={modeName}
 				value="custom"
 				checked={timelineLabel.mode === 'custom'}
 				onchange={() => setTimelineMode('custom')}
@@ -247,10 +250,10 @@
      character's timeline bars when "Name + note snippet" mode is selected
      (the default). Field name in the entity data blob is still `notes` for
      backward compatibility with timeline-v2-helpers' dataNoteSnippet(). -->
-<label class="field-label" for="char-notes">Timeline snippet</label>
 {#if !readOnly}
+	<label class="field-label" for={notesId}>Timeline snippet</label>
 	<textarea
-		id="char-notes"
+		id={notesId}
 		class="field-textarea"
 		placeholder="One short line — appears on the timeline bar."
 		bind:value={notes}
@@ -262,6 +265,7 @@
 		snippet" is selected above.
 	</p>
 {:else}
+	<span class="field-label">Timeline snippet</span>
 	<p class="field-display" class:field-empty={!notes}>
 		{notes || 'Not set.'}
 	</p>
@@ -420,6 +424,7 @@
 
 	.radio-row {
 		display: flex;
+		min-height: 24px;
 		align-items: center;
 		gap: 6px;
 		font-size: 12px;

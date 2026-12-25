@@ -7,6 +7,7 @@
   import { trackWrite } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
+  import { Scan, Settings, RotateCcw } from 'lucide-svelte';
   import { get } from 'svelte/store';
   import { preferences } from '$lib/os/preferences-store.js';
   import { applyPreferencePatch } from '$lib/os/preferences-sync.js';
@@ -21,12 +22,10 @@
   import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
-  import { DEFAULT_TYPE_ORDER } from '$lib/features/graph/defaults.js';
+  import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
+  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
-  import GraphCanvas, {
-    type GraphNode,
-    type GraphEdge
-  } from '$lib/features/graph/GraphCanvas.svelte';
+  import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import EntityColorPopover from '$lib/components/EntityColorPopover.svelte';
@@ -71,7 +70,7 @@
   let relEndActId = $state('');
   let relRevealedAtPosition = $state<number | null>(null);
   let saving = $state(false);
-  let pending = $state<{ fromId: string; toId: string; sx: number; sy: number } | null>(null);
+  let pending = $state<{ fromId: string; toId: string; sx: number; sy: number; submitted: boolean } | null>(null);
 
   // First × click arms delete; second click on same node confirms.
   let confirmDeleteId = $state<string | null>(null);
@@ -111,18 +110,6 @@
     }
     return m;
   });
-
-  const graphNodes = $derived<GraphNode[]>(
-    displayEntities
-      .filter((e) => renderedEntityIds.has(e.id))
-      .map((e) => ({
-        id: e.id,
-        type: e.type,
-        name: e.name,
-        color: nodeColorFor(e, characterIndexById.get(e.id)),
-        aliasMember: aliasEntityIds.has(e.id)
-      }))
-  );
 
   // ── View options (declared before derived scope logic that references them) ──
   // Item 4: hydrate from the global graph-toggle defaults on open; changing a
@@ -277,6 +264,28 @@
     return [...edges.filter((e) => e.ghostMode), ...edges.filter((e) => !e.ghostMode)];
   });
 
+  // Filter after scope, legend, and reveal rules so we never surface hidden endpoints.
+  let connectedOnly = $state(false);
+  const filteredIds = $derived(connectedOnly
+    ? new Set(graphEdges.flatMap(edge => [edge.fromId, edge.toId]))
+    : renderedEntityIds);
+  const graphNodes = $derived(
+    displayEntities
+      .filter((e) => filteredIds.has(e.id))
+      .map((e) => ({
+        id: e.id,
+        type: e.type,
+        name: e.name,
+        color: nodeColorFor(e, characterIndexById.get(e.id)),
+        avatar: e.type === 'Character' && typeof e.data?.avatar === 'string' ? e.data.avatar : undefined,
+        aliasMember: aliasEntityIds.has(e.id)
+      }))
+  );
+
+  // A stale interval can still produce a ghost ID after the entity is gone.
+  // Layout and relationship writes must target actual nodes on the canvas.
+  const visibleEntityIds = $derived(new Set(graphNodes.map(node => node.id)));
+
   // ── Position seed ─────────────────────────────────────────────────────────
   // StoryGraph defaults to its unstructured "hairball" state on every
   // mount: GraphCanvas's auto-place fallback fills positions in a tight
@@ -347,6 +356,9 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    // Each Apply owns its node list and order, even while a prior layout saves.
+    const requestedNodes = graphNodes;
+    const requestedOrder = [...typeOrder];
     layoutQueueDepth++;
     layoutLock = layoutLock.then(async () => {
       try {
@@ -357,36 +369,41 @@
         // Better to over-allot than under-allot — under-allotting
         // cascades long-label nodes into each other, which has been
         // the recurring complaint with the seeded dataset.
-        const layoutNodes = displayEntities.map((e) => ({
-          id: e.id,
-          type: e.type,
-          width: Math.max(180, e.name.length * 9 + 100),
-          height: 32
-        }));
-        // No pinned ids on StoryGraph; pass an empty set to lay out
-        // every visible node.
+        const layoutNodes = requestedNodes
+          .filter((e) => visibleEntityIds.has(e.id))
+          .map((e) => ({
+            id: e.id,
+            type: e.type,
+            width: Math.max(180, e.name.length * 9 + 100),
+            height: NODE_H
+          }));
         const newPositions = runLayout({
           nodes: layoutNodes,
           pinnedIds: new Set<string>(),
-          currentPositions: Object.entries(initialPositions).map(([id, p]) => ({
-            id,
-            x: p.x,
-            y: p.y
-          })),
-          typeOrder
+          currentPositions: [],
+          typeOrder: requestedOrder
         });
         if (newPositions.length === 0) return;
+
+        // Reserve live positions outside this Apply, including nodes revealed
+        // while it was queued. They must not move or receive layout PUTs.
+        const movingIds = new Set(newPositions.map(p => p.id));
+        const occupied = displayEntities.flatMap(({ id }) => {
+          if (movingIds.has(id)) return [];
+          const position = canvas?.getPosition(id);
+          return position ? [position] : [];
+        });
+        shiftClearOfOccupied(newPositions, occupied);
 
         // Apply locally: update initialPositions + push through canvas
         // so visible nodes animate to new spots.
         const updates: Record<string, NodePosition> = {};
         for (const np of newPositions) {
-          const existing = initialPositions[np.id];
           updates[np.id] = {
             x: np.x,
             y: np.y,
-            w: existing?.w ?? 120,
-            h: existing?.h ?? 32
+            w: NODE_W,
+            h: NODE_H
           };
         }
         initialPositions = { ...initialPositions, ...updates };
@@ -405,8 +422,8 @@
                 entityId: np.id,
                 x: Math.round(np.x),
                 y: Math.round(np.y),
-                width: 120,
-                height: 32
+                width: NODE_W,
+                height: NODE_H
               })
             }).catch(() => null)
           )
@@ -422,6 +439,13 @@
   // ── Connect → rel-form ─────────────────────────────────────────────────────
   let saveError = $state('');
   let relFormElement = $state<HTMLDivElement>();
+  const pendingVisible = $derived(pending && visibleEntityIds.has(pending.fromId) && visibleEntityIds.has(pending.toId));
+
+  // Filtering cancels an unsubmitted connection. After a POST, only success
+  // or explicit cancellation may discard the draft, even across retries.
+  $effect(() => {
+    if (pending && !pending.submitted && !pendingVisible) clearPending();
+  });
 
   async function restoreGraphFocus(id: string) {
     await tick();
@@ -429,7 +453,8 @@
   }
 
   async function onConnect(fromId: string, toId: string, screenX: number, screenY: number) {
-    pending = { fromId, toId, sx: screenX, sy: screenY };
+    if (saving || pending?.submitted) return;
+    pending = { fromId, toId, sx: screenX, sy: screenY, submitted: false };
     relType = pickDefaultRelType($relationships, fromId, toId);
     relLabel = '';
     saveError = '';
@@ -437,8 +462,7 @@
     relFormElement?.querySelector<HTMLElement>('select, input, button')?.focus();
   }
 
-  async function cancelPending() {
-    const focusId = pending?.toId;
+  function clearPending() {
     pending = null;
     relLabel = '';
     relType = 'allied_with';
@@ -446,16 +470,23 @@
     relEndActId = '';
     relRevealedAtPosition = null;
     saveError = '';
+  }
+
+  async function cancelPending() {
+    if (saving) return;
+    const focusId = pending?.toId;
+    clearPending();
     if (focusId) await restoreGraphFocus(focusId);
   }
 
   async function savePending() {
-    if (!pending) return;
+    if (!pending || !pendingVisible || saving) return;
     const focusId = pending.toId;
     if ((relStartActId && !relEndActId) || (!relStartActId && relEndActId)) {
       saveError = 'Set both a start and end act, or neither.';
       return;
     }
+    pending.submitted = true;
     saving = true;
     saveError = '';
     try {
@@ -474,12 +505,7 @@
         relLabel.trim() || undefined,
         Object.keys(temporalOpts).length ? temporalOpts : undefined
       );
-      pending = null;
-      relLabel = '';
-      relType = 'allied_with';
-      relStartActId = '';
-      relEndActId = '';
-      relRevealedAtPosition = null;
+      clearPending();
       await restoreGraphFocus(focusId);
     } catch (err) {
       // Surface the failure (was previously silently swallowed). Most
@@ -497,7 +523,7 @@
 
   function onRelFormKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') cancelPending();
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !(e.target instanceof HTMLButtonElement)) {
       e.preventDefault();
       savePending();
     }
@@ -685,7 +711,7 @@
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
     try {
-      const name = 'Story graph';
+      const name = connectedOnly ? 'Story graph (Connected only)' : 'Story graph';
       const graph = canvas.capture();
       if (!graph.nodes.length) throw new Error('This graph has no visible entities to add.');
       boardImport.set({ kind, name, graph, caption: graphCaption(name, { time: $playhead, hardFilter, hideOutOfScope: $hideOutOfScope,
@@ -739,7 +765,9 @@
   showEdgeLabels={edgeLabelsVisible}
 >
   {#snippet emptyState()}
-    {#if !hasEntities}
+    {#if connectedOnly && hasEntities}
+      <div class="empty-overlay"><p>No visible connections. Turn off “Connected only” to see all entries.</p></div>
+    {:else if !hasEntities}
       <div class="empty-overlay">
         <p>Create characters, locations, or events — they'll appear here automatically.</p>
         <div class="ghost-nodes">
@@ -756,7 +784,8 @@
       <button
         class="connect-btn gc-no-drag"
         title="Drag to connect"
-        onpointerdown={(e) => canvas?.startConnect(e, id)}
+        disabled={pending?.submitted}
+        onpointerdown={(e) => { if (!pending?.submitted) canvas?.startConnect(e, id); }}
       onclick={(e) => {
           e.stopPropagation();
           if (e.detail === 0) canvas?.startKeyboardConnect(id);
@@ -780,6 +809,12 @@
      anchoring at the bottom corner. -->
 <div class="sg-controls">
   <div class="sg-controls-row">
+    <button class="sg-icon-btn graph-send" aria-pressed={connectedOnly} onclick={async () => {
+      connectedOnly = !connectedOnly;
+      await tick();
+      canvas?.refit();
+    }}>Connected only</button>
+    <button class="sg-icon-btn" aria-label="Fit graph" title="Fit graph" onclick={() => canvas?.refit()}><Scan size={17} /></button>
     <button class="sg-icon-btn graph-send" aria-label="Send graph to whiteboard" title="Send graph to whiteboard" disabled={!graphNodes.length} onclick={event => { const rect = event.currentTarget.getBoundingClientRect(); graphMenu = { x: rect.left, y: rect.bottom }; }}>Whiteboard…</button>
     <button
       type="button"
@@ -796,7 +831,7 @@
         initialPositions = {};
         canvas?.resetPositions();
       }}
-    >↻</button>
+    ><RotateCcw size={16} /></button>
     <button
       type="button"
       class="sg-icon-btn sg-settings-btn"
@@ -805,7 +840,7 @@
       aria-label="Toggle layout settings"
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
-    >⚙</button>
+    ><Settings size={16} /></button>
   </div>
   {#if settingsOpen}
     <div class="sg-settings">
@@ -885,7 +920,7 @@
     aria-label="Define relationship"
   >
     <p class="rel-form-heading">Define relationship</p>
-    <select bind:value={relType}>
+    <select bind:value={relType} disabled={saving}>
       {#each REL_TYPES as t}
         <option value={t}>{t.replace(/_/g, ' ')}</option>
       {/each}
@@ -894,13 +929,14 @@
       type="text"
       placeholder="Label (optional)"
       bind:value={relLabel}
+      disabled={saving}
       autocomplete="off"
     />
     {#if acts.length > 0}
       <div class="rel-form-temporal">
         <div class="rel-form-temporal-row">
           <span class="rel-form-temporal-label">Starts</span>
-          <select bind:value={relStartActId}>
+          <select bind:value={relStartActId} disabled={saving}>
             <option value="">Any time</option>
             {#each acts as act}
               <option value={act.id}>{act.name}</option>
@@ -909,7 +945,7 @@
         </div>
         <div class="rel-form-temporal-row">
           <span class="rel-form-temporal-label">Ends</span>
-          <select bind:value={relEndActId}>
+          <select bind:value={relEndActId} disabled={saving}>
             <option value="">Forever</option>
             {#each acts as act}
               <option value={act.id}>{act.name}</option>
@@ -925,6 +961,7 @@
           <span class="rel-form-temporal-label">Revealed at</span>
           <select
             value={relRevealedAtPosition}
+            disabled={saving}
             onchange={(e) => {
               const v = (e.currentTarget as HTMLSelectElement).value;
               relRevealedAtPosition = v ? Number(v) : null;
@@ -939,11 +976,14 @@
       </details>
     {/if}
     {#if saveError}
-      <p class="rel-form-error" role="alert">{saveError}</p>
+      <p class="rel-form-error" role="alert">
+        {saveError}
+        {#if !pendingVisible}<br />Show both nodes again to retry.{/if}
+      </p>
     {/if}
     <div class="rel-form-actions">
-      <button onclick={cancelPending}>Cancel</button>
-      <button class="primary" onclick={savePending} disabled={saving}>
+      <button onclick={cancelPending} disabled={saving}>Cancel</button>
+      <button class="primary" onclick={savePending} disabled={saving || !pendingVisible}>
         {saving ? 'Saving…' : 'Save'}
       </button>
     </div>
@@ -1032,7 +1072,8 @@
 {/if}
 
 <style>
-  .sg-icon-btn.graph-send { width: auto; padding: 0 8px; font-size: 11px; }
+  .sg-icon-btn.graph-send { width: auto; padding: 0 12px; font-size: 13px; }
+  .sg-icon-btn[aria-pressed="true"] { color: var(--ink-accent); border-color: var(--color-accent); background: var(--wash); }
   .graph-export-error { position: absolute; left: 12px; bottom: 12px; padding: 8px; background: var(--color-surface); color: var(--color-danger); }
   .graph-load { min-height: 100%; display: grid; place-content: center; gap: 10px; color: var(--color-text-muted); }
   .graph-refresh { position: absolute; z-index: 8; margin: 10px; padding: 8px; background: var(--color-surface-2); color: var(--color-text); }
@@ -1102,15 +1143,15 @@
     pointer-events: auto;
   }
   .sg-controls-row {
-    display: flex;
+    display: flex; max-width: calc(100cqw - 24px); flex-wrap: wrap; justify-content: flex-end;
     flex-direction: row;
     gap: 6px;
   }
   .sg-icon-btn {
-    width: 28px;
-    height: 28px;
+    width: 34px;
+    height: 34px;
     padding: 0;
-    border-radius: 50%;
+    border-radius: 8px;
     background: var(--color-surface-2);
     border: 1px solid var(--color-border);
     color: var(--color-text-muted);

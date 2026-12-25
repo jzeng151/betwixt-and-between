@@ -75,8 +75,9 @@
   // Unique clipPath id so multiple instances don't collide.
   const clipId = nextClipId();
 
-  const textColor = $derived(isEvent ? 'var(--color-text, #e8e0d0)' : color);
-  const nameY = $derived(showNote ? BODY_Y + 12 : BODY_Y + BODY_H / 2);
+  // A user-selected color can be nearly invisible on either theme. Tint the bar, not its text.
+  const textColor = 'var(--color-text, #e8e0d0)';
+  const nameY = $derived(showNote ? BODY_Y + 4 : BODY_Y + BODY_H / 2);
   const nameBaseline = $derived(showNote ? 'hanging' : 'middle');
 
   let focused = $state(false);
@@ -156,9 +157,9 @@
     <text
       class="bar-note"
       x={PAD_X}
-      y={BODY_Y + 24}
+      y={BODY_Y + 21}
       fill={textColor}
-      fill-opacity="0.75"
+      fill-opacity="0.92"
       dominant-baseline="hanging"
       clip-path="url(#{clipId})"
     >

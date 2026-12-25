@@ -64,7 +64,7 @@ test('reload keeps window geometry and minimized state, while a new tab starts i
   await expect(page.getByTitle('Notes', { exact: true }).locator('.active-dot')).toBeVisible();
   const other = await context.newPage();
   await other.goto('/app');
-  await expect(other.getByRole('heading', { name: 'Start with one true thing.' })).toBeVisible();
+  await expect(other.getByRole('heading', { name: 'Who’s in your story?' })).toBeVisible();
   await expect(other.locator('.window')).toHaveCount(0);
   await other.close();
   await settings.getByRole('button', { name: 'Close', exact: true }).click();
@@ -85,7 +85,7 @@ test('switching accounts in the same tab discards the previous account window sn
     await expect(page.locator('.window[aria-label="Settings"]')).toBeVisible();
     await context.setExtraHTTPHeaders({ 'x-test-user-id': id });
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'Start with one true thing.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Who’s in your story?' })).toBeVisible();
     await expect(page.locator('.window')).toHaveCount(0);
   } finally {
     await sql`delete from "user" where id = ${id}`;

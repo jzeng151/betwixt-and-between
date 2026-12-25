@@ -30,6 +30,7 @@
 		 * Characters without a custom one) on the graph.
 		 */
 		color?: string;
+		avatar?: string;
 		/** Entity is a member of an alias pair (primary or alias side).
 		 *  Renders a dashed border to signal constructed identity. */
 		aliasMember?: boolean;
@@ -74,6 +75,8 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { colorHex, type GraphCapture } from '$lib/features/whiteboard/graph-import.js';
 	import { NODE_COLOR } from '$lib/relationship-colors.js';
+	import { NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
+	import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
 	import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
 	interface Props {
@@ -139,9 +142,6 @@
 		onEdgeClick
 	}: Props = $props();
 
-	const NODE_W = 120;
-	const NODE_H = 32;
-
 	// Per-instance marker id. Multiple GraphCanvas instances coexist
 	// in the same document (StoryGraph + N FocusedGraph windows); a
 	// hardcoded `id="gc-arrow"` would duplicate, and on any instance
@@ -172,7 +172,11 @@
 		if (!seededFromServer && Object.keys(initialPositions).length > 0) {
 			seededFromServer = true;
 			const current = untrack(() => nodePos);
-			nodePos = { ...current, ...initialPositions };
+			const seed = { ...current };
+			for (const [id, pos] of Object.entries(initialPositions)) {
+				seed[id] = { ...pos, w: NODE_W, h: NODE_H };
+			}
+			nodePos = seed;
 			// Re-fit so the viewport centers on the restored layout, not
 			// the brief auto-placed one we just overwrote.
 			queueMicrotask(() => fitView(untrack(() => nodePos)));
@@ -185,16 +189,25 @@
 		const missing = nodes.filter((n) => !untrack(() => nodePos[n.id]));
 		if (missing.length > 0) {
 			const current = untrack(() => nodePos);
-			const idx = Object.keys(current).length;
+			const occupied = Object.values(current);
+			const idx = occupied.length;
 			const additions: Record<string, NodePosition> = {};
+			const grid: NodePosition[] = [];
 			missing.forEach((n, i) => {
-				additions[n.id] = initialPositions[n.id] ?? {
+				const seed = initialPositions[n.id];
+				const position = seed ?? {
 					x: 60 + ((idx + i) % 4) * 180,
 					y: 60 + Math.floor((idx + i) / 4) * 100,
 					w: NODE_W,
 					h: NODE_H
 				};
+				additions[n.id] = position;
+				if (seed) occupied.push(seed);
+				else grid.push(position);
 			});
+			// After a filtered reset, returning nodes can lack a saved position.
+			// Move only their fallback grid, never a seed or an existing card.
+			shiftClearOfOccupied(grid, occupied);
 			nodePos = { ...current, ...additions };
 		}
 	});
@@ -210,6 +223,14 @@
 	} | null>(null);
 	let hoveredNodeId = $state<string | null>(null);
 	let focusedNodeId = $state<string | null>(null);
+
+	// Positions outlive filters so returning nodes keep their layout. A gesture
+	// must not outlive its source, even when it started from the keyboard.
+	const visibleNodeIds = $derived(new Set(nodes.map(node => node.id)));
+	$effect(() => {
+		if (connecting && !visibleNodeIds.has(connecting.fromId)) connecting = null;
+		if (draggingNode && !visibleNodeIds.has(draggingNode.id)) draggingNode = null;
+	});
 
 	let viewport: HTMLDivElement = $state(null!);
 
@@ -628,6 +649,7 @@
 			const style = getComputedStyle(element), nameStyle = getComputedStyle(element.querySelector('.node-name')!);
 			const typeStyle = getComputedStyle(element.querySelector('.node-type')!);
 			return [{ id: node.id, name: node.name, type: node.type, x: p.x, y: p.y,
+				portrait: element.querySelector('img') ?? undefined,
 				width: element.offsetWidth, height: element.offsetHeight, color: colorHex(nameStyle.color),
 				fill: style.backgroundColor, border: style.borderColor, opacity: dimmedNodes.has(node.id) ? 0.18 : 1,
 				dashed: !!node.aliasMember, font: `${nameStyle.fontWeight} ${nameStyle.fontSize} ${nameStyle.fontFamily}`,
@@ -643,7 +665,7 @@
 				color: colorHex(style.stroke), opacity: Number(style.opacity), width: Number.parseFloat(style.strokeWidth) / zoom,
 				dash: style.strokeDasharray === 'none' ? '' : style.strokeDasharray.replace(/px/g, '').split(/[ ,]+/).map(n => Number(n) / zoom).join(' '),
 				arrow: !!edge.arrow && !edge.mysteryMode, label: hiddenLabel ? '' : edge.label,
-				labelOpacity: edge.dimmed ? 0.15 : 0.75, labelSize: 10 / zoom };
+				labelOpacity: edge.dimmed ? 0.15 : 1, labelSize: 13 / zoom };
 		});
 		return { background: getComputedStyle(viewport).backgroundColor, nodes: capturedNodes, edges: capturedEdges };
 	}
@@ -663,7 +685,7 @@
 	export function reseed(positions: Record<string, NodePosition>, { fit = true }: { fit?: boolean } = {}) {
 		const merged = { ...nodePos };
 		for (const [id, p] of Object.entries(positions)) {
-			merged[id] = { ...merged[id], ...p };
+			merged[id] = { ...merged[id], ...p, w: NODE_W, h: NODE_H };
 		}
 		nodePos = merged;
 		if (fit) queueMicrotask(() => fitView(nodePos));
@@ -762,7 +784,7 @@
 						: 0.28
 					: edge.dimmed
 						? 0.1
-						: 0.45}
+						: 0.78}
 			{@const strokeDash = isMystery
 				? '2 4'
 				: isGhost
@@ -810,11 +832,11 @@
 				<text
 					x={mx}
 					y={my - 5}
-					fill={edge.color}
-					font-size="10"
-					text-anchor="middle"
-					opacity={edge.dimmed ? '0.15' : '0.75'}
-					font-family="Inter, Segoe UI, sans-serif">{edge.label}</text
+					fill="var(--color-text)"
+						stroke="var(--color-desktop)" stroke-width="5" paint-order="stroke" stroke-linejoin="round"
+						font-size="13" font-weight="550" text-anchor="middle" pointer-events="none"
+						opacity={edge.dimmed ? '0.15' : '1'}
+						font-family="var(--font-ui)">{edge.label}</text
 				>
 			{/if}
 		{/each}
@@ -859,7 +881,7 @@
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
 				<div
 					class="node-shell"
-					style="left:{p.x}px; top:{p.y}px; --nc:{nc}"
+					style="left:{p.x}px; top:{p.y}px; --nc:{nc}; --node-w:{NODE_W}px; --node-h:{NODE_H}px"
 					onfocusin={() => {
 						focusedNodeId = node.id;
 						revealNode(p);
@@ -893,7 +915,10 @@
 						aria-describedby={nodeMovementHelpId}
 					>
 						<span class="sr-only">Open</span>
-						<span class="node-name">{node.name}</span>
+						{#if node.avatar?.startsWith('data:image/')}
+							<img src={node.avatar} alt="" draggable="false" width="30" height="30" />
+						{/if}
+						<span class="node-name" title={node.name}>{node.name}</span>
 						<span class="node-type">{node.type}</span>
 						{#if nodeBadge}
 							<span class="gc-badge-host">
@@ -929,7 +954,9 @@
 		position: absolute;
 		inset: 0;
 		overflow: hidden;
-		background: var(--color-surface);
+		background-color: var(--color-desktop);
+		background-image: radial-gradient(var(--grid-ink) 1px, transparent 1px);
+		background-size: 20px 20px;
 		touch-action: none;
 		user-select: none;
 	}
@@ -987,14 +1014,16 @@
 	   the surface so edges or overlapping nodes cannot obscure labels. */
 	.node {
 		position: relative;
-		display: flex;
-		align-items: center;
-		gap: 6px;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		width: var(--node-w); height: var(--node-h);
 		padding: 5px 10px;
-		background: color-mix(in srgb, var(--nc) 18%, var(--color-surface));
-		border: 1.5px solid color-mix(in srgb, var(--nc) 50%, transparent);
-		border-radius: 6px;
-		box-shadow: 0 0 12px color-mix(in srgb, var(--nc) 12%, transparent);
+		column-gap: 7px;
+		line-height: 1.25;
+		background: color-mix(in srgb, var(--nc) 9%, var(--color-surface));
+		border: 1.5px solid color-mix(in srgb, var(--nc) 68%, var(--color-border));
+		border-radius: 9px;
+		box-shadow: 0 3px 12px #05141622;
 		cursor: grab;
 		font-family: var(--font-ui);
 		font-size: 13px;
@@ -1008,7 +1037,7 @@
 
 	.node-active {
 		border-color: var(--nc);
-		background: color-mix(in srgb, var(--nc) 28%, var(--color-surface));
+		background: color-mix(in srgb, var(--nc) 20%, var(--color-surface));
 		box-shadow: 0 0 16px color-mix(in srgb, var(--nc) 30%, transparent);
 	}
 
@@ -1022,13 +1051,10 @@
 		border-style: dashed;
 	}
 
-	.node-name {
-		font-weight: 600;
-	}
-
-	.node-type {
-		font-size: 11px;
-	}
+	.node:has(img) { grid-template-columns: 30px minmax(0, 1fr); }
+	.node img { grid-row: 1 / 3; align-self: center; border-radius: 50%; pointer-events: none; }
+	.node-name { overflow: hidden; text-overflow: ellipsis; font-weight: 650; color: var(--color-text); }
+	.node-type { font-size: 11px; color: var(--color-text); }
 
 	.gc-overlay-host {
 		display: contents;

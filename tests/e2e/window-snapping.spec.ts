@@ -8,6 +8,12 @@ test.beforeEach(async ({ page }) => {
 	await page.getByTitle('Characters', { exact: true }).click();
 });
 
+async function workspaceHeight(page: Page) {
+	const dock = page.getByRole('navigation', { name: 'Workspace' });
+	await expect(dock).toBeVisible();
+	return (await dock.boundingBox())!.y;
+}
+
 async function dragTo(page: Page, win: Locator, x: number, y: number) {
 	const title = (await win.locator('.titlebar').boundingBox())!;
 	await page.mouse.move(title.x + 60, title.y + title.height / 2);
@@ -18,13 +24,15 @@ async function dragTo(page: Page, win: Locator, x: number, y: number) {
 test('edge and corner previews commit halves and quarters above the taskbar', async ({ page }) => {
 	const win = page.getByRole('dialog', { name: 'Characters', exact: true });
 	const original = (await win.boundingBox())!;
+	const height = await workspaceHeight(page);
+	const half = height / 2;
 	for (const [x, y, expected] of [
-		[1, 300, { x: 0, y: 0, width: 640, height: 676 }],
-		[1279, 300, { x: 640, y: 0, width: 640, height: 676 }],
-		[1, 1, { x: 0, y: 0, width: 640, height: 338 }],
-		[1279, 1, { x: 640, y: 0, width: 640, height: 338 }],
-		[1, 719, { x: 0, y: 338, width: 640, height: 338 }],
-		[1279, 719, { x: 640, y: 338, width: 640, height: 338 }]
+		[1, 300, { x: 0, y: 0, width: 640, height }],
+		[1279, 300, { x: 640, y: 0, width: 640, height }],
+		[1, 1, { x: 0, y: 0, width: 640, height: half }],
+		[1279, 1, { x: 640, y: 0, width: 640, height: half }],
+		[1, 719, { x: 0, y: half, width: 640, height: half }],
+		[1279, 719, { x: 640, y: half, width: 640, height: half }]
 	] as const) {
 		await dragTo(page, win, x, y);
 		await expect(page.locator('.snap-preview')).toBeVisible();
@@ -100,7 +108,7 @@ test('short viewports disable quarters while keeping halves available', async ({
 	const arrange = win.getByRole('combobox', { name: 'Arrange window' });
 	await expect(arrange.locator('option[value="top-left"]')).toHaveJSProperty('disabled', true);
 	await arrange.selectOption('left');
-	expect(await win.boundingBox()).toEqual({ x: 0, y: 0, width: 640, height: 356 });
+	expect(await win.boundingBox()).toEqual({ x: 0, y: 0, width: 640, height: await workspaceHeight(page) });
 });
 
 
@@ -109,7 +117,8 @@ test('a viewport resize recalculates the preview without ending the drag', async
 	await dragTo(page, win, 1, 300);
 	await page.setViewportSize({ width: 1400, height: 800 });
 	await expect(page.locator('.snap-preview')).toBeVisible();
-	expect(await page.locator('.snap-preview').boundingBox()).toEqual({ x: 0, y: 0, width: 700, height: 756 });
+	const expected = { x: 0, y: 0, width: 700, height: await workspaceHeight(page) };
+	expect(await page.locator('.snap-preview').boundingBox()).toEqual(expected);
 	await page.mouse.up();
-	expect(await win.boundingBox()).toEqual({ x: 0, y: 0, width: 700, height: 756 });
+	expect(await win.boundingBox()).toEqual(expected);
 });

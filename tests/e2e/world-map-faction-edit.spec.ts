@@ -74,3 +74,33 @@ test('rename and recolor a faction inline from the sidebar', async ({ page, requ
 		.poll(async () => (await factionById(request, faction.id))?.color, { timeout: 8000 })
 		.toBe('#ef4444');
 });
+
+test('Story home parks unfinished map edits without taking keyboard input', async ({ page, request }) => {
+	await clearAll(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	const map = await (await request.post('/api/maps', { data: { name: 'Coast' } })).json();
+	await request.patch(`/api/maps/${map.id}`, { data: { width: 640, height: 480 } });
+	await page.goto('/app');
+	const openMap = page.getByTitle('World Map', { exact: true });
+	await openMap.click();
+	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	await expect(win.locator('.pixi-stage canvas')).toBeVisible();
+	await win.getByRole('button', { name: 'Add faction' }).click();
+	const draft = win.getByPlaceholder('Faction name');
+	await draft.fill('Harbor guild');
+	const draw = win.getByRole('button', { name: 'Draw region', exact: true });
+	await draw.click();
+	await expect(draw).toHaveAttribute('aria-pressed', 'true');
+	await page.getByRole('button', { name: 'Story home' }).click();
+	await expect(win).toBeHidden();
+	await page.keyboard.press('Escape');
+	await openMap.click();
+	await expect(draft).toHaveValue('Harbor guild');
+	await expect(draw).toHaveAttribute('aria-pressed', 'true');
+	await page.keyboard.press('Escape');
+	await expect(draw).toHaveAttribute('aria-pressed', 'false');
+	await draft.press('Enter');
+	await expect(win.getByRole('button', { name: 'Harbor guild', exact: true })).toBeVisible();
+	const { rows } = await (await request.get('/api/factions')).json();
+	expect(rows.filter((f: { name: string }) => f.name === 'Harbor guild')).toHaveLength(1);
+});

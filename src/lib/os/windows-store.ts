@@ -4,8 +4,7 @@ import type { EntityType } from '$lib/server/db/schema.js';
 import { APP_IDS, type AppId, persistsPosition } from './app-ids.js';
 import { preferences } from './preferences-store.js';
 import { applyPreferencePatch, preferencesOwnershipResolved } from './preferences-sync.js';
-import { clampToViewport } from './context-menu-clamp.js';
-import type { WindowBounds } from './window-snap.js';
+import { fitWindow, type WindowBounds } from './window-snap.js';
 
 // Re-export so existing `import type { AppId } from '$lib/os/windows-store'`
 // call sites (Taskbar, app-catalog, WindowManager) keep working.
@@ -26,6 +25,7 @@ type WindowState = {
 	mapTarget?: { id: string };
 	characterDraft?: boolean;
 	draftSaving?: boolean;
+	parkedEditor?: boolean;
 	x: number;
 	y: number;
 	width: number;
@@ -64,13 +64,13 @@ export const WINDOW_DEFAULTS: Record<AppId, { width: number; height: number }> =
 	'character-editor': { width: 380, height: 480 },
 	'world-map':        { width: 1024, height: 720 },
 	'timeline':         { width: 960, height: 480 },
-	'entity-detail':    { width: 480, height: 480 },
+	'entity-detail':    { width: 620, height: 680 },
 	'wiki':             { width: 980, height: 700 },
 	'story-graph':      { width: 640, height: 500 },
 	'focused-graph':    { width: 640, height: 500 },
 	'whiteboard':       { width: 1000, height: 680 },
 	'notes':            { width: 320, height: 450 },
-	'settings':         { width: 520, height: 400 },
+	'settings':         { width: 720, height: 560 },
 	'story-player':     { width: 280, height: 100 }
 };
 
@@ -130,11 +130,9 @@ function clampOpenGeom(
 	height: number
 ): { x: number; y: number; width: number; height: number } {
 	if (typeof window === 'undefined') return { x, y, width, height };
-	const usableH = Math.max(0, window.innerHeight - readTaskbarHeight());
-	const w = Math.min(width, window.innerWidth);
-	const h = Math.min(height, usableH);
-	const pos = clampToViewport(x, y, w, h, window.innerWidth, usableH);
-	return { x: pos.x, y: pos.y, width: w, height: h };
+	return fitWindow({ x, y, width, height }, {
+		width: window.innerWidth, height: Math.max(0, window.innerHeight - readTaskbarHeight())
+	});
 }
 
 // Session storage is untrusted and may outlive an app version. Only restore
@@ -380,7 +378,13 @@ function createWindowStore() {
 	}
 
 	function minimize(id: string) {
-		patchWindow(id, { minimized: true });
+		patchWindow(id, { minimized: true, parkedEditor: false });
+	}
+
+	function showHome() {
+		// Home is temporary navigation, not a request to discard local forms.
+		// Don't remount windows the user already minimized.
+		update(all => all.map(w => w.minimized ? w : { ...w, minimized: true, parkedEditor: true }));
 	}
 
 	function move(id: string, x: number, y: number) {
@@ -424,13 +428,14 @@ function createWindowStore() {
 	function setAsDefault(id: string): void {
 		const w = get({ subscribe }).find((x) => x.id === id);
 		if (!w || w.maximized) return;
+		const visible = clampOpenGeom(w.x, w.y, w.width, w.height);
 		const geom: { width: number; height: number; x?: number; y?: number } = {
-			width: w.width,
-			height: w.height
+			width: visible.width,
+			height: visible.height
 		};
 		if (persistsPosition(w.appId)) {
-			geom.x = w.x;
-			geom.y = w.y;
+			geom.x = visible.x;
+			geom.y = visible.y;
 		}
 		applyPreferencePatch({ set: { windows: { defaults: { [w.appId]: geom } } } });
 	}
@@ -509,6 +514,7 @@ function createWindowStore() {
 		close,
 		focus,
 		minimize,
+		showHome,
 		maximize,
 		move,
 		resize,

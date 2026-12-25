@@ -1,12 +1,31 @@
 <script lang="ts">
   import CommandPalette from './CommandPalette.svelte';
-  import { ChevronUp } from 'lucide-svelte';
+  import { ChevronUp, House, Users, BookOpen, Notebook, Settings } from 'lucide-svelte';
   import { windowStore, type AppId } from '$lib/os/windows-store.js';
   import { APP_CATALOG, DOCK_ORDER } from '$lib/os/app-catalog.js';
   import { entities } from '$lib/stores/entities.js';
   import { nodeColorFor } from '$lib/relationship-colors.js';
 
+  import constellation from '$lib/assets/springtide/constellation.webp';
+  import hourglass from '$lib/assets/springtide/hourglass.webp';
+  import compass from '$lib/assets/springtide/compass.webp';
+  import quill from '$lib/assets/springtide/quill.webp';
+
   let { storyName, showStories }: { storyName: string; showStories: () => void } = $props();
+
+  const artwork: Partial<Record<AppId, string>> = {
+    'story-graph': constellation, timeline: hourglass, 'world-map': compass, whiteboard: quill
+  };
+  const icons: Partial<Record<AppId, typeof House>> = {
+    'character-editor': Users, wiki: BookOpen, notes: Notebook, settings: Settings
+  };
+  const top = $derived($windowStore.filter(w => !w.minimized).sort((a, b) => b.zIndex - a.zIndex)[0]);
+
+  function showHome() {
+    dismissNow();
+    windowStore.showHome();
+    queueMicrotask(() => document.querySelector<HTMLElement>('.story-index')?.focus());
+  }
 
   // Dock items derived from the shared catalog. Order comes from DOCK_ORDER;
   // when dock customization lands it will resolve from preferences instead.
@@ -127,7 +146,8 @@
     }
     for (const win of $windowStore) {
       // Child appIds (e.g. focused-graph) are hoisted to their parent dock group.
-      const targetAppId = win.characterDraft ? 'character-editor' : APP_CATALOG[win.appId].parent ?? win.appId;
+      const targetAppId = win.characterDraft ? 'character-editor'
+        : win.appId === 'entity-detail' ? 'wiki' : APP_CATALOG[win.appId].parent ?? win.appId;
       const group = map.get(targetAppId);
       if (group) group.windows.push(win);
     }
@@ -141,9 +161,14 @@
       <button class="story-switch" title={storyName} aria-label={`Switch stories: ${storyName}`} aria-haspopup="dialog" onclick={showStories}>
         <span>{storyName}</span><ChevronUp size={16} aria-hidden="true" />
       </button>
+      <button class="dock-btn home" class:current={!top} title="Story home" aria-label="Story home" onclick={showHome}>
+        <House size={17} aria-hidden="true" /><span class="dock-label">Home</span>
+      </button>
       <CommandPalette />
     </div>
     {#each grouped() as group}
+      {@const Icon = icons[group.appId]}
+      {@const art = artwork[group.appId]}
       <!-- Wrap is the hover-zone: covers icon AND popover so cursor travel
            between them doesn't dismiss. Both onmouseenter and onmouseleave
            target this container; the popover renders inside it (above) so
@@ -156,7 +181,9 @@
       >
         <button
           class="dock-btn"
+          class:current={group.windows.some(w => w.id === top?.id)}
           class:has-windows={group.windows.length > 0}
+          aria-label={group.label}
           onclick={() => {
             // Touch / keyboard fallback (mouseenter doesn't fire on touch).
             // Count only windows whose appId matches the group's primary —
@@ -170,8 +197,7 @@
               dismissNow();
             } else if (group.windows.length === 1) {
               const win = group.windows[0];
-              const covered = window.matchMedia('(max-width: 600px)').matches && windowStore.focusedWindow()?.id !== win.id;
-              if (win.minimized || covered) windowStore.focus(win.id);
+              if (win.minimized || (window.matchMedia('(max-width: 600px)').matches && top?.id !== win.id)) windowStore.focus(win.id);
               else windowStore.minimize(win.id);
               dismissNow();
             } else {
@@ -180,6 +206,11 @@
           }}
           title={group.label}
         >
+          {#if Icon}
+            <Icon size={17} aria-hidden="true" />
+          {:else if art}
+            <img class:stars={group.appId === 'story-graph'} src={art} alt="" width="32" height="32" />
+          {/if}
           <span class="dock-label">{group.label}</span>
           {#if group.windows.length > 1}
             <span class="count-badge">{group.windows.length}</span>
@@ -245,23 +276,24 @@
     padding: 0 16px;
   }
 
-  .dock, .dock-tools {
+  .dock {
     display: flex;
-    min-width: 0;
-    gap: 4px;
+    max-width: 100%;
+    gap: clamp(1px, .35vw, 9px);
     align-items: center;
   }
 
+  .dock-tools { display: contents; }
   .story-switch {
     display: flex; align-items: center; justify-content: center; gap: 6px;
-    min-width: 0; max-width: 180px; height: 32px; padding: 0 8px;
+    min-width: 0; max-width: 180px; height: 42px; padding: 0 10px;
     color: var(--color-text); background: var(--color-surface);
-    border: 1px solid var(--color-border); border-radius: 4px;
-    font: 500 12px var(--font-ui);
+    border: 1px solid var(--color-border); border-radius: 8px;
+    font: 400 18px/1.2 var(--font-story);
   }
-  .story-switch:hover { border-color: var(--color-focus); }
+  .story-switch:hover { color: var(--ink-accent); }
   .story-switch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .story-switch :global(svg) { flex: none; color: var(--color-accent); }
+  .story-switch :global(svg) { flex: none; color: var(--ink-accent); }
 
   .dock-item-wrap {
     position: relative;
@@ -272,18 +304,22 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 32px;
-    padding: 0 12px;
+    white-space: nowrap;
+    height: 46px;
+    padding: 0 clamp(6px, .7vw, 13px);
     background: transparent;
     border: none;
-    border-radius: 4px;
-    color: var(--color-text-muted);
-    font-size: 11px;
+    border-radius: 8px;
+    color: var(--color-text);
+    font-weight: 520;
     font-family: var(--font-ui);
     transition: background 0.12s, color 0.12s;
     cursor: pointer;
     position: relative;
   }
+
+  .dock-btn img { width: var(--art-size, 32px); height: var(--art-size, 32px); object-fit: contain; }
+  .dock-btn img.stars { scale: .86; }
 
   .dock-btn:hover {
     background: var(--color-surface);
@@ -295,8 +331,10 @@
     font-weight: 600;
   }
 
+  .dock-btn.current { color: var(--ink-accent); background: var(--wash); }
+  .dock-btn.home { font-weight: 650; }
   .dock-label {
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .active-dot {
@@ -336,6 +374,8 @@
     gap: 2px;
     min-width: 240px;
     max-width: 320px;
+    max-height: calc(100dvh - var(--taskbar-height) - 16px);
+    overflow-y: auto;
     box-shadow: var(--window-shadow);
     z-index: 9001;
   }
@@ -414,12 +454,24 @@
     font-size: 9px;
     flex-shrink: 0;
   }
-  @media (max-width: 1000px) {
-    .taskbar { padding: 2px; }
-    .dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; gap: 2px; }
-    .dock-tools { grid-column: 1 / -1; justify-content: center; }
-    .dock-btn { width: 100%; padding: 0 2px; gap: 2px; }
-    .dock-label { font-size: 11px; }
+  .dock-item-wrap:last-child .window-picker { left: auto; right: 0; transform: none; }
+  @media (max-width: 1450px) {
+    .dock-btn { padding: 0 4px; gap: 4px; --art-size: 25px; }
+    .dock-label { font-size: 12px; }
+    .count-badge { position: absolute; right: -1px; top: -4px; }
+  }
+  @media (max-width: 1280px) {
+    .dock { width: 100%; justify-content: space-evenly; }
+    .dock-btn { min-width: 44px; flex-direction: column; gap: 2px; height: 56px; }
+    .dock-label { font-size: 11px; white-space: nowrap; }
     .window-picker { position: fixed; bottom: var(--taskbar-height); }
+  }
+  @media (max-width: 1000px) {
+    .taskbar { padding: 0 4px; }
+    .dock { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
+    .dock-tools { grid-column: 1 / -1; display: flex; align-items: center; justify-content: center; gap: 4px; }
+    .story-switch { height: 34px; padding: 0 5px; font-size: 15px; }
+    .dock-btn { height: 38px; width: 100%; gap: 1px; padding: 0; --art-size: 22px; }
+    .dock-btn.home { width: 42px; min-width: 42px; }
   }
 </style>

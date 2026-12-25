@@ -1,4 +1,5 @@
 <script lang="ts">
+  import EntryMark from '$lib/components/EntryMark.svelte';
   import { onMount, onDestroy, tick } from 'svelte';
   import { MousePointer2, Hand, StickyNote, Type, Square, Circle, ArrowUpRight, Pencil, Frame, ImagePlus, Link, Undo2, Redo2, Trash2, Copy, Minus, Plus, Maximize, MoreHorizontal, Spline, LockKeyhole } from 'lucide-svelte';
   import { entities } from '$lib/stores/entities.js';
@@ -356,8 +357,24 @@
             {:else if element.type === 'ellipse'}<ellipse cx={element.width / 2} cy={element.height / 2} rx={element.width / 2} ry={element.height / 2} fill="transparent" stroke={element.color} stroke-width="2" />
             {:else if element.type === 'pen' || element.type === 'arrow'}<polyline points={(element.points ?? [{ x: 0, y: element.height }, { x: element.width, y: 0 }]).map(p => `${p.x},${p.y}`).join(' ')} fill="none" stroke={element.color} stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end={element.type === 'arrow' ? 'url(#whiteboard-arrow)' : undefined} />
             {:else if element.type === 'image'}<image href={element.url} width={element.width} height={element.height} preserveAspectRatio="xMidYMid meet" />
-            {:else}<rect width={element.width} height={element.height} rx={element.type === 'sticky' ? 2 : 4} fill={element.type === 'sticky' ? element.color : element.type === 'reference' ? 'var(--color-surface-2)' : 'transparent'} stroke={element.type === 'text' ? 'none' : element.color} stroke-width="1" stroke-dasharray={element.type === 'frame' || element.dashed ? '6 4' : undefined} />{/if}
-            {#if ['sticky', 'text', 'frame', 'rectangle', 'ellipse', 'reference'].includes(element.type)}<foreignObject x="10" y="6" width={Math.max(1, element.width - 20)} height={element.type === 'frame' ? 24 : Math.max(1, element.height - 12)}><div class="element-text" class:sticky={element.type === 'sticky'} style:color={element.type === 'sticky' ? stickyText(element.color) : 'var(--color-text)'}>{#if element.type === 'reference'}<button class="reference-link" disabled={!referenceTarget(element)} onpointerdown={e => e.stopPropagation()} onclick={() => openReference(element)}>{referenceName(element)}</button><small>{element.target?.kind === 'graph' ? 'Focused graph' : element.target?.kind === 'map' ? 'Map' : $entities.find(e => e.id === element.target?.id)?.type ?? 'Deleted entity'}</small>{:else}{element.text}{/if}</div></foreignObject>{/if}
+            {:else}<rect width={element.width} height={element.height} rx={element.type === 'reference' ? 10 : 4} fill={element.type === 'sticky' ? element.color : element.type === 'reference' ? 'var(--color-surface-2)' : 'transparent'} stroke={element.type === 'text' ? 'none' : element.color} stroke-width="1" stroke-dasharray={element.type === 'frame' || element.dashed ? '6 4' : undefined} />{/if}
+            {#if ['sticky', 'text', 'frame', 'rectangle', 'ellipse', 'reference'].includes(element.type)}
+              <foreignObject x="10" y="6" width={Math.max(1, element.width - 20)} height={element.type === 'frame' ? 24 : Math.max(1, element.height - 12)}>
+                <div class="element-text" class:sticky={element.type === 'sticky'} class:reference={element.type === 'reference'}
+                  style:color={element.type === 'sticky' ? stickyText(element.color) : 'var(--color-text)'}>
+                  {#if element.type === 'reference'}
+                    {@const entity = element.target?.kind === 'entity' && $entities.find(e => e.id === element.target?.id)}
+                    {#if entity && element.width >= 160 && element.height >= 48}
+                      <EntryMark type={entity.type} avatar={entity.data?.avatar} size={34} />
+                    {/if}
+                    <div class="reference-body">
+                      <button class="reference-link" disabled={!referenceTarget(element)} onpointerdown={e => e.stopPropagation()} onclick={() => openReference(element)}>{referenceName(element)}</button>
+                      <small>{element.target?.kind === 'graph' ? 'Focused graph' : element.target?.kind === 'map' ? 'Map' : entity ? entity.type : 'Deleted entity'}</small>
+                    </div>
+                  {:else}{element.text}{/if}
+                </div>
+              </foreignObject>
+            {/if}
             </g>
             {#if selected.includes(element.id)}<rect class="selection" x={box.x - 3} y={box.y - 3} width={box.width + 6} height={box.height + 6} fill="none" stroke="var(--color-focus)" stroke-width="2" pointer-events="none" />{#if selected.length === 1 && !isLocked && !['pen', 'arrow', 'connector'].includes(element.type)}<rect data-resize="true" x={element.width - 5} y={element.height - 5} width="10" height="10" fill="var(--color-focus)" style="cursor:nwse-resize" />{/if}{/if}
             {#if isLocked && element.type !== 'connector'}<g transform={`translate(${box.x + box.width - 15},${box.y + 3})`} pointer-events="none"><LockKeyhole size={12} color={element.type === 'sticky' ? stickyText(element.color) : 'var(--color-text)'} /></g>{/if}
@@ -405,16 +422,29 @@
   .board-bar, .create, .tools, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--color-border); }
   .board-bar select { max-width: 240px; }
   .save-state { margin-left: auto; color: var(--color-text-muted); }
-  .tools { gap: 3px; }
-  .tools button span { font-size: 11px; }
+  .tools { gap: 4px; padding-block: 8px; }
+  .tools button { font-size: 13px; border-radius: 7px; min-height: 34px; }
+  .tools button[aria-pressed='true'] { background: var(--wash); color: var(--ink-accent); }
+  .board-bar { padding-block: 9px; font-size: 14px; }
+  .board-bar select { font-weight: 600; }
+  @container work (max-width: 860px) {
+    .tools { flex-wrap: nowrap; overflow-x: auto; }
+    .tools button { flex-shrink: 0; }
+  }
   .file { display: none; }
   .message { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; color: var(--color-danger); }
   .stage { position: relative; flex: 1; min-height: 160px; overflow: hidden; background: var(--color-desktop); }
   svg[role='application'] { display: block; width: 100%; height: 100%; touch-action: none; }
   .element-text { font: 15px var(--font-ui); white-space: pre-wrap; overflow-wrap: anywhere; height: 100%; overflow: hidden; }
   .element-text.sticky { font-weight: 500; }
-  .element-text small { display: block; font-size: 11px; }
-  .reference-link { display: block; border: 0; padding: 0; background: transparent; text-align: left; font: 18px var(--font-display); text-decoration: underline; text-underline-offset: 3px; }
+  .element-text small { display: block; font-size: 12px; color: var(--color-text-muted); }
+  .reference { display: flex; align-items: center; gap: 10px; white-space: normal; }
+  .reference-body { min-width: 0; }
+  .reference-link {
+    display: block; min-height: 24px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border: 0; padding: 0; background: transparent; text-align: left; font: 510 17px var(--font-display);
+  }
+  .reference-link:hover { text-decoration: underline; text-underline-offset: 3px; }
   aside { position: absolute; top: 10px; right: 10px; width: 180px; max-height: calc(100% - 20px); overflow: auto; scrollbar-color: var(--color-border) var(--color-surface); padding: 10px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 4px; display: flex; flex-direction: column; gap: 9px; }
   aside label { flex-direction: column; align-items: stretch; }
   aside textarea { min-height: 70px; resize: vertical; }

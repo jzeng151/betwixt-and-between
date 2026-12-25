@@ -10,6 +10,7 @@
 
 <script lang="ts">
   import type { Entity } from '$lib/stores/entities.js';
+  import EntryMark from '$lib/components/EntryMark.svelte';
   import { getEntityTypeColor } from '$lib/entity-type-colors.js';
 
   interface Props {
@@ -120,7 +121,9 @@
           onclick={() => onSelect?.(char.id)}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelect?.(char.id); }}
         >
-          <span class="palette-dot" style="background: {colorFor(char, idx)}" aria-hidden="true"></span>
+          <span class="palette-portrait" style:border-color={colorFor(char, idx)}>
+            <EntryMark type="Character" avatar={char.data?.avatar} />
+          </span>
           <span class="palette-name">{char.name}</span>
           <span class="palette-grip" aria-hidden="true">⋮⋮</span>
         </div>
@@ -223,7 +226,7 @@
   .palette-search-input {
     width: 100%;
     box-sizing: border-box;
-    background: var(--color-surface-1, #13151c);
+    background: var(--color-surface);
     border: 1px solid var(--color-border, #2a2d35);
     border-radius: 5px;
     color: var(--color-text, #e8e0d0);
@@ -252,7 +255,7 @@
     border-bottom: none;
   }
   .palette-label {
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--color-text);
     margin-bottom: 10px;
@@ -312,9 +315,8 @@
   /* Already-placed entities get a subtle greyed treatment so the writer can
      see who's still missing from the timeline at a glance. They remain
      draggable (per the locked design — drag-again creates a gap). */
-  .palette-item.placed {
-    opacity: 0.55;
-  }
+  .palette-item.placed .palette-name { color: var(--color-text-muted); }
+  .palette-portrait { display: flex; border: 2px solid; border-radius: 50%; pointer-events: none; }
   .palette-dot {
     width: 8px;
     height: 8px;

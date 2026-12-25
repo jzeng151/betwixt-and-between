@@ -78,10 +78,14 @@
 <style>
 	.grid-settings {
 		position: absolute;
-		top: calc(100% + 6px);
+		/* Below all toolbar rows when possible; overlap them on short maps so
+		   the form still has room to scroll to Save and Cancel. */
+		--available: calc(100cqh - var(--toolbar-top) - 10px);
+		--offset: clamp(0px, var(--available) - 160px, var(--toolbar-height) + 6px);
+		top: var(--offset);
 		left: 0;
 		width: min(320px, calc(100cqw - 80px));
-		max-height: calc(100cqh - 80px);
+		max-height: calc(var(--available) - var(--offset));
 		overflow-y: auto;
 		box-sizing: border-box;
 		padding: 16px;

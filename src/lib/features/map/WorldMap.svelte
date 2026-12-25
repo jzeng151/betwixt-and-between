@@ -360,18 +360,19 @@
 		return result;
 	});
 
+	// Parked maps remain mounted, so even drawing shortcuts need an owner.
+	function ownsMapShortcuts() {
+		const focused = windowStore.focusedWindow();
+		return windowId ? focused?.id === windowId : focused?.appId === 'world-map';
+	}
+
 	// Ctrl/Cmd+Z = undo, Ctrl/Cmd+Shift+Z or Ctrl+Y = redo. Scoped to the
 	// focused World Map window so the shortcut doesn't undo map events while
 	// the user is working in another app, and ignored while typing in a field.
 	function handleMapKeydown(e: KeyboardEvent) {
 		if (!activeMapId) return;
 		if (mapLoading || mapTransitionActive) return;
-		// Scope to THIS window instance. Multiple world-map windows can be open
-		// (default + location-specific), each with its own handler + activeMapId;
-		// comparing the focused window's id (not just appId) ensures only the
-		// focused map undoes/redoes. Falls back to appId when windowId is unset.
-		const focused = windowStore.focusedWindow();
-		if (windowId ? focused?.id !== windowId : focused?.appId !== 'world-map') return;
+		if (!ownsMapShortcuts()) return;
 		const target = e.target as HTMLElement | null;
 		if (
 			target &&
@@ -1312,6 +1313,7 @@
 	let placementAuthoringOpen = $state(false);
 	let gridSettingsOpen = $state(false);
 	let toolbarHeight = $state(0);
+	let stageHeight = $state(0);
 	let gridEditing = $derived(gridSettingsOpen || $mapGeometrySaving.has(activeMapId ?? ''));
 
 	// True while ANY authoring form/flow OR canvas interaction is open. Cycling must
@@ -2418,6 +2420,7 @@
 	<div
 		class="map-wrapper"
 		style:--toolbar-height={`${toolbarHeight}px`}
+		style:--stage-height={`${stageHeight}px`}
 		class:has-breadcrumb={breadcrumbAncestors.length > 0 && activeMap}
 		onpointerdowncapture={pinOnMapInteraction}
 		onfocusincapture={pinOnMapInteraction}
@@ -2477,6 +2480,7 @@
 		     ASSET_DRAG_MIME filter rejects accidental file drops. -->
 		<div
 			class="pixi-drop-target"
+			bind:clientHeight={stageHeight}
 			role="region"
 			aria-label="Map canvas drop zone"
 			ondragover={handleAssetDragOver}
@@ -2649,6 +2653,7 @@
 					onCanvasClick={handleCanvasClick}
 				/>
 				<PixiPolygonDraw
+					{ownsMapShortcuts}
 					bind:active={pixiDrawingActive}
 					seedPoint={pixiDrawSeed}
 					{activeMap}
@@ -2702,7 +2707,7 @@
 				DRAWING · ESC TO EXIT · DBL-CLICK OR SNAP TO CLOSE
 			</div>
 		{/if}
-		<MapSidebar {activeMapId} {activeMap} />
+		<MapSidebar {activeMapId} {activeMap} {ownsMapShortcuts} compact={stageHeight - toolbarHeight < 120} />
 		{#if hasCanvas}
 			<!-- Slice 4 PR-F (DS4) — unified tool bar. Single entry point for
 			     Select/Brush/Place/Move; the palettes below are detail panels
@@ -2800,6 +2805,7 @@
 				     tool — the unified tool bar owns on/off + undo/redo, so this panel
 				     carries just the biome picker + size selector. -->
 				<BrushPalette
+					{ownsMapShortcuts}
 					biome={brushBiome}
 					size={brushSize}
 					onSetBiome={(b) => (brushBiome = b)}
@@ -2928,6 +2934,7 @@
 	.blank-canvas-form input { width: 80px; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 4px; padding: 6px; }
 
 	.map-wrapper {
+		--toolbar-top: 8px;
 		position: relative;
 		container-type: size;
 		width: 100%;
@@ -2968,7 +2975,7 @@
 
 	:global(.map-toolbar) {
 		position: absolute;
-		top: 8px;
+		top: var(--toolbar-top);
 		left: 60px;
 		z-index: 1000;
 		display: flex;
@@ -2985,16 +2992,13 @@
 
   @media (max-width: 600px) {
     .map-wrapper :global(.map-toolbar) { right: 4px; flex-wrap: wrap; }
-    /* Layer controls must start below every row of the wrapped toolbar. */
-    .map-wrapper :global(.map-sidebar) { top: calc(16px + var(--toolbar-height)); }
-    .map-wrapper.has-breadcrumb :global(.map-sidebar) { top: calc(44px + var(--toolbar-height)); }
     .map-wrapper :global(.map-toolbar > *) { max-width: 100%; }
   }
 
-	.map-wrapper.has-breadcrumb :global(.map-toolbar) {
+	.map-wrapper.has-breadcrumb {
 		/* Breadcrumb bar sits in normal flow above the canvas; nudge the
 		   absolutely-positioned toolbar below it so the two don't overlap. */
-		top: 36px;
+		--toolbar-top: 36px;
 	}
 
 	:global(.map-switcher),

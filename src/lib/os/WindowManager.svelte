@@ -86,7 +86,7 @@
   <Window
     id={win.id}
     title={win.characterDraft ? 'New Character' : windowTitle(win.appId, win.entityId)}
-    keepMounted={win.characterDraft}
+    keepMounted={win.characterDraft || win.parkedEditor}
     closeDisabled={win.draftSaving}
     x={win.x}
     y={win.y}

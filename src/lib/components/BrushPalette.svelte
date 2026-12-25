@@ -29,10 +29,11 @@
 	interface Props {
 		biome: string;
 		size: 1 | 3 | 5;
+		ownsMapShortcuts: () => boolean;
 		onSetBiome: (biome: string) => void;
 		onSetSize: (size: 1 | 3 | 5) => void;
 	}
-	let { biome, size, onSetBiome, onSetSize }: Props = $props();
+	let { biome, size, ownsMapShortcuts, onSetBiome, onSetSize }: Props = $props();
 
 	let manifest = $state<TerrainManifest | null>(null);
 	onMount(async () => {
@@ -69,7 +70,7 @@
 
 <svelte:window
 	onkeydown={(e) => {
-		if (e.key === 'Escape' && openType) openType = null;
+		if (e.key === 'Escape' && openType && ownsMapShortcuts()) openType = null;
 	}}
 />
 

@@ -57,7 +57,7 @@ for (const mode of ['draft', 'new', 'view', 'edit'] as const) {
         await win.locator('.entity-detail-body textarea').scrollIntoViewIfNeeded();
         await expect(win.locator('.entity-detail-body textarea')).toBeInViewport({ ratio: 0.99 });
       }
-      const last = mode === 'view' ? win.locator('summary') : win.getByRole('button', {
+      const last = mode === 'view' ? win.locator('summary.note-summary') : win.getByRole('button', {
         name: mode === 'draft' ? '+ Add note' : 'Delete character'
       });
       // Scroll the entry itself via the keyboard (not the outer desktop).

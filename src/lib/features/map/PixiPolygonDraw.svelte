@@ -38,12 +38,14 @@
 
 	let {
 		active = $bindable(false),
+		ownsMapShortcuts,
 		seedPoint = null,
 		activeMap = null,
 		onCommit,
 		onCancel
 	}: {
 		active?: boolean;
+		ownsMapShortcuts: () => boolean;
 		// Optional first vertex captured at the moment the user picked
 		// "Draw region here" from the context menu. When set, the polygon
 		// starts with this vertex already placed.
@@ -221,6 +223,7 @@
 			commit();
 		};
 		windowKeyDown = (e: KeyboardEvent) => {
+			if (!ownsMapShortcuts() || e.defaultPrevented) return;
 			if (e.key === 'Escape') {
 				e.preventDefault();
 				cancel();

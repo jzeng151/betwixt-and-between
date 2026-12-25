@@ -39,6 +39,7 @@
 		readOnly?: boolean;
 	}
 	const { entityId, readOnly = false }: Props = $props();
+	const motivationId = $props.id();
 
 	function readData(data: Record<string, unknown> | undefined): Record<string, string> {
 		return (data ?? {}) as Record<string, string>;
@@ -187,29 +188,31 @@
 
 		{#if saveError}<p class="save-error">{saveError}</p>{/if}
 
-		<CharacterRelationshipsSection
-					{entityId}
-					{readOnly}
-					draft={!!draft}
-			onError={(msg) => (saveError = msg)}
-		/>
-
-		<hr class="divider" />
+		{#if draft}
+			<p class="draft-hint">Choose Done to save this character and their notes. You can add relationships after saving.</p>
+		{:else}
+			<div class="connections">
+				<CharacterRelationshipsSection {entityId} {readOnly} onError={(msg) => (saveError = msg)} />
+			</div>
+		{/if}
 
 		<div class="details">
-			<CharacterTimelinePrefs
-				{entityId}
-				bind:color
-				bind:timelineLabel
-				bind:notes
-				{readOnly}
-				onSaveAll={saveAll}
-			/>
+			{#snippet timelineFields()}
+				<CharacterTimelinePrefs {entityId} bind:color bind:timelineLabel bind:notes {readOnly} onSaveAll={saveAll} />
+			{/snippet}
+			{#if readOnly}
+				<details class="timeline-fields">
+					<summary>Timeline appearance</summary>
+					<div class="fields">{@render timelineFields()}</div>
+				</details>
+			{:else}
+				{@render timelineFields()}
+			{/if}
 
-			<label class="field-label" for="char-motivation">Motivation</label>
 			{#if !readOnly}
+				<label class="field-label" for={motivationId}>Motivation</label>
 				<textarea
-					id="char-motivation"
+					id={motivationId}
 					class="field-textarea"
 					placeholder="What drives this character?"
 					bind:value={motivation}
@@ -217,6 +220,7 @@
 					rows="3"
 				></textarea>
 			{:else}
+				<span class="field-label">Motivation</span>
 				<p class="field-display" class:field-empty={!motivation}>
 					{motivation || 'Not set.'}
 				</p>
@@ -245,10 +249,25 @@
 		min-height: 0;
 	}
 
-	.divider {
-		border: none;
-		border-top: 1px solid var(--color-border, #2a2d35);
-		margin: 8px 0 0;
+	.draft-hint { font-size: 13px; line-height: 1.5; color: var(--color-text-muted); }
+	.connections { display: grid; gap: 14px; }
+	.view-mode .connections { display: flex; flex-wrap: wrap; gap: 18px 36px; }
+	.view-mode .connections:not(:has(:global(.rel-group))) { display: none; }
+	.view-mode .field-display { font: 460 19px/1.45 var(--font-display); }
+	.view-mode .field-label { color: var(--ink-accent); font-size: 13px; }
+	.timeline-fields { order: 1; margin-top: 10px; color: var(--color-text-muted); }
+	.timeline-fields summary { width: fit-content; padding: 5px 0; cursor: pointer; font-size: 13px; }
+	.fields { display: grid; gap: 8px; margin-top: 8px; }
+	@container article (min-width: 680px) {
+		.char-detail { padding: 26px 5cqw; gap: 24px; }
+		.char-detail.view-mode {
+			display: grid; grid-template-columns: minmax(220px, 32%) minmax(0, 1fr);
+			column-gap: 4cqw; align-items: start;
+		}
+		.view-mode .connections { grid-column: 1 / -1; grid-row: 2; padding: 18px 22px; background: var(--color-surface-2); border-radius: 12px; }
+		.view-mode .details { grid-column: 2; grid-row: 1; padding: 8px 0 0 4cqw; border-left: 1px solid var(--color-border); }
+		.view-mode .field-display { font-size: clamp(20px, 2.3cqw, 28px); }
+		.view-mode .save-error { grid-column: 1 / -1; }
 	}
 
 	.details {

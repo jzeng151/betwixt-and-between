@@ -227,23 +227,24 @@ test.describe('Wiki — body + in-window navigation (slice 7)', () => {
 		await page.goto('/app');
 	});
 
-	test('Body field renders below structured fields for non-Note entities', async ({
+	test('Wiki labels character prose Biography and location prose Body below the structured fields', async ({
 		page,
 		request
 	}) => {
 		await request.post('/api/entities', { data: { type: 'Character', name: 'Aragorn' } });
+		await request.post('/api/entities', { data: { type: 'Location', name: 'Edoras' } });
 		await page.goto('/app');
 
 		await page.click('button[title="Wiki"]');
 		const win = page.locator('.window[aria-label="Wiki"]');
-		await win.locator('.entry', { hasText: 'Aragorn' }).click();
-
-		// Body section present with hairline divider + 'Body' eyebrow.
-		const bodySection = win.locator('.entity-detail-body');
-		await expect(bodySection).toBeVisible();
-		await expect(bodySection).not.toHaveClass(/no-divider/);
-		await expect(bodySection.locator('.body-eyebrow')).toHaveText('Body');
-		await expect(bodySection.locator('.body-divider')).toBeVisible();
+		for (const [name, label] of [['Aragorn', 'Biography'], ['Edoras', 'Body']]) {
+			await win.locator('.entry', { hasText: name }).click();
+			const bodySection = win.locator('.entity-detail-body');
+			await expect(bodySection).toBeVisible();
+			await expect(bodySection).not.toHaveClass(/no-divider/);
+			await expect(bodySection.locator('.body-eyebrow')).toHaveText(label);
+			await expect(bodySection.locator('.body-divider')).toBeVisible();
+		}
 	});
 
 	test('saving Markdown in Body preserves formatting and entity chips after reload', async ({

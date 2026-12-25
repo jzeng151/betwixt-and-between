@@ -83,11 +83,10 @@ describe('radialLayout', () => {
     }
   });
 
-  it('preserves NODE_W and NODE_H on every output entry', () => {
+  it('seeds every position at the rendered graph node size', () => {
     const out = radialLayout(new Set([FOCAL]), [FOCAL, A, B]);
     for (const id of [FOCAL, A, B]) {
-      expect(out[id].w).toBeGreaterThan(0);
-      expect(out[id].h).toBeGreaterThan(0);
+      expect(out[id]).toMatchObject({ w: 142, h: 42 });
     }
   });
 
