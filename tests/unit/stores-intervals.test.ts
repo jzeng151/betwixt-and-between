@@ -43,6 +43,17 @@ describe('intervals store', () => {
 		expect(get(intervals)).toEqual(fixture);
 	});
 
+	it('does not rewind the timeline when an older load finishes last', async () => {
+		const older = Promise.withResolvers<Response>();
+		const current = mkInterval({ endPosition: 4 });
+		globalThis.fetch = vi.fn().mockReturnValueOnce(older.promise).mockImplementationOnce(() => mkResponse([current]));
+		const loading = intervals.load();
+		await intervals.load();
+		older.resolve(Response.json([mkInterval()]));
+		await loading;
+		expect(get(intervals)).toEqual([current]);
+	});
+
 	it('load() throws and preserves store on non-OK response', async () => {
 		// Seed the store via a successful load.
 		const seeded = [mkInterval({ id: 'seed' })];
@@ -74,6 +85,7 @@ describe('intervals store', () => {
 			'/api/intervals',
 			expect.objectContaining({
 				method: 'POST',
+				body: JSON.stringify({ entityId: 'ent1', startActId: 'act1', endActId: 'act1' }),
 				headers: expect.objectContaining({ 'Content-Type': 'application/json' })
 			})
 		);
@@ -91,20 +103,55 @@ describe('intervals store', () => {
 		expect(get(intervals).length).toBe(before);
 	});
 
-	it('updateInterval() PATCHes and replaces the row', async () => {
-		// Seed
-		globalThis.fetch = vi.fn(() => mkResponse([mkInterval({ id: 'a', endPosition: 2.0 })])) as unknown as typeof fetch;
+	it('updateInterval() replaces the requested range and removes only absorbed bars', async () => {
+		const a = mkInterval({ id: 'a' });
+		const b = mkInterval({ id: 'b', startPosition: 2.5, endPosition: 3 });
+		const other = mkInterval({ id: 'c', entityId: 'ent2' });
+		const updated = { ...a, endActId: 'act2', endPosition: 3 };
+		const send = vi.fn().mockImplementationOnce(() => mkResponse([a, b, other]))
+			.mockImplementationOnce(() => mkResponse({ ...updated, absorbed: ['b'] }));
+		globalThis.fetch = send;
 		await intervals.load();
-
-		// Now patch
-		const updated = mkInterval({ id: 'a', endPosition: 3.0 });
-		globalThis.fetch = vi.fn(() => mkResponse(updated)) as unknown as typeof fetch;
 		const result = await intervals.updateInterval('a', { endActId: 'act2' });
+		expect(send).toHaveBeenCalledWith('/api/intervals/a', expect.objectContaining({
+			method: 'PATCH', body: JSON.stringify({ endActId: 'act2' })
+		}));
+		expect(result).toEqual(updated);
+		expect(get(intervals)).toEqual([updated, other]);
+	});
 
-		expect(result.endPosition).toBeCloseTo(3.0);
-		const all = get(intervals);
-		expect(all).toHaveLength(1);
-		expect(all[0].endPosition).toBeCloseTo(3.0);
+	it('keeps a merge when an earlier refresh also brings new bars', async () => {
+		const a = mkInterval({ id: 'a' });
+		const b = mkInterval({ id: 'b', startPosition: 2.5, endPosition: 3 });
+		const other = mkInterval({ id: 'c', entityId: 'ent2' });
+		const merged = { ...a, endPosition: 3 };
+		const snapshot = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockImplementationOnce(() => mkResponse([a, b]))
+			.mockReturnValueOnce(snapshot.promise)
+			.mockImplementationOnce(() => mkResponse({ ...merged, absorbed: ['b'] }));
+		await intervals.load();
+		const loading = intervals.load();
+		await intervals.updateInterval('a', { endPosition: 2.75 });
+		snapshot.resolve(Response.json([a, b, other]));
+		await loading;
+		expect(get(intervals)).toEqual([merged, other]);
+	});
+
+	it('preserves a creation and deletion while refreshing the other ranges', async () => {
+		const a = mkInterval({ id: 'a' });
+		const b = mkInterval({ id: 'b', entityId: 'ent2' });
+		const snapshot = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockImplementationOnce(() => mkResponse([a]))
+			.mockReturnValueOnce(snapshot.promise)
+			.mockImplementationOnce(() => mkResponse(b))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		await intervals.load();
+		const loading = intervals.load();
+		await intervals.createInterval({ entityId: 'ent2', startActId: 'act1', endActId: 'act1' });
+		await intervals.deleteInterval('a');
+		snapshot.resolve(Response.json([a]));
+		await loading;
+		expect(get(intervals)).toEqual([b]);
 	});
 
 	it('deleteInterval() optimistically removes the row, calls DELETE', async () => {

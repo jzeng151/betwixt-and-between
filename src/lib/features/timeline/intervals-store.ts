@@ -43,11 +43,27 @@ type UpdateIntervalInput = Partial<{
 function createIntervalStore() {
 	const { subscribe, set, update } = writable<Interval[]>([]);
 
+	// Only the newest load may publish. Replay edits that landed during it
+	// so a late snapshot keeps unrelated rows without undoing a merge.
+	type Change = (rows: Interval[]) => Interval[];
+	let loading: Change[] | null = null;
+	const removals = new Set<Change>();
+	function apply(change: Change) {
+		loading?.push(change);
+		update(change);
+	}
+
 	async function load() {
-		const res = await storyFetch('/api/intervals');
-		if (!res.ok) throw new Error(`intervals.load failed: ${res.status} ${await errorMessage(res)}`);
-		const data: Interval[] = await res.json();
-		set(data);
+		const changes = [...removals];
+		loading = changes;
+		try {
+			const res = await storyFetch('/api/intervals');
+			if (!res.ok) throw new Error(`intervals.load failed: ${res.status} ${await errorMessage(res)}`);
+			const data: Interval[] = await res.json();
+			if (loading === changes) set(changes.reduce((rows, change) => change(rows), data));
+		} finally {
+			if (loading === changes) loading = null;
+		}
 	}
 
 	async function createInterval(input: CreateIntervalInput): Promise<Interval> {
@@ -58,7 +74,7 @@ function createIntervalStore() {
 		});
 		if (!res.ok) throw new Error(await errorMessage(res));
 		const created: Interval = await res.json();
-		update((all) => [...all, created]);
+		apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 		return created;
 	}
 
@@ -80,7 +96,7 @@ function createIntervalStore() {
 		const updated: Interval = { ...body };
 		// strip the helper field so the store entries match the Interval type
 		delete (updated as Interval & { absorbed?: string[] }).absorbed;
-		update((all) =>
+		apply((all) =>
 			all
 				.filter((i) => !absorbed.has(i.id))
 				.map((i) => (i.id === id ? updated : i))
@@ -104,20 +120,18 @@ function createIntervalStore() {
 	}
 
 	async function deleteInterval(id: string): Promise<void> {
-		update((all) => all.filter((i) => i.id !== id));
-		let res: Response;
+		const remove: Change = (all) => all.filter((row) => row.id !== id);
+		removals.add(remove);
+		apply(remove);
 		try {
-			res = await storyFetch(`/api/intervals/${id}`, { method: 'DELETE' });
+			const res = await storyFetch(`/api/intervals/${id}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error(await errorMessage(res));
 		} catch (err) {
-			// Network error before any response — the optimistic remove would
-			// otherwise hide the row forever. Re-sync from the server and rethrow.
+			removals.delete(remove);
 			await load();
 			throw err;
 		}
-		if (!res.ok) {
-			await load();
-			throw new Error(await errorMessage(res));
-		}
+		removals.delete(remove);
 	}
 
 	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt };
