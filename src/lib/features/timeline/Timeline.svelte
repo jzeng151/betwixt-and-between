@@ -613,7 +613,7 @@
 					</div>
 				{/each}
 
-				<PlayheadOverlay {trackWidthPx} actCount={N} {posToFrac} />
+				<PlayheadOverlay {trackWidthPx} actCount={N} {sceneBoundaries} {posToFrac} />
 			</div>
 		</div>
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Timeline from '$lib/features/timeline/Timeline.svelte';
 import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 import { get } from 'svelte/store';
-import { playhead } from '$lib/features/timeline/playhead-store.js';
+import { isPlaying, playhead } from '$lib/features/timeline/playhead-store.js';
 
 vi.mock('$lib/components/EntityDetail.svelte', () => ({ pendingEditMode: new Set() }));
 
@@ -72,4 +72,33 @@ it('explains how to keep a location bright at the current moment', async () => {
 	const view = await openTimeline();
 	await fireEvent.click(view.getByRole('button', { name: 'What is Spotlight?' }));
 	expect(view.getByRole('dialog')).toHaveTextContent(/World Map dims locations.*timeline range.*this moment/i);
+});
+
+it('pauses playback when the writer grabs the playhead', async () => {
+	const view = await openTimeline();
+	playhead.play(2, [0, 0.5, 1, 2]);
+	const line = await view.findByRole('slider', { name: 'Spotlight position' });
+	expect(get(isPlaying)).toBe(true);
+	await fireEvent.pointerDown(line, { clientX: 0 });
+	await fireEvent.pointerMove(window, { clientX: 300 });
+	await fireEvent.pointerUp(window);
+	expect(get(isPlaying)).toBe(false);
+	expect(get(playhead)).toBeCloseTo(1);
+});
+
+it('steps a focused playhead by scene and leaves modified arrows alone', async () => {
+	playhead.scrubTo(0);
+	const view = await openTimeline();
+	const line = await view.findByRole('slider', { name: 'Spotlight position' });
+	line.focus();
+	await fireEvent.keyDown(line, { key: 'ArrowRight', altKey: true });
+	expect(get(playhead)).toBe(0);
+	await fireEvent.keyDown(line, { key: 'ArrowRight' });
+	expect(line).toHaveAttribute('aria-valuenow', '0.5');
+	await fireEvent.keyDown(line, { key: 'ArrowLeft' });
+	expect(get(playhead)).toBe(0);
+	await fireEvent.keyDown(line, { key: 'End' });
+	expect(get(playhead)).toBe(2);
+	await fireEvent.keyDown(line, { key: 'Home' });
+	expect(get(playhead)).toBe(0);
 });

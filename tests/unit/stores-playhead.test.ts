@@ -1,12 +1,39 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { playhead, intervalContainsT } from '../../src/lib/features/timeline/playhead-store.js';
+import { playhead, intervalContainsT, isPlaying, secondsPerScene } from '../../src/lib/features/timeline/playhead-store.js';
 
 beforeEach(async () => {
 	playhead.dismiss();
 });
 
 describe('playhead store', () => {
+	it('advances one boundary per tick, stops at the end and restarts from zero', () => {
+		vi.useFakeTimers();
+		const speed = get(secondsPerScene);
+		try {
+			secondsPerScene.set(0.5);
+			playhead.play(2, [0, 0.5, 1, 2]);
+			vi.advanceTimersByTime(499);
+			expect(get(playhead)).toBe(0);
+			vi.advanceTimersByTime(1);
+			expect(get(playhead)).toBe(0.5);
+			vi.advanceTimersByTime(500);
+			expect(get(playhead)).toBe(1);
+			expect(get(isPlaying)).toBe(true);
+			vi.advanceTimersByTime(500);
+			expect(get(playhead)).toBe(2);
+			expect(get(isPlaying)).toBe(false);
+			playhead.play(2, [0, 0.5, 1, 2]);
+			playhead.pause();
+			vi.advanceTimersByTime(1000);
+			expect(get(playhead)).toBe(0);
+		} finally {
+			playhead.dismiss();
+			secondsPerScene.set(speed);
+			vi.useRealTimers();
+		}
+	});
+
 	it('starts idle (null)', () => {
 		expect(get(playhead)).toBeNull();
 	});
