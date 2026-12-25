@@ -927,6 +927,15 @@ async function recomputeRelationshipBoundsAll(
 // carry no user_id.
 // =============================================================================
 
+// Immediately preceding double for a positive position. A fixed epsilon can
+// skip over an authored time, or round straight back to the same boundary.
+function previousPosition(t: number): number {
+	const bits = new DataView(new ArrayBuffer(8));
+	bits.setFloat64(0, t);
+	bits.setBigUint64(0, bits.getBigUint64(0) - 1n);
+	return bits.getFloat64(0);
+}
+
 type TPositionAction =
 	| { kind: 'reproject'; newT: number }
 	| { kind: 'delete' }
@@ -938,13 +947,17 @@ function classifyTPosition(
 	cache: RecomputeCache
 ): TPositionAction {
 	if (!Number.isFinite(t)) return { kind: 'skip' };
-	const oldIdx = Math.floor(t);
+	const oldIdx = t === preSnapshot.size ? t - 1 : Math.floor(t);
 	const actId = preSnapshot.get(oldIdx);
 	if (!actId) return { kind: 'skip' };
 	const newIdx = cache.actIndex.get(actId);
 	if (newIdx === undefined) return { kind: 'delete' };
 	const frac = t - oldIdx;
-	return { kind: 'reproject', newT: newIdx + frac };
+	// A moved ending belongs just inside its act, not at the next opening.
+	const end = newIdx + 1;
+	const atStoryEnd = frac === 1 && end === cache.actIndex.size;
+	const newT = newIdx + frac;
+	return { kind: 'reproject', newT: newT < end || atStoryEnd ? newT : previousPosition(end) };
 }
 
 // Defense-in-depth helper. The SELECT JOIN through worldMaps.storyId scopes

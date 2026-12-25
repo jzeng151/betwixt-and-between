@@ -46,6 +46,38 @@ beforeEach(async () => {
 });
 
 describe('Map history across act changes', () => {
+	it('keeps the exact story end with its act, ahead of the next opening, even on a second reorder', async () => {
+		const [end, opening] = await db.insert(mapAnchors).values([
+			{ worldMapId, tPosition: 3, stateJsonb: { cells: [cell(3)] } },
+			{ worldMapId, tPosition: 0, stateJsonb: { cells: [cell(0)] } }
+		]).returning();
+		await db.insert(mapEvents).values([paint(3, 4), paint(2.75, 1)]);
+		expect((await PATCH(request(acts.act2, { position: 0 }))).status).toBe(200);
+		const after = await history();
+		expect(after.anchors.slice(1).map((a) => a.id)).toEqual([end.id, opening.id]);
+		expect(after.events[0].tPosition).toBe(0.75);
+		expect(after.events[1].tPosition).toBe(after.anchors[1].tPosition);
+		expect(after.anchors[1].tPosition).toBeLessThan(1);
+		expect(after.anchors[1].tPosition).toBeCloseTo(1, 12);
+		expect(after.frame(1).cells).toEqual([cell(0)]);
+		expect((await PATCH(request(acts.act2, { position: 1 }))).status).toBe(200);
+		const again = await history();
+		expect(again.anchors[2].id).toBe(end.id);
+		expect(again.anchors[2].tPosition).toBeLessThan(2);
+		expect(again.anchors[2].tPosition).toBeCloseTo(2, 12);
+		expect(again.events[1].tPosition).toBe(again.anchors[2].tPosition);
+	});
+
+	it('shifts a snapshot and event at the end of the surviving last act on delete', async () => {
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 3, stateJsonb: { cells: [cell(3)] } });
+		await db.insert(mapEvents).values(paint(3, 4));
+		expect((await DELETE(request(acts.act1))).status).toBe(204);
+		const after = await history();
+		expect(after.anchors[1].tPosition).toBe(2);
+		expect(after.events[0].tPosition).toBe(2);
+		expect(after.frame(2).cells).toEqual([cell(3)]);
+	});
+
 	it.each(['reorder', 'delete'])('drops only this story’s automatic checkpoints on %s', async (change) => {
 		const other = await seedTestUser(db);
 		const [otherMap] = await db.insert(worldMaps).values({ storyId: other.id, name: 'Other' }).returning();
