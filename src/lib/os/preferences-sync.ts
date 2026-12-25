@@ -26,6 +26,8 @@ import {
 	preferences,
 	migrateAndMerge,
 	PreferencesVersionError,
+	PreferencesMigrationError,
+	getCacheError,
 	versionError,
 	getStoredOwner,
 	setStoredOwner
@@ -288,9 +290,8 @@ async function hydratePreferencesNow(): Promise<void> {
 	try {
 		merged = migrateAndMerge(body.data);
 	} catch (e) {
-		if (e instanceof PreferencesVersionError) {
-			// Server holds a newer-shape blob (another device on a newer build).
-			// Suppress writes; surface "update the app". Do NOT PATCH a downgrade.
+		if (e instanceof PreferencesVersionError || e instanceof PreferencesMigrationError) {
+			// Never PATCH over a server copy we could not read.
 			versionError.set(e);
 			serverVersion = 0;
 			hydrating = false;
@@ -303,11 +304,8 @@ async function hydratePreferencesNow(): Promise<void> {
 	serverProfileId = typeof body.profileId === 'string' ? body.profileId : null;
 	_profileId.set(serverProfileId);
 	hasHydratedOnce = true; // a real server blob has now reconciled — switch/create are safe
-	// A current server blob hydrated cleanly — if a too-new localStorage payload
-	// had tripped downgrade protection at boot, clear it now so localStorage
-	// write-through resumes and the stale payload stops re-firing every reload
-	// (codex). No-op on the happy path (already null).
-	versionError.set(null);
+	const cacheError = getCacheError();
+	versionError.set(cacheError);
 	// User-scoped cache (codex P1): the store boots from the single global
 	// localStorage key BEFORE the request identifies who is signed in, so on a
 	// shared browser the *previous* user's prefs are sitting in the store. Compare
@@ -330,6 +328,13 @@ async function hydratePreferencesNow(): Promise<void> {
 	// (a) win in reapplyOntoBase below and (b) flush up to the now-claimed row.
 	// Only deltas, so keys the user never touched keep tracking future defaults.
 	// NOT for a foreign cache — that would import another user's prefs.
+	if (body.initialized === false && !foreignCache && cacheError) {
+		// Initializing from fallback defaults would skip the real import on upgrade.
+		serverVersion = 0;
+		hydrating = false;
+		_status.set('stale-app');
+		return;
+	}
 	if (body.initialized === false && !foreignCache) {
 		const delta = diffFromBase(PREFERENCES_DEFAULTS, get(preferences));
 		// Always queue at least the schemaVersion stamp — even with an empty delta —
@@ -364,7 +369,7 @@ async function hydratePreferencesNow(): Promise<void> {
 
 	// Claim the cache for the signed-in user so subsequent loads on this browser
 	// are scoped (a later different user trips `foreignCache` above).
-	if (currentUserId != null) setStoredOwner(currentUserId);
+	if (currentUserId != null && !cacheError) setStoredOwner(currentUserId);
 
 	hydrating = false;
 	hydrateBackoffMs = RETRY_BASE_MS; // recovered — reset hydrate backoff
@@ -484,7 +489,11 @@ function requireHydrated(): void {
 export async function flushPendingPreferences(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
-	if (!get(_resolved) && !(get(_status) === 'stale-app' && !hasPending())) {
+	if (get(_status) === 'stale-app') {
+		if (!hasPending()) return;
+		throw new Error('This tab cannot save your settings. Note your changes, then update the app and reload this tab. Unsaved settings will be lost.');
+	}
+	if (!get(_resolved)) {
 		throw new Error('Preferences are still loading; try again.');
 	}
 	if (timer) {

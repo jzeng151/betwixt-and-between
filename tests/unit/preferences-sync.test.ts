@@ -14,6 +14,8 @@ import {
 	preferences,
 	versionError,
 	PreferencesVersionError,
+	MIGRATIONS,
+	setPreference,
 	__setStorageForTesting,
 	__reloadFromStorageForTesting
 } from '../../src/lib/os/preferences-store.js';
@@ -619,15 +621,65 @@ describe('T4 reconcile schema-version stamp (codex)', () => {
 });
 
 describe('T4 downgrade-state recovery on hydrate (codex)', () => {
-	it('clears versionError after a clean server hydrate so localStorage writes resume', async () => {
-		// Boot tripped downgrade protection from a too-new localStorage payload.
-		versionError.set(new PreferencesVersionError(99, PREFERENCES_CODE_MAX_VERSION));
-		expect(get(versionError)).not.toBeNull();
-		mockFetch(() =>
-			fakeRes(200, { data: { schemaVersion: 4, appearance: { theme: 'dark' } }, version: 3, initialized: true })
-		);
+	it.each(['throw', 'invalid'])('keeps the local copy after a failed migration (%s) until a successful reload', async (failure) => {
+		const target = PREFERENCES_CODE_MAX_VERSION;
+		const original = MIGRATIONS[target];
+		const saved = JSON.stringify({ schemaVersion: target - 1, appearance: { accentColor: '#123456' } });
+		const storage = memStorage({ 'btw:preferences': saved });
+		__setStorageForTesting(storage);
+		try {
+			MIGRATIONS[target] = () => {
+				if (failure === 'throw') throw new Error('migration crashed');
+				return null;
+			};
+			__reloadFromStorageForTesting();
+			setPreference('editor', { linkPreviewEnabled: false });
+			expect(storage.getItem('btw:preferences')).toBe(saved);
+			mockFetch(() => fakeRes(200, { data: {}, version: 1, initialized: false }));
+			await hydratePreferences();
+			await __flushForTesting();
+			expect(calls.map((c) => c.method)).toEqual(['GET']);
+			expect(storage.getItem('btw:preferences')).toBe(saved);
+		} finally {
+			MIGRATIONS[target] = original;
+		}
+		__reloadFromStorageForTesting();
+		expect(get(preferences).appearance.accentColor).toBe('#123456');
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(JSON.parse(storage.getItem('btw:preferences')).editor.linkPreviewEnabled).toBe(false);
+	});
+
+	it('does not patch over a server copy whose migration failed', async () => {
+		const target = PREFERENCES_CODE_MAX_VERSION;
+		const original = MIGRATIONS[target];
+		mockFetch(() => fakeRes(200, { data: { schemaVersion: target - 1 }, version: 1, initialized: true }));
+		try {
+			MIGRATIONS[target] = () => { throw new Error('migration crashed'); };
+			await hydratePreferences();
+			applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+			await __flushForTesting();
+			expect(calls.map((c) => c.method)).toEqual(['GET']);
+		} finally {
+			MIGRATIONS[target] = original;
+		}
 		await hydratePreferences();
-		expect(get(versionError)).toBeNull();
+		await flushPendingPreferences();
+		expect(calls.at(-1)?.body.set.appearance.theme).toBe('light');
+	});
+
+	it.each(['own', 'foreign'])('protects a newer %s cache and its owner through server hydration and edits', async (owner) => {
+		const saved = JSON.stringify({ schemaVersion: 99, appearance: { accentColor: '#123456' } });
+		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': owner });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		expect(get(versionError)).toBeInstanceOf(PreferencesVersionError);
+		mockFetch(() => fakeRes(200, { data: { schemaVersion: 4, appearance: { theme: 'light' } }, version: 3, initialized: true, userId: 'own' }));
+		await hydratePreferences();
+		expect(get(preferences).appearance.theme).toBe('light');
+		applyPreferencePatch({ set: { appearance: { theme: 'dark' } } });
+		await __flushForTesting();
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe(owner);
 	});
 
 	it('still surfaces stale-app when the SERVER blob is newer than code (no false clear)', async () => {
@@ -1078,7 +1130,7 @@ it.each([false, true])('stale-app sign-out requires a clean preference queue (pe
 	mockFetch(() => fakeRes(200, { data: { schemaVersion: PREFERENCES_CODE_MAX_VERSION + 1 }, version: 1 }));
 	if (dirty) applyPreferencePatch({ set: { appearance: { accentColor: '#abc123' } } });
 	await hydratePreferences();
-	if (dirty) await expect(flushPendingPreferences()).rejects.toThrow(/still loading/);
+	if (dirty) await expect(flushPendingPreferences()).rejects.toThrow(/update.*reload.*unsaved.*lost/i);
 	else await expect(flushPendingPreferences()).resolves.toBeUndefined();
 	expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
 });

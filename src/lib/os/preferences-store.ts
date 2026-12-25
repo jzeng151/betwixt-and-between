@@ -113,6 +113,12 @@ export class PreferencesVersionError extends Error {
 	}
 }
 
+export class PreferencesMigrationError extends Error {
+	constructor() {
+		super('This version could not update your saved settings. Update the app and reload to try again.');
+	}
+}
+
 /** Returns the ambient localStorage if present, else null (SSR / private browsing). */
 function detectBrowserStorage(): StorageLike | null {
 	if (typeof window === 'undefined') return null;
@@ -169,8 +175,7 @@ function safeParse(raw: string | null): unknown {
  * Returns defaults for a null/non-object payload. Throws
  * PreferencesVersionError when schemaVersion exceeds the running build's code
  * max (downgrade protection — an older client must not write a newer blob's
- * shape back over the server's data). Migration throws / non-object returns
- * fall back to defaults rather than bricking.
+ * shape back over the server's data). A failed step must also stop writes.
  */
 export function migrateAndMerge(parsed: unknown): Preferences {
 	if (!isPlainObject(parsed)) return { ...PREFERENCES_DEFAULTS };
@@ -195,14 +200,9 @@ export function migrateAndMerge(parsed: unknown): Preferences {
 		try {
 			next = migrate(current);
 		} catch {
-			// A buggy migration cannot brick the app. Fall back to defaults.
-			return { ...PREFERENCES_DEFAULTS };
+			throw new PreferencesMigrationError();
 		}
-		if (!isPlainObject(next)) {
-			// Migration returned a non-object — also broken; fall back rather
-			// than silently corrupt downstream merge.
-			return { ...PREFERENCES_DEFAULTS };
-		}
+		if (!isPlainObject(next)) throw new PreferencesMigrationError();
 		current = next;
 		reachedVersion = v + 1;
 	}
@@ -217,6 +217,12 @@ export function migrateAndMerge(parsed: unknown): Preferences {
  * Propagates PreferencesVersionError from migrateAndMerge (downgrade protection).
  */
 export function loadFromStorage(storage: StorageLike | null = _storage): Preferences {
+	const { prefs, error } = initialLoad(storage);
+	if (error instanceof PreferencesVersionError) throw error;
+	return prefs;
+}
+
+function readStorage(storage: StorageLike | null): Preferences {
 	if (!storage) return { ...PREFERENCES_DEFAULTS };
 	const raw = (() => {
 		try {
@@ -243,27 +249,20 @@ export function saveToStorage(
 	}
 }
 
-/**
- * Initial load. Wrapped so a load-time PreferencesVersionError doesn't crash
- * the module import — it surfaces via `versionError` instead, which the UI
- * can surface as an "Update the app" banner. Defaults are used in the
- * meantime so the app boots.
- */
-function initialLoad(): { prefs: Preferences; error: PreferencesVersionError | null } {
+// Keep the local read failure separate: a successful server read says nothing
+// about whether this build understands the browser's copy.
+function initialLoad(storage: StorageLike | null = _storage) {
 	try {
-		return { prefs: loadFromStorage(), error: null };
+		return { prefs: readStorage(storage), error: null };
 	} catch (e) {
-		if (e instanceof PreferencesVersionError) {
-			return { prefs: { ...PREFERENCES_DEFAULTS }, error: e };
-		}
-		// Any other unexpected error: degrade to defaults. We must not crash
-		// the module import on a load-time error — that would brick every
-		// subscriber across the app on a single corrupt stored payload.
-		return { prefs: { ...PREFERENCES_DEFAULTS }, error: null };
+		const error = e instanceof PreferencesVersionError ? e : new PreferencesMigrationError();
+		return { prefs: { ...PREFERENCES_DEFAULTS }, error };
 	}
 }
 
 const _initial = initialLoad();
+let cacheError = _initial.error;
+export function getCacheError() { return cacheError; }
 
 /**
  * The reactive preferences store. Subscribers re-render on every update. See
@@ -271,14 +270,8 @@ const _initial = initialLoad();
  */
 export const preferences = writable<Preferences>(_initial.prefs);
 
-/**
- * If the persisted shape was ahead of this build's known schema, holds the
- * thrown error so the UI can show an "Update the app" message. Null on the
- * happy path. While non-null, write-through to storage is suppressed: the
- * user's preserved data must NOT be overwritten with the defaults the store
- * booted with.
- */
-export const versionError = writable<PreferencesVersionError | null>(_initial.error);
+/** A failed local or server upgrade blocks write-through of fallback defaults. */
+export const versionError = writable<Error | null>(cacheError);
 
 /**
  * Subscribe-to-self pattern: every set/update writes through. Two guards:
@@ -317,6 +310,7 @@ export function getPreference<K extends keyof Preferences>(key: K): Preferences[
  */
 export function __reloadFromStorageForTesting(): void {
 	const { prefs, error } = initialLoad();
+	cacheError = error;
 	_initialSaveSkipped = false;
 	preferences.set(prefs);
 	versionError.set(error);
