@@ -151,7 +151,7 @@ export async function removeImpliedPartOf(
 	const [removed] = await db.delete(relationships).where(and(
 		eq(relationships.storyId, storyId), eq(relationships.type, 'part_of'),
 		eq(relationships.fromId, fromId), eq(relationships.toId, toId), plainParent
-	)).returning({ id: relationships.id });
+	)).returning();
 	if (removed && parents.length === 1) {
 		await ensurePartOf(db, storyId, fromId, parents[0].id);
 	}

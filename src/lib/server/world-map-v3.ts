@@ -1949,6 +1949,7 @@ function decodeTPosCursor(raw: string): TPosCursor {
 		error(400, 'invalid cursor');
 	}
 }
+
 function decodeCreatedAtCursor(raw: string): CreatedAtCursor {
 	try {
 		const decoded = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
