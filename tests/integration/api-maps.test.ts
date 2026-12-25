@@ -842,13 +842,17 @@ describe('/api/maps/[id]/upload-image', () => {
 		const map = await readJson(
 			await CREATE_MAP(mkEvent({ body: { name: 'M' } }))
 		);
-		const bigBuffer = new Uint8Array(6 * 1024 * 1024);
-		const file = new File([bigBuffer], 'big.png', { type: 'image/png' });
-		await expect(
-			uploadImageRoute.POST(
-				mkFormDataEvent({ params: { id: map.id }, file })
-			)
-		).rejects.toMatchObject({ status: 400 });
+		const limit = 5 * 1024 * 1024;
+		const upload = (size: number) => {
+			const file = new File([pngBuffer, new Uint8Array(size - pngBuffer.length)], 'big.png', { type: 'image/png' });
+			const event = mkFormDataEvent({ params: { id: map.id }, file });
+			event.platform = { env: { MAP_UPLOADS: { put: vi.fn() } } };
+			return uploadImageRoute.POST(event);
+		};
+		expect((await upload(limit)).status).toBe(200);
+		await expect(upload(limit + 1)).rejects.toMatchObject({
+			status: 400, body: { message: expect.stringMatching(/5 MB/) }
+		});
 	});
 
 	it('upload-image rejects invalid file extension', async () => {
@@ -1590,7 +1594,26 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 		});
 	});
 
-	it('G1: anchor + map insert is atomic — if the row insert fails, no orphan anchor', async () => {
+	it('G1: anchor + map insert is atomic when the second write fails', async () => {
+		await currentDb.$client.exec(`
+			CREATE FUNCTION reject_baseline() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF EXISTS (SELECT FROM world_maps WHERE id = NEW.world_map_id) THEN
+					RAISE EXCEPTION 'baseline insert failed';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER fail_baseline BEFORE INSERT ON map_anchors
+			FOR EACH ROW EXECUTE FUNCTION reject_baseline();
+		`);
+		await expect(CREATE_MAP(mkEvent({ body: { name: 'M' } }))).rejects.toMatchObject({
+			cause: { message: 'baseline insert failed' }
+		});
+		expect(await currentDb.select().from(worldMaps)).toEqual([]);
+		expect(await currentDb.select().from(mapAnchors)).toEqual([]);
+	});
+
+	it('G1: a duplicate default map leaves the first map and its baseline intact', async () => {
 		// Trip the "default variant already exists" check with a duplicate locationId.
 		// First map for the location succeeds; second should fail at the worldMaps
 		// insert (unique partial index) before any anchor is created.
@@ -1603,10 +1626,6 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 			CREATE_MAP(mkEvent({ body: { name: 'B', locationId: loc.id } }))
 		).rejects.toMatchObject({ status: 409 });
 
-		// Exactly one map → exactly one anchor. If the transaction leaked, we'd
-		// see an anchor for the failed B insert with no matching world_maps row,
-		// which the FK + cascade would prevent anyway — this is the belt-and-
-		// suspenders assertion.
 		const maps = await currentDb
 			.select()
 			.from(worldMaps)
@@ -1766,19 +1785,22 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 	it('G2: source map keeps its own baseline anchor untouched after duplicate', async () => {
 		const sourceRes = await CREATE_MAP(mkEvent({ body: { name: 'Source' } }));
 		const source = await readJson(sourceRes);
+		await CREATE_REGION(mkEvent({
+			params: { id: source.id }, body: { polygon: [[0, 0], [1, 0], [0, 1]] }
+		}));
 		const sourceAnchorsBefore = await currentDb
 			.select()
 			.from(mapAnchors)
 			.where(eq(mapAnchors.worldMapId, source.id));
 
-		await DUPLICATE_MAP(mkEvent({ params: { id: source.id } }));
+		expect(sourceAnchorsBefore[0].stateJsonb).toMatchObject({ regions: [expect.objectContaining({ polygon: expect.any(Array) })] });
+		expect((await DUPLICATE_MAP(mkEvent({ params: { id: source.id } }))).status).toBe(201);
 
 		const sourceAnchorsAfter = await currentDb
 			.select()
 			.from(mapAnchors)
 			.where(eq(mapAnchors.worldMapId, source.id));
-		expect(sourceAnchorsAfter).toHaveLength(sourceAnchorsBefore.length);
-		expect(sourceAnchorsAfter[0].id).toBe(sourceAnchorsBefore[0].id);
+		expect(sourceAnchorsAfter).toEqual(sourceAnchorsBefore);
 	});
 });
 
