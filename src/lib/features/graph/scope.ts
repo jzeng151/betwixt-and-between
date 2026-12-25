@@ -155,9 +155,8 @@ export function computeOutOfScope(
 // or null when it shouldn't ghost.
 //
 // Branches by relationship-bound shape:
-//   - both start + end set → rel-bound branch. past/future decided by
-//     `startPosition > t` (the relationship's own beginning is the
-//     authoritative signal once we have full bounds).
+//   - both bounds set → only ghost before the start or at/after the end,
+//     even if one endpoint is currently offstage.
 //   - exactly one of start/end set → NO ghost. The rel-bound branch can't
 //     pick past/future without both bounds, and falling through to entity
 //     intervals would be inconsistent with what the user expects when they
@@ -185,9 +184,8 @@ export function classifyGhostMode(
 	if (hasBothBounds) {
 		const start = r.startPosition as number;
 		const end = r.endPosition as number;
-		const nearStart = near(Math.min(start, t), Math.max(start, t));
-		const nearEnd = near(Math.min(end, t), Math.max(end, t));
-		if (nearStart || nearEnd) return start > t ? 'future' : 'past';
+		if (start > t && near(t, start)) return 'future';
+		if (end <= t && near(end, t)) return 'past';
 		return null;
 	}
 
