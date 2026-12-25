@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { entities } from '$lib/server/db/schema.js';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { isFolder } from '../_folder.server.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import type { RequestHandler } from './$types';
 
@@ -14,7 +15,7 @@ export const GET: RequestHandler = async (event) => {
 			and(
 				eq(entities.storyId, storyId),
 				eq(entities.type, 'Note'),
-				sql`${entities.data}->>'isFolder' = 'true'`
+				isFolder
 			)
 		)
 		.orderBy(entities.position);

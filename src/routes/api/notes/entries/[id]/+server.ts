@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { entities } from '$lib/server/db/schema.js';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, not } from 'drizzle-orm';
+import { isFolder } from '../../_folder.server.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
 import { validateNoteDataSize } from '$lib/server/style-validation.js';
 import type { RequestHandler } from './$types';
@@ -10,7 +11,7 @@ const isEntryFilter = (id: string, storyId: string) =>
 		eq(entities.id, id),
 		eq(entities.storyId, storyId),
 		eq(entities.type, 'Note'),
-		sql`${entities.data}->>'isFolder' IS DISTINCT FROM 'true'`
+		not(isFolder)
 	);
 
 export const GET: RequestHandler = async (event) => {

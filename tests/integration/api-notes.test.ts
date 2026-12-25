@@ -89,3 +89,25 @@ it('does not let another account create a folder in the owner’s story or under
 	expect(await (await folders.GET(event(other))).json()).toEqual([]);
 	expect(await (await folders.GET(event(owner))).json()).toEqual(before);
 });
+
+it('keeps every legacy true spelling out of entries and protects the children from entry deletion', async () => {
+	const spellings = ['TRUE', 't', 'Tr', 'Tru', 'y', 'Ye', 'yes', 'ON', '1', ' \tYeS\r\n', 1];
+	const legacy = await db.insert(entities).values(spellings.map((isFolder, index) => ({
+		storyId: owner, type: 'Note' as const, name: `Folder ${index}`, data: { isFolder }
+	}))).returning();
+	const [ordinary] = await db.insert(entities).values({
+		storyId: owner, type: 'Note', name: 'Not on', data: { isFolder: 'o' }
+	}).returning();
+	const [child] = await db.insert(entities).values({
+		storyId: owner, type: 'Note', name: 'Child', parentId: legacy[0].id, data: {}
+	}).returning();
+	const ids = (rows: { id: string }[]) => rows.map((row) => row.id).sort();
+	expect.soft(ids(await (await folders.GET(event(owner))).json())).toEqual([...ids(legacy), folderId].sort());
+	expect.soft(ids(await (await entries.GET(event(owner))).json())).toEqual([entryId, ordinary.id, child.id].sort());
+	await expect(entry.DELETE(event(owner, legacy[0].id))).rejects.toMatchObject({ status: 404 });
+	expect(await (await entry.GET(event(owner, child.id))).json()).toMatchObject({ parentId: legacy[0].id });
+	for (const { id } of legacy) {
+		await expect(entry.GET(event(owner, id))).rejects.toMatchObject({ status: 404 });
+		expect((await folder.PATCH(event(owner, id, { name: 'Renamed' }))).status).toBe(200);
+	}
+});
