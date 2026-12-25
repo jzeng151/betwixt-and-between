@@ -486,3 +486,17 @@ it.each(['folder switch', 'context menu', 'new note'])('a background refresh doe
     expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   }
 });
+
+it('refreshes the saved body under a failed title draft before retry', async () => {
+  const ui = await openNote();
+  failSave = true;
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: 'My new title' } });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const reload = vi.spyOn(notesStore, 'loadEntries');
+  await entities.updateEntity('note', { data: { body: 'New saved text' } });
+  await reload.mock.results[0].value;
+  await tick();
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('My new title');
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('New saved text');
+  expect(ui.getByText('Retry saving')).toBeVisible();
+});

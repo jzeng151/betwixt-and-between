@@ -132,10 +132,13 @@ function createNotesStore() {
 			folderId: r.parentId as string | null,
 			position: r.position as number | null
 		}));
-		// Keep unsaved drafts reachable, and preserve writes newer than this response.
-		mapped = mapped.filter((entry) => !drafts.has(entry.id) && (entryVersions.get(entry.id) ?? 0) <= startedVersion);
+		// The editor overlays only dirty fields. Keep an older row only if its draft
+		// would disappear entirely, or if a write finished during this read.
+		mapped = mapped.filter((entry) => (entryVersions.get(entry.id) ?? 0) <= startedVersion);
+		const loaded = new Set(mapped.map((entry) => entry.id));
 		mapped.push(...get(entries).filter((entry) =>
-			(drafts.has(entry.id) || (entryVersions.get(entry.id) ?? 0) > startedVersion) && (!folderId || entry.folderId === folderId)
+			!loaded.has(entry.id) && (!folderId || entry.folderId === folderId) &&
+			(drafts.has(entry.id) || (entryVersions.get(entry.id) ?? 0) > startedVersion)
 		));
 
 		if (folderId) {
