@@ -108,6 +108,22 @@ describe('/api/canvas-positions PUT', () => {
 		expect(rows[0].y).toBe(88);
 	});
 
+	it('keeps saved dimensions on a move and updates only the requested size', async () => {
+		await route.PUT(mkEvent({ body: { entityId, x: 2, y: 3, width: 142, height: 42 } }));
+		await route.PUT(mkEvent({ body: { entityId, x: -4, y: 5 } }));
+		expect(await readJson(await route.GET(mkEvent()))).toMatchObject([{ x: -4, y: 5, width: 142, height: 42 }]);
+		const resized = await route.PUT(mkEvent({ body: { entityId, width: 250 } }));
+		expect(await readJson(resized)).toMatchObject({ width: 250, height: 42 });
+	});
+
+	it.each([null, { entityId: 'junk' }, { x: 0.5 }, { y: 2147483648 }, { width: '12' }, { height: null }])(
+		'rejects invalid position input %j with 400', async fields => {
+			const body = fields === null ? null : { entityId, ...fields };
+			await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+			expect(await readJson(await route.GET(mkEvent()))).toEqual([]);
+		}
+	);
+
 	it('rejects missing entityId with 400', async () => {
 		await expect(
 			route.PUT(mkEvent({ body: { x: 1, y: 2 } }))
