@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import { intervals, type Interval } from '../../src/lib/features/timeline/intervals-store.js';
 
 function mkInterval(overrides: Partial<Interval> = {}): Interval {
@@ -29,6 +30,7 @@ function mkResponse(body: unknown, ok = true, status = 200) {
 
 describe('intervals store', () => {
 	beforeEach(async () => {
+		failedWrites.set([]);
 		// Reset to empty before each test by mocking a load
 		globalThis.fetch = vi.fn(() => mkResponse([])) as unknown as typeof fetch;
 		await intervals.load();
@@ -118,6 +120,43 @@ describe('intervals store', () => {
 		}));
 		expect(result).toEqual(updated);
 		expect(get(intervals)).toEqual([updated, other]);
+	});
+
+	it('saves two edits to one bar in order and keeps the first merge', async () => {
+		const a = mkInterval({ id: 'a' });
+		const b = mkInterval({ id: 'b', startPosition: 2.5, endPosition: 3 });
+		const first = Promise.withResolvers<Response>();
+		const merged = { ...a, endPosition: 3 };
+		const latest = { ...merged, endPosition: 4 };
+		const send = vi.fn().mockImplementationOnce(() => mkResponse([a, b]))
+			.mockReturnValueOnce(first.promise)
+			.mockImplementationOnce(() => mkResponse(latest));
+		globalThis.fetch = send;
+		await intervals.load();
+		const merging = intervals.updateInterval('a', { endPosition: 2.75 });
+		const extending = intervals.updateInterval('a', { endPosition: 4 });
+		const sentAtExit = flushPendingWrites().then(() => send.mock.calls.length);
+		await vi.waitFor(() => expect(send.mock.calls.length).toBeGreaterThan(1), { interval: 1 });
+		const sentBeforeConfirmation = send.mock.calls.length;
+		first.resolve(Response.json({ ...merged, absorbed: ['b'] }));
+		expect(await Promise.all([merging, extending])).toEqual([merged, latest]);
+		expect(sentBeforeConfirmation).toBe(2); // initial load and first PATCH only
+		expect(await sentAtExit).toBe(3);
+		expect(get(intervals)).toEqual([latest]);
+	});
+
+	it('lets the next bar edit save after a rejected change', async () => {
+		const latest = mkInterval({ endPosition: 4 });
+		globalThis.fetch = vi.fn().mockImplementationOnce(() => mkResponse([mkInterval()]))
+			.mockRejectedValueOnce(new TypeError('offline'))
+			.mockImplementationOnce(() => mkResponse(latest));
+		await intervals.load();
+		const rejected = intervals.updateInterval('i1', { endPosition: 3 });
+		const retry = intervals.updateInterval('i1', { endPosition: 4 });
+		await expect(rejected).rejects.toThrow('offline');
+		await expect(retry).resolves.toEqual(latest);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		expect(get(intervals)).toEqual([latest]);
 	});
 
 	it('keeps a merge when an earlier refresh also brings new bars', async () => {

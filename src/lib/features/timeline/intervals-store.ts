@@ -1,3 +1,4 @@
+import { trackWrite } from '$lib/stores/pending-writes.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { writable } from 'svelte/store';
 import { errorMessage } from '$lib/util/api-error-message.js';
@@ -78,7 +79,21 @@ function createIntervalStore() {
 		return created;
 	}
 
-	async function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+	const updateChains = new Map<string, Promise<void>>();
+	function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+		// A second resize must reach the server after the first merge. Track
+		// the wait as well as the write; storyFetch owns keyed retry failures.
+		const prior = updateChains.get(id) ?? Promise.resolve();
+		const run = prior.then(() => patchInterval(id, patch));
+		const tail = trackWrite(run.then(() => {}, () => {}));
+		updateChains.set(id, tail);
+		void tail.then(() => {
+			if (updateChains.get(id) === tail) updateChains.delete(id);
+		});
+		return run;
+	}
+
+	async function patchInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
 		const res = await storyFetch(`/api/intervals/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
