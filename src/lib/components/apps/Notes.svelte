@@ -24,6 +24,9 @@
 
   // Tweak 2: Context menu
   let contextMenu = $state<{ folderId: string; x: number; y: number } | null>(null);
+  let confirmDeleteEntryId = $state<string | null>(null);
+  let deletingEntry = $state(false);
+  let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
 
   // Tweak 4: Inline rename
@@ -93,6 +96,7 @@
     const request = ++loadRequest;
     if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) return false;
     if (request !== loadRequest) return false;
+    confirmDeleteEntryId = null;
     selectedFolderId = id;
     selectedEntryId = null;
     renamingFolderId = null;
@@ -109,6 +113,7 @@
   }
 
   function selectEntry(id: string) {
+    confirmDeleteEntryId = null;
     selectedEntryId = id;
   }
 
@@ -170,8 +175,18 @@
   }
 
   async function removeEntry(id: string) {
-    await notesStore.deleteEntry(id);
-    if (selectedEntryId === id) selectedEntryId = null;
+    if (deletingEntry) return;
+    deletingEntry = true;
+    deleteError = false;
+    try {
+      await notesStore.deleteEntry(id);
+      confirmDeleteEntryId = null;
+      if (selectedEntryId === id) selectedEntryId = null;
+    } catch {
+      deleteError = true;
+    } finally {
+      deletingEntry = false;
+    }
   }
 
   async function removeFolder(id: string) {
@@ -199,6 +214,8 @@
   }
 
   function commitRename(folderId: string) {
+    // Removing the input after Escape or Enter can also fire blur.
+    if (renamingFolderId !== folderId) return;
     const name = renameDraft.trim();
     if (name) {
       notesStore.renameFolder(folderId, name);
@@ -307,15 +324,33 @@
           <div
             class="content-entry-item"
             data-entity-id={entry.id}
-            class:selected={selectedEntryId === entry.id}
-            role="button"
-            tabindex="0"
-            onclick={() => selectEntry(entry.id)}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectEntry(entry.id); }}
           >
-            <span class="content-entry-name">{entry.name}</span>
-            <button class="icon-btn small" onclick={(e) => { e.stopPropagation(); removeEntry(entry.id); }} title="Delete entry">&times;</button>
+            <button
+              id={`note-name-${entry.id}`}
+              class="content-entry-name"
+              disabled={deletingEntry && confirmDeleteEntryId === entry.id}
+              onclick={() => selectEntry(entry.id)}
+            >{entry.name}</button>
+            <button
+              class="icon-btn small"
+              title="Delete entry"
+              aria-label="Delete entry"
+              aria-describedby={`note-name-${entry.id}`}
+              aria-expanded={confirmDeleteEntryId === entry.id}
+              disabled={deletingEntry}
+              onclick={() => { deleteError = false; confirmDeleteEntryId = entry.id; }}
+            >&times;</button>
           </div>
+          {#if confirmDeleteEntryId === entry.id}
+            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${entry.name}?`}>
+              <span>Delete "{entry.name}"?</span>
+              <div class="confirm-delete-actions">
+                <button class="confirm-btn cancel" disabled={deletingEntry} onclick={() => (confirmDeleteEntryId = null)}>Cancel</button>
+                <button class="confirm-btn delete" disabled={deletingEntry} onclick={() => removeEntry(entry.id)}>Delete</button>
+              </div>
+            </div>
+            {#if deleteError}<div role="alert">Couldn't delete the note. Try again.</div>{/if}
+          {/if}
         {/each}
       </div>
     {:else}
@@ -428,7 +463,8 @@
     transition: opacity 0.15s;
   }
 
-  .content-entry-item:hover .icon-btn.small {
+  .content-entry-item:hover .icon-btn.small,
+  .icon-btn.small:focus {
     opacity: 1;
   }
 
@@ -480,6 +516,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
     padding: 6px 10px;
     margin: 2px 4px;
     border-radius: 4px;
@@ -551,8 +589,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
-    cursor: pointer;
+    padding-right: 14px;
     border-bottom: 1px solid var(--color-border);
   }
 
@@ -560,12 +597,15 @@
     background: var(--color-surface-2);
   }
 
-  .content-entry-item.selected {
-    background: var(--color-accent);
-    color: var(--color-on-accent);
-  }
-
   .content-entry-name {
+    min-width: 0;
+    padding: 10px 14px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

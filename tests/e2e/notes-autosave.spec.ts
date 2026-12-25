@@ -29,3 +29,64 @@ test('Notes keeps the latest edit when immediately returning to the folder list'
     await request.delete(`/api/notes/folders/${folder.id}`);
   }
 });
+
+test('Escape cancels a folder rename and Enter commits just once', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Keyboard folder' } })).json();
+  try {
+    const renames: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'PATCH' && req.url().endsWith(`/api/notes/folders/${folder.id}`)) {
+        renames.push(req.postDataJSON().name);
+      }
+    });
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Notes', exact: true }).click();
+    const notes = page.locator('.notes-app');
+    const row = notes.getByRole('button', { name: 'Keyboard folder' });
+    for (const [name, key] of [['Cancelled', 'Escape'], ['Final name', 'Enter']]) {
+      await row.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
+      const input = notes.locator('.rename-input');
+      await input.fill(name);
+      await input.press(key);
+      await expect(input).toHaveCount(0);
+      expect(renames).not.toContain('Cancelled');
+    }
+    await expect(notes.getByText('Final name')).toBeVisible();
+    expect(renames).toEqual(['Final name']);
+  } finally {
+    await request.delete(`/api/notes/folders/${folder.id}`);
+  }
+});
+
+test('keyboard deletion shows the focused button and asks before removing the note', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Delete by keyboard' } })).json();
+  try {
+    const entry = await (await request.post('/api/notes/entries', {
+      data: { name: 'Keep until confirmed', parentId: folder.id }
+    })).json();
+    const url = `/api/notes/entries/${entry.id}`;
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Notes', exact: true }).click();
+    const notes = page.locator('.notes-app');
+    await notes.getByText(folder.name, { exact: true }).click();
+    const remove = notes.getByTitle('Delete entry');
+    await page.mouse.move(0, 0);
+    await remove.focus();
+    await expect.soft(remove).toHaveCSS('opacity', '1');
+    await remove.press('Enter');
+    await expect(notes.getByPlaceholder('Start writing...')).toHaveCount(0);
+    const cancel = notes.getByRole('button', { name: 'Cancel' });
+    await expect(cancel).toBeVisible();
+    await cancel.press('Enter');
+    expect((await request.get(url)).status()).toBe(200);
+    await remove.press('Space');
+    await notes.getByRole('button', { name: 'Delete', exact: true }).press('Enter');
+    await expect(notes.getByText(entry.name, { exact: true })).toHaveCount(0);
+    expect((await request.get(url)).status()).toBe(404);
+  } finally {
+    await request.delete(`/api/notes/folders/${folder.id}`);
+  }
+});
