@@ -8,8 +8,7 @@
  *         so `art:<id>` fits the 64-char pref key.
  *   F18 — validateAnchorStateShape caps strokes count, total points, and
  *         rejects a non-array strokes value.
- *   F19 — PATCH anchor omitting strokes wipes baked strokes to [] (the
- *         load-bearing normalization the review flagged).
+ *   F19 — PATCH preserves omitted snapshot fields.
  *
  * Calls handler functions directly with a mock RequestEvent (same shape as the
  * sibling slice tests).
@@ -151,8 +150,8 @@ describe('F18 — anchor strokes shape + size caps', () => {
 	});
 });
 
-describe('F19 — PATCH anchor omitting strokes wipes baked strokes', () => {
-	it('a stateJsonb PATCH with no strokes key resets strokes to []', async () => {
+describe('F19 — partial snapshot edits', () => {
+	it('keeps omitted snapshot fields and clears only explicitly emptied arrays', async () => {
 		const map = await seedMap();
 		const stroke = {
 			path: [
@@ -176,19 +175,13 @@ describe('F19 — PATCH anchor omitting strokes wipes baked strokes', () => {
 			)
 		)) as { id: string };
 
-		// PATCH stateJsonb WITHOUT a strokes key.
-		await PATCH_ANCHOR(
-			mkEvent({
-				params: { id: map.id, anchorId: created.id },
-				body: { stateJsonb: { regions: [], artifacts: [], chains: [], cells: [] } }
-			})
-		);
-
-		const [row] = await ctx.db
-			.select({ stateJsonb: mapAnchors.stateJsonb })
-			.from(mapAnchors)
-			.where(eq(mapAnchors.id, created.id));
-		expect((row.stateJsonb as { strokes?: unknown[] }).strokes).toEqual([]);
+		const params = { id: map.id, anchorId: created.id };
+		const cells = [{ x: 1, y: 1, biome: 'Grass' }];
+		const stored = async () => (await ctx.db.select().from(mapAnchors).where(eq(mapAnchors.id, created.id)))[0].stateJsonb;
+		await PATCH_ANCHOR(mkEvent({ params, body: { stateJsonb: { cells } } }));
+		expect(await stored()).toEqual({ regions: [], artifacts: [], chains: [], cells, strokes: [stroke] });
+		await PATCH_ANCHOR(mkEvent({ params, body: { stateJsonb: { strokes: [] } } }));
+		expect(await stored()).toEqual({ regions: [], artifacts: [], chains: [], cells, strokes: [] });
 	});
 });
 

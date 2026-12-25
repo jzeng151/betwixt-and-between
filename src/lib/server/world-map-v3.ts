@@ -425,7 +425,7 @@ function validateAnchorStateShape(state: unknown): asserts state is AnchorState 
 		error(400, 'state_jsonb.chains must be an array if present');
 	}
 	// Slice 3 T2 — cells must be an array if present. Default of [] is
-	// applied by createMapAnchor/updateMapAnchor before INSERT (see below).
+	// applied by createMapAnchor before INSERT (see below).
 	// Per-cell shape/biome/bounds validation runs in those write paths via
 	// assertCellsInBounds (codex P2 — anchor POST/PATCH are client-write
 	// boundaries, not just internal snapshots of a validated event chain).
@@ -707,37 +707,25 @@ export async function updateMapAnchor(
 		}
 		updates.tPosition = patch.tPosition;
 	}
+	let statePatch: AnchorState | undefined;
 	if ('stateJsonb' in patch) {
 		validateAnchorStateShape(patch.stateJsonb);
-		await validateAnchorStateOwnership(db, storyId, worldMapId, patch.stateJsonb as AnchorState);
-		// Slice 3 invariant: cells key must be present. PATCH callers can
-		// omit it; default to [] to match createMapAnchor's normalization.
-		// WM3 Slice A: strokes sanitized through applyPaintStroke (same gate as
-		// createMapAnchor / read path), defaulting to [].
-		const incoming = patch.stateJsonb as AnchorState;
-		const sanitizedStrokes: StoredStroke[] = [];
-		for (const stroke of incoming.strokes ?? []) {
-			applyPaintStroke(sanitizedStrokes, stroke);
-		}
-		const patchedStrokes = await normalizeStrokeLayerIds(db, storyId, worldMapId, sanitizedStrokes);
-		updates.stateJsonb = {
+		const incoming = patch.stateJsonb;
+		await validateAnchorStateOwnership(db, storyId, worldMapId, incoming);
+		statePatch = {
 			regions: incoming.regions,
 			artifacts: incoming.artifacts,
 			chains: incoming.chains,
-			cells: incoming.cells ?? [],
-			strokes: patchedStrokes
+			cells: incoming.cells
 		};
-		// codex P2: client-write boundary — validate cell shape/biome/bounds.
-		const grid = await loadGridDims(db, worldMapId);
-		assertCellsInBounds(
-			(updates.stateJsonb as AnchorState).cells,
-			grid.x,
-			grid.y,
-			'anchor state_jsonb'
-		);
+		if (incoming.strokes !== undefined) {
+			const strokes: StoredStroke[] = [];
+			for (const stroke of incoming.strokes) applyPaintStroke(strokes, stroke);
+			statePatch.strokes = await normalizeStrokeLayerIds(db, storyId, worldMapId, strokes);
+		}
 	}
 
-	if (Object.keys(updates).length === 0) {
+	if (!statePatch && Object.keys(updates).length === 0) {
 		error(400, 'No updatable fields supplied');
 	}
 
@@ -746,12 +734,14 @@ export async function updateMapAnchor(
 		row = await db.transaction(async (tx) => {
 			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
 			const affectedT = Math.min(oldT, patch.tPosition ?? oldT);
-			// codex P2: re-validate anchor cell bounds UNDER the lock when stateJsonb is
-			// patched (same race as createMapAnchor / paint_cells).
-			if ('stateJsonb' in patch) {
+			if (statePatch?.cells !== undefined) {
 				const [lockedGrid] = await tx.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
 				if (!lockedGrid) error(404, 'world_map not found');
-				assertCellsInBounds((updates.stateJsonb as AnchorState).cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+				assertCellsInBounds(statePatch.cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+			}
+			if (statePatch) {
+				// Merge supplied arrays into the current row, not a pre-lock copy.
+				updates.stateJsonb = sql`${mapAnchors.stateJsonb} || ${JSON.stringify(statePatch)}::jsonb`;
 			}
 			await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, affectedT);
 			const [updatedRow] = await tx
