@@ -110,6 +110,7 @@ jobs:
 
       - run: npm run build
       - run: node scripts/e2e-build.ts --check-production
+      - run: npm run size
 
       - name: Refuse a stale release (including reruns)
         env:

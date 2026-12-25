@@ -123,7 +123,9 @@ test('push and manual releases share one non-cancelling, fail-closed migration g
   const build = steps.findIndex(step => step.run === 'npm run build');
   const publish = steps.findIndex(step => step.uses?.startsWith('cloudflare/wrangler-action@'));
   const guard = steps.findIndex(step => step.run === 'node scripts/e2e-build.ts --check-production');
+  const size = steps.findIndex(step => step.run === 'npm run size');
   assert.ok(build >= 0 && build < guard && guard < migrate && migrate < publish);
+  assert.ok(build < size && size < migrate, 'check the production bundle size after build and before migration');
   assert.equal(steps[migrate - 1].run,
     'test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"');
   for (const key of ['DATABASE_URL_PROD', 'NEON_API_KEY']) {
