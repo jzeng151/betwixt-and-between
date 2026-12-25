@@ -292,6 +292,25 @@ describe('/api/maps/[id]', () => {
 		).rejects.toMatchObject({ status: 409 });
 	});
 
+	it('saves snapshots after erasing blank cells and shrinking the grid', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Map' } })));
+		const kept = [{ x: 1, y: 1, biome: 'plains' }, { x: 2, y: 2, biome: 'unset' }];
+		const cells = [...kept, { x: 20, y: 0, biome: 'unset' }, { x: 0, y: 20, biome: 'unset' }];
+		await CREATE_EVENT(mkEvent({ params, body: { kind: 'paint_cells', tPosition: 1, payloadJsonb: { cells } } }));
+		await mapIdRoute.PATCH(mkEvent({ params, body: { gridCellsX: 16, gridCellsY: 16 } }));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const anchors = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const events = await readJson(await LIST_EVENTS(mkEvent({ params })));
+		const state = projectState(2, anchors.rows, events.rows, { allowedFactions: new Map(), allowedRegions: new Set() });
+		const stateJsonb = { cells: state.cells };
+		const saved = await readJson(await CREATE_ANCHOR(mkEvent({ params, body: { tPosition: 2, stateJsonb } })));
+		expect(saved.stateJsonb.cells).toEqual(kept);
+		const updated = await readJson(await anchorIdRoute.PATCH(mkEvent({
+			params: { id: params.id, anchorId: saved.id }, body: { stateJsonb }
+		})));
+		expect(updated.stateJsonb.cells).toEqual(kept);
+	});
+
 	it('PATCH allows shrinking the grid when no painted cell exceeds the new bounds', async () => {
 		const created = (await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Map' } })))) as {
 			id: string;

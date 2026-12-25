@@ -556,16 +556,20 @@ function assertCellsInBounds(cells: unknown, gridX: number, gridY: number, label
 	}
 }
 
-/**
- * Load a map's grid dimensions (caller must have asserted ownership).
- */
-async function loadGridDims(db: Db, worldMapId: string): Promise<{ x: number; y: number }> {
-	const [map] = await db
+// The event log keeps eraser marks even after a grid shrinks. A snapshot
+// doesn't need those off-grid marks; still reject off-grid paint and bad input.
+async function snapshotCells(tx: Db, worldMapId: string, cells: AnchorCell[]) {
+	const [grid] = await tx
 		.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY })
 		.from(worldMaps)
 		.where(eq(worldMaps.id, worldMapId));
-	if (!map) error(404, 'world_map not found');
-	return map;
+	if (!grid) error(404, 'world_map not found');
+	const kept = cells.filter((cell) => !(
+		cell?.biome === 'unset' && Number.isInteger(cell.x) && Number.isInteger(cell.y) &&
+		cell.x >= 0 && cell.y >= 0 && (cell.x >= grid.x || cell.y >= grid.y)
+	));
+	assertCellsInBounds(kept, grid.x, grid.y, 'anchor state_jsonb');
+	return kept;
 }
 
 export async function createMapAnchor(
@@ -607,12 +611,6 @@ export async function createMapAnchor(
 		cells: input.stateJsonb.cells ?? [],
 		strokes: normalizedStrokes
 	};
-	// codex P2: anchor POST is a client-write boundary — validate cell
-	// shape/biome/bounds the same way paint_cells does, so a direct snapshot
-	// can't persist off-grid terrain that projection would draw and
-	// grid-shrink checks would treat as real.
-	const grid = await loadGridDims(db, worldMapId);
-	assertCellsInBounds(normalizedState.cells, grid.x, grid.y, 'anchor state_jsonb');
 
 	// codex P2: a synthetic anchor (server cache row) may already sit at this
 	// T after ~20 paints at the current playhead. It is NOT authored state,
@@ -631,12 +629,7 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-		// codex P2: re-validate anchor cell bounds UNDER the lock (concurrent grid-shrink
-		// PATCH holds the same world_maps FOR UPDATE lock and may commit after the
-		// pre-transaction loadGridDims).
-		const [lockedGrid] = await tx.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-		if (!lockedGrid) error(404, 'world_map not found');
-		assertCellsInBounds(normalizedState.cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+		normalizedState.cells = await snapshotCells(tx, worldMapId, normalizedState.cells ?? []);
 		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, input.tPosition);
 		try {
 			const [row] = await tx
@@ -675,7 +668,7 @@ function isUniqueViolation(err: unknown): boolean {
 
 // Read the current time only after taking the same lock as checkpoint writes.
 // Another editor may have moved this snapshot and baked a new checkpoint.
-async function lockSnapshotTime(tx: Parameters<Parameters<Db['transaction']>[0]>[0], worldMapId: string, anchorId: string) {
+async function lockSnapshotTime(tx: Db, worldMapId: string, anchorId: string) {
 	await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 	const [existing] = await tx
 		.select({ tPosition: mapAnchors.tPosition })
@@ -735,9 +728,7 @@ export async function updateMapAnchor(
 			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
 			const affectedT = Math.min(oldT, patch.tPosition ?? oldT);
 			if (statePatch?.cells !== undefined) {
-				const [lockedGrid] = await tx.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-				if (!lockedGrid) error(404, 'world_map not found');
-				assertCellsInBounds(statePatch.cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+				statePatch.cells = await snapshotCells(tx, worldMapId, statePatch.cells);
 			}
 			if (statePatch) {
 				// Merge supplied arrays into the current row, not a pre-lock copy.
