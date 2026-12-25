@@ -76,6 +76,7 @@
 	import { colorHex, type GraphCapture } from '$lib/features/whiteboard/graph-import.js';
 	import { NODE_COLOR } from '$lib/relationship-colors.js';
 	import { NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
+	import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
 	import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
 	interface Props {
@@ -188,16 +189,25 @@
 		const missing = nodes.filter((n) => !untrack(() => nodePos[n.id]));
 		if (missing.length > 0) {
 			const current = untrack(() => nodePos);
-			const idx = Object.keys(current).length;
+			const occupied = Object.values(current);
+			const idx = occupied.length;
 			const additions: Record<string, NodePosition> = {};
+			const grid: NodePosition[] = [];
 			missing.forEach((n, i) => {
-				additions[n.id] = initialPositions[n.id] ?? {
+				const seed = initialPositions[n.id];
+				const position = seed ?? {
 					x: 60 + ((idx + i) % 4) * 180,
 					y: 60 + Math.floor((idx + i) / 4) * 100,
 					w: NODE_W,
 					h: NODE_H
 				};
+				additions[n.id] = position;
+				if (seed) occupied.push(seed);
+				else grid.push(position);
 			});
+			// After a filtered reset, returning nodes can lack a saved position.
+			// Move only their fallback grid, never a seed or an existing card.
+			shiftClearOfOccupied(grid, occupied);
 			nodePos = { ...current, ...additions };
 		}
 	});
