@@ -55,3 +55,43 @@ test('unknown sign-in errors are neither forwarded nor displayed', async ({ page
 	await expect(page.getByRole('alert')).toHaveCount(0);
 	await expect(page.locator('body')).not.toContainText('untrusted-text');
 });
+
+test('resending waits for the server limit and sends to the confirmed address', async ({ page }) => {
+	await page.clock.install();
+	await page.setViewportSize({ width: 320, height: 640 });
+	const requests: { email: string; callbackURL: string }[] = [];
+	await page.route('**/api/auth/sign-in/magic-link', async route => {
+		requests.push(route.request().postDataJSON());
+		if (requests.length === 2) {
+			await route.fulfill({ status: 429, headers: { 'X-Retry-After': '90' }, json: { message: 'rate limited' } });
+		} else {
+			await route.fulfill({ json: { status: true } });
+		}
+	});
+	await page.goto('/auth/login');
+	const email = 'reader@example.test';
+	const field = page.getByRole('textbox', { name: 'Email' });
+	await field.fill(email);
+	await field.press('Enter');
+	const status = page.getByRole('status');
+	await expect(status).toContainText(email);
+	const resend = page.getByRole('button', { name: /resend link/i });
+	await expect(resend).toBeDisabled();
+	await page.clock.fastForward(61_000);
+	await resend.click();
+	await expect(page.getByRole('alert')).toContainText(/wait/i);
+	await expect(status).toContainText(email);
+	await page.clock.fastForward(65_000);
+	await expect(resend).toBeDisabled();
+	await page.clock.fastForward(26_000);
+	await resend.click();
+	await expect(status).toContainText(/another link/i);
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await page.getByRole('button', { name: 'Use a different email' }).click();
+	await expect(field).toBeFocused();
+	await field.fill('corrected@example.test');
+	await field.press('Enter');
+	await expect(status).toContainText('corrected@example.test');
+	expect(requests.map(r => r.email)).toEqual([email, email, email, 'corrected@example.test']);
+	expect(requests.every(r => r.callbackURL === '/app')).toBe(true);
+});
