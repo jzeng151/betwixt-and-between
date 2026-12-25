@@ -96,6 +96,55 @@ describe('mapAnchorsStore prefetch / applyPrefetched', () => {
 });
 
 describe('mapEventsStore prefetch / applyPrefetched', () => {
+	it('never restores a failed redo to a different map', async () => {
+		const row = { ...event('paint', 'A'), kind: 'paint_stroke', payloadJsonb: {} };
+		mapEventsStore.applyPrefetched('A', [row]);
+		globalThis.fetch = vi.fn(async (url) => String(url).endsWith('/undo')
+			? resp([row]) : resp({ rows: [], next_cursor: null })) as typeof fetch;
+		await mapEventsStore.undo('A');
+		const delayed = deferredFetch();
+		const pending = mapEventsStore.redo('A');
+		await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledOnce());
+		mapEventsStore.applyPrefetched('B', []);
+		delayed.resolve(resp('unavailable', false, 500));
+		await expect(pending).rejects.toThrow('unavailable');
+		expect(get(mapEventsStore.redoStack)).toEqual([]);
+		expect(await mapEventsStore.redo('B')).toBeNull();
+		expect(globalThis.fetch).toHaveBeenCalledOnce();
+	});
+
+	it.each([false, true])('one redo restores a whole grid drag under a fresh command (retry: %s)', async (failLast) => {
+		const chunks = [256, 1].map((length, i) => ({
+			...event(`chunk-${i}`, 'A'), kind: 'paint_cells', commandId: 'original',
+			payloadJsonb: {
+				cells: Array.from({ length }, (_, x) => ({ x: x % 32, y: Math.floor(x / 32) + i * 8, biome: 'Grass' })),
+				command_complete: i === 1
+			}
+		}));
+		const live = [...chunks];
+		mapEventsStore.applyPrefetched('A', chunks);
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/undo')) return resp(live.splice(0).reverse());
+			if (init?.method !== 'POST') return resp({ rows: [], next_cursor: null });
+			if (failLast && live.length === 1) {
+				failLast = false;
+				return resp('unavailable', false, 500);
+			}
+			const saved = { ...event(`saved-${live.length}`, 'A'), ...JSON.parse(String(init.body)) };
+			live.push(saved);
+			return resp(saved);
+		}) as typeof fetch;
+		await mapEventsStore.undo('A');
+		if (failLast) await expect(mapEventsStore.redo('A')).rejects.toThrow('unavailable');
+		await mapEventsStore.redo('A');
+		expect(live.map((r) => r.payloadJsonb)).toEqual(chunks.map((r) => r.payloadJsonb));
+		expect(live[0].commandId).toBeTruthy();
+		expect(live[0].commandId).not.toBe('original');
+		expect(live[1].commandId).toBe(live[0].commandId);
+		expect(get(mapEventsStore)).toEqual(live);
+		expect(get(mapEventsStore.redoStack)).toEqual([]);
+	});
+
 	it.each(['undo', 'redo'] as const)('grid changes invalidate a pending %s response without discarding freeform redo', async (operation) => {
 		for (const kind of ['paint_cells', 'paint_stroke']) {
 			mapEventsStore.reset();

@@ -132,7 +132,7 @@ function createMapEventsStore() {
 			for (const input of inputs) await createImpl(mapId, input);
 		});
 	}
-	async function createImpl(mapId: string, input: EventInput): Promise<MapEvent> {
+	async function createImpl(mapId: string, input: EventInput, clearRedo = true): Promise<MapEvent> {
 		// Optimistic insert: render the painted cells immediately instead of
 		// waiting for the POST round-trip. Without this the brush had a visible
 		// lag between releasing the gesture and the terrain appearing (the POST
@@ -189,7 +189,7 @@ function createMapEventsStore() {
 		// terrain never flickers off between the two.
 		store.update((rows) => [...rows.filter((r) => r.id !== tempId), created].sort(compareEvents));
 		// New event authored — invalidate the redo stack (D3 contract).
-		if (redoStackForMapId === mapId) redoStore.set([]);
+		if (clearRedo && redoStackForMapId === mapId) redoStore.set([]);
 		return created;
 	}
 
@@ -293,11 +293,12 @@ function createMapEventsStore() {
 		void mapAnchorsStore.load(mapId).catch((err) => {
 			console.error('anchor re-sync after undo failed; projection may be stale until reload', err);
 		});
-		// Push each undone row onto the redo stack individually. Grouped
-		// redo (replaying the whole stroke with a fresh command_id) lands
-		// with the brush UX in PR C; for now redo pops one event at a
-		// time and the user sees the chunks come back individually.
-		const redoable = undone.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration);
+		// The server returns a command newest first. Give it a fresh id now so
+		// a retry after a partially successful redo can finish the same command.
+		const commandId = latest.commandId ? crypto.randomUUID() : null;
+		const redoable = undone
+			.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)
+			.map((row) => commandId ? { ...row, commandId } : row);
 		if (redoStackForMapId === mapId) {
 			redoStore.update((stack) => [...stack, ...redoable]);
 		} else {
@@ -307,79 +308,41 @@ function createMapEventsStore() {
 		return latest;
 	}
 
-	// Re-POSTs the most recently undone event. Server has no redo state;
-	// this creates a fresh row (new id + created_at, same t_position +
-	// payload). Returns null if the redo stack is empty for this map.
+	// Re-post one command, oldest chunk first so the completion marker lands last.
 	function redo(mapId: string): Promise<MapEvent | null> {
 		return enqueue(() => redoImpl(mapId));
 	}
 	async function redoImpl(mapId: string): Promise<MapEvent | null> {
 		const gridGeneration = gridRedoGeneration;
 		if (redoStackForMapId !== mapId) return null;
-		let popped: MapEvent | undefined;
-		redoStore.update((stack) => {
-			popped = stack[stack.length - 1];
-			return stack.slice(0, -1);
-		});
-		if (!popped) return null;
-		const poppedRow = popped;
-		// Optimistic: re-add the event to the store NOW (temp id) so the terrain
-		// reappears without waiting for the re-POST (the redo delay QA flagged).
-		// Swapped for the server row on success; on failure remove it and push
-		// the event back onto the redo stack so the user can retry.
-		const tempId = `temp:${crypto.randomUUID()}`;
-		const optimistic: MapEvent = {
-			...poppedRow,
-			id: tempId,
-			createdAt: new Date().toISOString()
-		};
-		if (lastLoadedMapId === mapId) {
-			store.update((rows) => [...rows, optimistic].sort(compareEvents));
-		}
-		const rollback = () => {
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
-			if (poppedRow.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration) {
-				redoStore.update((stack) => [...stack, poppedRow]);
-			}
-		};
-
-		// `create` would clear the redo stack on success — we just popped
-		// from it, so the clear is a no-op. Use the raw POST so the
-		// behavior stays explicit.
-		let res: Response;
+		const stack = get(redoStore);
+		const first = stack.at(-1);
+		if (!first) return null;
+		let start = stack.length - 1;
+		while (first.commandId && start > 0 && stack[start - 1].commandId === first.commandId) start--;
+		const pending = stack.slice(start);
+		redoStore.set(stack.slice(0, start));
+		let created: MapEvent | null = null;
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					tPosition: poppedRow.tPosition,
-					kind: poppedRow.kind,
-					payloadJsonb: poppedRow.payloadJsonb,
-					sourceEventId: poppedRow.sourceEventId
-				})
-			});
+			while (pending.length) {
+				const row = pending[pending.length - 1];
+				created = await createImpl(mapId, {
+					tPosition: row.tPosition,
+					kind: row.kind as EventKind,
+					payloadJsonb: row.payloadJsonb,
+					sourceEventId: row.sourceEventId,
+					commandId: row.commandId
+				}, false);
+				pending.pop();
+			}
+			return created;
 		} catch (err) {
-			rollback();
+			if (redoStackForMapId === mapId &&
+				(first.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)) {
+				redoStore.update((rows) => [...rows, ...pending]);
+			}
 			throw err;
 		}
-		if (!res.ok) {
-			rollback();
-			throw new Error(`Failed to redo: ${await errorMessage(res)}`);
-		}
-		// Redo re-POSTs the event, so it can invalidate synthetic anchors too
-		// (codex P2, PR #58) — evict them client-side just like create().
-		const { invalidatedAnchorIds, checkpointCreated, ...created } = (await res.json()) as MapEvent & {
-			invalidatedAnchorIds?: string[];
-			checkpointCreated?: boolean;
-		};
-		if (lastLoadedMapId !== mapId) return created;
-		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
-		else if (checkpointCreated) mapAnchorsStore.resyncAfterWrite(mapId);
-		// Swap the provisional row for the server row in one update.
-		store.update((rows) => [...rows.filter((r) => r.id !== tempId), created].sort(compareEvents));
-		return created;
 	}
 
 	// Cycle staged-prefetch (Codex PR #72 #505) — see map-anchors-store.ts. `prefetch`
