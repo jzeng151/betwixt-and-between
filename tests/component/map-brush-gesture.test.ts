@@ -62,15 +62,46 @@ describe.each([
 		await waitFor(() => expect(save).toHaveBeenCalledWith('map-a', Brush === GridBrush ? [expected] : expected));
 	});
 
-	it('does not save the old gesture onto a newly selected map', async () => {
+	it.each(['map', 'tool'])('saves an interrupted drag only on its original map after a %s change', async (change) => {
 		const { viewport, view } = await setup();
 		viewport.emit('pointerdown', pointer);
-		await view.rerender({ active: true, activeMap: { ...map, id: 'map-b' } });
+		viewport.emit('pointermove', { ...pointer, getLocalPosition: () => ({ x: 60, y: 50 }) });
+		const next = { active: true, activeMap: { ...map, id: 'map-b' } };
+		await view.rerender(change === 'map' ? next : { active: false, activeMap: map });
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(save).mock.calls[0][0]).toBe('map-a');
+		await view.rerender(next);
 		viewport.emit('pointerup', pointer);
-		expect(save).not.toHaveBeenCalled();
+		expect(save).toHaveBeenCalledTimes(1);
 		viewport.emit('pointerdown', pointer);
 		viewport.emit('pointerup', pointer);
 		const expected = expect.objectContaining({ kind });
 		await waitFor(() => expect(save).toHaveBeenCalledWith('map-b', Brush === GridBrush ? [expected] : expected));
+	});
+
+	it('abandons a cancelled drag and lets the next pointer paint', async () => {
+		const { viewport } = await setup();
+		viewport.emit('pointerdown', pointer);
+		viewport.emit('pointercancel', pointer);
+		viewport.emit('pointerup', pointer);
+		expect(save).not.toHaveBeenCalled();
+		const next = { ...pointer, pointerId: 2 };
+		viewport.emit('pointerdown', next);
+		viewport.emit('pointerup', next);
+		expect(save).toHaveBeenCalledOnce();
+	});
+
+	it('ignores other pointers moving or lifting during a drag', async () => {
+		const { viewport } = await setup();
+		const other = { ...pointer, pointerId: 2, getLocalPosition: () => ({ x: 80, y: 70 }) };
+		viewport.emit('pointerdown', pointer);
+		viewport.emit('pointermove', other);
+		viewport.emit('pointerupoutside', other);
+		expect(save).not.toHaveBeenCalled();
+		viewport.emit('pointerup', pointer);
+		expect(save).toHaveBeenCalledOnce();
+		const input = vi.mocked(save).mock.calls[0][1];
+		const payload = (Array.isArray(input) ? input[0] : input).payloadJsonb;
+		expect(payload).toMatchObject({ [Brush === GridBrush ? 'cells' : 'path']: [expect.anything()] });
 	});
 });

@@ -64,7 +64,10 @@
 	let PIXI = $state<PixiModule | null>(null);
 	let layer: PixiContainer | null = null;
 	// Per-gesture state. Reset on mouse-down.
+	const mapId = $derived(activeMap?.id);
 	let painting = false;
+	let pointerId: number | null = null;
+	let dragged = false;
 	let strokeId: string | null = null;
 	let gestureMapId: string | null = null;
 	let gestureTPosition = 0;
@@ -151,15 +154,19 @@
 		);
 	}
 
+	function resetGesture() {
+		painting = false;
+		dragged = false;
+		pointerId = null;
+		gestureMapId = null;
+		strokeId = null;
+		touched = new Map();
+		hoverCells = [];
+	}
+
 	function commitStroke(): void {
-		if (!activeMap || activeMap.id !== gestureMapId || !strokeId || touched.size === 0) {
-			painting = false;
-			strokeId = null;
-			touched = new Map();
-			hoverCells = [];
-			return;
-		}
-		const mapId = activeMap.id;
+		if (!gestureMapId || !strokeId || touched.size === 0) return resetGesture();
+		const mapId = gestureMapId;
 		const tPosition = gestureTPosition;
 		const gridType = gestureGridType;
 		const gridCellsX = gestureGridCellsX;
@@ -175,10 +182,7 @@
 		// Snapshot the cells above, reset here, then fire the POST with the
 		// captured data. (There's no retry path anymore — a failed commit
 		// aborts — so keeping state open until success bought nothing.)
-		painting = false;
-		strokeId = null;
-		touched = new Map();
-		hoverCells = [];
+		resetGesture();
 
 		// Chunk at MAX_CELLS_PER_EVENT. Each chunk shares the strokeId;
 		// only the final chunk sets command_complete=true.
@@ -216,7 +220,7 @@
 	$effect(() => {
 		const viewport = stageCtx.viewport;
 		if (!PIXI || !viewport) return;
-		if (!active) return;
+		if (!active || !mapId) return;
 
 		stagePointerDown = (e: FederatedPointerEvent) => {
 			if (e.button !== 0) return;
@@ -231,6 +235,7 @@
 			const cell = pointerToCell(local.x, local.y);
 			if (!cell) return;
 			painting = true;
+			pointerId = e.pointerId;
 			gestureMapId = activeMap!.id;
 			gestureTPosition = get(playhead) ?? 0;
 			gestureGridType = activeMap!.gridType;
@@ -242,6 +247,7 @@
 			hoverCells = Array.from(touched.values()).map((c) => ({ x: c.x, y: c.y }));
 		};
 		stagePointerMove = (e: FederatedPointerEvent) => {
+			if (painting && e.pointerId !== pointerId) return;
 			const local = e.getLocalPosition(viewport);
 			const cell = pointerToCell(local.x, local.y);
 			if (!cell) {
@@ -256,12 +262,16 @@
 			}
 			const under = cellsUnderBrush(cell.x, cell.y);
 			if (painting) {
+				dragged = true;
 				recordTouched(under);
 			}
 			hoverCells = under;
 		};
-		stagePointerUp = (_e: FederatedPointerEvent) => {
-			if (!painting) return;
+		const cancel = (e: FederatedPointerEvent) => {
+			if (painting && e.pointerId === pointerId) resetGesture();
+		};
+		stagePointerUp = (e: FederatedPointerEvent) => {
+			if (!painting || e.pointerId !== pointerId) return;
 			void commitStroke();
 		};
 		stagePointerLeave = () => {
@@ -292,21 +302,15 @@
 		viewport.on('pointerup', stagePointerUp);
 		viewport.on('pointerupoutside', stagePointerUp);
 		viewport.on('pointerleave', stagePointerLeave);
+		viewport.on('pointercancel', cancel);
 
 		return () => {
 			dragPlugin.plugins?.resume('drag');
-			// codex P2 (PR #58): the brush can deactivate mid-stroke — a map
-			// switch flips dataLoading and makes `active` false, or drawing mode
-			// takes over — before pointerup fires. Clear the in-flight gesture
-			// here too. Otherwise `painting` stays true: the re-entrancy guard
-			// swallows the next pointerdown, and a later pointerup commits the
-			// stale cells against the NEW activeMap/playhead. Mirrors the
-			// failure-path reset in commitStroke.
-			painting = false;
-			strokeId = null;
-			touched = new Map();
-			hoverCells = [];
+			// Keep a real drag on its original map, not a stray pointerdown.
+			if (dragged) commitStroke();
+			else resetGesture();
 			try {
+				viewport.off('pointercancel', cancel);
 				if (stagePointerDown) viewport.off('pointerdown', stagePointerDown);
 				if (stagePointerMove) viewport.off('pointermove', stagePointerMove);
 				if (stagePointerUp) {
