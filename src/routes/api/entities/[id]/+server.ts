@@ -1,5 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
+import { isUuid } from '$lib/server/validation.js';
+import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import {
 	recomputeAllIntervals,
@@ -22,6 +24,7 @@ import type { RequestHandler } from './$types';
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
 	const [entity] = await db
 		.select()
 		.from(entities)
@@ -40,6 +43,7 @@ export const GET: RequestHandler = async (event) => {
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
 	const body = await readJson(event);
 	const { name, data, parentId, position } = body as {
 		name?: string;
@@ -54,9 +58,7 @@ export const PATCH: RequestHandler = async (event) => {
 	if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
 		error(400, 'name must be a non-empty string');
 	}
-	if (position !== undefined && position !== null && !Number.isInteger(position)) {
-		error(400, 'position must be an integer');
-	}
+	validateFields(body);
 
 	const [entity] = await db
 		.select()
@@ -93,6 +95,7 @@ export const PATCH: RequestHandler = async (event) => {
 		if (entity.type !== 'Scene') {
 			error(400, 'parentId can only be changed for Scene entities');
 		}
+		if (!parentId) error(400, 'Choose an act for the scene.');
 		const { moveSceneToAct } = await import('$lib/server/intervals.js');
 		const newPos = typeof position === 'number' ? position : 0;
 		const refreshed = await db.transaction(async (tx) => {
@@ -130,6 +133,8 @@ export const PATCH: RequestHandler = async (event) => {
 		});
 		return json(refreshed);
 	}
+
+	if (position === undefined && name === undefined && data === undefined) return json(entity);
 
 	// Position change — cascade siblings if same parent context (D18/12A).
 	// storyId in WHERE: critical — User A's reorder must not bump User B's
@@ -236,6 +241,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
 	const [entity] = await db
 		.select()
 		.from(entities)
@@ -243,6 +249,8 @@ export const DELETE: RequestHandler = async (event) => {
 	if (!entity) error(404, 'Entity not found');
 
 	const moveScenesTo = event.url.searchParams.get('moveScenesTo');
+
+	if (moveScenesTo !== null && !isUuid(moveScenesTo)) error(400, 'Choose a valid act for the scenes.');
 
 	// Pre-tx validation of the moveScenesTo target so 400 surfaces before any
 	// mutation. Reads only — safe outside the transaction.

@@ -75,6 +75,61 @@ describe('/api/entities POST', () => {
 		userId = _user.id;
 	});
 
+	it.each(['single', 'batch'])('enforces act and scene parents in %s creation', async (mode) => {
+		const [character, act, folder] = await currentDb.insert(entities).values([
+			{ storyId: userId, name: 'Ellie', type: 'Character' },
+			{ storyId: userId, name: 'First', type: 'Act' },
+			{ storyId: userId, name: 'Folder', type: 'Note', data: { kind: 'folder' } }
+		]).returning();
+		const batch = await import('../../src/routes/api/entities/batch/+server.js');
+		const create = (type: string, parentId?: string) => {
+			const body = { type, parentId, name: 'New' };
+			return mode === 'batch'
+				? batch.POST(mkEvent({ body: { entities: [{ type: 'Act', name: 'First in batch' }, body] } }))
+				: POST(mkEvent({ body }));
+		};
+		await expect(create('Scene', character.id)).rejects.toMatchObject({ status: 400 });
+		await expect(create('Scene')).rejects.toMatchObject({ status: 400 });
+		await expect(create('Act', act.id)).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities)).toHaveLength(3);
+		expect((await create('Note', folder.id)).status).toBe(201);
+		expect(await currentDb.select().from(entities).where(eq(entities.parentId, folder.id)))
+			.toMatchObject([{ name: 'New', type: 'Note' }]);
+	});
+
+	it.each([
+		{ position: 2147483648 }, { position: -2147483649 }, { data: null },
+		{ name: 'Bad\0name' }, { parentId: 'invalid' }, { parentId: 42 }
+	])('rejects bad fields with 400 on edit and both create paths: %j', async (bad) => {
+		const [entity] = await currentDb.insert(entities).values({ storyId: userId, name: 'Ellie', type: 'Character' }).returning();
+		const body = { type: 'Character', name: 'New', ...bad };
+		const batch = await import('../../src/routes/api/entities/batch/+server.js');
+		await expect(idRoute.PATCH(mkEvent({ params: { id: entity.id }, body: bad }))).rejects.toMatchObject({ status: 400 });
+		await expect(POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		await expect(batch.POST(mkEvent({ body: { entities: [body] } }))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities)).toEqual([entity]);
+	});
+
+	it.each(['GET', 'PATCH', 'DELETE'] as const)('rejects a malformed %s path ID', async method => {
+		await expect(idRoute[method](mkEvent({ params: { id: 'bad' }, body: {} }))).rejects.toMatchObject({ status: 400 });
+	});
+
+	it('rejects malformed move targets before deleting an act or moving its scene', async () => {
+		const [act] = await currentDb.insert(entities).values({ storyId: userId, type: 'Act', name: 'Act' }).returning();
+		const [scene] = await currentDb.insert(entities).values({ storyId: userId, type: 'Scene', name: 'S', parentId: act.id }).returning();
+		const url = new URL('http://localhost/api/entities/x?moveScenesTo=bad');
+		await expect(idRoute.DELETE(mkEvent({ params: { id: act.id }, url }))).rejects.toMatchObject({ status: 400 });
+		await expect(idRoute.PATCH(mkEvent({ params: { id: scene.id }, body: { parentId: 'bad' } })))
+			.rejects.toMatchObject({ status: 400 });
+	});
+
+	it('returns the unchanged row for an empty PATCH', async () => {
+		const [entity] = await currentDb.insert(entities).values({ storyId: userId, name: 'Ellie', type: 'Character' }).returning();
+		const res = await idRoute.PATCH(mkEvent({ params: { id: entity.id }, body: {} }));
+		expect(await res.json()).toEqual(JSON.parse(JSON.stringify(entity)));
+		expect(await currentDb.select().from(entities)).toEqual([entity]);
+	});
+
 	it('creates a Character entity with valid input', async () => {
 		const res = await POST(mkEvent({ body: { type: 'Character', name: 'Ellie' } }));
 		expect(res.status).toBe(201);
@@ -210,8 +265,11 @@ describe('/api/entities POST', () => {
 
 	it('accepts all valid entity types', async () => {
 		const types = ['Character', 'Location', 'Event', 'Act', 'Scene', 'Note'];
+		let actId: string | undefined;
 		for (const type of types) {
-			const res = await POST(mkEvent({ body: { type, name: `${type}-1` } }));
+			const parentId = type === 'Scene' ? actId : undefined;
+			const res = await POST(mkEvent({ body: { type, name: `${type}-1`, parentId } }));
+			if (type === 'Act') actId = (await res.json()).id;
 			expect(res.status).toBe(201);
 		}
 	});

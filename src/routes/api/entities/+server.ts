@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
-import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
+import { validateFields, validateParents } from './input.server.js';
+import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isUuid } from '$lib/server/validation.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
@@ -48,6 +49,9 @@ function parseDraftNotes(payload: Record<string, unknown>): { name: string; body
 			error(400, `notes[${i}].name exceeds ${MAX_DRAFT_NOTE_NAME_LENGTH} characters`);
 		}
 		if (typeof note.body !== 'string') error(400, `notes[${i}].body must be a string`);
+		if (name.includes('\0') || note.body.includes('\0')) {
+			error(400, 'A note contains a null character. Remove it and try again.');
+		}
 		validateNoteDataSize({ body: note.body }, `notes[${i}].body`);
 		return { name, body: note.body };
 	});
@@ -99,19 +103,12 @@ export const POST: RequestHandler = async (event) => {
 	if (!name || typeof name !== 'string' || name.trim() === '') {
 		error(400, 'Name is required');
 	}
-	// position lands in an integer column and drives the sibling-bump math —
-	// a float or NaN here previously surfaced as a PG cast error / 500.
-	if (position !== undefined && position !== null && !Number.isInteger(position)) {
-		error(400, 'position must be an integer');
-	}
+	validateFields(body);
 
 	const draftNotes = parseDraftNotes(body);
 	const draftId: unknown = body.draftId;
 	if (draftId !== undefined && (type !== 'Character' || !isUuid(draftId))) {
 		error(400, 'draftId must be a UUID for a Character draft');
-	}
-	if (typeof parentId === 'string') {
-		await assertParentOwned(db, storyId, parentId);
 	}
 
 	// Insert-between cascade for Acts wrapped in a transaction so the sibling
@@ -126,6 +123,7 @@ export const POST: RequestHandler = async (event) => {
 	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
+			await validateParents(tx, storyId, [{ type, parentId }]);
 			let didActInsertBetween = false;
 			let preSnapshot: Awaited<ReturnType<typeof snapshotActOrdering>> | undefined;
 

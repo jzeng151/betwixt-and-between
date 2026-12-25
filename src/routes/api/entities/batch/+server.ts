@@ -2,7 +2,8 @@ import { json, error } from '@sveltejs/kit';
 import { and, eq, sql } from 'drizzle-orm';
 import { entities } from '$lib/server/db/schema.js';
 import { EntityType } from '$lib/server/db/schema.js';
-import { getStoryId, assertParentsOwned } from '$lib/server/auth-gate.js';
+import { validateFields, validateParents } from '../input.server.js';
+import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
 import { recomputeIntervalsForAct } from '$lib/server/intervals.js';
@@ -46,12 +47,7 @@ export const POST: RequestHandler = async (event) => {
 		if (!item.name || typeof item.name !== 'string' || item.name.trim() === '') {
 			error(400, `entities[${i}].name is required`);
 		}
-		// position lands in an integer column + the sibling-bump math (parity with
-		// POST/PATCH /api/entities); a float/NaN here would otherwise surface as a
-		// PG cast error → opaque 500 after the catch hardening below.
-		if (item.position !== undefined && item.position !== null && !Number.isInteger(item.position)) {
-			error(400, `entities[${i}].position must be an integer`);
-		}
+		validateFields(item);
 		// codex P2: batch is also an entity-create path — apply the same style
 		// whitelist as POST /api/entities so a batch payload can't persist an
 		// invalid/oversized data.style that the placement cascade later consumes.
@@ -67,15 +63,6 @@ export const POST: RequestHandler = async (event) => {
 
 	if (items.length === 0) return json([], { status: 201 });
 
-	const parentIds = Array.from(
-		new Set(
-			items
-				.map((item: { parentId?: unknown }) => item.parentId)
-				.filter((p: unknown): p is string => typeof p === 'string')
-		)
-	);
-	await assertParentsOwned(db, storyId, parentIds);
-
 	// Insert + recompute in a single transaction (WM3 design doc atomicity).
 	// A mid-batch FK violation must leave NO partial inserts behind. No
 	// preSnapshot needed — recomputeIntervalsForAct is per-Act and does not
@@ -84,6 +71,7 @@ export const POST: RequestHandler = async (event) => {
 	let created: (typeof entities.$inferSelect)[] = [];
 	try {
 		created = await db.transaction(async (tx) => {
+			await validateParents(tx, storyId, items);
 			const rows: (typeof entities.$inferSelect)[] = [];
 			const affectedParentActs = new Set<string>();
 			for (const item of items) {
