@@ -2,7 +2,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, write
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { ensureE2EBuild } from '../../scripts/e2e-build.js';
+import { ensureE2EBuild, inputs } from '../../scripts/e2e-build.js';
 
 vi.mock('node:fs', async (original) => {
 	const fs = await original<typeof import('node:fs')>();
@@ -67,10 +67,7 @@ it('does not reuse another checkout’s output', () => {
 
 it.each([
 	'src/routes/new/+page.svelte', 'static/maps/new.png', 'vite.config.ts', 'Vite.Config.js', 'svelte.config.js',
-	'.postcssrc', '.postcssrc.json', '.postcssrc.yaml', '.postcssrc.yml', '.PostCSSrc.JSON',
-	'PostCSS.config.CJS', ...['ts', 'cts', 'mts', 'js', 'cjs', 'mjs'].flatMap((ext) => [
-		`.postcssrc.${ext}`, `postcss.config.${ext}`
-	]),
+	'postcss.config.ts',
 	'tsconfig.json', 'wrangler.jsonc', 'package.json', 'package-lock.json',
 	'node_modules/.package-lock.json', 'node_modules/vite/package.json', 'scripts/e2e-build.ts'
 ])('tracks additions, same-size edits and removals outside git: %s', (path) => {
@@ -82,6 +79,26 @@ it.each([
 	expect(run()).toBe('built');
 	remove(path);
 	expect(run()).toBe('built');
+});
+
+it('tracks additions, same-size edits and removals of every PostCSS config spelling', () => {
+	const { root, env, write, remove } = fixture();
+	const fingerprint = () => inputs(root, env).content;
+	const initial = fingerprint();
+	for (const path of [
+		'.postcssrc', '.postcssrc.json', '.postcssrc.yaml', '.postcssrc.yml', '.PostCSSrc.JSON',
+		'PostCSS.config.CJS', ...['ts', 'cts', 'mts', 'js', 'cjs', 'mjs'].flatMap((ext) => [
+			`.postcssrc.${ext}`, `postcss.config.${ext}`
+		])
+	]) {
+		write(path);
+		const added = fingerprint();
+		expect(added, path).not.toBe(initial);
+		write(path, 'changed');
+		expect(fingerprint(), path).not.toBe(added);
+		remove(path);
+		expect(fingerprint(), path).toBe(initial);
+	}
 });
 
 it('hashes ordinary files and descends into credential-like directories in every build mode', () => {

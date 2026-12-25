@@ -38,7 +38,7 @@ function fingerprint(root: string, paths: string[], context: unknown = null) {
 	return { content: hash.digest('hex'), metadata: metadata.digest('hex') };
 }
 
-function inputs(root: string, env: NodeJS.ProcessEnv) {
+export function inputs(root: string, env: NodeJS.ProcessEnv) {
 	const tools = ['vite', 'svelte', 'typescript', '@sveltejs/kit', '@sveltejs/adapter-cloudflare',
 		'@sveltejs/vite-plugin-svelte', 'wrangler', 'rolldown'];
 	const paths = [
