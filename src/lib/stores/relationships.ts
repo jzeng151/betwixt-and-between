@@ -31,14 +31,18 @@ function createRelationshipStore() {
 	// overwritten when that older response lands and passes the staleness check.
 	// Bumping invalidates any in-flight load so the just-committed local state wins.
 	let loadSeq = 0;
+	const deleting = new Set<string>();
 
 	async function load() {
 		const seq = ++loadSeq;
+		// The DELETE can finish before this snapshot arrives. Keep its omission
+		// local to this read so we can still install other refreshed rows.
+		const hidden = new Set(deleting);
 		const res = await storyFetch('/api/relationships');
 		if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
 		const data: Relationship[] = await res.json();
 		if (seq !== loadSeq) return; // a newer load() (or mutation) superseded this — drop it
-		set(data);
+		set(data.filter((row) => !hidden.has(row.id)));
 	}
 
 	async function createRelationship(
@@ -56,7 +60,7 @@ function createRelationshipStore() {
 		if (!res.ok) throw new Error(await res.text());
 		const created: Relationship = await res.json();
 		loadSeq++; // invalidate any in-flight load so it can't clobber this insert
-		update((all) => [...all, created]);
+		update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 		return created;
 	}
 
@@ -86,19 +90,17 @@ function createRelationshipStore() {
 
 	async function deleteRelationship(id: string): Promise<void> {
 		loadSeq++; // invalidate any in-flight load so it can't restore this removal
+		deleting.add(id);
 		update((all) => all.filter((r) => r.id !== id));
-		let res: Response;
 		try {
-			res = await storyFetch(`/api/relationships/${id}`, { method: 'DELETE' });
+			const res = await storyFetch(`/api/relationships/${id}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error(await res.text());
 		} catch (err) {
-			// Network error before any response — recover the optimistic remove.
+			deleting.delete(id);
 			await load();
 			throw err;
 		}
-		if (!res.ok) {
-			await load();
-			throw new Error(await res.text());
-		}
+		deleting.delete(id);
 	}
 
 	return { subscribe, load, createRelationship, updateRelationship, deleteRelationship };

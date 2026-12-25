@@ -121,6 +121,18 @@ describe('relationships.createRelationship', () => {
 		expect(get(relationships)).toHaveLength(1);
 	});
 
+	it('does not duplicate a creation already present in a refresh', async () => {
+		const response = Promise.withResolvers<Response>();
+		const created = rel({ id: 'r1' });
+		globalThis.fetch = vi.fn().mockReturnValueOnce(response.promise)
+			.mockResolvedValueOnce(makeResponse([created]));
+		const saving = relationships.createRelationship('a', 'b', 'other');
+		await relationships.load();
+		response.resolve(makeResponse(created));
+		await saving;
+		expect(get(relationships)).toEqual([created]);
+	});
+
 	it('defaults label to null when omitted', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(makeResponse(rel({ id: 'n' })));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -147,6 +159,25 @@ describe('relationships.deleteRelationship', () => {
 		const seed = [rel({ id: 'r1' }), rel({ id: 'r2' })];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(seed)) as unknown as typeof fetch;
 		await relationships.load();
+	});
+
+	it.each(['before', 'after'])('keeps a deleted relationship out of a reload that arrives %s confirmation', async (order) => {
+		const removal = Promise.withResolvers<Response>();
+		const snapshot = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(removal.promise).mockReturnValueOnce(snapshot.promise);
+		const deleting = relationships.deleteRelationship('r1');
+		const loading = relationships.load();
+		if (order === 'after') {
+			removal.resolve(makeResponse({}, true, 204));
+			await deleting;
+		}
+		snapshot.resolve(makeResponse([rel({ id: 'r1' }), rel({ id: 'r2', label: 'new' })]));
+		await loading;
+		const visible = get(relationships);
+		removal.resolve(makeResponse({}, true, 204));
+		await deleting;
+		expect(visible.map((row) => row.id)).toEqual(['r2']);
+		expect(get(relationships)).toEqual([rel({ id: 'r2', label: 'new' })]);
 	});
 
 	it('optimistically removes the relationship before the server responds', async () => {
