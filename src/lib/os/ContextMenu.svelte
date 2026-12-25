@@ -96,6 +96,12 @@
   // x/y/items reads are one-shot (component remounts on each open).
   $effect(() => {
     if (!menuEl) return;
+    // The menu uses viewport coordinates and can cross a window's resize grips.
+    // Show it in the top layer without moving it out of its owner's focus scope.
+    if (menuEl.isConnected && typeof menuEl.showPopover === 'function' && !menuEl.matches(':popover-open')) {
+      menuEl.popover = 'manual';
+      menuEl.showPopover();
+    }
     const firstEnabled = items.findIndex((it) => !it.disabled);
     focusIndex = firstEnabled;
     const rect = menuEl.getBoundingClientRect();
@@ -153,6 +159,12 @@
 <style>
   .context-menu {
     position: fixed;
+    inset: auto;
+    margin: 0;
+    max-height: calc(100dvh - 16px);
+    max-width: calc(100vw - 16px);
+    overflow: auto;
+    color: var(--color-text);
     background: var(--color-surface-2);
     border: 1px solid var(--color-border);
     border-radius: 6px;

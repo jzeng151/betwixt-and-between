@@ -127,12 +127,12 @@ test('failed Done retains fields and note; retry saves both and their link once'
 	await expectEmpty(request);
 	await done.click();
 	const saved = page.getByRole('dialog', { name: 'Aster', exact: true });
-	await expect(saved.locator('summary')).toContainText('Clue');
+	await expect(saved.locator('summary.note-summary')).toContainText('Clue');
 	await page.reload();
 	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Aster');
 	await expect(saved.getByText('The watch', { exact: true })).toBeVisible();
 	await expect(saved.locator('.entity-detail-body')).toContainText('Find the map.');
-	await saved.locator('summary').click();
+	await saved.locator('summary.note-summary').click();
 	await expect(saved.locator('.note-body')).toContainText('Look north.');
 	expect(writes).toEqual(['POST /api/entities', 'POST /api/entities']);
 	expect(await (await request.get('/api/entities')).json()).toHaveLength(2);

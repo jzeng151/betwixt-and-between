@@ -50,7 +50,10 @@ describe('Window keyboard resizing', () => {
 		expect(resize).toHaveBeenNthCalledWith(2, 'window-1', 300, 256);
 	});
 
-	it('uses the configured taskbar height for keyboard bounds', async () => {
+	it.each([
+		{ height: 212, top: 300, grown: 220 },
+		{ height: 248, top: 272, grown: 248 }
+	])('keeps a $height px window above a taller dock without shrinking it on Grow', async ({ height, top, grown }) => {
 		Object.defineProperties(window, {
 			innerWidth: { value: 800, configurable: true },
 			innerHeight: { value: 600, configurable: true }
@@ -59,15 +62,16 @@ describe('Window keyboard resizing', () => {
 		const resize = vi.spyOn(windowStore, 'resize').mockImplementation(() => {});
 		const view = render(Window, {
 			props: {
-				id: 'window-1', title: 'Test', x: 500, y: 300, width: 300, height: 248,
+				id: 'window-1', title: 'Test', x: 500, y: 300, width: 300, height,
 				zIndex: 1, minimized: false, maximized: false
 			}
 		});
 
+		expect(view.getByRole('dialog').style.top).toBe(`${top}px`);
 		await fireEvent.keyDown(view.getByRole('toolbar'), {
 			key: 'ArrowDown', altKey: true, shiftKey: true
 		});
 
-		expect(resize).toHaveBeenCalledWith('window-1', 300, 220);
+		expect(resize).toHaveBeenCalledWith('window-1', 300, grown);
 	});
 });

@@ -109,7 +109,7 @@
 <svelte:window onkeydown={globalKeydown} />
 
 <button bind:this={trigger} class="launcher" title="Command palette (Ctrl/Cmd+K)" aria-label="Command palette" aria-keyshortcuts="Control+k Meta+k" onclick={show}>
-  <Search size={16} aria-hidden="true" /><span>Search</span>
+  <Search size={17} aria-hidden="true" /><span>Command palette</span>
 </button>
 
 <dialog bind:this={dialog} aria-label="Command palette" onclose={() => { open = false; }} onkeydown={keydown} onclick={backdrop}>
@@ -138,8 +138,10 @@
 </dialog>
 
 <style>
-  .launcher { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-muted); font: inherit; font-size: 12px; cursor: pointer; }
+  .launcher { display: flex; align-items: center; gap: 6px; height: 46px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text); font: 520 13px var(--font-ui); cursor: pointer; }
   .launcher:hover { background: var(--color-surface); color: var(--color-text); }
+  @media (max-width: 1350px) { .launcher span { display: none; } }
+  @media (max-width: 760px) { .launcher { height: 39px; } }
   dialog { position: fixed; inset: 12vh 0 auto; margin: 0 auto; width: min(580px, calc(100vw - 32px)); max-height: 76dvh; padding: 0; border: 1px solid var(--color-border); border-radius: var(--window-radius); background: var(--color-surface); color: var(--color-text); overflow: auto; }
   dialog::backdrop { background: rgb(0 0 0 / 45%); }
   header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px 4px; }

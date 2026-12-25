@@ -17,6 +17,60 @@ beforeEach(async () => {
 });
 
 describe('Desktop workspace overview', () => {
+	it('opens the story picker from the title and keeps a single creation action', async () => {
+		const showStories = vi.fn();
+		const view = render(Desktop, { props: { storyName: 'The river road', showStories } });
+		expect(view.getByRole('heading', { level: 1 })).toHaveTextContent('The river road');
+		expect(view.getByRole('heading', { name: 'Who’s in your story?' })).toBeInTheDocument();
+		const title = view.getByRole('button', { name: 'Switch stories: The river road' });
+		expect(view.getAllByRole('button')).toEqual([title, view.getByRole('button', { name: 'Create a character' })]);
+		await fireEvent.click(title);
+		expect(showStories).toHaveBeenCalledOnce();
+	});
+
+	it('keeps a large cast browsable and finds characters beyond the first page', async () => {
+		const people = Array.from({ length: 1200 }, (_, i) => ({
+			id: `c${i}`, type: 'Character', name: `Courier ${String(i).padStart(4, '0')}`,
+			data: {}, parentId: null, position: null
+		}));
+		vi.mocked(fetch).mockResolvedValue(response(people.reverse()));
+		await entities.load();
+		const view = render(Desktop);
+		expect(view.getByRole('button', { name: /Courier 0000/ })).toBeInTheDocument();
+		expect(view.queryByRole('button', { name: /Courier 1199/ })).toBeNull();
+		await fireEvent.click(view.getByRole('button', { name: 'Next characters' }));
+		expect(view.queryByRole('button', { name: /Courier 0000/ })).toBeNull();
+		const search = view.getByRole('searchbox', { name: 'Search cast' });
+		await fireEvent.input(search, { target: { value: 'courier 1199' } });
+		expect(view.getAllByRole('button', { name: /Courier/ })).toHaveLength(1);
+		expect(view.getByRole('button', { name: /Courier 1199/ })).toBeInTheDocument();
+		await fireEvent.input(search, { target: { value: '' } });
+		expect(view.getByRole('button', { name: /Courier 0000/ })).toBeInTheDocument();
+	});
+
+	it('keeps a long outline at act level until the writer asks for its scenes', async () => {
+		const acts = Array.from({ length: 30 }, (_, i) => ({
+			id: `a${i}`, type: 'Act', name: `Crossing ${i + 1}`, data: {}, parentId: null, position: i
+		}));
+		const scenes = acts.map(act => ({
+			id: `s${act.id}`, type: 'Scene', name: `Bridge ${act.position + 1}`, data: {}, parentId: act.id, position: 0
+		}));
+		vi.mocked(fetch).mockResolvedValue(response([
+			...acts.reverse(), ...scenes, { ...scenes[0], id: 'loose', name: 'Unplaced', parentId: null }
+		]));
+		await entities.load();
+		const view = render(Desktop);
+		expect(view.getByRole('button', { name: /Act 30 Crossing 30/ })).toBeInTheDocument();
+		expect(view.getByRole('button', { name: /Unplaced/ })).toBeInTheDocument();
+		expect(view.queryByRole('button', { name: /Bridge/ })).toBeNull();
+		const toggle = view.getByRole('button', { name: 'Scenes in Act 30: Crossing 30' });
+		await fireEvent.click(toggle);
+		expect(toggle).toHaveAttribute('aria-expanded', 'true');
+		expect(view.getByRole('button', { name: /Bridge/ })).toHaveTextContent('Bridge 30');
+		await fireEvent.click(toggle);
+		expect(view.queryByRole('button', { name: /Bridge/ })).toBeNull();
+	});
+
 	it('keeps cached entries visible after a refresh failure', async () => {
 		globalThis.fetch = vi.fn().mockResolvedValue(response([
 			{ id: 'char-1', type: 'Character', name: 'Elara', data: {}, parentId: null, position: null }
@@ -37,7 +91,7 @@ describe('Desktop workspace overview', () => {
 
 		await expect(entities.load()).rejects.toThrow();
 
-		expect(view.getByRole('heading', { name: 'Start with one true thing.' })).toBeInTheDocument();
+		expect(view.getByRole('heading', { name: 'Who’s in your story?' })).toBeInTheDocument();
 		expect(view.getByRole('alert')).toHaveTextContent('Showing the saved entries');
 	});
 

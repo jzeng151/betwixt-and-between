@@ -3,7 +3,7 @@ import type { BoardElement } from './model.js';
 export type GraphCapture = {
   background: string;
   nodes: Array<{ id: string; name: string; type: string; x: number; y: number; width: number; height: number;
-    color: string; fill: string; border: string; opacity: number; dashed: boolean; font: string; typeFont: string; typeColor: string }>;
+    color: string; fill: string; border: string; opacity: number; dashed: boolean; font: string; typeFont: string; typeColor: string; portrait?: HTMLImageElement }>;
   edges: Array<{ id: string; fromId: string; toId: string; x1: number; y1: number; x2: number; y2: number;
     color: string; opacity: number; width: number; dash: string; arrow: boolean; label: string; labelOpacity: number; labelSize: number }>;
 };
@@ -95,10 +95,16 @@ export async function graphSnapshot(graph: GraphCapture, name: string): Promise<
     ctx.globalAlpha = n.opacity; ctx.fillStyle = n.fill; ctx.strokeStyle = n.border; ctx.lineWidth = 1.5;
     ctx.setLineDash(n.dashed ? [5, 3] : []); ctx.beginPath(); ctx.roundRect(n.x, n.y, n.width, n.height, 6); ctx.fill(); ctx.stroke();
     ctx.fillStyle = n.color; ctx.font = n.font; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-    ctx.fillText(n.name, n.x + 10, n.y + n.height / 2);
-    const nameWidth = ctx.measureText(n.name).width;
+    const portrait = n.portrait;
+    const hasPortrait = portrait?.complete && portrait.naturalWidth > 0;
+    if (hasPortrait) {
+      ctx.save(); ctx.beginPath(); ctx.arc(n.x + 25, n.y + n.height / 2, 15, 0, 2 * Math.PI); ctx.clip();
+      ctx.drawImage(portrait, n.x + 10, n.y + n.height / 2 - 15, 30, 30); ctx.restore();
+    }
+    const inset = hasPortrait ? 47 : 10;
+    ctx.fillText(n.name, n.x + inset, n.y + n.height / 2 - 7, n.width - inset - 6);
     ctx.font = n.typeFont; ctx.fillStyle = n.typeColor;
-    ctx.fillText(n.type, n.x + 16 + nameWidth, n.y + n.height / 2);
+    ctx.fillText(n.type, n.x + inset, n.y + n.height / 2 + 8);
   }
   const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not create the graph image. Try again.')), 'image/png'));
   return new File([blob], `${name.replace(/[^a-z0-9_-]/gi, '_')}.png`, { type: 'image/png' });

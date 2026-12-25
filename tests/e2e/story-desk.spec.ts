@@ -1,0 +1,79 @@
+import { expect, test } from '@playwright/test';
+import { clearAll } from './helpers/db.js';
+import { E2E_USER_HEADERS } from './pglite-config.js';
+
+test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 1440, height: 900 } });
+test.beforeEach(async ({ request }) => clearAll(request));
+
+test('the outline and timeline use story order, not insertion order', async ({ page, request }) => {
+  const act = await (await request.post('/api/entities', { data: { type: 'Act', name: 'The crossing', position: 0 } })).json();
+  for (const [position, name] of [[1, 'The bridge'], [0, 'The letter']] as const) {
+    const created = await request.post('/api/entities', { data: { type: 'Scene', parentId: act.id, name, position } });
+    expect(created.ok()).toBeTruthy();
+  }
+  await page.goto('/app');
+  const outline = page.getByRole('region', { name: 'Outline' }).getByRole('button');
+  await expect(outline).toContainText(['The crossing', 'The letter', 'The bridge']);
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Timeline', exact: true }).click();
+  await expect(page.locator('.scene-cell')).toContainText(['The letter', 'The bridge']);
+  await expect(page.getByText('The letter', { exact: true }).filter({ visible: true })).toHaveCount(1);
+});
+
+test('Home preserves a local character draft without publishing it', async ({ page, request }) => {
+  const writes: string[] = [];
+  page.on('request', r => {
+    if (new URL(r.url()).pathname.startsWith('/api/entities') && r.method() !== 'GET') writes.push(r.method());
+  });
+  await page.goto('/app');
+  await page.getByRole('button', { name: 'Create a character' }).click();
+  await page.getByPlaceholder('Affiliation').fill('Couriers');
+  await page.getByRole('button', { name: 'Story home' }).click();
+  await page.getByRole('button', { name: 'Resume character draft' }).click();
+  await expect(page.getByPlaceholder('Affiliation')).toHaveValue('Couriers');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Create a character' })).toBeFocused();
+  expect(writes).toEqual([]);
+  expect(await (await request.get('/api/entities')).json()).toEqual([]);
+});
+
+test('a floating wiki stays reachable as the desk shrinks and restores its desktop bounds', async ({ page }) => {
+  await page.goto('/app');
+  await page.getByRole('button', { name: 'Wiki', exact: true }).click();
+  const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
+  const original = await wiki.boundingBox();
+  await page.setViewportSize({ width: 1000, height: 660 });
+  await page.getByRole('button', { name: 'Continue at this size' }).click();
+  for (const width of [1000, 761, 760, 320, 850]) {
+    await page.setViewportSize({ width, height: 660 });
+    await expect(wiki.getByRole('button', { name: 'Close', exact: true })).toBeInViewport({ ratio: 1 });
+    await expect.poll(() => wiki.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      const dock = document.querySelector('.taskbar')!.getBoundingClientRect();
+      return box.x >= 0 && box.y >= 0 && box.right <= innerWidth && box.bottom <= dock.top;
+    })).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(() => wiki.boundingBox()).toEqual(original);
+  await wiki.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page.getByRole('main')).toBeVisible();
+});
+
+test('Connected only follows visible edges and can always restore the full graph', async ({ page, request }) => {
+  const people = [];
+  for (const name of ['Mara', 'Nell', 'Ivo']) {
+    people.push(await (await request.post('/api/entities', { data: { type: 'Character', name } })).json());
+  }
+  const rel = await request.post('/api/relationships', { data: { type: 'allied_with', fromId: people[0].id, toId: people[1].id } });
+  expect(rel.ok()).toBeTruthy();
+  await page.goto('/app');
+  await page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: 'Story Graph', exact: true }).click();
+  const graph = page.getByRole('dialog', { name: 'Story Graph' });
+  const filter = graph.getByRole('button', { name: 'Connected only' });
+  await filter.click();
+  await expect(graph.getByRole('button', { name: 'Open Mara' })).toBeVisible();
+  await expect(graph.getByRole('button', { name: 'Open Ivo' })).toHaveCount(0);
+  await graph.getByRole('button', { name: 'Toggle allied with edges' }).click();
+  await expect(graph.getByText(/No visible connections/)).toBeVisible();
+  await filter.click();
+  await expect(graph.getByRole('button', { name: 'Open Ivo' })).toBeVisible();
+});

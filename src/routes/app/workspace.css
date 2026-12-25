@@ -1,0 +1,76 @@
+/* The shell owns surfaces, not the story's accent, relationship or marker colors. */
+@font-face {
+  font-family: 'Studio Sans';
+  src: url('$lib/assets/prologue/dm-sans-normal.woff2') format('woff2');
+  font-weight: 100 1000;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Studio Serif';
+  src: url('$lib/assets/springtide/fraunces-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Itim';
+  src: url('$lib/assets/springtide/itim-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Playpen Sans';
+  src: url('$lib/assets/springtide/playpen-sans-normal.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+}
+.app-shell, .too-small {
+  --font-ui: 'Studio Sans', system-ui, sans-serif;
+  --font-display: 'Studio Serif', Georgia, serif;
+  --font-story: 'Itim', var(--font-display);
+  --font-tool: 'Playpen Sans', var(--font-ui);
+  --color-desktop: #101e20;
+  --color-surface: #17292b;
+  --color-surface-2: #203538;
+  --color-border: #365052;
+  --color-text: #faf4e6;
+  --color-text-muted: #aec3bf;
+  --color-focus: #ffce81;
+  --color-bg: var(--color-surface-2);
+  --color-panel: color-mix(in srgb, var(--color-surface) 95%, transparent);
+  --ink-accent: color-mix(in srgb, var(--color-accent) 50%, var(--color-text));
+  --wash: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface));
+  --window-shadow: 0 20px 70px #04111380, 0 3px 10px #0715114d;
+  --window-radius: 13px;
+  --titlebar-height: 43px;
+  --grid-ink: color-mix(in srgb, var(--color-text-muted) 18%, transparent);
+  font: 450 14px/1.4 var(--font-ui);
+  color: var(--color-text);
+  color-scheme: dark;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+[data-theme='light'] :is(.app-shell, .too-small) {
+  --color-desktop: #f6f4eb;
+  --color-surface: #fffdf6;
+  --color-surface-2: #efefe4;
+  --color-border: #d3dace;
+  --color-text: #183d38;
+  --color-text-muted: #516961;
+  --color-focus: #086854;
+  --ink-accent: color-mix(in srgb, var(--color-accent) 24%, var(--color-text));
+  --window-shadow: 0 16px 52px #05272230, 0 2px 6px #05272218;
+  color-scheme: light;
+}
+.app-shell :where(button, input, select, textarea) { font-family: var(--font-ui); }
+.app-shell :where(input, textarea, select) { accent-color: var(--color-accent); }
+.app-shell :where(button:not(:disabled)) { touch-action: manipulation; }
+.app-shell .window:not(.compact) .win-content { container: work / inline-size; }
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell .window:not([hidden]) { animation: desk-open .16s ease-out; }
+  @keyframes desk-open { from { opacity: .4; } }
+}
+/* The window manager reads this same root metric when snapping and resizing. */
+:root:has(.app-shell) { --taskbar-height: 62px; }
+@media (max-width: 760px) {
+  :root:has(.app-shell) { --taskbar-height: 124px; }
+}

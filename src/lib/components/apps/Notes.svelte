@@ -302,7 +302,12 @@
       </div>
     {:else}
       <div class="editor-empty">
-        <p>Select a folder to view notes</p>
+        {#if !$noteFolders.length && !loadError}
+          <p>Keep ideas together in a folder.</p>
+          <button class="first-folder" onclick={openNewFolderDialog}>Create a folder</button>
+        {:else}
+          <p>Select a folder to view notes</p>
+        {/if}
       </div>
     {/if}
   </div>
@@ -550,8 +555,7 @@
     border: none;
     border-bottom: 1px solid var(--color-border);
     padding: 10px 14px;
-    font-size: 16px;
-    font-weight: 600;
+    font: 480 clamp(20px, 3cqw, 36px) var(--font-display);
     background: transparent;
     color: var(--color-text);
     outline: none;
@@ -560,8 +564,8 @@
   .entry-body {
     flex: 1;
     border: none;
-    padding: 14px;
-    font-size: 13px;
+    padding: 18px 14px;
+    font-size: 16px;
     font-family: inherit;
     background: transparent;
     color: var(--color-text);
@@ -570,8 +574,10 @@
     line-height: 1.6;
   }
 
+  .first-folder { padding: 8px 12px; border-radius: 7px; border: none; background: var(--color-accent); color: var(--color-on-accent); font-weight: 600; }
   .editor-empty {
     flex: 1;
+    padding: 14px; gap: 12px; flex-direction: column; text-align: center;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -664,5 +670,12 @@
   .dialog-btn.primary:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+
+  @container work (min-width: 660px) {
+    .notes-app { font-size: 15px; }
+    .entry-title, .entry-body { padding-inline: clamp(20px, 6cqw, 132px); }
+    .editor-empty { font: 500 23px var(--font-display); }
+    .sidebar { max-width: 245px; }
   }
 </style>

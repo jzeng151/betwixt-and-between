@@ -7,6 +7,7 @@
   import { trackWrite } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
+  import { Scan, Settings, RotateCcw } from 'lucide-svelte';
   import { get } from 'svelte/store';
   import { preferences } from '$lib/os/preferences-store.js';
   import { applyPreferencePatch } from '$lib/os/preferences-sync.js';
@@ -111,18 +112,6 @@
     }
     return m;
   });
-
-  const graphNodes = $derived<GraphNode[]>(
-    displayEntities
-      .filter((e) => renderedEntityIds.has(e.id))
-      .map((e) => ({
-        id: e.id,
-        type: e.type,
-        name: e.name,
-        color: nodeColorFor(e, characterIndexById.get(e.id)),
-        aliasMember: aliasEntityIds.has(e.id)
-      }))
-  );
 
   // ── View options (declared before derived scope logic that references them) ──
   // Item 4: hydrate from the global graph-toggle defaults on open; changing a
@@ -276,6 +265,22 @@
     // Ghost edges emitted first → render behind normal edges in SVG
     return [...edges.filter((e) => e.ghostMode), ...edges.filter((e) => !e.ghostMode)];
   });
+
+  // Filter after scope, legend, and reveal rules so we never surface hidden endpoints.
+  let connectedOnly = $state(false);
+  const linked = $derived(new Set(graphEdges.flatMap(edge => [edge.fromId, edge.toId])));
+  const graphNodes = $derived<GraphNode[]>(
+    displayEntities
+      .filter((e) => renderedEntityIds.has(e.id) && (!connectedOnly || linked.has(e.id)))
+      .map((e) => ({
+        id: e.id,
+        type: e.type,
+        name: e.name,
+        color: nodeColorFor(e, characterIndexById.get(e.id)),
+        avatar: e.type === 'Character' && typeof e.data?.avatar === 'string' ? e.data.avatar : undefined,
+        aliasMember: aliasEntityIds.has(e.id)
+      }))
+  );
 
   // ── Position seed ─────────────────────────────────────────────────────────
   // StoryGraph defaults to its unstructured "hairball" state on every
@@ -739,7 +744,9 @@
   showEdgeLabels={edgeLabelsVisible}
 >
   {#snippet emptyState()}
-    {#if !hasEntities}
+    {#if connectedOnly && hasEntities}
+      <div class="empty-overlay"><p>No visible connections. Turn off “Connected only” to see all entries.</p></div>
+    {:else if !hasEntities}
       <div class="empty-overlay">
         <p>Create characters, locations, or events — they'll appear here automatically.</p>
         <div class="ghost-nodes">
@@ -778,6 +785,12 @@
      anchoring at the bottom corner. -->
 <div class="sg-controls">
   <div class="sg-controls-row">
+    <button class="sg-icon-btn graph-send" aria-pressed={connectedOnly} onclick={async () => {
+      connectedOnly = !connectedOnly;
+      await tick();
+      canvas?.refit();
+    }}>Connected only</button>
+    <button class="sg-icon-btn" aria-label="Fit graph" title="Fit graph" onclick={() => canvas?.refit()}><Scan size={17} /></button>
     <button class="sg-icon-btn graph-send" aria-label="Send graph to whiteboard" title="Send graph to whiteboard" disabled={!graphNodes.length} onclick={event => { const rect = event.currentTarget.getBoundingClientRect(); graphMenu = { x: rect.left, y: rect.bottom }; }}>Whiteboard…</button>
     <button
       type="button"
@@ -794,7 +807,7 @@
         initialPositions = {};
         canvas?.resetPositions();
       }}
-    >↻</button>
+    ><RotateCcw size={16} /></button>
     <button
       type="button"
       class="sg-icon-btn sg-settings-btn"
@@ -803,7 +816,7 @@
       aria-label="Toggle layout settings"
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
-    >⚙</button>
+    ><Settings size={16} /></button>
   </div>
   {#if settingsOpen}
     <div class="sg-settings">
@@ -1030,7 +1043,8 @@
 {/if}
 
 <style>
-  .sg-icon-btn.graph-send { width: auto; padding: 0 8px; font-size: 11px; }
+  .sg-icon-btn.graph-send { width: auto; padding: 0 12px; font-size: 13px; }
+  .sg-icon-btn[aria-pressed="true"] { color: var(--ink-accent); border-color: var(--color-accent); background: var(--wash); }
   .graph-export-error { position: absolute; left: 12px; bottom: 12px; padding: 8px; background: var(--color-surface); color: var(--color-danger); }
   .graph-load { min-height: 100%; display: grid; place-content: center; gap: 10px; color: var(--color-text-muted); }
   .graph-refresh { position: absolute; z-index: 8; margin: 10px; padding: 8px; background: var(--color-surface-2); color: var(--color-text); }
@@ -1094,15 +1108,15 @@
     pointer-events: auto;
   }
   .sg-controls-row {
-    display: flex;
+    display: flex; max-width: calc(100cqw - 24px); flex-wrap: wrap; justify-content: flex-end;
     flex-direction: row;
     gap: 6px;
   }
   .sg-icon-btn {
-    width: 28px;
-    height: 28px;
+    width: 34px;
+    height: 34px;
     padding: 0;
-    border-radius: 50%;
+    border-radius: 8px;
     background: var(--color-surface-2);
     border: 1px solid var(--color-border);
     color: var(--color-text-muted);

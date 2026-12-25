@@ -208,6 +208,7 @@
         type: e.type,
         name: e.name,
         color: nodeColorFor(e, characterIndexById.get(e.id)),
+        avatar: e.type === 'Character' && typeof e.data?.avatar === 'string' ? e.data.avatar : undefined,
         aliasMember: aliasEntityIds.has(e.id)
       }))
   );

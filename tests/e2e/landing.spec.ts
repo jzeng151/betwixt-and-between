@@ -8,19 +8,32 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await page.goto('/auth/login');
     const loginBackground = await page.locator('body').evaluate((body) => getComputedStyle(body).backgroundColor);
     await page.goto('/');
-    await expect(page.getByRole('heading', { level: 1 })).toContainText('story in section');
-    await expect(page.getByText('An example of a connected story, not a playable demo.')).toBeVisible();
-    await expect(page.locator('.connection strong')).toHaveText(['Elara Voss', 'Ashenveil']);
-    await expect(page.locator('.connection a, .views a')).toHaveCount(0);
+    await page.getByRole('link', { name: 'Explore the field guide' }).click();
+    await expect(page).toHaveURL(/#field-guide$/);
+    await expect(page.getByRole('heading', { name: 'The Ashenveil crossing' })).toBeInViewport();
+    for (const name of ['Story Graph', 'Timeline', 'World Map']) {
+      await expect(page.getByRole('figure', { name })).toBeVisible();
+    }
     await expect(page).toHaveTitle(/Betwixt and Between/);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    const action = page.getByRole('link', { name: 'Open the workspace' });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    const action = page.getByRole('link', { name: 'Open the workspace', exact: true }).first();
     await expect(action).toBeVisible();
     await action.click();
     await expect(page).toHaveURL(/\/auth\/login$/);
     await expect(page.locator('body')).toHaveCSS('background-color', loginBackground);
   });
 }
+
+test.describe('Static field guide', () => {
+  test.use({ javaScriptEnabled: false, viewport: { width: 320, height: 720 } });
+  test('landing guide and workspace link work without JavaScript', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('link', { name: 'Explore the field guide' }).click();
+    await expect(page.getByRole('heading', { name: 'The Ashenveil crossing' })).toBeInViewport();
+    await page.getByRole('link', { name: 'Open the workspace', exact: true }).last().click();
+    await expect(page).toHaveURL(/\/auth\/login$/);
+  });
+});
 
 test.describe('App route migration', () => {
   test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
@@ -29,7 +42,7 @@ test.describe('App route migration', () => {
     await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
     await page.goto('/app');
     await expect(page.locator('.app-shell')).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Start with one true thing.' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Who’s in your story?' })).toBeVisible();
 
     const createCharacter = page.getByRole('button', { name: 'Create a character' });
     await createCharacter.click();

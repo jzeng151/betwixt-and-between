@@ -275,10 +275,12 @@
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
 		<div class="entity-detail-header">
 			<div class="entity-detail-eyebrow-row">
-				<span class="entity-detail-eyebrow">{eyebrowFor(entity)}</span>
+				<span class="entity-detail-eyebrow">{mode === 'edit' ? eyebrowFor(entity) : entity.type}</span>
 				<div class="entity-detail-actions">
-					<button type="button" class="copy-link" disabled={!!draft} onclick={() => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name)}>Send to whiteboard…</button>
-					<button type="button" class="copy-link" disabled={!!draft} onclick={copyWikiLink}>Copy Wiki link</button>
+					{#if !draft}
+						<button type="button" class="copy-link" onclick={() => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name)}>Send to whiteboard…</button>
+						<button type="button" class="copy-link" onclick={copyWikiLink}>Copy Wiki link</button>
+					{/if}
 					{#if mode === 'edit'}
 						<button
 							type="button"
@@ -371,7 +373,7 @@
 		<div class="entity-detail-body" class:no-divider={entity.type === 'Note'}>
 			{#if entity.type !== 'Note'}
 				<hr class="body-divider" />
-				<p class="body-eyebrow">Body</p>
+				<p class="body-eyebrow">{entity.type === 'Character' ? 'Biography' : 'Body'}</p>
 			{/if}
 			<EditableField
 				readOnly={mode === 'view'}
@@ -419,7 +421,6 @@
 					class="btn-delete"
 					onclick={() => (confirmingDelete = true)}
 				>Delete {entity.type.toLowerCase()}</button>
-				<span class="save-status">Saved · just now</span>
 			{/if}
 		</div>
 		{/if}
@@ -428,6 +429,7 @@
 
 <style>
 	.entity-detail-host {
+		container: article / inline-size;
 		display: flex;
 		flex-direction: column;
 		height: 100%;
@@ -439,18 +441,23 @@
 		   into the space left over after Style, Body, and Notes. */
 		display: block;
 		overflow-y: auto;
+		background: var(--color-surface);
 	}
 	.entity-detail-header {
-		padding: 14px 18px 10px;
+		padding: 14px 18px;
+		background: linear-gradient(120deg, var(--wash), transparent 70%);
 		border-bottom: 1px solid var(--color-border, #2a2d35);
 	}
 	.entity-detail-eyebrow-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
 	}
 	.entity-detail-eyebrow {
+		text-transform: uppercase;
+		letter-spacing: .12em;
 		font-size: 11px;
 		font-weight: 600;
 		color: var(--color-text-muted, #6b7280);
@@ -463,7 +470,7 @@
 	}
 	.mode-toggle {
 		background: var(--color-accent, #c8942a);
-		color: var(--color-surface, #161920);
+		color: var(--color-on-accent);
 		border: none;
 		border-radius: 4px;
 		padding: 3px 10px;
@@ -515,9 +522,19 @@
 	}
 	.entity-detail-title {
 		font-family: var(--font-display, 'Fraunces', Georgia, serif);
-		font-size: 19px;
+		font-size: 25px;
+		overflow-wrap: anywhere;
 		font-weight: 500;
 		margin-top: 4px;
+	}
+	.entity-detail-actions button { font-size: 12px; min-height: 30px; border-radius: 6px; }
+	@container article (min-width: 680px) {
+		.entity-detail-title { font-size: clamp(32px, 4cqw, 48px); letter-spacing: -.035em; margin-top: 12px; }
+		.entity-detail-header { padding: 24px 5cqw; }
+		.entity-detail-actions button { font-size: 14px; padding: 7px 14px; }
+		.entity-detail-host .entity-detail-body { padding: 8px 5cqw 24px; }
+		.entity-detail-body :global(.readonly-textarea) { font-size: 16px; line-height: 1.75; max-width: 76ch; }
+		.entity-detail-host :global(.notes-section) { padding-inline: 5cqw; }
 	}
 	.entity-detail-stub {
 		padding: 24px 18px;
@@ -584,11 +601,6 @@
 	}
 	.btn-delete:hover {
 		border-color: var(--color-danger);
-	}
-	.save-status {
-		font-size: 11px;
-		color: var(--color-text-muted, #6b7280);
-		font-style: italic;
 	}
 	.delete-confirm {
 		flex: 1;

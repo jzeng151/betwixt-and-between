@@ -1,348 +1,87 @@
 <script lang="ts">
-	import daylightSection from '$lib/assets/daylight-story-section.webp';
-	import daylightSectionSmall from '$lib/assets/daylight-story-section-small.webp';
+	import harbor from '$lib/assets/ashenveil-harbor.webp';
+	import smallHarbor from '$lib/assets/ashenveil-harbor-small.webp';
+	import FieldGuide from '$lib/features/landing/FieldGuide.svelte';
 </script>
 
 <svelte:head>
-	<title>Betwixt and Between — See the whole story</title>
-	<meta
-		name="description"
-		content="Characters, places, scenes, and events share one connected worldbuilding workspace."
-	/>
+	<title>Betwixt and Between — A worldbuilding workspace for writers</title>
+	<meta name="description" content="Connect your cast, plot your timeline, and map the places your characters call home. Explore one story through Betwixt & Between’s illustrated field guide." />
 </svelte:head>
 
-<a href="#story" class="skip-link">Skip to content</a>
-
-<main class="daylight">
-
-	<img class="section-image" src={daylightSection} srcset="{daylightSectionSmall} 800w, {daylightSection} 1672w" sizes="100vw" alt="" aria-hidden="true" />
-	<div class="wash" aria-hidden="true"></div>
-
-	<header class="topbar">
-		<a class="wordmark" href="/">Betwixt &amp; Between</a>
-		<p>One structure <span aria-hidden="true">·</span> four views</p>
+<div class="landing">
+	<a class="skip" href="#story">Skip to content</a>
+	<header>
+		<a class="brand" href="/">
+			<svg width="28" height="32" viewBox="0 0 28 32" fill="none" aria-hidden="true"><path d="m14 1 3.3 10.5L26 16l-8.7 4.5L14 31l-3.3-10.5L2 16l8.7-4.5Z" stroke="currentColor"/><path d="m14 6 1.5 8.5L21 16l-5.5 1.5L14 26l-1.5-8.5L7 16l5.5-1.5Z" fill="currentColor"/></svg>
+			Betwixt <i>&amp;</i> Between
+		</a>
+		<nav aria-label="Main"><a class="guide-nav" href="#field-guide">Field guide</a><a class="enter" href="/app">Workspace</a></nav>
 	</header>
-
-	<section class="story" id="story" aria-labelledby="story-heading">
-		<h1 id="story-heading">See the whole<br />story in section.</h1>
-
-		<div class="connection" aria-label="Illustrative story connection">
-			<p>Illustrative story connection</p>
-			<div>
-				<strong>Elara Voss</strong>
-				<span>located at</span>
-				<strong>Ashenveil</strong>
+	<main id="story" tabindex="-1">
+		<section class="hero" aria-labelledby="hero-title">
+			<img class="harbor" src={harbor} srcset="{smallHarbor} 880w, {harbor} 1024w" sizes="100vw" width="1024" height="576" alt="" fetchpriority="high" />
+			<div class="hero-content">
+				<p class="kicker">Worldbuilding for writers</p>
+				<h1 id="hero-title">Build the world<br /><em>behind the story.</em></h1>
+				<p class="deck">Give your characters a place on the map, a moment in time, and a reason to cross paths.</p>
+				<div class="actions"><a class="primary" href="/app">Open the workspace</a><a class="section-link" href="#field-guide">Explore the field guide</a></div>
 			</div>
-			<div class="sample-views">
-				<span>Story Graph</span><i aria-hidden="true">→</i>
-				<span>World Map</span><i aria-hidden="true">→</i>
-				<span>Act II Timeline</span>
-			</div>
-			<p class="sample-note">An example of a connected story, not a playable demo.</p>
-		</div>
-
-		<p class="intro">
-			Characters, places, scenes, and events share one connected structure. Move through the
-			graph, timeline, map, and wiki without rebuilding the same world four times.
-		</p>
-
-		<a class="primary-action" href="/app">Open the workspace</a>
-
-		<div class="question">
-			<h2>Hold a question in the light</h2>
-			<p>Who was in Ashenveil during the second act, and why?</p>
-		</div>
-
-		<div class="views">
-			<span>Story Graph</span>
-			<span>Timeline</span>
-			<span>World Map</span>
-			<span>Wiki</span>
-		</div>
-	</section>
-
-	<p class="section-mark">Section A–A <span aria-hidden="true">·</span> East Gate <span aria-hidden="true">·</span> 08:12</p>
-</main>
+			<p class="plate"><span aria-hidden="true">✧</span> Ashenveil Harbor, by moonlight</p>
+		</section>
+		<FieldGuide />
+		<section class="closing" aria-labelledby="closing-title">
+			<div><p class="kicker">Your writing workspace</p><h2 id="closing-title">Who lives in <em>your world?</em></h2></div>
+			<a class="primary" href="/app">Open the workspace</a>
+		</section>
+	</main>
+</div>
 
 <style>
-	.daylight :global(::selection) {
-		background: #dca536;
-		color: #1f211d;
-	}
-
-	.skip-link {
-		position: fixed;
-		z-index: 20;
-		top: 12px;
-		left: 12px;
-		padding: 10px 14px;
-		background: #20221e;
-		color: #f3efe4;
-		font: 600 12px/1 'Inter', sans-serif;
-		transform: translateY(-180%);
-	}
-
-	.skip-link:focus {
-		transform: translateY(0);
-	}
-
-	.daylight {
-		position: relative;
-		isolation: isolate;
-		min-height: 100svh;
-		overflow: hidden;
-		background: #eeece4;
-		color: #20211d;
-	}
-
-	.section-image,
-	.wash {
-		position: absolute;
-		z-index: -2;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-	}
-
-	.section-image {
-		object-fit: cover;
-		object-position: center;
-	}
-
-	.wash {
-		z-index: -1;
-		background: linear-gradient(90deg, rgba(239, 237, 229, 0.78) 0%, rgba(239, 237, 229, 0.3) 45%, transparent 68%);
-	}
-
-	.topbar {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		height: 70px;
-		padding: 0 4vw;
-		border-bottom: 1px solid rgba(30, 31, 28, 0.24);
-	}
-
-	.wordmark,
-	.connection p,
-	.connection span,
-	.question h2,
-	.section-mark {
-		font-family: 'Barlow Condensed', 'Arial Narrow', sans-serif;
-		font-weight: 600;
-		text-transform: uppercase;
-	}
-
-	.wordmark {
-		color: inherit;
-		font-size: 17px;
-		letter-spacing: 0.06em;
-		text-decoration: none;
-	}
-
-	.topbar p {
-		font: 600 11px/1 'Inter', sans-serif;
-		letter-spacing: 0.15em;
-		text-transform: uppercase;
-	}
-
-	.story {
-		width: min(42rem, 48vw);
-		padding: clamp(52px, 8vh, 96px) 0 44px 4vw;
-	}
-
-	h1 {
-		max-width: 670px;
-		margin: 0 0 26px;
-		font: italic 600 clamp(3.8rem, 7vw, 6rem) / 0.87 'Barlow Condensed', 'Arial Narrow', sans-serif;
-		letter-spacing: -0.03em;
-		text-transform: uppercase;
-		text-wrap: balance;
-	}
-
-	.connection {
-		max-width: 460px;
-		margin-bottom: 24px;
-		padding: 11px 0;
-		border-block: 1px solid rgba(30, 31, 28, 0.34);
-	}
-
-	.connection p {
-		margin-bottom: 5px;
-		font-size: 11px;
-		letter-spacing: 0.13em;
-		opacity: 0.72;
-	}
-
-	.connection div {
-		display: flex;
-		align-items: baseline;
-		flex-wrap: wrap;
-		gap: 4px 8px;
-	}
-
-	.connection div {
-		margin-bottom: 4px;
-	}
-
-	.connection strong {
-		font-weight: 700;
-	}
-
-	.connection div > span {
-		font-size: 11px;
-		letter-spacing: 0.08em;
-	}
-
-	.connection .sample-views {
-		font-size: 12px;
-		opacity: 0.76;
-	}
-
-	.connection i {
-		font-style: normal;
-	}
-
-	.connection .sample-note {
-		margin: 10px 0 0;
-		font: 400 12px/1.5 'Inter', sans-serif;
-		letter-spacing: normal;
-		text-transform: none;
-		opacity: 1;
-	}
-
-	.intro {
-		max-width: 440px;
-		margin-bottom: 28px;
-		font: 400 15px/1.65 'Inter', sans-serif;
-	}
-
-	.primary-action {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-height: 48px;
-		padding: 0 20px;
-		background: #21231f;
-		border: 1px solid #21231f;
-		color: #f4f0e5;
-		font: 700 14px/1 'Inter', sans-serif;
-		text-decoration: none;
-		transition: background 180ms ease, color 180ms ease, transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
-	}
-
-	.primary-action:hover {
-		background: #d9a53c;
-		color: #20211d;
-		transform: translateY(-2px);
-	}
-
-	.primary-action:active {
-		transform: translateY(1px);
-	}
-
-	.question {
-		max-width: 460px;
-		margin-top: 40px;
-		padding-top: 16px;
-		border-top: 1px solid rgba(30, 31, 28, 0.34);
-	}
-
-	.question h2 {
-		margin-bottom: 5px;
-		font-size: 13px;
-		letter-spacing: 0.1em;
-	}
-
-	.question p {
-		font: 400 13px/1.55 'Inter', sans-serif;
-	}
-
-	.views {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 8px 18px;
-		margin-top: 16px;
-		font: 500 12px/1.4 'Inter', sans-serif;
-	}
-
-	.section-mark {
-		position: absolute;
-		right: 3vw;
-		bottom: 30px;
-		padding: 10px 12px;
-		background: rgba(239, 237, 229, 0.88);
-		font-size: 11px;
-		letter-spacing: 0.13em;
-		text-transform: uppercase;
-	}
-
-	:global(.daylight a:focus-visible) {
-		outline: 3px solid #a8710f !important;
-		outline-offset: 4px;
-	}
-
-	@media (max-width: 800px) {
-		.daylight {
-			min-height: 100svh;
-			overflow: visible;
-		}
-
-		.section-image {
-			position: fixed;
-			object-position: 66% center;
-			opacity: 0.34;
-		}
-
-		.wash {
-			position: fixed;
-			background: rgba(239, 237, 229, 0.55);
-		}
-
-		.topbar {
-			height: 60px;
-			padding-inline: 20px;
-		}
-
-		.topbar p {
-			font-size: 9px;
-		}
-
-		.story {
-			width: auto;
-			padding: 48px 20px;
-		}
-
-		h1 {
-			font-size: clamp(3.2rem, 15vw, 5rem);
-		}
-
-		.intro {
-			font-weight: 500;
-		}
-
-		.section-mark {
-			display: none;
-		}
-	}
-
-	@media (max-width: 430px) {
-		.topbar p {
-			display: none;
-		}
-
-		.story {
-			padding-top: 38px;
-		}
-
-		.connection .sample-views {
-			gap: 4px 6px;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.primary-action {
-			transition: none;
-		}
+	.landing { --night:#0a141b; --cream:#f7efdf; --gold:#f4c487; --serif:'Fraunces',Georgia,serif; --gutter:clamp(22px, 6vw, 104px); background:var(--night); color:var(--cream); font-family:'Inter',Arial,sans-serif; }
+	.landing :global(a:focus-visible) { outline:3px solid #cf8138 !important; outline-offset:4px; }
+	a { color:inherit; text-decoration:none; }
+	.skip { position:fixed; top:8px; left:12px; transform:translateY(-160%); z-index:5; background:var(--cream); color:var(--night); padding:14px; }
+	.skip:focus { transform:none; }
+	header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px var(--gutter); border-bottom:1px solid #384043; }
+	.brand, nav, .actions { display:flex; align-items:center; }
+	.brand { font:400 clamp(17px,2vw,26px)/1 var(--serif); gap:.2em; min-height:44px; }
+	.brand svg { color:var(--gold); margin-right:.32em; }
+	.brand i { color:var(--gold); }
+	nav { gap:28px; font-size:14px; }
+	nav a,.section-link { display:inline-flex; align-items:center; min-height:44px; }
+	.enter { border:1px solid #87908e; border-radius:3px; padding:0 18px; }
+	.enter:hover,.guide-nav:hover { color:var(--gold); }
+	.hero { position:relative; isolation:isolate; display:grid; align-items:center; min-height:clamp(590px,78svh,880px); }
+	.harbor,.hero::after { position:absolute; inset:0; width:100%; height:100%; z-index:-2; }
+	.harbor { object-fit:cover; object-position:70% 47%; }
+	.hero::after { content:''; z-index:-1; background:linear-gradient(90deg,rgba(6,15,22,.96),rgba(6,15,22,.83) 31%,rgba(6,15,22,.14) 63%,transparent 76%); }
+	.hero-content { padding:72px var(--gutter) 96px; }
+	.kicker { font:600 11px/1.6 'Inter',Arial,sans-serif; text-transform:uppercase; letter-spacing:.17em; color:var(--gold); }
+	h1,h2 { font-family:var(--serif); font-weight:300; letter-spacing:-.052em; }
+	h1 { font-size:clamp(64px,6.55vw,112px); line-height:1.02; margin:22px 0; }
+	em { color:var(--gold); font-weight:300; }
+	.deck { max-width:400px; color:#f0ece1; font-size:clamp(16px,1.25vw,20px); line-height:1.65; text-wrap:pretty; }
+	.actions { flex-wrap:wrap; gap:8px 25px; margin-top:30px; }
+	.primary { display:inline-flex; align-items:center; justify-content:center; min-height:48px; padding:10px 21px; background:var(--gold); border-radius:3px; color:#171e1d; font-weight:600; font-size:14px; }
+	.primary:hover { background:#ffe0b6; }
+	.section-link { text-decoration:underline; text-underline-offset:5px; text-decoration-color:#a5a89d; font-size:14px; }
+	.section-link:hover { color:var(--gold); }
+	.plate { position:absolute; right:var(--gutter); bottom:18px; color:#efe5cf; background:#0a141be8; padding:6px 10px; font:italic 14px/1.5 Georgia,serif; }
+	.plate span { color:var(--gold); margin-right:5px; }
+	.closing { padding:clamp(56px,8vw,120px) var(--gutter); display:flex; justify-content:space-between; align-items:center; gap:24px; }
+	.closing h2 { font-size:clamp(38px,4.8vw,80px); line-height:1.1; margin-top:12px; }
+	@media(max-width:720px) {
+		.guide-nav { display:none; }
+		.brand svg { width:22px; }
+		.enter { padding-inline:12px; }
+		.hero { display:flex; flex-direction:column; align-items:stretch; min-height:0; background:#070f17; }
+		.hero-content { padding:44px var(--gutter) 18px; }
+		.hero::after { display:none; }
+		.harbor { position:static; order:1; height:auto; aspect-ratio:16/9; object-fit:contain; z-index:auto; mask-image:linear-gradient(to bottom,transparent,black 8%); }
+		h1 { font-size:clamp(45px,9.8vw,69px); margin:15px 0; }
+		.actions { margin-top:18px; gap:4px 16px; }
+		.plate { bottom:8px; left:12px; right:auto; z-index:1; font-size:12px; }
+		.closing { flex-direction:column; align-items:flex-start; }
 	}
 </style>

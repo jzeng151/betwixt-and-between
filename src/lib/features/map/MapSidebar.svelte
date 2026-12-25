@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { PanelRight } from 'lucide-svelte';
+	let collapsed = $state(false);
 	// Faction sidebar for the World Map. Right-side overlay, slides in when
 	// renderer=pixi (factions don't matter under Leaflet, which has no
 	// ownership-overlay rendering). Faction CRUD scope per Slice 1b
@@ -324,7 +326,12 @@
 	}
 </script>
 
-<aside class="map-sidebar" aria-label="Map controls">
+<button class="map-panel-toggle" aria-expanded={!collapsed} onclick={() => collapsed = !collapsed}
+	aria-label={collapsed ? 'Show map controls' : 'Hide map controls'}
+	title={collapsed ? 'Show map controls' : 'Hide map controls'}>
+	<PanelRight size={17} aria-hidden="true" />
+</button>
+<aside class="map-sidebar" aria-label="Map controls" hidden={collapsed}>
 	{#if activeMapId}
 		<section class="layers-pane" aria-label="Layers">
 			<header class="sidebar-header">
@@ -700,7 +707,8 @@
 		cursor: pointer;
 	}
 	.layer-row .layer-name {
-		font-size: 11px;
+		font-size: 13px;
+		line-height: 1.75;
 	}
 
 	/* WM3 Slice B — art layers sub-pane. */
@@ -777,12 +785,20 @@
 		color: var(--color-text-muted, #888);
 	}
 
+	.map-panel-toggle {
+		position: absolute; top: 10px; right: 12px; z-index: 101;
+		display: grid; place-items: center; width: 38px; height: 38px;
+		color: var(--color-text); background: var(--color-surface);
+		border: 1px solid var(--color-border); border-radius: 9px;
+	}
+	.map-panel-toggle:hover { color: var(--ink-accent); }
+	.map-sidebar[hidden] { display: none; }
 	.map-sidebar {
 		position: absolute;
-		top: 48px;
-		right: 8px;
-		bottom: 8px;
-		width: 200px;
+		top: 58px;
+		right: 12px;
+		max-height: calc(100% - 146px);
+		width: min(214px, 75%);
 		/* Below the bottom palettes (placeables/asset/brush) so it doesn't
 		   cover them, but still above the Pixi canvas. The toolbar stays at
 		   1000. */
@@ -790,17 +806,13 @@
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		background: color-mix(in srgb, var(--color-surface) 92%, transparent);
-		backdrop-filter: blur(8px);
-		-webkit-backdrop-filter: blur(8px);
+		background: var(--color-panel, var(--color-surface));
 		border: 1px solid var(--color-border);
-		border-radius: 6px;
-		padding: 8px 10px;
+		border-radius: 12px;
+		padding: 14px;
 		box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
 		font-size: 12px;
-		/* Scroll the whole sidebar when Layers + Factions exceed the height
-		   between top:48px and bottom:8px (the faction list already scrolls
-		   internally; this catches the combined overflow). */
+		/* Leave room for the map tools and scroll the whole panel. */
 		overflow-y: auto;
 		overflow-x: hidden;
 	}
@@ -812,8 +824,8 @@
 	}
 	.sidebar-header h3 {
 		margin: 0;
-		font-size: 12px;
-		color: var(--color-text-muted);
+		font: 520 18px/1.4 var(--font-display);
+		color: var(--color-text);
 	}
 
 	.faction-form {

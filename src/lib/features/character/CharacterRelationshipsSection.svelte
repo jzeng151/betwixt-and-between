@@ -16,10 +16,9 @@
 	interface Props {
 		entityId: string;
 		readOnly: boolean;
-		draft?: boolean;
 		onError: (msg: string) => void;
 	}
-	const { entityId, readOnly, draft = false, onError }: Props = $props();
+	const { entityId, readOnly, onError }: Props = $props();
 
 	const REL_GROUPS: { label: string; type: RelationshipType }[] = [
 		{ label: 'Allies',      type: 'allied_with' },
@@ -100,7 +99,8 @@
 
 {#each REL_GROUPS as group}
 	{@const linked = getLinked(group.type)}
-	<section class="rel-group">
+	{#if !readOnly || linked.length}
+	<section class="rel-group" class:reading={readOnly}>
 		<p class="section-label">{group.label}</p>
 		<div class="chip-row">
 			{#each linked as link (link.rel.id)}
@@ -115,10 +115,9 @@
 				{#if !readOnly}
 					<button
 						class="chip-add"
-						disabled={draft}
 						class:chip-add-open={pickerGroup === group.type}
 						onclick={() => (pickerGroup = pickerGroup === group.type ? null : group.type)}
-						title={draft ? 'Save the character before adding relationships' : `Add ${group.label}`}
+						title={`Add ${group.label}`}
 					>+</button>
 				{/if}
 				{#if !readOnly && pickerGroup === group.type}
@@ -139,6 +138,7 @@
 			</div>
 		</div>
 	</section>
+	{/if}
 {/each}
 
 <style>
@@ -167,8 +167,8 @@
 		border: 1px dashed var(--color-border, #2a2d35);
 		color: var(--color-text-muted, #6b7280);
 		border-radius: 999px;
-		width: 22px;
-		height: 22px;
+		width: 26px;
+		height: 26px;
 		font-size: 12px;
 		cursor: pointer;
 	}
@@ -239,4 +239,7 @@
 		padding: 6px 8px;
 		margin: 0;
 	}
+
+	.reading .section-label { font-size: 13px; }
+	.reading :global(.entity-chip) { color: color-mix(in srgb, var(--chip-color) 45%, var(--color-text)); padding: 5px 11px; font-size: 14px; }
 </style>

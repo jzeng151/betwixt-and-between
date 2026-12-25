@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { MousePointer2, Brush, MapPin, Move, Pentagon, Undo2, Redo2 } from 'lucide-svelte';
 	/**
 	 * MapToolSelector — Slice 4 PR-F (DS4). The unified tool bar for the world
 	 * map canvas. Four mutually-exclusive tools map onto CanvasMode:
@@ -48,12 +49,12 @@
 		onRedo
 	}: Props = $props();
 
-	const TOOLS: Array<{ id: MapTool; label: string; glyph: string; hint: string }> = [
-		{ id: 'select', label: 'Select', glyph: '⊹', hint: 'Pan, zoom, and click markers' },
-		{ id: 'brush', label: 'Brush', glyph: '❖', hint: 'Paint terrain' },
-		{ id: 'place', label: 'Place', glyph: '✚', hint: 'Place an entity on the map' },
-		{ id: 'move', label: 'Move', glyph: '➟', hint: 'Drag a marker to author movement' }
-	];
+	const TOOLS = [
+		{ id: 'select', label: 'Select', icon: MousePointer2, hint: 'Pan, zoom, and click markers' },
+		{ id: 'brush', label: 'Brush', icon: Brush, hint: 'Paint terrain' },
+		{ id: 'place', label: 'Place', icon: MapPin, hint: 'Place an entity on the map' },
+		{ id: 'move', label: 'Move', icon: Move, hint: 'Drag a marker to author movement' }
+	] as const;
 
 	function enabled(id: MapTool): boolean {
 		if (id === 'place') return placeEnabled;
@@ -81,13 +82,13 @@
 			title={enabled(t.id) ? t.hint : `${t.label} needs a linked Location`}
 			onclick={() => onSelect(t.id)}
 		>
-			<span class="tool-glyph" aria-hidden="true">{t.glyph}</span>
+			<t.icon size={16} aria-hidden="true" />
 			<span class="tool-label">{t.label}</span>
 		</button>
 	{/each}
 
 	<button type="button" class="tool-button" class:active={drawing} aria-pressed={drawing}
-		disabled={!drawEnabled} onclick={onDraw} title="Draw a region linked to a location">Draw region</button>
+		disabled={!drawEnabled} onclick={onDraw} title="Draw a region linked to a location"><Pentagon size={16} aria-hidden="true" /> Draw region</button>
 
 	<div class="history-controls" aria-label="History">
 		<button
@@ -97,7 +98,7 @@
 			onclick={() => onUndo?.()}
 			title="Undo (Ctrl/Cmd+Z)"
 		>
-			↶ Undo
+			<Undo2 size={15} aria-hidden="true" /> Undo
 		</button>
 		<button
 			type="button"
@@ -106,7 +107,7 @@
 			onclick={() => onRedo?.()}
 			title="Redo (Ctrl/Cmd+Shift+Z)"
 		>
-			↷ Redo
+			<Redo2 size={15} aria-hidden="true" /> Redo
 		</button>
 	</div>
 </div>
@@ -149,10 +150,7 @@
 		opacity: 0.4;
 		cursor: not-allowed;
 	}
-	.tool-glyph {
-		font-size: 12px;
-		line-height: 1;
-	}
+
 	.history-controls {
 		display: flex;
 		gap: 4px;
@@ -174,5 +172,13 @@
 	.history-button:disabled {
 		opacity: 0.4;
 		cursor: not-allowed;
+	}
+	.tool-button, .history-button {
+		display: inline-flex; align-items: center; gap: 7px;
+		min-height: 34px; font-size: 13px; border-radius: 7px;
+	}
+	@container work (max-width: 760px) {
+		.tool-selector { flex-wrap: nowrap; overflow-x: auto; }
+		.tool-button, .history-button { flex: none; }
 	}
 </style>

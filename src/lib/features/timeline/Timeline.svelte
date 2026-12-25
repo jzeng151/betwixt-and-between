@@ -654,7 +654,7 @@
 
 
 	.timeline-controls {
-		display: grid;
+    display: grid;
 		grid-template-columns: 1fr auto 1fr;
 		align-items: center;
 		padding: 8px 14px;
@@ -792,7 +792,8 @@
 		transition: background 0.1s ease;
 	}
 	.rows-inner {
-		position: relative;
+    background: repeating-linear-gradient(0deg, var(--color-surface) 0 55px, var(--color-border) 55px 56px) 0 0 / 100% 56px;
+    position: relative;
 		min-height: 100%;
 	}
 	.rows.drag-over {
@@ -801,9 +802,13 @@
 	.rows.scrubbing {
 		cursor: ew-resize;
 	}
-	.rows.player-active {
-		opacity: 0.95;
-	}
+	.rows.player-active { background: var(--wash); }
+  .timeline-controls button { min-height: 30px; }
+  .timeline-controls .scrub-toggle { color: var(--ink-accent); }
+  @container work (max-width: 680px) {
+    .tl2 { overflow-x: auto; }
+    .timeline { min-width: 460px; }
+  }
 
 	/* Row-filter dim — driven by `timelineFilter` (Wiki "Open focused
 	   timeline" context-menu action). Non-matching rows fade to 0.3. */

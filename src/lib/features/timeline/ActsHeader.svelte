@@ -820,7 +820,7 @@
 							ondragend={sceneDragEnd}
 							onclick={() => onSelectScene?.(scene.id)}
 							onkeydown={(e) => onSceneKeydown(e, scene)}
-						>s{k + 1}</div>
+						><span class="ordinal">S{k + 1}</span><span class="scene-name">{scene.name}</span></div>
 					{/each}
 				{:else}
 					<div class="scenes-act-empty">· · · · ·</div>
@@ -1220,7 +1220,7 @@
 
 	.scenes-row {
 		display: flex;
-		height: 24px;
+		height: 36px;
 		background: var(--color-desktop, #0d0f14);
 		border-bottom: 1px solid var(--color-border, #2a2d35);
 		padding-right: var(--tl-gutter, 0px);
@@ -1239,7 +1239,9 @@
 	}
 	.scene-cell {
 		flex: 1;
-		border-right: 1px dashed rgba(42, 45, 53, 0.6);
+		container: beat / inline-size;
+		min-width: 0; overflow: hidden; gap: 6px;
+		border-right: 1px dashed var(--color-border);
 		font-size: 10px;
 		color: var(--color-text-muted, #6b7280);
 		text-transform: uppercase;
@@ -1291,4 +1293,14 @@
 		z-index: 100;
 		pointer-events: none;
 	}
+
+	.scene-name { display: none; }
+	.ordinal { font-weight: 600; }
+	@container beat (min-width: 94px) {
+		.scene-name {
+			display: block; font-size: 13px; text-transform: none; letter-spacing: 0;
+			max-width: calc(100% - 44px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+		}
+	}
+	.scene-cell span { pointer-events: none; }
 </style>
