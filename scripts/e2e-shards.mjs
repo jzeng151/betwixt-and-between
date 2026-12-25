@@ -1,9 +1,10 @@
 import { readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // Both workflows read the same matrix. The weights never decide which files exist.
 export const shardCount = 4;
-if (import.meta.main) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const shards = Array.from({ length: shardCount }, (_, i) => i + 1);
   console.log(`shards=${JSON.stringify(shards)}`);
 }
