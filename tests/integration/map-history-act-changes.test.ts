@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser, type TestDb } from '../helpers/test-db.js';
+import { fillStroke, mkEvent } from '../helpers/map-test-harness.js';
 import { entities, mapAnchors, mapEvents, worldMaps } from '../../src/lib/server/db/schema.js';
 import { projectState, type ProjectionAnchor } from '../../src/lib/features/map/projection.js';
 import { createMapEvent, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
@@ -12,12 +13,9 @@ let worldMapId: string;
 let acts: Awaited<ReturnType<typeof seedActs>>;
 
 function request(id: string, body?: unknown, query = ''): Parameters<typeof DELETE>[0] {
-	return {
-		url: new URL(`http://localhost/api/entities/${id}${query}`),
-		params: { id },
-		request: { json: async () => body },
-		locals: { db, user: { id: storyId } }
-	} as Parameters<typeof DELETE>[0];
+	const event = mkEvent({ db, userId: storyId }, { params: { id }, body });
+	event.url = new URL(`http://localhost/api/entities/${id}${query}`);
+	return event;
 }
 
 const cell = (x: number) => ({ x, y: 0, biome: 'Grass' });
@@ -51,11 +49,8 @@ describe('Map history across act changes', () => {
 		await db.insert(mapAnchors).values([0.1, 0.2, 0.3, 1].map((tPosition) => ({
 			worldMapId, tPosition, stateJsonb: { cells: [] }
 		})));
-		const stroke = {
-			path: [{ x: 0.1, y: 0.1 }], brushSize: 0.05, softness: 0.5, mode: 'fill', textureKey: 'Grass'
-		};
 		await createMapEvent(db, storyId, worldMapId, {
-			kind: 'paint_stroke', tPosition: 0.25, payloadJsonb: stroke
+			kind: 'paint_stroke', tPosition: 0.25, payloadJsonb: fillStroke()
 		});
 		expect((await DELETE(request(acts.act0))).status).toBe(204);
 		expect((await PATCH(request(acts.act2, { position: 0 }))).status).toBe(200);
