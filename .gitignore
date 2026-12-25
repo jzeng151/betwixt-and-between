@@ -54,7 +54,10 @@ static/Sprites/*
 # Engineering docs — generated + locally authored, not tracked.
 # Regenerate the generated ones with `npm run docs:all`.
 # Anchored to root so scripts/docs/ (the generators) is unaffected.
-/docs/
+/docs/*
+!/docs/adr/
+!/docs/specs/
+!/docs/agents/
 
 # Local backup credentials.
 /betwixt-backup.conf
