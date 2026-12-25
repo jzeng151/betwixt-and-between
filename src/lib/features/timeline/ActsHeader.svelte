@@ -720,7 +720,7 @@
 							{#if deleteCount > 0}
 								{deleteCount} interval{deleteCount === 1 ? '' : 's'} on the timeline may move, shorten or disappear.
 							{/if}
-							Map history stays at this point in the story{deletingSceneCount ? ', even if you move the scenes' : ''}.
+							Map history stays at the {actIdx === 0 ? 'start of the next act' : 'end of the previous act'}{deletingSceneCount ? ', even if you move the scenes' : ''}.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}

@@ -26,6 +26,7 @@
 import { error } from '@sveltejs/kit';
 import { sql, eq, and, isNull } from 'drizzle-orm';
 import { entities, intervals, relationships, mapAnchors, mapEvents, worldMaps } from '../db/schema.js';
+import { compareMapTimes, mapPlaybackTime, MAP_OPENING_WIDTH } from '$lib/features/map/projection.js';
 // Pure math (actRange, sceneRange, smartSnap) lives in
 // $lib/features/timeline/timeline-helpers so non-server code (drag-preview snap) can import it
 // without violating SvelteKit's $lib/server/* boundary.
@@ -903,10 +904,10 @@ type MapUpdate = { id: string; newT: number };
 
 // Adjacent non-negative double. A fixed epsilon can skip an authored time or
 // round straight back to the same boundary. Only step down from positive times.
-function adjacentPosition(t: number, direction: 1 | -1): number {
+function previousPosition(t: number): number {
 	const bits = new DataView(new ArrayBuffer(8));
 	bits.setFloat64(0, t);
-	bits.setBigUint64(0, bits.getBigUint64(0) + BigInt(direction));
+	bits.setBigUint64(0, bits.getBigUint64(0) - BigInt(1));
 	return bits.getFloat64(0);
 }
 
@@ -924,10 +925,10 @@ function reprojectTimes(
 		let index: number;
 		if (actId) {
 			const newIdx = cache.actIndex.get(actId);
-			// A delete closes one gap. Pack its history at the end of the
-			// preceding act, or at the opening if there is no preceding act.
+			// A delete closes one gap. Join the preceding act's ending,
+			// or the successor's opening when there is no preceding act.
 			index = newIdx ?? Math.max(0, oldIdx - 1);
-			times.set(t, newIdx === undefined ? oldIdx : newIdx + (t - oldIdx));
+			times.set(t, newIdx === undefined ? oldIdx : newIdx + (mapPlaybackTime(t) - oldIdx));
 		} else {
 			// An insert can extend the axis over an already occupied slot.
 			if (t > actCount) continue;
@@ -938,22 +939,29 @@ function reprojectTimes(
 		else byAct.set(index, [t]);
 	}
 	for (const [index, group] of byAct) {
-		group.sort((a, b) => a - b);
-		// Separate opening times and any fractions that round to the same
-		// double when moving to a larger act index.
-		let previous = -1;
-		for (const t of group) {
-			const target = times.get(t)!;
-			previous = target > previous ? target : adjacentPosition(previous, 1);
-			times.set(t, previous);
+		group.sort(compareMapTimes);
+		// Rebuild the whole opening, including earlier cuts and any edits
+		// made at the integer since. Never subdivide a previously packed gap.
+		let count = 0;
+		while (count < group.length && times.get(group[count]) === index) count++;
+		const original = preSnapshot.get(index);
+		if (count === 1 && group[0] === index && original && cache.actIndex.get(original) === index) {
+			count = 0; // An unrelated act kept its ordinary, uncompressed opening.
 		}
-		// Pack overflow backwards, leaving the next act's opening free.
-		// Only the final act includes its right endpoint.
-		let next = index + 1 === actCount ? Infinity : index + 1;
-		for (let i = group.length - 1; i >= 0; i--) {
+		for (let i = 0; i < count; i++) {
+			const slot = index + MAP_OPENING_WIDTH * (i + 1) / (count + 1);
+			if (slot <= (i ? times.get(group[i - 1])! : index) || slot >= index + MAP_OPENING_WIDTH) {
+				error(409, 'Too many map changes at this opening. Move some to another act and try again.');
+			}
+			times.set(group[i], slot);
+		}
+		// Pack backwards even for the last act. An append does not reproject
+		// history, so a date on the boundary would switch owners on append.
+		let next = index + 1;
+		for (let i = group.length - 1; i >= count; i--) {
 			const t = group[i];
-			const target = Math.min(times.get(t)!, actCount);
-			next = target < next ? target : adjacentPosition(next, -1);
+			const target = times.get(t)!;
+			next = target < next ? target : previousPosition(next);
 			times.set(t, next);
 		}
 	}

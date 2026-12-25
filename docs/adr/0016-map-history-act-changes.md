@@ -4,13 +4,18 @@ Map changes persist into later acts. Deleting the act where a writer painted mus
 
 ## Rule
 
-- Keep every authored snapshot and event, including undone rows, in its original order on that map. Never move the baseline (`-Infinity`). Drop automatic checkpoints under the map lock when the act order changes: they summarize the old order and can be rebuilt from history (ADR 0013).
-- Surviving acts keep their fractional times. The exact story end belongs to the final act. If that act moves earlier, place its ending just before the next opening.
-- Close a deleted act’s gap by packing its changes at the end of the preceding act, before the next opening. If the deleted act was last, include the new story endpoint. If it was first, pack forward from zero, before the new first act’s own changes. Repeat the same rule for successive deletes.
-- With **no acts left**, keep the dates. Opening the idle map shows its latest live history as before; making a new first act makes those dates playable again. No snapshot is flattened into the baseline.
+- Keep every authored snapshot and event, including undone rows, in order on its map. Never move the baseline (`-Infinity`). Drop automatic checkpoints under the map lock when acts change: they summarize the old order (ADR 0013).
+- Reordering moves art with its act, so later acts in the new order inherit it.
+- When an act disappears, keep its history just **inside the end of the preceding act**. This includes deletion of the final act. The exact story endpoint belongs to the final act; on recompute, move it just inside too. Even an append that does not trigger recompute cannot take those changes away.
+- When the **first act** disappears, keep its history just **inside the start of its successor**, before that act’s opening changes. Playback shows the whole group at the exact opening. The integer itself stays free for new paint, including idle edits at zero, which play after the group.
+- With **no acts left**, keep the dates. Opening the idle map still shows its latest live history; making a new first act makes those dates playable again. No snapshot is flattened into the baseline.
 
 ## Ordering and limits
 
-Plan snapshots and events together per map. Give distinct times distinct adjacent floating-point positions when needed, preserving exact ties. A snapshot still wins over paint at its time; same-time events still use creation time and ID. Only dates change, not commands, IDs, undo state or content. Park moving snapshots before placing them to satisfy the unique map/time index.
+Plan snapshots and events together per map. Give each distinct date its own slot and preserve ties. A snapshot wins over paint at its stored date; same-time events use creation time and ID. Only dates change, not commands, IDs, undo state or content. Park moving snapshots before placing them to satisfy the unique map/time index.
 
-The timeline has no separate slot for a cut. When several dates must fit at zero, only the earliest can be exactly zero: the others occupy successive positive doubles. Negative event dates would break redo, which posts the date back to the server. At a middle cut the packed dates occupy the last instants before the boundary. Movement keyframes keep their order and values, but interpolation across a cut spans a different duration. Exact zero-frame equivalence and identical in-between movement would require a separate ordering/time model in projection and replay, not just new dates.
+Reserve the first `2^-20` of each act for the opening. Any positive offset smaller than that plays at the opening, including an existing date in that sliver. Spread the ordered group afresh across the entire sliver on each move, rather than repeatedly halving gaps. At the other end, work back from the exclusive boundary by consecutive representable dates. Repeated cuts therefore need space proportional to the number of distinct dates, not the number of edits. If an opening cannot fit, reject the transaction rather than merge dates. Negative times are not an option: redo posts the stored event date and rejects negative values.
+
+A checkpoint built using raw time bounds can miss an edit at the integer after an inherited snapshot. When packed and exact openings coexist, projection uses the authored log instead. Ordinary checkpoints remain usable otherwise.
+
+Movement keeps the positions at surviving keyframes. At an opening, the last keyframe in playback order wins. Crossing a removed act can speed up movement as the same distance spans less time; movement packed into a cut can appear instantaneous.
