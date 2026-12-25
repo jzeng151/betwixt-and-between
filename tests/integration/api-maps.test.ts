@@ -803,6 +803,24 @@ describe('/api/maps/[id]/upload-image', () => {
 		'base64'
 	);
 
+	it.each(['duplicate', 'upload'])('does not %s another account’s map or write an image', async (action) => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Private' } })));
+		const before = await currentDb.select().from(worldMaps);
+		const anchors = await currentDb.select().from(mapAnchors);
+		userId = (await seedTestUser(currentDb)).id;
+		const file = new File([pngBuffer], 'test.png', { type: 'image/png' });
+		const event = mkFormDataEvent({ params, file });
+		const put = vi.fn();
+		event.platform = { env: { MAP_UPLOADS: { put } } };
+		const form = vi.spyOn(event.request, 'formData');
+		const result = action === 'upload' ? uploadImageRoute.POST(event) : DUPLICATE_MAP(mkEvent({ params }));
+		await expect(result).rejects.toMatchObject({ status: 404 });
+		expect(form).not.toHaveBeenCalled();
+		expect(put).not.toHaveBeenCalled();
+		expect(await currentDb.select().from(worldMaps)).toEqual(before);
+		expect(await currentDb.select().from(mapAnchors)).toEqual(anchors);
+	});
+
 	it('upload-image returns 404 for missing map', async () => {
 		const file = new File([pngBuffer], 'test.png', { type: 'image/png' });
 		await expect(
@@ -1161,6 +1179,22 @@ describe('region → implied part_of edge', () => {
 		await expect.soft(CREATE_REGION(mkEvent({ params, body }))).rejects.toMatchObject({ status: 400 });
 		await expect.soft(regionIdRoute.PATCH(mkEvent({ params: { id: params.id, rid: region.id }, body })))
 			.rejects.toMatchObject({ status: 400 });
+	});
+
+	it.each(['create', 'edit'])('refuses another account’s location on region %s', async (action) => {
+		const [parent, child] = await seedPlaces();
+		const params = await draw(parent.id, child.id);
+		const other = await seedTestUser(currentDb);
+		const [location] = await currentDb.insert(entities).values({
+			storyId: other.id, type: 'Location', name: 'Private'
+		}).returning();
+		const anchors = await currentDb.select().from(mapAnchors);
+		const links = await currentDb.select().from(relationships);
+		const event = mkEvent({ params, body: { polygon, locationId: location.id } });
+		const result = action === 'create' ? CREATE_REGION(event) : regionIdRoute.PATCH(event);
+		await expect(result).rejects.toMatchObject({ status: 400, body: { message: 'Location not found' } });
+		expect(await currentDb.select().from(mapAnchors)).toEqual(anchors);
+		expect(await currentDb.select().from(relationships)).toEqual(links);
 	});
 
 	it('POST region with locationId upserts part_of(L, P)', async () => {
