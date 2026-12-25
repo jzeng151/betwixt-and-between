@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, fireEvent, waitFor, cleanup, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
+import EntityDetail from '$lib/components/EntityDetail.svelte';
 import CharacterEditor from '$lib/features/character/CharacterEditor.svelte';
 import { entities, type Entity } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
@@ -463,60 +464,36 @@ describe('CharacterEditor — list mode bulk delete', () => {
 	});
 });
 
-describe('CharacterEditor — detail mode delete', () => {
-	let closeSpy: ReturnType<typeof vi.spyOn>;
+describe('EntityDetail — character deletion', () => {
+	function openEditor() {
+		const onClose = vi.fn();
+		const ui = render(EntityDetail, { entityId: 'char-1', initialMode: 'edit', onClose });
+		return { ...ui, onClose };
+	}
 
-	beforeEach(() => {
-		closeSpy = vi.spyOn(windowStore, 'close');
-		globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
-			if (init?.method === 'DELETE') return makeResponse(null, true, 204);
-			return makeResponse([]);
-		}) as unknown as typeof fetch;
+	it('offers Delete character in edit mode', () => {
+		const { getByRole } = openEditor();
+		expect(getByRole('button', { name: 'Delete character' })).toBeEnabled();
 	});
 
-	afterEach(() => {
-		closeSpy.mockRestore();
+	it('deletes the character and closes the window only after confirmation', async () => {
+		const { getByRole, onClose } = openEditor();
+		await fireEvent.click(getByRole('button', { name: 'Delete character' }));
+		expect(onClose).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method: 'DELETE' }));
+		await fireEvent.click(getByRole('button', { name: 'Delete', exact: true }));
+		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+		expect(fetch).toHaveBeenCalledWith('/api/entities/char-1', expect.objectContaining({ method: 'DELETE' }));
 	});
 
-	it('renders a Delete character button in detail view footer', () => {
-		const { container } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
-		expect(container.querySelector('.btn-delete')).toBeInTheDocument();
-	});
-
-	it('clicking Delete character → Delete confirms, calls deleteEntity, closes the window', async () => {
-		const { container, getByText } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
-		// First click: arm confirmation.
-		await fireEvent.click(container.querySelector('.btn-delete')!);
-		await tick();
-		// Confirmation: Cancel + Delete buttons.
-		await fireEvent.click(getByText('Delete'));
-		await waitFor(() => {
-			expect(globalThis.fetch).toHaveBeenCalledWith(
-				'/api/entities/char-1',
-				expect.objectContaining({ method: 'DELETE' })
-			);
-			expect(closeSpy).toHaveBeenCalledWith('w1');
-		});
-	});
-
-	it('Cancel on the detail-view confirmation aborts without deleting', async () => {
-		const { container, getByText } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
-		await fireEvent.click(container.querySelector('.btn-delete')!);
-		await tick();
-		await fireEvent.click(getByText('Cancel'));
-		await tick();
-		expect(globalThis.fetch).not.toHaveBeenCalledWith(
-			expect.any(String),
-			expect.objectContaining({ method: 'DELETE' })
-		);
-		expect(closeSpy).not.toHaveBeenCalled();
-		expect(container.querySelector('.btn-delete')).toBeInTheDocument();
+	it('cancelling deletion leaves the character open in edit mode', async () => {
+		const { getByRole, container, onClose } = openEditor();
+		await fireEvent.click(getByRole('button', { name: 'Delete character' }));
+		const confirmation = within(container.querySelector<HTMLElement>('.delete-confirm')!);
+		await fireEvent.click(confirmation.getByRole('button', { name: 'Cancel' }));
+		expect(fetch).not.toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method: 'DELETE' }));
+		expect(onClose).not.toHaveBeenCalled();
+		expect(getByRole('button', { name: 'Delete character' })).toBeEnabled();
 	});
 });
 
@@ -596,32 +573,22 @@ describe('CharacterEditor — list mode select × search interaction', () => {
 		expect(getByText('Delete (1)')).toBeInTheDocument();
 	});
 
-	it('deleteSelected only deletes visible selections (Greptile P1)', async () => {
-		// Select Aragorn → filter to "Gandalf" → click Delete → only the
-		// hidden Aragorn must NOT get a DELETE request fired. Without the
-		// fix, the selected Set carried hidden ids and bulk-deleted them.
+	it('confirms deletion of the visible selection without deleting a hidden one', async () => {
 		const { getByPlaceholderText, getByText, container } = render(CharacterEditor, {
 			props: { winId: 'w1', entityId: null }
 		});
 		await fireEvent.click(getByText('Select'));
-		await tick();
-		// Toggle Aragorn (the first row).
-		const checks = container.querySelectorAll('.char-check');
-		await fireEvent.click(checks[0]);
-		await tick();
-		// Filter to Gandalf only.
-		await fireEvent.input(getByPlaceholderText('Search characters…'), {
-			target: { value: 'gandalf' }
-		});
-		await tick();
-		// No selections in the visible set → Delete button should be hidden.
-		expect(getByText('Cancel')).toBeInTheDocument();
-		expect(container.querySelector('.delete-btn')).toBeNull();
-		// A DELETE for Aragorn must NEVER have been fired (we never clicked
-		// delete; the test asserts the no-op state is correct).
-		const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
-		const deleteCalls = calls.filter(([, init]) => init?.method === 'DELETE');
-		expect(deleteCalls).toHaveLength(0);
+		for (const check of container.querySelectorAll('.char-check')) await fireEvent.click(check);
+		expect(getByText('Delete (2)')).toBeInTheDocument();
+		const search = getByPlaceholderText('Search characters…');
+		await fireEvent.input(search, { target: { value: 'gandalf' } });
+		await fireEvent.click(getByText('Delete (1)'));
+		await fireEvent.click(getByText('Delete'));
+		await waitFor(() => expect(getByText('Select')).toBeInTheDocument());
+		const deletes = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'DELETE');
+		expect(deletes.map(([url]) => url)).toEqual(['/api/entities/char-gandalf']);
+		await fireEvent.input(search, { target: { value: '' } });
+		expect(getByText('Aragorn')).toBeInTheDocument();
 	});
 });
 
@@ -712,7 +679,7 @@ describe('CharacterEditor — createCharacter error surfacing (Greptile P2)', ()
 	});
 });
 
-describe('CharacterEditor — mode resets to view on entity navigation (Greptile P1)', () => {
+describe('EntityDetail — mode resets to view on entity navigation (Greptile P1)', () => {
 	const arwen: Entity = {
 		id: 'char-arwen',
 		type: 'Character',
@@ -735,14 +702,12 @@ describe('CharacterEditor — mode resets to view on entity navigation (Greptile
 		// Open char-1 → click Edit → switch to char-arwen via prop change.
 		// Without the fix, mode would carry over as 'edit' for arwen
 		// (contradicting the PR's stated read-first contract).
-		const { getByText, container, rerender } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
+		const { getByText, container, rerender } = render(EntityDetail, { entityId: 'char-1' });
 		await fireEvent.click(getByText('Edit'));
 		await tick();
 		expect(container.querySelector('select')).toBeInTheDocument();
 		// Simulate in-place navigation (e.g. EntityLink chip click).
-		await rerender({ winId: 'w1', entityId: 'char-arwen' });
+		await rerender({ entityId: 'char-arwen' });
 		await tick();
 		await waitFor(() => {
 			// Arwen opens in VIEW mode → no role select rendered.
@@ -752,11 +717,9 @@ describe('CharacterEditor — mode resets to view on entity navigation (Greptile
 	});
 });
 
-describe('CharacterEditor — Cancel button in edit mode', () => {
+describe('EntityDetail — Cancel button in edit mode', () => {
 	it('Cancel is hidden in view mode and visible in edit mode', async () => {
-		const { queryByText, getByText } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
+		const { queryByText, getByText } = render(EntityDetail, { entityId: 'char-1' });
 		expect(queryByText('Cancel')).toBeNull();
 		await fireEvent.click(getByText('Edit'));
 		await tick();
@@ -764,9 +727,7 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 	});
 
 	it('clicking Cancel reverts a typed-but-not-saved field and exits to view mode', async () => {
-		const { getByLabelText, getByText } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
+		const { getByLabelText, getByText } = render(EntityDetail, { entityId: 'char-1' });
 		await fireEvent.click(getByText('Edit'));
 		await tick();
 		// Type into the motivation textarea WITHOUT blurring (auto-save
@@ -787,14 +748,7 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 	});
 
 	it('Cancel mid-blur does NOT PATCH the draft value (Greptile P1)', async () => {
-		// Regression for the blur-before-click race: when the user has
-		// motivation focused and clicks Cancel, the browser fires blur
-		// FIRST, which previously triggered saveAll → PATCH with the
-		// draft. The fix flips mode='view' on Cancel's mousedown, and
-		// saveAll bails when mode !== 'edit'.
-		const { getByLabelText, getByText } = render(CharacterEditor, {
-			props: { winId: 'w1', entityId: 'char-1' }
-		});
+		const { getByLabelText, getByText } = render(EntityDetail, { entityId: 'char-1' });
 		await fireEvent.click(getByText('Edit'));
 		await tick();
 		const motivation = getByLabelText('Motivation');
@@ -804,11 +758,10 @@ describe('CharacterEditor — Cancel button in edit mode', () => {
 		// Snapshot fetch state: subsequent PATCH calls would be visible.
 		const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
 		const callsBefore = fetchMock.mock.calls.length;
-		// Realistic interaction: mousedown on Cancel happens FIRST,
-		// then blur fires on the textarea, then click on Cancel.
+		// Preventing the pointer's focus change avoids a blur save before Cancel.
 		const cancelBtn = getByText('Cancel');
-		await fireEvent.mouseDown(cancelBtn);
-		await fireEvent.blur(motivation);
+		expect(await fireEvent.mouseDown(cancelBtn)).toBe(false);
+		expect(motivation).toHaveFocus();
 		await fireEvent.click(cancelBtn);
 		await tick();
 		// No PATCH should have fired between the snapshot and now.
