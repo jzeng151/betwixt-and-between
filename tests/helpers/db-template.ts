@@ -4,6 +4,8 @@ import { readdirSync, readFileSync, renameSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import type { TestProject } from 'vitest/node';
 
 declare module 'vitest' {
@@ -67,6 +69,14 @@ export function createTemplateRefresh(
 	};
 }
 
+// The closed Postgres and its image leave ~700 MB behind in Vitest's main
+// process, which isn't busy enough afterwards for V8 to collect it on its own.
+function collectGarbage() {
+	setFlagsFromString('--expose-gc');
+	runInNewContext('gc')();
+	setFlagsFromString('--no-expose-gc');
+}
+
 type TemplateProject = Pick<TestProject, 'tmpDir' | 'onTestsRerun'> & {
 	vitest: Pick<TestProject['vitest'], 'provide'>;
 };
@@ -82,6 +92,7 @@ export default async function setup(
 	async function prepare() {
 		await mkdir(project.tmpDir, { recursive: true });
 		await refresh();
+		collectGarbage();
 		// Share with the intervals-math unit tests when both projects are selected.
 		project.vitest.provide('testDbTemplate', path);
 	}

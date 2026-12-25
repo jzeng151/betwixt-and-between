@@ -6,12 +6,14 @@
  * with no Docker, no Testcontainers, no external service. Replaces the
  * sqlite better-sqlite3-in-memory pattern from the pre-T8a era.
  *
- * Migrate once per integration run, then boot a fresh PGlite from the
- * pristine image for every call. Tests can commit transactions and even
- * change the schema without affecting another test.
+ * Migrate once per integration run and restore that image at most once per
+ * test file. Sequential tests then reuse the file's Postgres: booting one costs
+ * ~150 ms and ~100 MB, emptying it ~15 ms. Tests can still commit, change
+ * session settings and even change the schema without affecting another test,
+ * because a database whose schema changed or whose test failed is thrown away.
  *
  * Tests and beforeEach hooks get automatic cleanup. Suite-scoped fixtures
- * and concurrent tests must close their own clients.
+ * and concurrent tests get a private database and must close it themselves.
  */
 
 import { PGlite } from '@electric-sql/pglite';
@@ -22,29 +24,95 @@ import { inject, TestRunner } from 'vitest';
 import * as schema from '../../src/lib/server/db/schema.js';
 import { migrateTemplate } from './db-template.js';
 
-async function loadTemplate() {
+// Unit-only runs have no integration setup. Migrate lazily for the one
+// unit file that needs Postgres, not for every unit or component run.
+let migrated: Promise<Blob> | undefined;
+
+async function boot() {
 	const path = inject('testDbTemplate');
-	// Unit-only runs have no integration setup. Migrate lazily for the one
-	// unit file that needs Postgres, not for every unit or component run.
-	return path ? new Blob([await readFile(path)]) : migrateTemplate();
+	// Don't keep the ~40 MB image in every worker; most files restore it once.
+	const loadDataDir = path ? new Blob([await readFile(path)]) : await (migrated ??= migrateTemplate());
+	const client = new PGlite({ extensions: { btree_gist }, loadDataDir });
+	await client.waitReady;
+	return client;
 }
 
-// Share the initialization promise too, including simultaneous first calls.
-let template: Promise<Blob> | undefined;
+// Any DDL adds, removes or rewrites a row in one of these catalogs. TRUNCATE
+// rewrites pg_class storage columns, so only its schema columns are compared.
+const catalogs = [
+	'pg_attribute', 'pg_attrdef', 'pg_constraint', 'pg_trigger', 'pg_proc', 'pg_type', 'pg_index',
+	'pg_namespace', 'pg_rewrite', 'pg_extension', 'pg_enum', 'pg_policy', 'pg_event_trigger'
+];
+const SCHEMA_STATE = `SELECT concat_ws(' ',
+	${catalogs.map((c) => `(SELECT count(*) || ':' || coalesce(max(xmin::text::bigint), 0) FROM ${c})`).join(',\n\t')},
+	(SELECT md5(string_agg(concat_ws(',', oid, relname, relnamespace, relpersistence, relrowsecurity,
+		relforcerowsecurity, reloptions), ';' ORDER BY oid)) FROM pg_class)) AS state`;
+
+async function schemaState(client: PGlite) {
+	return (await client.query<{ state: string }>(SCHEMA_STATE)).rows[0].state;
+}
+
+// One database per test file: Vitest gives each file its own module instance.
+let idle: { client: PGlite; schema: string } | undefined;
+
+async function empty({ client, schema }: { client: PGlite; schema: string }) {
+	try {
+		// Fails, as it should, if the last test left a transaction open.
+		await client.exec('DISCARD ALL');
+		if ((await schemaState(client)) !== schema) return false;
+		await client.exec(`DO $$ BEGIN EXECUTE (
+			SELECT 'TRUNCATE ' || string_agg(format('%I.%I', schemaname, tablename), ', ') || ' RESTART IDENTITY'
+			FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+		); END $$`);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function acquire() {
+	const previous = idle;
+	idle = undefined;
+	if (previous) {
+		if (await empty(previous)) return previous;
+		if (!previous.client.closed) await previous.client.close();
+	}
+	const client = await boot();
+	return { client, schema: await schemaState(client) };
+}
+
+// Work a test forgot to await must fail as it would on a closed database,
+// not write into the next test's data.
+function lease(client: PGlite) {
+	let ended = false;
+	const leased = new Proxy(client, {
+		get(target, key) {
+			if (key === 'closed') return ended || target.closed;
+			if (ended) throw new Error('PGlite is closed: its test has finished');
+			const value = Reflect.get(target, key, target);
+			return typeof value === 'function' ? value.bind(target) : value;
+		}
+	});
+	return { leased, end: () => { ended = true; } };
+}
 
 export async function createTestDb() {
 	const test = TestRunner.getCurrentTest();
-	template ??= loadTemplate();
-	const client = new PGlite({ extensions: { btree_gist }, loadDataDir: await template });
 	// Vitest's current test is ambiguous in concurrent suites. Never bind
 	// one client's lifetime to another test or to the first test of a suite.
-	if (test && !test.concurrent) {
-		test.context.onTestFinished(async () => {
-			if (!client.closed) await client.close();
-		});
-	}
-	await client.waitReady;
-	return drizzle(client, { schema });
+	if (!test || test.concurrent) return drizzle(await boot(), { schema });
+	const database = await acquire();
+	const { client } = database;
+	const { leased, end } = lease(client);
+	test.context.onTestFinished(async () => {
+		end();
+		if (client.closed) return;
+		// A failed or timed-out test may still be running queries. A second
+		// database opened by the same test isn't worth keeping either.
+		if (idle || test.result?.state === 'fail') await client.close();
+		else idle = database;
+	});
+	return drizzle(leased, { schema });
 }
 
 export type TestDb = Awaited<ReturnType<typeof createTestDb>>;

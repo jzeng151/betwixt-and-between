@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { availableParallelism } from 'node:os';
 
 const e2e = process.env.BETWIXT_E2E_PGLITE === '1';
 
@@ -14,7 +15,18 @@ const e2e = process.env.BETWIXT_E2E_PGLITE === '1';
  * E2E tests (Playwright) live at tests/e2e/ and have their own config.
  */
 export default defineConfig({
-	plugins: [sveltekit()],
+	plugins: [
+		sveltekit(),
+		{
+			// Every worker holds a database or a jsdom, so on big machines more than
+			// 8 mostly adds memory. Set as `test.maxWorkers`, each project would
+			// inherit it and Vitest would ignore --maxWorkers on the command line.
+			name: 'cap-test-workers',
+			configureVitest({ vitest }) {
+				vitest.config.maxWorkers ??= Math.min(8, Math.max(1, availableParallelism() - 1));
+			}
+		}
+	],
 	// Playwright needs the bundles, not a gzip size estimate for each one.
 	build: { reportCompressedSize: !e2e },
 	// Build-time gate for the x-test-user-id bypass in src/hooks.server.ts.
@@ -28,6 +40,9 @@ export default defineConfig({
 	},
 	test: {
 		expect: { requireAssertions: true },
+		// Threads share one compiled copy of Postgres' WebAssembly; forks each
+		// compile their own.
+		pool: 'threads',
 		projects: [
 			{
 				extends: './vite.config.ts',

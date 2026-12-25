@@ -20,9 +20,12 @@ jobs:
   # BETWIXT_E2E_PGLITE at job scope — the e2e build needs the bypass, supplied
   # to the preview subprocess via playwright.config.ts → webServer.env. The
   # prod artifact is built only in the `deploy` job below, which pins the var
-  # empty so the bypass is tree-shaken out.
+  # empty so the bypass is tree-shaken out. `deploy` waits for every shard.
   e2e:
     if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -33,13 +36,15 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npx playwright install --with-deps firefox
-      - run: npm run test:e2e
+      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
-  deploy:
+  # CI gates — same as .github/workflows/test.yml. Mirrored here (not
+  # delegated via workflow_run) so this workflow is self-contained and
+  # an accidental change to test.yml can't silently bypass deploy gating.
+  verify:
     if: github.ref == 'refs/heads/main'
-    needs: [e2e]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
@@ -47,10 +52,26 @@ jobs:
           POSTGRES_PASSWORD: disposable-deploy-test
         ports: ['127.0.0.1:5432:5432']
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run test:deploy
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: [e2e, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       deployments: write
-    # Job-level: every step (npm test, npm run build, anything else) sees
+    # Job-level: every step (npm run build, anything else) sees
     # BETWIXT_E2E_PGLITE as the empty string, defeating any value the runner
     # env might have inherited. The build-time Vite `define` then evaluates
     # __E2E_BYPASS__ to false and Rollup tree-shakes the x-test-user-id
@@ -69,13 +90,6 @@ jobs:
           cache: 'npm'
 
       - run: npm ci
-
-      # CI gates — same as .github/workflows/test.yml. Mirrored here (not
-      # delegated via workflow_run) so the deploy job is self-contained and
-      # an accidental change to test.yml can't silently bypass deploy gating.
-      - run: npm run check
-      - run: npm test
-      - run: npm run test:deploy
 
       - run: npm run build
 
