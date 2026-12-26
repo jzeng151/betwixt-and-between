@@ -384,6 +384,7 @@
       <h2>Appearance</h2>
       <p class="active-profile-line">Profile: {activeProfileName}</p>
 
+      <fieldset disabled={!!$profileConflict} style="display: contents">
       <div class="setting-group">
         <span class="setting-label">Theme</span>
         <div class="radio-group">
@@ -522,6 +523,7 @@
           <p class="inline-error">{presetsError}</p>
         {/if}
       </div>
+      </fieldset>
     {:else if activeSection === 'editor'}
       <h2>Editor</h2>
       <p class="active-profile-line">Profile: {activeProfileName}</p>

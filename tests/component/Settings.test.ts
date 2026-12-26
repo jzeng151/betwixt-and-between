@@ -56,23 +56,37 @@ it('warns when the saved settings could not be upgraded', () => {
 it('explains a paused profile save and lets the writer retry it in Settings', async () => {
   vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
   let profileId = 'original';
-  const saved: string[] = [];
+  const saved: unknown[] = [];
   __setFetchForTesting(async (_, init) => {
     if (init?.method !== 'PATCH') return Response.json({ data: {}, version: 1, profileId });
     if (profileId !== 'original') return Response.json({ message: 'stale version' }, { status: 409 });
-    saved.push(JSON.parse(String(init.body)).profileId);
+    saved.push(JSON.parse(String(init.body)));
     return Response.json({ version: 2 });
   });
   await hydratePreferences();
   const ui = render(Settings);
-  applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+  applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
   profileId = 'other';
   await expect(flushPendingPreferences()).rejects.toThrow(/profile/);
-  expect(ui.getByRole('alert')).toHaveTextContent(/kept in this tab/i);
+  expect(ui.getByRole('alert')).toHaveTextContent(/accent color.*kept in this tab/i);
+  expect(ui.getByRole('button', { name: 'Discard my change' })).toBeEnabled();
+  const light = ui.getByRole('radio', { name: 'Light' });
+  light.click();
+  expect(light).not.toBeChecked();
+  expect(light).toBeDisabled();
+  expect(ui.getByLabelText('Accent Color')).toBeDisabled();
+  await fireEvent.click(ui.getByRole('button', { name: 'Editor' }));
+  const preview = ui.getByRole('checkbox', { name: /link preview/i });
+  const before = (preview as HTMLInputElement).checked;
+  await fireEvent.click(preview);
+  expect((preview as HTMLInputElement).checked).toBe(!before);
+  await fireEvent.click(ui.getByRole('button', { name: 'Appearance' }));
   profileId = 'original';
   await fireEvent.click(ui.getByRole('button', { name: /retry save/i }));
   await vi.waitFor(() => expect(ui.queryByRole('alert')).not.toBeInTheDocument());
-  expect(saved).toEqual(['original']);
+  expect(ui.getByRole('radio', { name: 'Dark' })).toBeChecked();
+  expect(ui.getByRole('radio', { name: 'Light' })).toBeEnabled();
+  expect(saved).toMatchObject([{ profileId: 'original', set: { appearance: { accentColor: '#abcdef' } } }]);
 });
 
 it('offers only discard for a deleted profile and reloads the active appearance', async () => {
