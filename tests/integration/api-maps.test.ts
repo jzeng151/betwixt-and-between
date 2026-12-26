@@ -1261,18 +1261,33 @@ describe('region → implied part_of edge', () => {
 		expect(await partOfRow(city.id, east.id)).not.toBeNull();
 	});
 
-	it('cleans up the current parent when a second edit unlinks a region', async () => {
-		const [west, east, city] = await seedPlaces();
-		const params = await draw(west.id, city.id);
-		const event = mkEvent({ params });
-		event.request.json = async () => {
-			await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: east.id } }));
-			return { locationId: null };
-		};
-		await regionIdRoute.PATCH(event);
-		expect(await partOfRow(east.id, west.id)).toBeNull();
-		expect(await partOfRow(city.id, west.id)).toBeNull();
-	});
+	it.each(['unlink', 'replace', 'unlink after relink'])(
+		'keeps a manual parent linked by a concurrent edit during %s', async (action) => {
+			const [west, east, city] = await seedPlaces();
+			const [edge] = await currentDb.insert(relationships).values({
+				storyId: userId, fromId: city.id, toId: west.id, type: 'part_of'
+			}).returning();
+			const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'West', locationId: west.id } })));
+			const initial = action === 'unlink after relink' ? east.id : null;
+			const region = await readJson(await CREATE_REGION(mkEvent({ params: { id }, body: { polygon, locationId: initial } })));
+			expect(region.locationId).toBe(initial);
+			const params = { id, rid: region.id };
+			const event = mkEvent({ params });
+			const requested = action === 'replace' ? east.id : null;
+			event.request.json = async () => {
+				const linked = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: city.id } }));
+				expect((await readJson(linked)).locationId).toBe(city.id);
+				expect(await partOfRow(city.id, west.id)).toEqual(edge);
+				return { locationId: requested };
+			};
+			expect((await regionIdRoute.PATCH(event)).status).toBe(200);
+			const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+			expect(map.regions).toMatchObject([{ id: params.rid, locationId: requested }]);
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+			if (requested) expect(await partOfRow(east.id, west.id)).not.toBeNull();
+			else expect(await partOfRow(east.id, west.id)).toBeNull();
+		}
+	);
 
 	it('rejects malformed location IDs on region add and edit', async () => {
 		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));

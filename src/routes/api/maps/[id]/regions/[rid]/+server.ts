@@ -131,7 +131,8 @@ export const PATCH: RequestHandler = async (event) => {
 				if (parentMap?.locationId && typeof patch.locationId === 'string') {
 					await ensurePartOf(tx, storyId, patch.locationId, parentMap.locationId);
 				}
-				if (parentMap?.locationId && region.locationId) {
+				// A link added since our first read may be manual. Don't clean up an unseen parent.
+				if (parentMap?.locationId && region.locationId && region.locationId === initial.locationId) {
 					await removeImpliedPartOf(tx, storyId, region.locationId, parentMap.locationId);
 				}
 			}
