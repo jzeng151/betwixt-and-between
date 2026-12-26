@@ -24,6 +24,7 @@
 		newLocationBusy,
 		saving = false,
 		error = '',
+		onCheck,
 		onSave,
 		onCancel,
 		onStartCreateLocation,
@@ -42,6 +43,7 @@
 		newLocationName: string;
 		newLocationError: string;
 		newLocationBusy: boolean;
+		onCheck?: () => void;
 		saving?: boolean;
 		error?: string;
 		onSave: () => void;
@@ -66,6 +68,10 @@
 	<div class="modal-content">
 		<h3 id={titleId}>{isEditing ? 'Edit Region' : 'New Region'}</h3>
 
+		{#if onCheck}
+			<p role="alert">Couldn’t check which scenes are saved.</p>
+			<button class="btn-primary" onclick={onCheck}>Check again</button>
+		{:else}
 		<label>
 			Linked Location
 			{#if creatingLocation}
@@ -162,9 +168,10 @@
 		{/if}
 
 		{#if error}<p role="alert">{error}</p>{/if}
+		{/if}
 		<div class="modal-actions">
 			<button class="btn-secondary" onclick={onCancel} disabled={saving || newLocationBusy}>Cancel</button>
-			<button class="btn-primary" onclick={onSave} disabled={saving || creatingLocation}>Save Region</button>
+			{#if !onCheck}<button class="btn-primary" onclick={onSave} disabled={saving || creatingLocation}>Save Region</button>{/if}
 		</div>
 	</div>
 </div>

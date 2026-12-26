@@ -52,6 +52,8 @@ export async function saveSceneChanges(
 		for (let i = runs.length - 1; i > 0; i--) {
 			const index = scenes.findIndex((s) => s.id === runs[i].startSceneId);
 			await intervals.splitIntervalAt(iv.id, Math.floor(iv.startPosition) + index / scenes.length);
+			// Some stores report a missed refresh separately from the successful split.
+			if (!get(intervals).some(row => row.entityId === entityId && row.startSceneId === runs[i].startSceneId)) await intervals.load();
 			await intervals.updateInterval(iv.id, { ...first, endSceneId: runs[i - 1].endSceneId });
 		}
 	}

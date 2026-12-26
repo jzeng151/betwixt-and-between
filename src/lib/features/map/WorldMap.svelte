@@ -527,7 +527,7 @@
 
 	onMount(() => {
 		retryMapList();
-		intervalsStore.load();
+		void checkScenes();
 		relationships.load();
 		// Factions are user-scoped (not map-scoped) — load once per session.
 		// The map-scoped stores (anchors, events) load on activeMapId change.
@@ -2228,6 +2228,12 @@
 		}
 	}
 
+	let scenesUnavailable = $state(false);
+	async function checkScenes() {
+		try { await intervalsStore.load(); scenesUnavailable = false; }
+		catch { scenesUnavailable = true; }
+	}
+
 	async function handleSaveRegion() {
 		if (!activeMapId || regionSaving || regionNewLocationBusy) return;
 		const mapId = activeMapId;
@@ -2258,6 +2264,7 @@
 			resetRegionForm();
 		} catch {
 			if (saved && draft) {
+				await checkScenes();
 				// A split may have succeeded before a trim failed. Keep the intended
 				// selection, but retry only the differences still outstanding.
 				sceneDraft = {
@@ -2870,6 +2877,7 @@
 		newLocationError={regionNewLocationError}
 		newLocationBusy={regionNewLocationBusy}
 		saving={regionSaving}
+		onCheck={scenesUnavailable ? checkScenes : undefined}
 		error={regionError}
 		onSave={handleSaveRegion}
 		onCancel={handleCancelRegion}

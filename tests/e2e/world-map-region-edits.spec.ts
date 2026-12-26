@@ -467,3 +467,29 @@ test('region location retry never creates a second place or picks a namesake', a
 	const rows = await (await request.get('/api/entities')).json();
 	expect(rows.filter((r: { name: string }) => r.name === 'Port')).toHaveLength(2);
 });
+
+test('recheck scenes after a split refresh fails, even across Cancel', async ({ page, request }) => {
+	const { win, ids, whole, cross } = await openRegion(page, request, 'Edit region', true);
+	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
+	await page.route('**/api/intervals', route => route.fulfill({ status: 503 }));
+	const split = page.waitForResponse('**/api/intervals/*/split');
+	const save = win.getByRole('button', { name: 'Save Region' });
+	await save.click();
+	expect((await split).ok()).toBe(true);
+	const again = win.getByRole('button', { name: 'Check again' });
+	await expect.soft(again).toBeVisible();
+	await win.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+	await win.locator('.pixi-stage canvas').click({ button: 'right' });
+	await page.getByRole('menuitem', { name: /Edit region/ }).click();
+	await expect.soft(save).toBeHidden();
+	await page.unroute('**/api/intervals');
+	if (await again.isVisible()) await again.click();
+	for (const name of ['Landing', 'Sailing', 'Return']) {
+		const box = win.locator('.scene-check', { hasText: name }).getByRole('checkbox');
+		await expect(box).toBeChecked();
+		await box.uncheck();
+	}
+	await save.click();
+	await expect(save).toBeHidden();
+	expect(await ids()).toEqual([whole, cross]);
+});
