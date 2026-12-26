@@ -140,7 +140,7 @@
 								title="Remove note"
 								onclick={(e) => {
 									e.stopPropagation();
-									removing = note;
+									removing = { ...note, name: rename?.name ?? note.name };
 								}}
 							>×</button>
 						{/if}

@@ -53,6 +53,9 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   expect(await ui.findByRole('alert')).toHaveTextContent("Couldn't save");
   expect(ui.getByText('Keep this')).toBeVisible();
   expect(note.name).toBe('Before');
+  await fireEvent.click(ui.getByRole('button', { name: 'Remove note' }));
+  expect(ui.getByRole('dialog')).toHaveAccessibleName('Delete Keep this?');
+  await fireEvent.click(ui.getByText('Cancel'));
   await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
   await waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
   expect(names).toEqual(['Keep this', 'Keep this']);
