@@ -404,6 +404,42 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		});
 	}
 
+	it.each(['start', 'end'])('shrinks a mixed span when deleting its %s scene', async side => {
+		const first = await scene(acts.act0, 'First', 0);
+		const middle = await scene(acts.act0, 'Middle', 1);
+		const last = await scene(acts.act0, 'Last', 2);
+		const start = side === 'start';
+		const span = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act0,
+			...(start ? { startSceneId: middle } : { endSceneId: middle })
+		}, userId);
+		await idRoute.DELETE(mkEvent({ params: { id: middle } }));
+		expect(await currentDb.select().from(intervals)).toMatchObject([{
+			id: span.id, startPosition: start ? 0.5 : 0, endPosition: start ? 1 : 0.5,
+			...(start ? { startSceneId: last } : { endSceneId: first })
+		}]);
+	});
+
+	it('keeps a multi-scene span on exactly the surviving scenes after successive deletions', async () => {
+		const parentId = acts.act0;
+		const scenes: string[] = [];
+		for (const name of ['Before', 'S', 'T', 'U', 'V', 'After']) {
+			scenes.push(await scene(parentId, name, scenes.length));
+		}
+		const span = await writeInterval(currentDb, {
+			entityId: ellie, startActId: parentId, endActId: parentId,
+			startSceneId: scenes[1], endSceneId: scenes[4]
+		}, userId);
+		for (const id of [scenes[2], scenes[4], scenes[1]]) {
+			await idRoute.DELETE(mkEvent({ params: { id } }));
+			scenes.splice(scenes.indexOf(id), 1);
+			expect(await currentDb.select().from(intervals)).toMatchObject([{
+				id: span.id, startSceneId: scenes[1], endSceneId: scenes.at(-2),
+				startPosition: 1 / scenes.length, endPosition: (scenes.length - 1) / scenes.length
+			}]);
+		}
+	});
+
 	it('keeps every span on its original scenes through seeded edits', async () => {
 		// Use an independent list model. Each covered scene has its own span for
 		// the same character, so losing or joining adjacent spans is observable.

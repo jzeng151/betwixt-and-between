@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
 import { sceneRange } from '$lib/features/timeline/timeline-helpers.js';
 import { isUuid } from '$lib/server/validation.js';
-import { prepareSceneEdit, reserveTimelineSlot } from '$lib/server/intervals/crud.js';
+import { prepareSceneEdit, reserveTimelineSlot, shrinkSceneSpans } from '$lib/server/intervals/crud.js';
 import { lockStory } from '../create.server.js';
 import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -361,6 +361,10 @@ export const DELETE: RequestHandler = async (event) => {
 					AND ${worldMaps.storyId} = ${storyId}
 					AND state_jsonb->'regions' @> ${`[{"locationId":"${canonicalId}"}]`}::jsonb
 			`);
+		}
+
+		if (entity.type === 'Scene' && entity.parentId) {
+			await shrinkSceneSpans(tx, storyId, entity.parentId, entity.id);
 		}
 
 		// FK CASCADE removes remaining scenes and any fully-contained intervals already deleted above.

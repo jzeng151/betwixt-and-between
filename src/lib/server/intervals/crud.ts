@@ -467,13 +467,44 @@ export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]
 	};
 }
 
+function orderedScenes(db: Db, storyId: string, actId: string) {
+	return db.select({ id: entities.id }).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
+		.orderBy(entities.position, entities.createdAt);
+}
+
+/** Move an endpoint inward before SET NULL freezes its old fraction. When
+ * no other scene is covered, keep the existing frozen-span behaviour. */
+export async function shrinkSceneSpans(db: Db, storyId: string, actId: string, sceneId: string) {
+	const scenes = await orderedScenes(db, storyId, actId);
+	const index = scenes.findIndex(s => s.id === sceneId);
+	if (index < 0) return;
+	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
+	const next = scenes[index + 1];
+	const prev = scenes[index - 1];
+	if (next) {
+		await db.update(intervals).set({ startSceneId: next.id }).where(and(
+			sameAct, eq(intervals.startSceneId, sceneId), or(
+				ne(intervals.endSceneId, sceneId),
+				and(isNull(intervals.endSceneId), sql`${intervals.endPosition} = ceil(${intervals.endPosition})`)
+			)
+		));
+	}
+	if (prev) {
+		await db.update(intervals).set({ endSceneId: prev.id }).where(and(
+			sameAct, eq(intervals.endSceneId, sceneId), or(
+				ne(intervals.startSceneId, sceneId),
+				and(isNull(intervals.startSceneId), sql`${intervals.startPosition} = floor(${intervals.startPosition})`)
+			)
+		));
+	}
+}
+
 /** A span on the first or last scene can use the act boundary for its
  * outer edge. Pin that edge before changing either list, including when a
  * different scene moves past it. Leave free fractions and longer spans alone. */
 async function anchorSingleSceneSpans(db: Db, storyId: string, actId: string) {
-	const scenes = await db.select({ id: entities.id }).from(entities)
-		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
-		.orderBy(entities.position, entities.createdAt);
+	const scenes = await orderedScenes(db, storyId, actId);
 	if (!scenes.length) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
 	await db.update(intervals).set({
