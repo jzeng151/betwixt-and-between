@@ -39,34 +39,39 @@ it.each([
 	{ area: 'timeline', first: { timelineWeight: 2 }, next: { color: '#aabbcc' } },
 	{ area: 'style', first: { color: '#aabbcc' }, next: { opacity: 0.8 } },
 	{ area: 'map', first: { color: '#aabbcc' }, next: { opacity: 0.8 } }
-])('does not retry a refused $area field or forget it on a different save', async ({ area, first, next }) => {
-	const style = area === 'map' || area === 'style';
-	const wrap = (data: Record<string, unknown>) => style ? { style: data } : data;
-	const store = area === 'map' ? mapPlacements : entities;
-	const update = area === 'map' ? mapPlacements.update : entities.updateEntity;
-	for (const status of [503, 400, 0]) {
-		const row = { id: 'one', data: {} };
-		const bodies: unknown[] = [];
-		vi.stubGlobal('fetch', async (_path: string, init?: RequestInit) => {
-			if (!init?.method) return Response.json([row]);
-			const { data } = JSON.parse(String(init.body));
-			bodies.push(data);
-			if (bodies.length > 1) return Response.json({ ...row, data });
-			if (!status) throw new TypeError('offline');
-			return new Response('refused', { status });
-		});
-		await store.load();
-		const refused = update(row.id, { data: wrap(first) });
-		const other = update(row.id, { data: wrap({ ...first, ...next }) });
-		await expect(refused).rejects.toThrow();
-		await other;
-		expect(bodies).toEqual([wrap(first), wrap(next)]);
-		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
-		expect(get(failedWrites)).toHaveLength(1);
-		await update(row.id, { data: wrap({ ...next, ...first }) });
-		await expect(flushPendingWrites()).resolves.toBeUndefined();
+].flatMap((test) => [true, false].map((keyed) => ({ ...test, keyed }))))(
+	'does not retry a refused $area field or forget it on a different save (field keys: $keyed)',
+	async ({ area, first, next, keyed }) => {
+		const style = area === 'map' || area === 'style';
+		const wrap = (data: Record<string, unknown>) => style ? { style: data } : data;
+		const store = area === 'map' ? mapPlacements : entities;
+		const update = area === 'map' ? mapPlacements.update : entities.updateEntity;
+		const prefix = `${area === 'map' ? 'placement' : 'entity'}:one:data:${style ? 'style.' : ''}`;
+		const key = (field: object) => keyed ? prefix + Object.keys(field)[0] : undefined;
+		for (const status of [503, 400, 0]) {
+			const row = { id: 'one', data: {} };
+			const bodies: unknown[] = [];
+			vi.stubGlobal('fetch', async (_path: string, init?: RequestInit) => {
+				if (!init?.method) return Response.json([row]);
+				const { data } = JSON.parse(String(init.body));
+				bodies.push(data);
+				if (bodies.length > 1) return Response.json({ ...row, data });
+				if (!status) throw new TypeError('offline');
+				return new Response('refused', { status });
+			});
+			await store.load();
+			const refused = update(row.id, { data: wrap(first) }, key(first));
+			const other = update(row.id, { data: wrap({ ...first, ...next }) }, key(next));
+			await expect(refused).rejects.toThrow();
+			await other;
+			expect(bodies).toEqual([wrap(first), wrap(next)]);
+			await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+			expect(get(failedWrites)).toHaveLength(1);
+			await update(row.id, { data: wrap({ ...next, ...first }) }, key(first));
+			await expect(flushPendingWrites()).resolves.toBeUndefined();
+		}
 	}
-});
+);
 
 it('keeps a shared form warning until all refused keys are retried or discarded', async () => {
 	const row = { id: 'person', data: { affiliation: 'Guild' } };

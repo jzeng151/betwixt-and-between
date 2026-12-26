@@ -889,13 +889,14 @@ describe('entities.updateEntity', () => {
 		const person = entity({ id: 'other', name: 'Jo' });
 		const pending = Promise.withResolvers<Response>();
 		const related: string[] = [];
-		globalThis.fetch = vi.fn(async (url: string) => {
+		globalThis.fetch = async (input) => {
+			const url = String(input);
 			if (url === '/api/entities/other') return pending.promise;
 			if (url === '/api/entities/act') return makeResponse({ ...act, position: 2 });
 			if (url === '/api/entities') return makeResponse([act, person]);
 			related.push(url);
 			return makeResponse([]);
-		});
+		};
 		await entities.load();
 		const rename = entities.updateEntity('other', { name: 'Kim' });
 		await entities.load();
