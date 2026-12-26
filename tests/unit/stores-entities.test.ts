@@ -586,6 +586,30 @@ describe('entities.updateEntity', () => {
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
 	});
 
+	it('keeps the biography from a newer rename reply on screen and in the next age save', async () => {
+		const first = entity({ id: 'e1', name: 'Old', data: { biography: 'First' } });
+		const renamed = { ...first, name: 'New', data: { biography: 'Second' }, updatedAt: 2 };
+		const read = Promise.withResolvers<Response>();
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([first])).mockReturnValueOnce(read.promise)
+			.mockReturnValueOnce(reply.promise).mockImplementationOnce((_url: string, init: RequestInit) =>
+				Promise.resolve(makeResponse({ ...renamed, ...JSON.parse(String(init.body)) })));
+		globalThis.fetch = send;
+		await entities.load();
+		const refreshing = entities.load();
+		// Another tab edits the biography between the list read and our rename.
+		const saving = entities.updateEntity('e1', { name: 'New' });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3), { interval: 1 });
+		read.resolve(Response.json([first]));
+		await refreshing;
+		reply.resolve(makeResponse(renamed));
+		await saving;
+		const visible = get(entities)[0];
+		await entities.updateEntity('e1', { data: { ...visible.data, age: 12 } });
+		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { biography: 'Second', age: 12 } });
+		expect(visible).toEqual(renamed);
+	});
+
 	it.each([true, false])('clearing the last color preserves refreshed opacity (rename saved: %s)', async (saved) => {
 		const old = entity({ id: 'e1', name: 'Old', data: { style: { color: '#bad' } } });
 		const renamed = { ...old, name: 'New' };

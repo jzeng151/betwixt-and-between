@@ -91,6 +91,24 @@ describe('mapPlacements.update — optimistic', () => {
 		expect(row?.data).toEqual({}); // reverted to the pre-edit row
 	});
 
+	it('keeps the opacity from a newer move reply after a delayed refresh', async () => {
+		const old = placement({ id: 'p1', data: { style: { opacity: 0.4 } } });
+		const moved = { ...old, x: 0.2, data: { style: { opacity: 0.8 } }, updatedAt: '2026-01-01T00:00:01Z' };
+		mapPlacements.applyPrefetched([old]);
+		const read = Promise.withResolvers<Response>();
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(read.promise).mockReturnValueOnce(reply.promise);
+		globalThis.fetch = send;
+		const refreshing = mapPlacements.load();
+		const moving = mapPlacements.update('p1', { x: 0.2 });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { interval: 1 });
+		read.resolve(Response.json([old]));
+		await refreshing;
+		reply.resolve(makeResponse(moved));
+		await moving;
+		expect(get(mapPlacements)).toEqual([moved]);
+	});
+
 	it('drops only the cleared color when a refresh supplies a new style key', async () => {
 		const old = placement({ id: 'p1', data: { style: { color: '#bad' } } });
 		const fresh = { ...old, data: { style: { color: '#bad', opacity: 0.8 } } };

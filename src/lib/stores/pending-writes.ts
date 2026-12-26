@@ -106,9 +106,9 @@ export function pendingRowEdits<T extends Versioned & { id: string; data: Data }
 			},
 			finish(saved?: T) {
 				pending.edits.delete(edit);
-				// A rename or move returns a copy of unrelated style settings.
-				// Keep any data refreshed since dispatch, applying only our keys.
-				if (saved && pending.saved !== sent) {
+				// A newer reply may include another tab's changes. Only rebase on
+				// the intervening snapshot if the reply is no newer than that read.
+				if (saved && pending.saved !== sent && newerRow(pending.saved, saved, false) === pending.saved) {
 					saved = { ...saved, data: data ? data(pending.saved.data) : pending.saved.data };
 				}
 				const result = refresh(saved ?? pending.saved);
