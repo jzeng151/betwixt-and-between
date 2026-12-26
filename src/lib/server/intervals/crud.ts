@@ -429,8 +429,12 @@ export async function reserveTimelineSlot(
  * Reject a new overlap or a new tie rather than lose either span. Leave
  * unrelated historical overlaps alone, including those in sibling scenes.
  */
-export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]) {
-	for (const actId of actIds) await anchorSingleSceneSpans(db, storyId, actId);
+export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[], deletingSceneId?: string) {
+	for (const actId of actIds) {
+		const scenes = await orderedScenes(db, storyId, actId);
+		await anchorSingleSceneSpans(db, storyId, actId, scenes);
+		if (deletingSceneId) await shrinkSceneSpans(db, storyId, actId, scenes, deletingSceneId);
+	}
 	const other = alias(intervals, 'other');
 	const collisions = () => db.select({ range: intervals, sibling: other }).from(intervals)
 		.innerJoin(other, and(
@@ -449,6 +453,9 @@ export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]
 		for (const { range, sibling } of await collisions()) {
 			const wasEqual = before.get(`${range.id}:${sibling.id}`);
 			const equal = range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition;
+			// Deleting the last covered scene freezes its span. That can leave
+			// partial overlap, but must not create an indistinguishable pair.
+			if (deletingSceneId && !equal) continue;
 			if (equal && range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
 				range.startSceneId === sibling.startSceneId && range.endSceneId === sibling.endSceneId) {
 				// The self-join can return both directions. Always keep the same row.
@@ -458,7 +465,7 @@ export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]
 			if (wasEqual !== undefined && (!equal || wasEqual)) continue;
 			const [entity] = await db.select({ name: entities.name }).from(entities)
 				.where(and(eq(entities.storyId, storyId), eq(entities.id, range.entityId)));
-			error(409, `This move would give "${entity.name}" overlapping time spans. Nothing was saved. ` +
+			error(409, `This change would give "${entity.name}" overlapping time spans. Nothing was saved. ` +
 				'Move or shorten one of the spans, then try again.');
 		}
 		for (const ids of chunked([...absorbed], BULK_UPDATE_CHUNK)) {
@@ -475,8 +482,9 @@ function orderedScenes(db: Db, storyId: string, actId: string) {
 
 /** Move an endpoint inward before SET NULL freezes its old fraction. When
  * no other scene is covered, keep the existing frozen-span behaviour. */
-export async function shrinkSceneSpans(db: Db, storyId: string, actId: string, sceneId: string) {
-	const scenes = await orderedScenes(db, storyId, actId);
+async function shrinkSceneSpans(
+	db: Db, storyId: string, actId: string, scenes: { id: string }[], sceneId: string
+) {
 	const index = scenes.findIndex(s => s.id === sceneId);
 	if (index < 0) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
@@ -503,8 +511,7 @@ export async function shrinkSceneSpans(db: Db, storyId: string, actId: string, s
 /** A span on the first or last scene can use the act boundary for its
  * outer edge. Pin that edge before changing either list, including when a
  * different scene moves past it. Leave free fractions and longer spans alone. */
-async function anchorSingleSceneSpans(db: Db, storyId: string, actId: string) {
-	const scenes = await orderedScenes(db, storyId, actId);
+async function anchorSingleSceneSpans(db: Db, storyId: string, actId: string, scenes: { id: string }[]) {
 	if (!scenes.length) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
 	await db.update(intervals).set({

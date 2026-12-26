@@ -404,6 +404,25 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		});
 	}
 
+	it('refuses a deletion that would put a scene exactly on a frozen span after a batch', async () => {
+		const parentId = acts.act0;
+		const s = await scene(parentId, 'S', 0);
+		const t = await scene(parentId, 'T', 1);
+		await scene(parentId, 'V', 2);
+		const range = await writeInterval(currentDb, {
+			entityId: ellie, startActId: parentId, endActId: parentId, startSceneId: s, endSceneId: t
+		}, userId);
+		await timeline.splitInterval(currentDb, range.id, 1 / 3, userId);
+		await idRoute.DELETE(mkEvent({ params: { id: s } }));
+		const additions = ['X', 'Y'].map(name => ({ type: 'Scene', name, parentId }));
+		const response = await batchPost(mkEvent({ body: { entities: additions } }));
+		const [x] = await response.json();
+		const before = await snapshot();
+		expect(before[1].map(r => r.endPosition).sort()).toEqual([1 / 4, 1 / 3]);
+		await expect(idRoute.DELETE(mkEvent({ params: { id: x.id } }))).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(before);
+	});
+
 	it.each(['start', 'end'])('shrinks a mixed span when deleting its %s scene', async side => {
 		const first = await scene(acts.act0, 'First', 0);
 		const middle = await scene(acts.act0, 'Middle', 1);
