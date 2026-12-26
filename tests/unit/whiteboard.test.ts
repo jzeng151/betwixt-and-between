@@ -298,6 +298,18 @@ it('recovers a lost save reply on retry and uses the saved revision for the next
   expect(JSON.parse(fetcher.mock.calls[4][1].body)).toEqual({ name: 'Next', document, revision: 2 });
 });
 
+it('keeps a conflict for the same name with a different document', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const note = element({ text: 'Mine' });
+  const document = { ...board.document, elements: [note] };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(board))
+    .mockResolvedValueOnce(Response.json({}, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ...board, revision: 2, document: { ...document, elements: [{ ...note, text: 'Different' }] } })));
+  await loadBoard(id); editBoard(id, document);
+  expect(await saveBoard(id)).toBe(false);
+  expect(get(boardDrafts)[id]).toMatchObject({ document, revision: 1, dirty: true, conflict: true });
+});
+
 it('blocks leaving without resending a conflicting draft until the writer reloads the saved board', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const latest = { ...board, name: 'Other tab', revision: 2 };
