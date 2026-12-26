@@ -150,11 +150,38 @@ it('clears a failed reload message when the next reload succeeds', async () => {
   await open(); await conflict();
   fetcher.mockResolvedValueOnce(Response.json({ message: 'Offline' }, { status: 503 }));
   await fireEvent.click(button('Confirm reload'));
-  await screen.findByText('Offline');
+  await screen.findByText(/Couldn't reload the saved board/);
   expect(screen.getByLabelText('Element text')).toBeEnabled();
-  await fireEvent.click(button('Confirm reload'));
+  expect(button('Download draft')).toBeEnabled();
+  expect(button('Retry save')).toBeEnabled();
+  await fireEvent.click(button('Reload again'));
   await waitFor(() => expect(get(boardDrafts)[a.id].dirty).toBe(false));
-  expect(screen.queryByText('Offline')).not.toBeInTheDocument();
+  expect(screen.queryByText(/Couldn't reload the saved board/)).not.toBeInTheDocument();
+});
+
+it('tries a failed discard once on return and allows the writer to save the visible text instead', async () => {
+  await open();
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'My draft' } });
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+  await saveBoard(a.id);
+  await fireEvent.click(button('Reload saved board'));
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await fireEvent.click(button('Confirm reload'));
+  await fireEvent.change(picker(), { target: { value: b.id } });
+  await waitFor(() => expect(screen.getByLabelText('Board name')).toHaveValue('Places'));
+  fetcher.mockRejectedValueOnce(new Error('Still offline'));
+  await fireEvent.change(picker(), { target: { value: a.id } });
+  const reads = () => fetcher.mock.calls.filter(([url, init]) => url.endsWith(a.id) && !init?.method);
+  expect(reads()).toHaveLength(3);
+  await screen.findByText(/Couldn't reload the saved board/);
+  expect(button('sticky: My draft')).toBeEnabled();
+  expect(warnsOnLeave()).toBe(false);
+  await fireEvent.click(button('Retry save'));
+  await screen.findByText('Saved');
+  const last = fetcher.mock.calls.at(-1)![1]!;
+  expect(last.method).toBe('PUT');
+  expect(JSON.parse(last.body as string)).toMatchObject({ revision: 1, document: { elements: [{ text: 'My draft' }] } });
+  expect(reads()).toHaveLength(3);
 });
 
 it('does not carry a pending rename or story picker to another board', async () => {
@@ -195,13 +222,13 @@ it('unlocks a timed-out reload after thirty seconds and ignores a late result', 
     expect(screen.getByLabelText('Element text')).toBeDisabled();
     await vi.advanceTimersByTimeAsync(1);
     expect.soft(screen.getByLabelText('Element text')).toBeEnabled();
-    expect.soft(button('Confirm reload')).toBeEnabled();
+    expect.soft(button('Reload again')).toBeEnabled();
     expect.soft(screen.queryByText(/too long/i)).toBeInTheDocument();
     read.resolve(Response.json(a));
     await vi.advanceTimersByTimeAsync(0);
     expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, document: { elements: [{ text: 'Local' }] } });
   } finally { vi.useRealTimers(); }
-  await fireEvent.click(button('Confirm reload'));
+  await fireEvent.click(button('Reload again'));
   await screen.findByText('Reloaded “Clues”.');
 });
 
