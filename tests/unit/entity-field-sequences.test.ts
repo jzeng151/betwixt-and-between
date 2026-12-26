@@ -107,24 +107,33 @@ it.each(batches.flatMap(start => [false, true].map(incoming => ({ start, incomin
 		const saved = { body: 'Mill', synopsis: 'North' };
 		const entry = () => ({ id, type: 'Location', name: 'A', data: { ...saved } });
 		const windows = [0, 1].map(() => ({ body: entityField(entities, id, 'body'), synopsis: entityField(entities, id, 'synopsis') }));
-		const queue: { key: Key; value: string; done: Promise<void>; receipt: PromiseWithResolvers<Response> }[] = [];
+		const queue: { key: Key; value: string; done: Promise<void>; started: PromiseWithResolvers<string>; receipt: PromiseWithResolvers<Response> }[] = [];
 		const dispatch: typeof queue = [];
 		const intended = { ...saved };
 		let outside: Key | undefined;
 		vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
 			if (init?.method !== 'PATCH') return Promise.resolve(Response.json([entry()]));
 			const next = dispatch.shift()!;
-			const { data } = JSON.parse(String(init.body));
-			for (const k of keys) if (data[k] !== (next.key === k ? next.value : saved[k])) badCancel.push(seed);
+			const { data, expected } = JSON.parse(String(init.body));
+			expect(Object.keys(expected.data)).toEqual([next.key]);
+			next.started.resolve(expected.data[next.key]);
+			for (const k of keys) {
+				// Unobserved writes are protected by the server merging only the named field.
+				if (k !== next.key && k === outside && !(seed % 2)) continue;
+				if (data[k] !== (next.key === k ? next.value : saved[k])) badCancel.push(seed);
+			}
 			return next.receipt.promise;
 		});
 		await entities.load();
 		async function settle() {
 			const next = queue[0];
 			if (!next) return;
-			const accepted = pick(2);
+			const base = await next.started.promise;
+			const conflict = base !== saved[next.key] && next.value !== saved[next.key];
+			const accepted = pick(2) && !conflict;
 			if (accepted) saved[next.key] = next.value;
-			next.receipt.resolve(accepted ? Response.json(entry()) : new Response(null, { status: 422 }));
+			next.receipt.resolve(conflict ? Response.json(entry(), { status: 409 })
+				: accepted ? Response.json(entry()) : new Response(null, { status: 422 }));
 			await next.done.catch(() => {});
 			queue.shift();
 		}
@@ -147,7 +156,7 @@ it.each(batches.flatMap(start => [false, true].map(incoming => ({ start, incomin
 				field.save();
 				const state = field.draft?.state;
 				if (state?.kind === 'saving') {
-					const item = { key, value, done: state.done, receipt: Promise.withResolvers<Response>() };
+					const item = { key, value, done: state.done, started: Promise.withResolvers<string>(), receipt: Promise.withResolvers<Response>() };
 					queue.push(item);
 					dispatch.push(item);
 				}
@@ -159,11 +168,12 @@ it.each(batches.flatMap(start => [false, true].map(incoming => ({ start, incomin
 			check();
 		}
 		// Deliver an outside change beneath a randomly selected pending edit.
-		// Its version must remain available even if our queued writes succeed.
+		// A stale comparison must fail at commit, even without a refresh.
 		if (incoming) {
+			await queue[0].started.promise;
 			outside = queue[pick(queue.length)].key;
 			saved[outside] = 'From elsewhere';
-			await entities.applyNoteMutation({ saved: { ...entities.confirmed(id)!, data: { ...saved } } });
+			if (seed % 2) await entities.applyNoteMutation({ saved: { ...entities.confirmed(id)!, data: { ...saved } } });
 		}
 		while (queue.length) { await settle(); check(); }
 		if (outside && windows[0][outside].conflict?.saved !== 'From elsewhere') missed.push(seed);
