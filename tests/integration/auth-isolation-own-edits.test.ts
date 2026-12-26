@@ -131,6 +131,11 @@ beforeAll(async () => {
 	db = await createTestDb();
 	b = await seed();
 	a = await seed();
+	// The other writer already has Neutral, and it sorts after the first page of our factions.
+	await db.insert(factions).values({
+		storyId: b.story.id, name: 'Neutral', color: '#9ca3af', isSystem: true,
+		createdAt: sql`now() + interval '1 second'`
+	});
 	originalA = await saved(db, a.writer.id);
 	originalB = await saved(db, b.writer.id);
 	otherIds = Object.values(originalB).flatMap(rows => rows.map(row => row.id))
@@ -141,12 +146,14 @@ afterAll(async () => { await db.$client.close(); });
 
 // The handler can use nested transactions. Check both accounts before rolling back
 // the outer transaction, so the next case starts with the very same two stories.
-async function isolated(test: (tx: Tx) => Promise<void>) {
+async function isolated(test: (tx: Tx) => Promise<void>, prepare?: (tx: Tx) => Promise<void>) {
 	const done = new Error('rollback fixture');
 	try {
 		await db.transaction(async tx => {
+			await prepare?.(tx);
+			const before = prepare ? await saved(tx, b.writer.id) : originalB;
 			await test(tx);
-			expect(await saved(tx, b.writer.id)).toEqual(originalB);
+			expect(await saved(tx, b.writer.id)).toEqual(before);
 			throw done;
 		});
 	} catch (err) {
@@ -522,6 +529,14 @@ for (const field of ['startActId', 'endActId', 'startSceneId', 'endSceneId', 'pl
 	const foreign = () => field === 'placeableId' ? b.hero.id : field === 'locationId' ? b.place.id : b.dates[field];
 	const column = field.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`);
 	const message = `${column} does not reference an existing entity`;
+	if (field !== 'placeableId' && field !== 'locationId') {
+		refused.push(
+			[`create a map version with foreign ${field}`, () => ({ route: 'POST maps',
+				body: { name: 'Later', locationId: a.hill.id, ...a.dates, [field]: foreign() } }), 400, message],
+			[`change a map version to foreign ${field}`, () => ({ route: 'PATCH maps/[id]',
+				id: a.variant.id, body: { [field]: foreign() } }), 400, message]
+		);
+	}
 	refused.push(
 		[`create a placement with foreign ${field}`, () => ({ route: 'POST map-placements',
 			body: { ...placement(), [field]: foreign() } }), 400, message],
@@ -559,12 +574,37 @@ it('follows only the writer’s map causes, factions and layer settings', () => 
 	expect(await layers.json()).toMatchObject([{ worldMapId: a.map.id, layerKey: 'grid', visible: 1 }]);
 }));
 
-it('keeps later pages of factions in the same story', () => isolated(async tx => {
+it('creates a story’s own Neutral faction and uses it in every snapshot of a new region', () => isolated(async tx => {
+	expect(originalA.factions.some(row => row.is_system)).toBe(false);
+	const response = await request(tx, { route: 'POST maps/[id]/regions', id: a.map.id, body: { polygon } });
+	expect(response.status).toBe(201);
+	const { id } = await response.json();
+	const after = await saved(tx, a.writer.id);
+	const neutral = after.factions.filter(row => row.is_system);
+	expect(neutral).toMatchObject([{ name: 'Neutral', user_id: a.story.id }]);
+	const owned = new Set(after.factions.map(row => row.id));
+	const anchors = after.mapAnchors.filter(row => row.world_map_id === a.map.id);
+	expect(anchors).toHaveLength(2);
+	for (const anchor of anchors) {
+		const { regions } = anchor.state_jsonb as { regions: { region_id: string; faction_id: string }[] };
+		expect(regions).toContainEqual(expect.objectContaining({ region_id: id, faction_id: neutral[0].id }));
+		for (const region of regions) expect(owned.has(region.faction_id)).toBe(true);
+	}
+	for (const event of after.mapEvents) {
+		const { new_faction_id } = event.payload_jsonb as { new_faction_id: string };
+		expect(owned.has(new_faction_id)).toBe(true);
+	}
+}));
+
+it('keeps another story’s newer factions off page two', () => isolated(async tx => {
 	const first = await request(tx, { route: 'GET factions', query: { limit: '1' } });
 	const { rows, next_cursor } = await first.json();
 	expect(next_cursor).toEqual(expect.any(String));
 	const rest = await request(tx, { route: 'GET factions', query: { after: next_cursor } });
-	const all = [...rows, ...(await rest.json()).rows];
+	const pageTwo = await rest.json();
+	expect(pageTwo.next_cursor).toBeNull();
+	expect(pageTwo.rows).toMatchObject([{ storyId: a.story.id }, { storyId: a.story.id }]);
+	const all = [...rows, ...pageTwo.rows];
 	expect(all.map(row => row.id).sort()).toEqual(originalA.factions.map(row => row.id).sort());
 }));
 
@@ -585,6 +625,17 @@ it('rolls back a reorder that would overlap two ranges of the same character', (
 	await expect(request(tx, { route: 'PATCH entities/[id]', id: a.act0, body: { position: 2 } }))
 		.rejects.toMatchObject({ status: 409, body: { message: expect.stringContaining('Ally') } });
 	expect(await saved(tx, a.writer.id)).toEqual(before);
+}));
+
+it('refuses a headerless request when another writer owns the story matching the account ID', () => isolated(async tx => {
+	const before = await saved(tx, a.writer.id);
+	await expect(request(tx, { route: 'GET entities' })).rejects.toMatchObject({
+		status: 404, body: { message: 'Story not found' }
+	});
+	expect(await saved(tx, a.writer.id)).toEqual(before);
+}, async tx => {
+	// Keep the story populated so returning it would disclose actual entities.
+	await tx.update(stories).set({ userId: b.writer.id }).where(eq(stories.id, a.writer.id));
 }));
 
 it('provisions only the signed-in writer’s missing original story', () => isolated(async tx => {
