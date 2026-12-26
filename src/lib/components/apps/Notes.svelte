@@ -14,6 +14,7 @@
   const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
   let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
+  const listStatus = notesStore.listStatus;
   let loadError = $state(false);
   let loadRequest = 0;
   let navigation = 0;
@@ -365,7 +366,7 @@
 
   <!-- Content area: entries list or editor -->
   <div class="content" data-entity-id={selectedEntryId ?? undefined}>
-    {#if loadError}
+    {#if loadError || $listStatus === 'error'}
       <div role="alert">Couldn't load notes. <button onclick={loadNotes}>Retry loading</button></div>
     {/if}
     {#if entryCreateError}
@@ -483,7 +484,7 @@
       </div>
     {:else}
       <div class="editor-empty">
-        {#if !$noteFolders.length && !loadError}
+        {#if !$noteFolders.length && !loadError && $listStatus !== 'error'}
           <p>Keep ideas together in a folder.</p>
           <button class="first-folder" onclick={openNewFolderDialog}>Create a folder</button>
         {:else}

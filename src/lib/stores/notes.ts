@@ -1,6 +1,6 @@
 import { storyFetch } from '$lib/story-fetch.js';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { get, writable } from 'svelte/store';
+import { derived, get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -45,11 +45,11 @@ function createNotesStore() {
 	let writing = 0;
 	let readVersion = 0;
 	let needsRefresh = false;
-	const entriesLoaded = writable(false);
+	const listStatus = writable<'idle' | 'loaded' | 'error'>('idle');
 	const entryRevision = writable(0);
 
 	function invalidateEntries() {
-		entriesLoaded.set(false);
+		listStatus.set('idle');
 		++entryLoadRequest;
 		entryRevision.update((n) => n + 1);
 	}
@@ -204,7 +204,7 @@ function createNotesStore() {
 				} finally {
 					saving.delete(noteId);
 					updateSaveState();
-					void refreshWhenIdle().catch(() => entriesLoaded.set(false));
+					void refreshWhenIdle().catch(() => {});
 				}
 			})();
 			saving.set(noteId, task);
@@ -279,7 +279,11 @@ function createNotesStore() {
 				} else if (writing) entryVersions.set(id, ++version);
 			}
 			entries.set([...merged.values()]);
-			if (!folderId) entriesLoaded.set(true);
+			if (!folderId) listStatus.set('loaded');
+		} catch (error) {
+			// The final full read can belong to a superseded UI request, or to no window at all.
+			if (!folderId && request === entryLoadRequest) listStatus.set('error');
+			throw error;
 		} finally {
 			reading--;
 			await refreshWhenIdle();
@@ -426,7 +430,7 @@ function createNotesStore() {
 			return await write();
 		} finally {
 			writing--;
-			void refreshWhenIdle().catch(() => entriesLoaded.set(false));
+			void refreshWhenIdle().catch(() => {});
 		}
 	}
 
@@ -504,7 +508,8 @@ function createNotesStore() {
 	}
 
 	return {
-		entriesLoaded,
+		listStatus,
+		entriesLoaded: derived(listStatus, status => status === 'loaded'),
 		entryRevision,
 		invalidateEntries,
 		folders,

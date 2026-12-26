@@ -1020,3 +1020,34 @@ it.each(['saved', 'deleted', 'deleted elsewhere'])('ignores a late New note repl
     stop();
   }
 });
+
+it.each(['full first', 'folder first'])('offers Retry loading if the fresh read fails: %s', async (order) => {
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const loads = vi.spyOn(notesStore, 'loadEntries');
+  const replies: Array<() => void> = [];
+  let full = 0;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (url === '/api/notes/entries' && ++full > 1) {
+      if (full === 2) return new Response('', { status: 503 });
+      return Response.json([{ ...saved, name: 'Updated' }]);
+    }
+    if (String(url).startsWith('/api/notes/entries')) {
+      await new Promise<void>(resolve => { replies.push(resolve); });
+    }
+    return normal(url, init);
+  });
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  await waitFor(() => expect(replies).toHaveLength(2));
+  const first = order === 'full first' ? 0 : 1;
+  replies[first]();
+  await loads.mock.results[first].value;
+  replies[1 - first]();
+  await loads.mock.results[1 - first].value.catch(() => {});
+  await tick();
+  expect(full).toBe(2);
+  expect(ui.getByText('Opening')).toBeVisible();
+  await fireEvent.click(ui.getByText('Retry loading'));
+  expect(await ui.findByText('Updated')).toBeVisible();
+  await waitFor(() => expect(ui.queryByText('Retry loading')).toBeNull());
+});
