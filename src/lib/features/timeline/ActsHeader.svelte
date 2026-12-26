@@ -77,7 +77,32 @@
 	let savingScenes = $state(false);
 	let sceneError: string | null = $state(null);
 
+	// A dropped reply is not proof that the batch rolled back. No client IDs
+	// identify these rows, so show what exists instead of guessing by name.
+	let checkScenesOnly = $state(false);
+	let uncertainBatch = $state(false);
+
+	async function checkScenes(actId: string) {
+		try {
+			await entities.refreshAfterMutation();
+			await tick();
+		} catch {
+			checkScenesOnly = true;
+			return 'Could not check whether the scenes were saved. Reconnect and check scenes before retrying.';
+		}
+		const found = scenesByActId.get(actId) ?? [];
+		checkScenesOnly = found.length > 0;
+		if (found.length) {
+			void intervalsStore.load().catch(() => { needsRefresh = true; });
+			return `This act now contains: ${found.map((scene) => scene.name).join(', ')}. Compare the list with your draft before closing it.`;
+		} else {
+			return 'No scenes found yet. The save may still be in progress. Check the names before trying again.';
+		}
+	}
+
 	function openSceneForm(actId: string) {
+		checkScenesOnly = false;
+		uncertainBatch = false;
 		expandingActId = actId;
 		sceneNamesInput = '';
 		sceneError = null;
@@ -104,11 +129,21 @@
 		savingScenes = true;
 		sceneError = null;
 		try {
-			await entities.createEntities(names.map((name, position) => ({
+			if (uncertainBatch) {
+				const checking = checkScenesOnly;
+				const message = await checkScenes(actId);
+				if (checking || checkScenesOnly) {
+					sceneError = message;
+					return;
+				}
+			}
+			const created = await entities.createEntities(names.map((name, position) => ({
 				type: 'Scene', name, parentId: actId, position
 			})));
+			if (created.length !== names.length) throw new Error('Incomplete batch reply');
 		} catch {
-			sceneError = 'Could not save the scenes. Check the names and try again.';
+			uncertainBatch = true;
+			sceneError = await checkScenes(actId);
 			return;
 		} finally {
 			savingScenes = false;
@@ -852,7 +887,7 @@
 					{#if sceneError}<div class="scene-error" role="alert">{sceneError}</div>{/if}
 					<div class="scene-form-btns">
 						<button class="btn-save" onclick={saveScenes} disabled={savingScenes}>
-							{savingScenes ? 'Saving…' : 'Save scenes'}
+							{savingScenes ? 'Working…' : checkScenesOnly ? 'Check scenes' : 'Save scenes'}
 						</button>
 						<button class="btn-cancel" onclick={cancelSceneForm} disabled={savingScenes}>Cancel</button>
 					</div>
@@ -862,7 +897,7 @@
 					{#if sceneCount > 0}
 						{sceneCount} scene{sceneCount === 1 ? '' : 's'}
 					{:else}
-						<button class="break-btn" disabled={savingScenes} onclick={() => openSceneForm(act.id)}>
+						<button class="break-btn" disabled={savingScenes || uncertainBatch && expandingActId !== null} onclick={() => openSceneForm(act.id)}>
 							Break into scenes
 						</button>
 					{/if}

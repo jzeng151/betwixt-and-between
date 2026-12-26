@@ -301,3 +301,29 @@ it('uses the newer list in both windows when Story Player reloads after a failed
 	expect(actNames(view.container)).toEqual(['Prologue', 'Return', 'Setup']);
 	expect(player.container.querySelector('.player-label')).toHaveTextContent('Return');
 });
+
+it.each(['lost reply', 'truncated reply', 'offline read'])('checks the scene list before retrying a batch after %s', async (failure) => {
+	const view = await openTimeline();
+	const saved: Array<{ id: string; name: string }> = [];
+	let offline = failure === 'offline read';
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'POST') {
+			for (const scene of JSON.parse(options.body).entities) saved.push({ ...scene, id: `scene-${saved.length}` });
+			if (failure === 'truncated reply') return new Response('{');
+			throw new TypeError('Failed to fetch');
+		}
+		if (offline) throw new Error('Offline');
+		return Response.json(url === '/api/entities' ? [...entries, ...saved] : ranges);
+	}));
+	await fireEvent.click(view.getByText('Break into scenes'));
+	const input = view.getByPlaceholderText('One scene name per line');
+	await fireEvent.input(input, { target: { value: 'Clue\nClue\nReveal' } });
+	await fireEvent.click(view.getByText('Save scenes'));
+	await view.findByRole('alert');
+	offline = false;
+	await fireEvent.click(view.getByRole('button', { name: /Save scenes|Check scenes/ }));
+	expect(saved.map((row) => row.name)).toEqual(['Clue', 'Clue', 'Reveal']);
+	await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('Clue, Clue, Reveal'));
+	expect(input).toHaveValue('Clue\nClue\nReveal');
+	expect(view.queryByText('Save scenes')).toBeNull();
+});
