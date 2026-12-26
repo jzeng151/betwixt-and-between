@@ -55,7 +55,10 @@ it('dismisses a note deletion with Escape and returns focus to the list button',
   remove.focus();
   await fireEvent.click(remove);
   expect(ui.getByText('Delete "Opening"?')).toBeVisible();
-  await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  const cancel = ui.getByText('Cancel');
+  cancel.focus();
+  expect(cancel).toHaveFocus();
+  await fireEvent.keyDown(cancel, { key: 'Escape' });
   expect(ui.queryByText('Delete "Opening"?')).toBeNull();
   expect(remove).toHaveFocus();
   expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);

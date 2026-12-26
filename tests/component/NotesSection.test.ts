@@ -101,6 +101,7 @@ it('warns before removing a character note from the notebook even if editing is 
   await fireEvent.click(ui.getByText('Delete'));
   expect(deletes).toEqual(['/api/entities/rain']);
   expect(await ui.findByText('No notes yet.')).toBeVisible();
+  expect(ui.getByText('+ Add note')).toHaveFocus();
 });
 
 it.each(['refused', 'lost'])('retains the note on a %s reply when the server still has it', async outcome => {
@@ -121,7 +122,7 @@ it('keeps unsaved prose and Retry in the same editor after a refused deletion', 
   expect(await ui.findByText('Retry')).toBeVisible();
   await fireEvent.click(remove);
   await fireEvent.click(ui.getByText('Delete'));
-  await fireEvent.click(await ui.findByText(/^(Close|Cancel)$/));
+  await fireEvent.click(await ui.findByText('Close'));
   expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Unpublished prose');
   expect(ui.getByText('Retry')).toBeVisible();
   await expect(flushPendingWrites()).rejects.toThrow();
@@ -141,6 +142,7 @@ it.each(['Close', 'Escape', 'Try again'])('keeps the note while waiting and allo
   if (action === 'Try again') expect(deletes).toHaveLength(2);
   else expect(remove).toHaveFocus();
   expect(ui.queryByRole('dialog')).toBeNull();
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
   answer(new Response(null, { status: 204 }));
   await vi.advanceTimersByTimeAsync(0);
   expect(ui.getByText('No notes yet.')).toBeVisible();

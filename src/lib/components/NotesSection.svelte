@@ -19,6 +19,7 @@
 </script>
 
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { failedWrites } from '$lib/stores/pending-writes.js';
 	import { entities as persistedEntities } from '$lib/stores/entities.js';
 	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
@@ -91,11 +92,14 @@
 	}
 
 	let removing = $state<(typeof attachedNotes)[number]>();
-	function removed(id: string) {
+	let add = $state<HTMLButtonElement>();
+	async function removed(id: string) {
 		removing = undefined;
 		draft?.removeNote(id);
 		renames.delete(id);
 		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== `attached-title:${id}`));
+		await tick();
+		add?.focus();
 	}
 </script>
 
@@ -161,7 +165,7 @@
 	{/if}
 
 	{#if !readOnly}
-		<button type="button" class="add-note" onclick={addNote} disabled={busy}>
+		<button type="button" class="add-note" bind:this={add} onclick={addNote} disabled={busy}>
 			{busy ? '…' : '+ Add note'}
 		</button>
 	{/if}
