@@ -379,8 +379,7 @@ it('uses the newer list in both windows when Story Player reloads after a failed
 	// Check both windows when the Player's shared read completes, not halfway through publication.
 	await load.mock.results[0].value;
 	expect(reads).toBe(2);
-	await waitFor(() => expect(actNames(view.container)).toHaveLength(3));
-	expect(actNames(view.container)).toEqual(['Prologue', 'Return', 'Setup']);
+	await waitFor(() => expect(actNames(view.container)).toEqual(['Prologue', 'Return', 'Setup']));
 	expect(player.container.querySelector('.player-label')).toHaveTextContent('Return');
 });
 
