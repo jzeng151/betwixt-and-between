@@ -68,10 +68,17 @@ function dropDraft(key: string) {
 	clearFailure(draft.owner);
 }
 
+const formKey = (id: string) => `entity:${id}:character-form`;
+
 function clearFailure({ entities, id, field }: Draft['owner']) {
 	if ('id' in entities) return;
 	const retryKey = fieldKey(id, field);
-	failedWrites.update(errors => errors.filter(failure => failure.retryKey !== retryKey));
+	failedWrites.update(errors => errors.flatMap(failure => {
+		if (failure.retryKey === retryKey) return [];
+		if (failure.retryKey !== formKey(id) || !field || !failure.fields) return [failure];
+		const fields = failure.fields.filter(key => key !== `data.${field}`);
+		return fields.length ? [{ ...failure, fields }] : [];
+	}));
 }
 
 type EntityStore = ReturnType<typeof editorEntities>;
@@ -123,7 +130,9 @@ function isNoteBody(entry: Entity | undefined, field?: string) {
 		!/^[ \t\n\v\f\r]*(?:t|tr|tru|true|y|ye|yes|on|1)[ \t\n\v\f\r]*$/i.test(String(entry.data.isFolder ?? ''));
 }
 
-export function entityField(entities: EntityStore, id: string, field?: string) {
+type SubmitField = (key: string, value: string) => Promise<void>;
+
+export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (value: string) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', commitNow, cancel, compare };
@@ -131,7 +140,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 	const textOf = (entry: Entity) => field === undefined ? entry.name : String(entry.data[field] ?? '');
 	const row = () => get(entities).find(entry => entry.id === id);
 
-	async function write(value: string, base: string, pending?: string) {
+	async function write(value: string, base: string, pending?: string, submit?: SubmitField) {
 		const before = row();
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 		const saved = textOf(before);
@@ -151,7 +160,8 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			return;
 		}
 		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
-		const request = entities.updateEntity(id, patch, retryKey, field === undefined ? undefined : [field]);
+		const request = submit && field ? submit(field, value)
+			: entities.updateEntity(id, patch, retryKey, field === undefined ? undefined : [field]);
 		// An incoming snapshot can be replaced by the queued PATCH response.
 		// Keep that version for comparison, excluding our own optimistic edits.
 		let elsewhere: string | undefined;
@@ -172,7 +182,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		return elsewhere;
 	}
 
-	async function commitNow(): Promise<void> {
+	async function commitNow(submit?: SubmitField): Promise<void> {
 		const draft = drafts.get(key);
 		if (!draft) return;
 		const { state, value } = draft;
@@ -180,7 +190,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		const sent = field === undefined ? value.trim() : value;
 		let pending: string | undefined;
 		if (state.kind === 'saving') {
-			if (state.sent === value) return state.done;
+			if (!submit && state.sent === value) return state.done;
 			// The Notes endpoint needs the previous response for expectedBody.
 			// Other fields go straight to the store: it updates the list now and
 			// serializes the PATCHes (including reading their response bodies).
@@ -196,7 +206,8 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			if (state.kind === 'saving') return state.done;
 			return;
 		}
-		const done = write(sent, draft.base, pending).then(elsewhere => {
+		const done = write(sent, draft.base, pending, submit).then(elsewhere => {
+			onSaved?.(sent);
 			const current = drafts.get(key);
 			if (current?.state.kind !== 'saving') return;
 			if (current.state !== attempt) {
@@ -223,7 +234,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			throw error;
 		});
 		const attempt = { kind: 'saving' as const, sent: value, done };
-		setDraft(key, { ...draft, state: attempt });
+		setDraft(key, { ...draft, owner, state: attempt });
 		return done;
 	}
 
@@ -258,6 +269,12 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 
 	return {
 		get draft() { return drafts.get(key); },
+		get owned() { return drafts.get(key)?.owner === owner; },
+		get changed() {
+			const d = drafts.get(key);
+			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
+		},
+		submit: commitNow,
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, current: string) {
@@ -274,6 +291,67 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			void trackWrite(commitNow().catch(() => {}));
 		}
 	};
+}
+
+// One edit session per window. Text belongs to the shared field, not to
+// this session. Only the list of fields this window can undo is local.
+export function entityForm(entities: EntityStore, id: string, original: Entity['data']) {
+	const fields = new Map<string, ReturnType<typeof entityField>>();
+	const written = new Map<string, string>();
+	const row = () => get(entities).find(entry => entry.id === id);
+	function field(key: string) {
+		if (!fields.has(key)) fields.set(key, entityField(entities, id, key, text => written.set(key, text)));
+		return fields.get(key)!;
+	}
+	function edit(key: string, text: string) {
+		field(key).edit(text, String(row()?.data[key] ?? ''));
+	}
+
+	function save(retry = false) {
+		const active = [...fields.values()].filter(f => f.owned || (retry && f.failed));
+		if (!active.some(f => f.changed || (retry && f.failed))) return;
+		// Collect the fields that pass their comparison into one PATCH. A
+		// second blur includes this window's still-unconfirmed fields, too.
+		const values: Record<string, string> = {};
+		let request: Promise<void> | undefined;
+		function submit(key: string, value: string) {
+			values[key] = value;
+			return request ??= Promise.resolve().then(async () => {
+				await entities.updateEntity(id, { data: { ...row()?.data, ...values } }, formKey(id), Object.keys(values));
+			});
+		}
+		return trackWrite(Promise.allSettled(active.map(f => f.submit(submit))));
+	}
+
+	async function restore() {
+		for (const f of fields.values()) {
+			if (!f.owned) continue;
+			const state = f.draft?.state;
+			if (state?.kind === 'saving') await state.done.catch(() => {});
+			if (f.owned) f.cancel();
+		}
+		if (!written.size || !('refreshAfterMutation' in entities)) return;
+		await entities.refreshAfterMutation();
+		const current = row();
+		const data = { ...current?.data };
+		const keys: string[] = [];
+		for (const [key, text] of written) {
+			if (!current || data[key] !== text || field(key).draft) continue;
+			if (Object.hasOwn(original, key)) data[key] = original[key];
+			else delete data[key];
+			keys.push(key);
+		}
+		if (keys.length) await entities.updateEntity(id, { data }, `entity:${id}:restore`, keys);
+		const skipped = keys.length < written.size;
+		written.clear();
+		if (skipped) return 'Some fields changed elsewhere. We kept the newer text.';
+	}
+	function cancel() {
+		const result = restore();
+		void trackWrite(result.catch(() => {}));
+		return result;
+	}
+	return { field, edit, save, cancel };
 }
 
 /** Entity-link navigation tolerates failures; story switching requires success. */
