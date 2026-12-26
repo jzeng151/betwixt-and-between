@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Timeline from '$lib/features/timeline/Timeline.svelte';
 import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 import { get } from 'svelte/store';
+import { entities } from '$lib/stores/entities.js';
 import { isPlaying, playhead } from '$lib/features/timeline/playhead-store.js';
 
 vi.mock('$lib/components/EntityDetail.svelte', () => ({ pendingEditMode: new Set() }));
@@ -217,4 +218,63 @@ it('keeps the scene draft after batch rejection, then saves every name once desp
 	expect(view.queryByText('Save scenes')).toBeNull();
 	expect([...view.container.querySelectorAll('[data-act-id="b"] .scene-name')].map((node) => node.textContent))
 		.toEqual(['Clue', 'Reveal']);
+});
+
+it.each([['Setup', 'a', 's1,s2'], ['Return', 'b', '']])(
+	'guards deletion of %s with the original scene list and requires fresh confirmation after a conflict',
+	async (name, id, expected) => {
+		const view = await openTimeline();
+		const message = 'The scenes in this act have changed. Nothing was deleted. Review the act and try again.';
+		const deletes: URLSearchParams[] = [];
+		const fresh = [...entries, { id: 'new', type: 'Scene', name: 'New', parentId: id }];
+		vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+			if (options?.method === 'DELETE') {
+				deletes.push(new URL(url, 'http://localhost').searchParams);
+				return Response.json({ message }, { status: 409 });
+			}
+			return Response.json(url === '/api/entities' ? fresh : ranges);
+		}));
+		await fireEvent.click(view.getByRole('button', { name: `Delete ${name}` }));
+		// A background entity refresh must not silently authorize deleting the new scene.
+		await entities.load({ fresh: true });
+		await view.findByText('New');
+		const confirm = () => view.getByRole('button', { name: 'Delete' });
+		await fireEvent.click(confirm());
+		expect(deletes[0].get('expectedSceneIds')).toBe(expected);
+		expect(deletes[0].get('moveScenesTo')).toBe(id === 'a' ? 'b' : null);
+		expect(await view.findByRole('alert')).toHaveTextContent(message);
+		await waitFor(() => expect(confirm()).toBeEnabled());
+		expect(view.container.querySelector('.reparent-label')).toHaveTextContent(id === 'a' ? 'Move 3 scenes' : 'Move 1 scene');
+		expect(deletes).toHaveLength(1);
+		await fireEvent.click(confirm());
+		expect(deletes[1].get('expectedSceneIds')).toBe([expected, 'new'].filter(Boolean).join(','));
+		expect(deletes[1].get('moveScenesTo')).toBe(id === 'a' ? 'b' : 'a');
+	}
+);
+
+it('requires a successful prompt refresh after a plain-text conflict, without repeating DELETE', async () => {
+	const view = await openTimeline();
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Return' }));
+	let deletes = 0;
+	let offline = true;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'DELETE') {
+			deletes++;
+			return new Response('The scenes changed. Nothing was deleted.', { status: 409 });
+		}
+		if (offline) throw new Error('Failed to fetch');
+		return Response.json(url === '/api/entities'
+			? [...entries, { id: 'new', type: 'Scene', name: 'New', parentId: 'b' }]
+			: ranges);
+	}));
+	const confirm = view.getByRole('button', { name: 'Delete' });
+	await fireEvent.click(confirm);
+	const retry = await view.findByRole('button', { name: 'Refresh prompt' });
+	expect(view.getByRole('alert')).toHaveTextContent('The scenes changed. Nothing was deleted.');
+	expect(confirm).toBeDisabled();
+	offline = false;
+	await fireEvent.click(retry);
+	await waitFor(() => expect(confirm).toBeEnabled());
+	expect(view.container.querySelector('.reparent-label')).toHaveTextContent('Move 1 scene');
+	expect(deletes).toBe(1);
 });

@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { storyFetch } from '$lib/story-fetch.js';
+	import { errorMessage } from '$lib/util/api-error-message.js';
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 	import { trackWrite } from '$lib/stores/pending-writes.js';
@@ -124,23 +125,26 @@
 	// Reparent target — '__delete__' = cascade-delete scenes; otherwise an actId.
 	let reparentTarget: string = $state('__delete__');
 
-	const deletingSceneCount = $derived(
-		deletingActId ? scenesByActId.get(deletingActId)?.length ?? 0 : 0
-	);
+	// The confirmation covers only the scenes shown when this prompt opened.
+	let expectedSceneIds = $state<string[]>([]);
+	const deletingSceneCount = $derived(expectedSceneIds.length);
+	let stalePrompt = $state(false);
+
 	// Other root acts the user could move scenes into.
 	const reparentCandidates = $derived(
 		deletingActId ? acts.filter((a) => a.id !== deletingActId) : []
 	);
 
 	function openDeleteConfirm(act: Entity) {
+		stalePrompt = false;
+		expectedSceneIds = (scenesByActId.get(act.id) ?? []).map((scene) => scene.id);
 		deletingAct = act;
 		deletingActId = act.id;
 		deleteError = null;
 		// Default: if scenes exist and there are other acts, prefer the next
 		// sibling as the reparent target. Otherwise default to delete.
-		const sceneCount = scenesByActId.get(act.id)?.length ?? 0;
 		const others = acts.filter((a) => a.id !== act.id);
-		if (sceneCount > 0 && others.length > 0) {
+		if (deletingSceneCount > 0 && others.length > 0) {
 			const idx = acts.findIndex((a) => a.id === act.id);
 			reparentTarget = (acts[idx + 1] ?? acts[idx - 1] ?? others[0]).id;
 		} else {
@@ -157,15 +161,45 @@
 		deleteError = null;
 	}
 
+	async function refreshDeletePrompt() {
+		if (!deletingActId) return;
+		const id = deletingActId;
+		const message = deleteError;
+		deletingInProgress = true;
+		try {
+			await refreshTimelineStores();
+			await tick();
+			const current = acts.find((act) => act.id === id);
+			if (!current) {
+				cancelDelete();
+				return;
+			}
+			openDeleteConfirm(current);
+			deleteError = message;
+		} catch {
+			stalePrompt = true;
+		} finally {
+			deletingInProgress = false;
+		}
+	}
+
 	async function confirmDelete() {
-		if (!deletingActId || deletingInProgress) return;
+		if (!deletingActId || deletingInProgress || stalePrompt) return;
 		const id = deletingActId;
 		const moveScenesTo = deletingSceneCount > 0 && reparentTarget !== '__delete__' ? reparentTarget : null;
-		const url = `/api/entities/${id}` + (moveScenesTo ? `?moveScenesTo=${moveScenesTo}` : '');
+		const query = new URLSearchParams({ expectedSceneIds: expectedSceneIds.join(',') });
+		if (moveScenesTo) query.set('moveScenesTo', moveScenesTo);
 		deletingInProgress = true;
 		deleteError = null;
 		try {
-			const res = await storyFetch(url, { method: 'DELETE' });
+			const res = await storyFetch(`/api/entities/${id}?${query}`, { method: 'DELETE' }, {
+				retryKey: `delete-act:${id}`
+			});
+			if (res.status === 409) {
+				deleteError = await errorMessage(res) || 'Nothing was deleted. Review the act and try again.';
+				await refreshDeletePrompt();
+				return;
+			}
 			if (!res.ok) throw new Error();
 		} catch {
 			deleteError = 'Could not delete the act. Check the timeline and try again.';
@@ -782,11 +816,14 @@
 						<button
 							class="btn-danger"
 							onclick={confirmDelete}
-							disabled={deletingInProgress}
+							disabled={deletingInProgress || stalePrompt}
 						>{deletingInProgress ? '…' : 'Delete'}</button>
 						<button class="btn-cancel" onclick={cancelDelete} disabled={deletingInProgress}>Cancel</button>
 					</div>
 					{#if deleteError}<div class="scene-error" role="alert">{deleteError}</div>{/if}
+					{#if stalePrompt}
+						<button onclick={refreshDeletePrompt} disabled={deletingInProgress}>Refresh prompt</button>
+					{/if}
 				</div>
 			{:else if expandingActId === act.id}
 				<div class="scene-form">
