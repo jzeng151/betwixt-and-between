@@ -7,6 +7,7 @@ import {
 	type Entity
 } from '../../src/lib/stores/entities.js';
 import { intervals as intervalsStore } from '../../src/lib/features/timeline/intervals-store.js';
+import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import { relationships } from '../../src/lib/stores/relationships.js';
 
 // =============================================================================
@@ -33,6 +34,7 @@ function entity(partial: Partial<Entity> & { id: string; name: string }): Entity
 }
 
 beforeEach(async () => {
+	failedWrites.set([]);
 	// Reset store between tests by setting via a load() with empty array
 	const fetchMock = vi.fn().mockResolvedValue(makeResponse([]));
 	globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -118,7 +120,7 @@ describe('entities.load', () => {
 		expect(coalesced).toBe(queued);
 
 		resolveActive(makeResponse([entity({ id: 'old', name: 'Old' })]));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		await Promise.all([active, queued, coalesced]);
 
 		expect(get(entities)[0].id).toBe('new');
@@ -130,6 +132,56 @@ describe('entities.load', () => {
 // =============================================================================
 
 describe('entities.createEntity', () => {
+	it.each([false, true])('does not resurrect a deleted entry when creation returns late (batch: %s)', async (batch) => {
+		const created = entity({ id: 'new', name: 'New' });
+		const post = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise).mockResolvedValueOnce(makeResponse([created]))
+			.mockResolvedValueOnce(makeResponse({}, true, 204)).mockResolvedValue(makeResponse([]));
+		const saving = batch ? entities.createEntities([{ type: 'Character', name: 'New' }])
+			: entities.createEntity('Character', 'New');
+		await entities.load();
+		await entities.deleteEntity('new');
+		post.resolve(makeResponse(batch ? [created] : created));
+		await saving;
+		expect(get(entities)).toEqual([]);
+	});
+
+	it('keeps the first act visible without reloading an empty sibling list', async () => {
+		const first = entity({ id: 'first', name: 'First', type: 'Act', position: 0 });
+		const send = vi.fn().mockResolvedValueOnce(makeResponse(first)).mockResolvedValue(makeResponse([]));
+		globalThis.fetch = send;
+		await entities.createEntity('Act', 'First');
+		expect(get(entities)).toEqual([first]);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('keeps an edit made after a create appeared in a refresh but before its reply', async () => {
+		const created = entity({ id: 'new', name: 'New' });
+		const renamed = { ...created, name: 'Renamed', updatedAt: '2026-01-02T00:00:00Z' };
+		const post = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise).mockResolvedValueOnce(makeResponse([created]))
+			.mockResolvedValueOnce(makeResponse(renamed));
+		const saving = entities.createEntity('Character', 'New');
+		await entities.load();
+		await entities.updateEntity('new', { name: 'Renamed' });
+		post.resolve(makeResponse(created));
+		await saving;
+		expect(get(entities)).toEqual([renamed]);
+	});
+
+	it.each(['Act', 'Scene'] as const)('refreshes renumbered siblings after adding a %s', async (type) => {
+		const old = entity({ id: 'old', name: 'Old', type, position: 10 });
+		const added = entity({ id: 'new', name: 'New', type, position: 1 });
+		const ordered = [{ ...old, position: 0 }, added];
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse([old]))
+			.mockResolvedValueOnce(makeResponse(type === 'Act' ? added : [added]))
+			.mockResolvedValueOnce(makeResponse(ordered));
+		await entities.load();
+		if (type === 'Act') await entities.createEntity(type, 'New', { position: 1 });
+		else await entities.createEntities([{ type, name: 'New', position: 1 }]);
+		expect(get(entities)).toEqual(ordered);
+	});
+
 	it('POSTs to /api/entities and appends the returned entity', async () => {
 		const created = entity({ id: 'new1', name: 'Ellie', type: 'Character' });
 		const fetchMock = vi.fn().mockResolvedValue(makeResponse(created));
@@ -227,9 +279,9 @@ describe('entities.createEntity', () => {
 
 		const initial = entities.load();
 		const firstCreate = entities.createEntity('Character', 'First');
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 		const secondCreate = entities.createEntities([{ type: 'Scene', name: 'Second' }]);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4), { interval: 1 });
 		resolveFirstReplacement(makeResponse([first]));
 		await secondCreate;
 		resolveInitial(makeResponse([]));
@@ -239,7 +291,7 @@ describe('entities.createEntity', () => {
 		expect(get(entityLoadStatus)).toBe('ready');
 	});
 
-	it('lets an active rollback settle before applying a concurrent create', async () => {
+	it('checks a concurrent create after a rollback and keeps it if that check fails', async () => {
 		const seeded = [entity({ id: 'a', name: 'A' })];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(seeded)) as unknown as typeof fetch;
 		await entities.load();
@@ -254,14 +306,15 @@ describe('entities.createEntity', () => {
 
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
 		const rejection = rejected.catch((error: unknown) => error);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		const creating = entities.createEntity('Character', 'Created');
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 		resolveRollback(makeResponse([...seeded, created]));
 
 		await creating;
 		expect(await rejection).toBeInstanceOf(Error);
-		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(get(entityLoadStatus)).toBe('error');
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'Created']);
 	});
 
@@ -290,6 +343,72 @@ describe('entities.updateEntity', () => {
 		await entities.load();
 	});
 
+	it.each([true, false])('publishes an isolated confirmed title behind queued renames (accepted: %s)', async (accepted) => {
+		const initial = get(entities)[0];
+		const elsewhere = { ...initial, name: 'Elsewhere' };
+		const first = Promise.withResolvers<Response>();
+		const second = Promise.withResolvers<Response>();
+		const saved = { ...initial, name: 'First' };
+		const final = accepted ? { ...initial, name: 'Second' } : saved;
+		globalThis.fetch = vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([elsewhere])).mockReturnValueOnce(second.promise)
+			.mockResolvedValueOnce(makeResponse([final])).mockResolvedValue(makeResponse([]));
+		const seen: (string | undefined)[] = [];
+		const unsubscribe = entities.subscribe(() => seen.push(entities.confirmed('e1')?.name));
+		try {
+			const rename = entities.updateEntity('e1', { name: 'First' });
+			const queued = entities.updateEntity('e1', { name: 'Second' });
+			await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce(), { interval: 1 });
+			expect(entities.confirmed('e1')).toEqual(initial);
+			await entities.load();
+			expect(get(entities)[0].name).toBe('Second');
+			expect(seen.at(-1)).toBe('Elsewhere');
+			const copy = entities.confirmed('e1')!;
+			expect(copy).toEqual(elsewhere);
+			copy.data.age = 99;
+			expect(entities.confirmed('e1')?.data.age).toBe(10);
+			first.resolve(makeResponse(saved));
+			await rename;
+			expect(get(entities)[0].name).toBe('Second');
+			expect(entities.confirmed('e1')).toEqual(saved);
+			second.resolve(accepted ? makeResponse(final) : makeResponse('refused', false, 503));
+			if (accepted) await queued;
+			else await expect(queued).rejects.toThrow('refused');
+			await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('ready'), { interval: 1 });
+			expect(entities.confirmed('e1')).toEqual(final);
+			entities.confirmed('e1')!.data.age = 88;
+			expect(get(entities)[0].data.age).toBe(10);
+			await entities.deleteEntity('e1');
+			expect(entities.confirmed('e1')).toBeUndefined();
+			expect(seen.at(-1)).toBeUndefined();
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it('waits for a queued field save before leaving, including its response body', async () => {
+		const first = Promise.withResolvers<Response>();
+		const reading = Promise.withResolvers<void>();
+		const body = Promise.withResolvers<Entity>();
+		const response = makeResponse(null);
+		response.json = () => {
+			reading.resolve();
+			return body.promise;
+		};
+		globalThis.fetch = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(response);
+		const firstSave = entities.updateEntity('e1', { name: 'First' });
+		const secondSave = entities.updateEntity('e1', { name: 'Second' });
+		const left = vi.fn();
+		const leaving = flushPendingWrites().then(left);
+		first.resolve(makeResponse(entity({ id: 'e1', name: 'First' })));
+		await reading.promise;
+		const leftWhileSaving = left.mock.calls.length;
+		body.resolve(entity({ id: 'e1', name: 'Second' }));
+		await Promise.all([firstSave, secondSave, leaving]);
+		expect(leftWhileSaving).toBe(0);
+		expect(left).toHaveBeenCalledOnce();
+	});
+
 	it('optimistically updates the name before the server responds', async () => {
 		let resolveServer: (v: Response) => void = () => {};
 		const serverPromise = new Promise<Response>((resolve) => {
@@ -316,36 +435,38 @@ describe('entities.updateEntity', () => {
 		let resolveRefresh!: (response: Response) => void;
 		globalThis.fetch = vi.fn()
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRefresh = resolve; }))
-			.mockResolvedValueOnce(makeResponse(entity({ id: 'e1', name: 'New' }))) as unknown as typeof fetch;
+			.mockResolvedValueOnce(makeResponse(entity({ id: 'e1', name: 'New' })))
+			.mockResolvedValueOnce(makeResponse([entity({ id: 'e1', name: 'New' })])) as unknown as typeof fetch;
 
 		const refresh = entities.load();
 		const update = entities.updateEntity('e1', { name: 'New' });
-		await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(3), { interval: 1 });
 		resolveRefresh(makeResponse([entity({ id: 'e1', name: 'Old' })]));
 		await Promise.all([refresh, update]);
 
 		expect(get(entities)[0].name).toBe('New');
 	});
 
-	it('reuses a pending background snapshot for rollback', async () => {
+	it('checks the rollback once after a pending background snapshot', async () => {
 		const seeded = [entity({ id: 'a', name: 'A' })];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(seeded)) as unknown as typeof fetch;
 		await entities.load();
 		let resolveBackground!: (response: Response) => void;
 		const fetchMock = vi.fn()
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveBackground = resolve; }))
-			.mockResolvedValueOnce(makeResponse('rejected', false, 400));
+			.mockResolvedValueOnce(makeResponse('rejected', false, 400))
+			.mockResolvedValueOnce(makeResponse(seeded));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 
 		const background = entities.load();
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
 		const rejection = rejected.catch((error: unknown) => error);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 		resolveBackground(makeResponse(seeded));
 
 		await background;
 		expect(await rejection).toBeInstanceOf(Error);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 		expect(get(entities)[0].name).toBe('A');
 	});
 
@@ -364,9 +485,9 @@ describe('entities.updateEntity', () => {
 
 		const refresh = entities.refreshAfterMutation();
 		const update = entities.updateEntity('a', { name: 'A saved' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 		resolveMutationRefresh(makeResponse([seeded[0], updatedB]));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/entities');
 		await Promise.all([refresh, update]);
 
 		expect(get(entities).map((item) => item.name)).toEqual(['A saved', 'B reordered']);
@@ -385,10 +506,10 @@ describe('entities.updateEntity', () => {
 
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
 		const rejection = rejected.catch((error: unknown) => error);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		const refresh = entities.refreshAfterMutation();
 		resolveRollback(makeResponse(seeded));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 
 		await refresh;
 		expect(await rejection).toBeInstanceOf(Error);
@@ -408,10 +529,10 @@ describe('entities.updateEntity', () => {
 
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
 		const rejection = rejected.catch((error: unknown) => error);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		const refresh = entities.refreshAfterMutation();
 		resolveRollback(makeResponse('rollback unavailable', false, 503));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3), { interval: 1 });
 
 		await refresh;
 		expect(await rejection).toBeInstanceOf(Error);
@@ -430,18 +551,19 @@ describe('entities.updateEntity', () => {
 		const fetchMock = vi.fn()
 			.mockResolvedValueOnce(makeResponse('rejected', false, 400))
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRollback = resolve; }))
-			.mockResolvedValueOnce(makeResponse(updatedB));
+			.mockResolvedValueOnce(makeResponse(updatedB))
+			.mockResolvedValueOnce(makeResponse([seeded[0], updatedB]));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		const saved = entities.updateEntity('b', { name: 'B saved' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4), { interval: 1 });
 		resolveRollback(makeResponse(seeded));
 		await saved;
 		await expect(rejected).rejects.toThrow(/rejected/);
 
-		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B saved']);
 		expect(get(entityLoadStatus)).toBe('ready');
 	});
@@ -469,23 +591,23 @@ describe('entities.updateEntity', () => {
 
 		const rejected = entities.updateEntity('a', { name: 'A rejected' });
 		const rejection = rejected.catch((error: unknown) => error);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
 		const saved = entities.updateEntity('b', { name: 'B saved' });
 		resolveRollback(makeResponse('rollback unavailable', false, 503));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4), { interval: 1 });
 		const externalRefresh = entities.load({ fresh: true });
 		expect(fetchMock).toHaveBeenCalledTimes(4);
 		const later = entities.updateEntity('c', { name: 'C saved' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(6), { interval: 1 });
 		resolveRecovery(makeResponse([seeded[0], savedB, seeded[2]]));
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(6));
+		expect(fetchMock.mock.calls[5][0]).toBe('/api/entities');
 
 		await Promise.all([saved, later, externalRefresh]);
 		expect(await rejection).toBeInstanceOf(Error);
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B saved', 'C saved']);
 	});
 
-	it('shares rollback loads across overlapping failed updates', async () => {
+	it('rechecks a rollback once after an overlapping failure', async () => {
 		const seeded = [
 			entity({ id: 'a', name: 'A' }),
 			entity({ id: 'b', name: 'B' })
@@ -496,19 +618,149 @@ describe('entities.updateEntity', () => {
 		const fetchMock = vi.fn()
 			.mockResolvedValueOnce(makeResponse('A rejected', false, 400))
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRollback = resolve; }))
-			.mockResolvedValueOnce(makeResponse('B rejected', false, 400));
+			.mockResolvedValueOnce(makeResponse('B rejected', false, 400))
+			.mockResolvedValueOnce(makeResponse(seeded));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 
 		const rejectedA = entities.updateEntity('a', { name: 'A rejected' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-		const rejectedB = entities.updateEntity('b', { name: 'B rejected' });
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { interval: 1 });
+		const rejectedB = expect(entities.updateEntity('b', { name: 'B rejected' })).rejects.toThrow(/B rejected/);
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4), { interval: 1 });
 		resolveRollback(makeResponse(seeded));
 
 		await expect(rejectedA).rejects.toThrow(/A rejected/);
-		await expect(rejectedB).rejects.toThrow(/B rejected/);
-		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await rejectedB;
+		expect(fetchMock).toHaveBeenCalledTimes(4);
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
+	});
+
+	it.each([0, 2])('keeps the biography from a later rename in the next age save (reply timestamp %i)', async (updatedAt) => {
+		const first = entity({ id: 'e1', name: 'Old', data: { biography: 'First' } });
+		const renamed = { ...first, name: 'New', data: { biography: 'Second' }, updatedAt };
+		const read = Promise.withResolvers<Response>();
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([first])).mockReturnValueOnce(read.promise)
+			.mockReturnValueOnce(reply.promise).mockResolvedValueOnce(Response.json([renamed]))
+			.mockImplementationOnce((_url: string, init: RequestInit) =>
+				Promise.resolve(makeResponse({ ...renamed, ...JSON.parse(String(init.body)) })));
+		globalThis.fetch = send;
+		await entities.load();
+		const refreshing = entities.load();
+		// Another tab edits the biography between the list read and our rename.
+		const saving = entities.updateEntity('e1', { name: 'New' });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3), { interval: 1 });
+		read.resolve(Response.json([first]));
+		await refreshing;
+		reply.resolve(makeResponse(renamed));
+		await saving;
+		const visible = get(entities)[0];
+		await entities.updateEntity('e1', { data: { ...visible.data, age: 12 } });
+		expect(JSON.parse(send.mock.calls[4][1].body)).toEqual({ data: { biography: 'Second', age: 12 } });
+		expect(visible).toEqual(renamed);
+	});
+
+	it('does not rewind a newer rename when a read taken before commit arrives last', async () => {
+		const old = get(entities)[0];
+		const renamed = { ...old, name: 'New', data: { biography: 'Second' }, updatedAt: 2 };
+		const read = Promise.withResolvers<Response>();
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(reply.promise).mockReturnValueOnce(read.promise);
+		globalThis.fetch = send;
+		const saving = entities.updateEntity('e1', { name: 'New' });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		const refreshing = entities.load();
+		reply.resolve(Response.json(renamed));
+		await saving;
+		read.resolve(Response.json([old]));
+		await refreshing;
+		expect(get(entities)).toEqual([renamed]);
+	});
+
+	it.each([true, false])('clearing the last color preserves refreshed opacity (rename saved: %s)', async (saved) => {
+		const old = entity({ id: 'e1', name: 'Old', data: { style: { color: '#bad' } } });
+		const renamed = { ...old, name: 'New' };
+		const fresh = { ...(saved ? renamed : old), data: { style: { color: '#bad', opacity: 0.8 } } };
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([old])).mockReturnValueOnce(reply.promise)
+			.mockResolvedValueOnce(makeResponse([fresh]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...fresh, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		await entities.load();
+		const rename = entities.updateEntity('e1', { name: 'New' }).catch((error) => error);
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { interval: 1 });
+		const clear = entities.updateEntity('e1', { data: {} });
+		await entities.load();
+		const visible = get(entities)[0].data;
+		reply.resolve(saved ? makeResponse(renamed) : makeResponse('no', false, 503));
+		await Promise.all([rename, clear]);
+		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { style: { opacity: 0.8 } } });
+		expect(visible).toEqual({ style: { opacity: 0.8 } });
+	});
+
+	it('rebases a queued age edit without a refused role or superseded biography and style', async () => {
+		const initial = entity({ id: 'e1', name: 'Old', data: { biography: 'before', style: { color: 'red' } } });
+		const refreshed = { ...initial, data: { biography: 'after' } };
+		const first = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([initial])).mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([refreshed]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...refreshed, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		await entities.load();
+		const role = entities.updateEntity('e1', { data: { ...initial.data, role: 'Lead' } }, 'entity:e1:data:role');
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { interval: 1 });
+		await entities.load();
+		const visible = get(entities)[0].data;
+		const age = entities.updateEntity('e1', { data: { ...visible, age: 12 } }, 'entity:e1:data:age');
+		first.resolve(makeResponse('refused', false, 503));
+		await expect(role).rejects.toThrow('refused');
+		await age;
+		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { biography: 'after', age: 12 } });
+		expect(visible).toEqual({ biography: 'after', role: 'Lead' });
+		expect(get(entities)[0].data).toEqual({ biography: 'after', age: 12 });
+		expect(get(failedWrites).map((error) => error.retryKey)).toEqual(['entity:e1:data:role']);
+	});
+
+	it('clears the character form failure after retry and a queued successful change', async () => {
+		const key = 'entity:e1:character-form';
+		const initial = get(entities)[0];
+		const saved = { ...initial, data: { role: 'Lead' } };
+		const latest = { ...initial, data: { role: 'Lead', age: 12 } };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse('refused', false, 503))
+			.mockResolvedValueOnce(makeResponse([initial])).mockResolvedValueOnce(makeResponse(saved))
+			.mockResolvedValueOnce(makeResponse(latest));
+		await expect(entities.updateEntity('e1', { data: saved.data }, key)).rejects.toThrow('refused');
+		expect(get(failedWrites).map((error) => error.retryKey)).toEqual([key]);
+		const retry = entities.updateEntity('e1', { data: saved.data }, key);
+		const queued = entities.updateEntity('e1', { data: latest.data }, key);
+		await Promise.all([retry, queued]);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		expect(get(failedWrites)).toEqual([]);
+		expect(get(entities)).toEqual([latest]);
+	});
+
+	it('keeps an unsettled field in the next full data save across a background refresh', async () => {
+		const first = Promise.withResolvers<Response>();
+		const refreshed = entity({ id: 'e1', name: 'Renamed', data: { age: 10 } });
+		const send = vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([refreshed, entity({ id: 'e2', name: 'Other' })]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...refreshed, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		const saving = entities.updateEntity('e1', { data: { age: 11 } }, 'entity:e1:data:age');
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		await entities.load();
+		const rows = get(entities);
+		const next = entities.updateEntity('e1', { data: { ...rows[0].data, role: 'Lead' } }, 'entity:e1:data:role');
+		first.resolve(makeResponse({ ...refreshed, data: { age: 11 } }));
+		await Promise.all([saving, next]);
+		expect(rows.map((row) => row.name)).toEqual(['Renamed', 'Other']);
+		expect(JSON.parse(send.mock.calls[2][1].body)).toEqual({ data: { age: 11, role: 'Lead' } });
+		expect(get(entities)[0].data).toEqual({ age: 11, role: 'Lead' });
 	});
 
 	it('applies optimistic data as object in the store (jsonb shape post-T8a)', async () => {
@@ -675,6 +927,32 @@ describe('entities.updateEntity', () => {
 		intervalsLoad.mockRestore();
 	});
 
+	it('refreshes a moved act while an unrelated rename has not answered', async () => {
+		const act = entity({ id: 'act', name: 'Act', type: 'Act' });
+		const person = entity({ id: 'other', name: 'Jo' });
+		const pending = Promise.withResolvers<Response>();
+		const related: string[] = [];
+		globalThis.fetch = async (input) => {
+			const url = String(input);
+			if (url === '/api/entities/other') return pending.promise;
+			if (url === '/api/entities/act') return makeResponse({ ...act, position: 2 });
+			if (url === '/api/entities') return makeResponse([act, person]);
+			related.push(url);
+			return makeResponse([]);
+		};
+		await entities.load();
+		const rename = entities.updateEntity('other', { name: 'Kim' });
+		await entities.load();
+		const move = entities.updateEntity('act', { position: 2 });
+		try {
+			await vi.waitFor(() => expect(related).toContain('/api/intervals'), { interval: 1 });
+			await move;
+		} finally {
+			pending.resolve(makeResponse({ ...person, name: 'Kim' }));
+			await Promise.all([rename, move, entities.load()]);
+		}
+	});
+
 	it('starts snapshot recovery before a superseded structural refresh can fail', async () => {
 		const seed = [entity({ id: 'a1', name: 'Act', type: 'Act', data: {} })];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(seed)) as unknown as typeof fetch;
@@ -684,36 +962,62 @@ describe('entities.updateEntity', () => {
 		let resolveRecovery!: (response: Response) => void;
 		let entityLoads = 0;
 		let patches = 0;
+		const order: string[] = [];
 		const reorderServer = entity({ id: 'a1', name: 'Act', type: 'Act', position: 2, data: {} });
 		const renameServer = entity({ id: 'a1', name: 'Renamed', type: 'Act', position: 2, data: {} });
 		globalThis.fetch = vi.fn((url: string) => {
 			if (url === '/api/entities') {
 				entityLoads++;
 				if (entityLoads === 1) return new Promise<Response>((resolve) => { resolveActive = resolve; });
-				if (entityLoads === 2) return new Promise<Response>((resolve) => { resolveRecovery = resolve; });
+				if (entityLoads === 2) {
+					order.push('snapshot recovery');
+					return new Promise<Response>((resolve) => { resolveRecovery = resolve; });
+				}
 				return Promise.resolve(makeResponse([renameServer]));
 			}
 			return Promise.resolve(makeResponse(patches++ === 0 ? reorderServer : renameServer));
 		}) as unknown as typeof fetch;
 		const intervalsLoad = vi.spyOn(intervalsStore, 'load')
-			.mockRejectedValueOnce(new Error('interval refresh failed'))
+			.mockImplementationOnce(async () => {
+				order.push('interval refresh failed');
+				throw new Error('interval refresh failed');
+			})
 			.mockResolvedValue(undefined);
 		const relationshipsLoad = vi.spyOn(relationships, 'load').mockResolvedValue(undefined);
 
 		const active = entities.refreshAfterMutation();
 		const reorder = entities.updateEntity('a1', { position: 2 });
 		const rename = entities.updateEntity('a1', { name: 'Renamed' });
-		await vi.waitFor(() => expect(patches).toBe(2));
+		await vi.waitFor(() => expect(patches).toBe(2), { interval: 1 });
 		resolveActive(makeResponse('recovery unavailable', false, 503));
 
 		await expect(active).rejects.toThrow();
-		await expect(reorder).rejects.toThrow('interval refresh failed');
-		expect(entityLoads).toBeGreaterThanOrEqual(2);
+		await vi.waitFor(() => expect(order).toHaveLength(2), { interval: 1 });
 		resolveRecovery(makeResponse([renameServer]));
+		await expect(reorder).resolves.toEqual(reorderServer);
 		await rename;
+		expect(order).toEqual(['snapshot recovery', 'interval refresh failed']);
+		expect(get(entities)).toEqual([renameServer]);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
 
 		intervalsLoad.mockRestore();
 		relationshipsLoad.mockRestore();
+	});
+
+	it('keeps a saved scene move when the relationship refresh fails', async () => {
+		const scene = entity({ id: 's1', name: 'Scene', type: 'Scene', parentId: 'a1' });
+		const moved = { ...scene, parentId: 'a2' };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse([scene]))
+			.mockResolvedValueOnce(makeResponse(moved))
+			.mockResolvedValueOnce(makeResponse([]))
+			.mockResolvedValueOnce(makeResponse('unavailable', false, 503));
+		await entities.load();
+		await expect(entities.updateEntity('s1', { parentId: 'a2' })).resolves.toEqual(moved);
+		expect(get(entities)).toEqual([moved]);
+		expect(get(entitySnapshotReady)).toBe(true);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
 	});
 
 	it('refreshes relationships after a structural Scene PATCH (so click-to-jump reads fresh positions)', async () => {
@@ -762,7 +1066,7 @@ describe('entities.deleteEntity', () => {
 		const serverPromise = new Promise<Response>((resolve) => {
 			resolveServer = resolve;
 		});
-		globalThis.fetch = vi.fn().mockReturnValue(serverPromise) as unknown as typeof fetch;
+		globalThis.fetch = vi.fn().mockReturnValueOnce(serverPromise).mockResolvedValue(makeResponse([])) as unknown as typeof fetch;
 
 		const pending = entities.deleteEntity('d1');
 		expect(get(entities).map((e) => e.id)).toEqual(['d2']);
@@ -773,7 +1077,7 @@ describe('entities.deleteEntity', () => {
 	});
 
 	it('uses the correct URL and method', async () => {
-		const fetchMock = vi.fn().mockResolvedValue(makeResponse({}, true, 204));
+		const fetchMock = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204)).mockResolvedValue(makeResponse([]));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 
 		await entities.deleteEntity('d1');
@@ -784,12 +1088,63 @@ describe('entities.deleteEntity', () => {
 		);
 	});
 
+	it('warns about a failed refresh after a saved deletion and retries only reads', async () => {
+		const send = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204))
+			.mockRejectedValueOnce(new TypeError('offline'))
+			.mockResolvedValue(makeResponse([]));
+		globalThis.fetch = send;
+		await expect(entities.deleteEntity('d1')).resolves.toBeUndefined();
+		expect(get(entities).map((row) => row.id)).toEqual(['d2']);
+		expect(get(entitySnapshotReady)).toBe(true);
+		expect(get(entityLoadStatus)).toBe('error');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		await entities.load();
+		expect(send.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
+		expect(send.mock.calls.filter(([url]) => url === '/api/intervals')).toHaveLength(2);
+		expect(get(entityLoadStatus)).toBe('ready');
+	});
+
+	it('restores a refused second delete while Retry is still refreshing related rows', async () => {
+		const remaining = entity({ id: 'd2', name: 'B' });
+		const related = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse({}, true, 204))
+			.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(makeResponse([]))
+			.mockResolvedValueOnce(makeResponse([remaining])).mockReturnValueOnce(related.promise)
+			.mockResolvedValueOnce(makeResponse([])).mockResolvedValueOnce(makeResponse('refused', false, 400))
+			.mockResolvedValueOnce(makeResponse([remaining]));
+		globalThis.fetch = send;
+		await entities.deleteEntity('d1');
+		const retry = entities.load();
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(6), { interval: 1 });
+		const removal = entities.deleteEntity('d2').catch((error) => error);
+		await vi.waitFor(() => expect(get(failedWrites)).toHaveLength(1), { interval: 1 });
+		related.resolve(makeResponse([]));
+		await retry;
+		expect(await removal).toEqual(new Error('refused'));
+		expect(get(entities)).toEqual([remaining]);
+	});
+
+	it('restores an offline deletion without rolling back another edit when the reload fails', async () => {
+		const deletion = Promise.withResolvers<Response>();
+		const renamed = entity({ id: 'd2', name: 'Renamed' });
+		globalThis.fetch = vi.fn().mockReturnValueOnce(deletion.promise)
+			.mockResolvedValueOnce(makeResponse(renamed))
+			.mockRejectedValueOnce(new TypeError('refresh offline'));
+		const pending = entities.deleteEntity('d1');
+		await entities.updateEntity('d2', { name: 'Renamed' });
+		deletion.reject(new TypeError('delete offline'));
+		const failure = await pending.catch((error: Error) => error);
+		expect(get(entities)).toEqual([entity({ id: 'd1', name: 'A' }), renamed]);
+		expect(failure).toEqual(new TypeError('delete offline'));
+	});
+
 	it('removes an entity restored by an overlapping refresh', async () => {
 		let resolveRefresh!: (response: Response) => void;
 		let resolveDelete!: (response: Response) => void;
 		globalThis.fetch = vi.fn()
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRefresh = resolve; }))
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveDelete = resolve; }))
+			.mockResolvedValueOnce(makeResponse([entity({ id: 'd2', name: 'B' })]))
 			.mockResolvedValue(makeResponse([])) as unknown as typeof fetch;
 
 		const refresh = entities.load();

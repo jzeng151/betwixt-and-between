@@ -97,8 +97,7 @@ test('right-click → Snapshot world state here creates a new anchor', async ({
 		await (await request.get(`/api/maps/${map.id}/anchors`)).json()
 	).rows;
 	expect(after.length).toBe(before.length + 1);
-	// New anchor lands at t=0 (no playhead set in this session — the
-	// snapshot handler defaults to `get(playhead) ?? 0`).
+	// With only a baseline and no playhead, the picture belongs at the story start.
 	const newAnchor = after.find((a) => !before.some((b) => b.id === a.id));
 	expect(newAnchor?.tPosition).toBe(0);
 });

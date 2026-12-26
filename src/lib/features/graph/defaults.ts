@@ -7,6 +7,7 @@ import type { EntityType } from '$lib/server/db/schema.js';
 // Fixed canvas dimensions for rendering, hit testing and saved positions.
 export const NODE_W = 142;
 export const NODE_H = 42;
+export const MAX_POSITION_BATCH = 2000;
 
 /**
  * Default rank for each entity type in the layered ("layout by type")

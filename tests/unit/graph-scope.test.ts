@@ -1,10 +1,8 @@
 // Pins the playhead-scope projection logic that was previously inlined
 // (and duplicated) in StoryGraph.svelte + FocusedGraph.svelte. Covers the
 // fractional-position math for Scenes-within-Acts, the multi-branch out-of-scope
-// classifier, and the ghost-trail past/future classification — including the
-// codex-flagged edge case where startPosition is null but endPosition is in
-// proximity (the current behavior returns 'past', which these tests pin
-// rather than change).
+// classifier and the ghost-trail past/future classification.
+import { isEdgeVisibleAtT } from '../../src/lib/features/timeline/playhead-store.js';
 import { describe, it, expect } from 'vitest';
 import {
 	buildEntityIntervalMap,
@@ -232,14 +230,16 @@ describe('classifyGhostMode', () => {
 	};
 
 	it('returns null when ghost trails are off', () => {
-		const r = { fromId: CHAR_A, toId: CHAR_B };
+		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 1.1, endPosition: 1.2 };
+		expect(classifyGhostMode(r, baseScope, ghostingEdge)).toBe('future');
 		expect(
 			classifyGhostMode(r, baseScope, { ...ghostingEdge, showGhostTrails: false })
 		).toBeNull();
 	});
 
 	it('returns null in mystery mode regardless of proximity', () => {
-		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 0.7 };
+		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 0.7, endPosition: 0.9 };
+		expect(classifyGhostMode(r, baseScope, ghostingEdge)).toBe('past');
 		expect(classifyGhostMode(r, baseScope, { ...ghostingEdge, mystery: true })).toBeNull();
 	});
 
@@ -287,27 +287,23 @@ describe('classifyGhostMode', () => {
 		expect(classifyGhostMode(r, scope, ghostingEdge)).toBeNull();
 	});
 
-	// Pin the (inWindow=true && endpointOutOfScope=true) branch. The early-return
-	// guard at the top of classifyGhostMode is `if (inWindow && !endpointOutOfScope)`
-	// — so when an endpoint is offstage the function must continue past it and
-	// classify ghost mode normally. A regression that simplified the guard to
-	// `if (inWindow) return null` would silently kill ghost trails for these
-	// edges.
-	it('classifies ghost when inWindow=true but an endpoint is out of scope', () => {
-		const scope: ScopeContext = { ...baseScope, outOfScope: new Set([CHAR_B]) };
-		const edge: EdgeContext = { ...ghostingEdge, inWindow: true };
-		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 0.5, endPosition: 0.7 };
-		expect(classifyGhostMode(r, scope, edge)).toBe('past');
+	it('uses the endpoint interval for a timeless in-window link to an offstage character', () => {
+		const entityIntervalMap = new Map([[CHAR_B, [{ startPosition: 0, endPosition: 1 }]]]);
+		const outOfScope = computeOutOfScope(1, entityIntervalMap, new Map(), new Map(), []);
+		const scope = { ...baseScope, entityIntervalMap, outOfScope };
+		const edge = { ...ghostingEdge, inWindow: true };
+		expect(classifyGhostMode({ fromId: CHAR_A, toId: CHAR_B }, scope, edge)).toBe('past');
 	});
 
-	// Pin the strict `start > t` semantics. When the relationship begins
-	// exactly at the playhead (startPosition === t), the rel-bound branch
-	// returns 'past' because start > t is false. A future change to
-	// `start >= t` would flip this case to 'future' silently.
-	it('treats startPosition === t as past (strict greater-than)', () => {
-		// baseScope.t = 1.0; the rel begins exactly at t.
-		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 1.0, endPosition: 1.5 };
-		expect(classifyGhostMode(r, baseScope, ghostingEdge)).toBe('past');
+	it.each([1, 1.25, 1.5])('only ghosts a bounded link to an offstage character once ended (t=%s)', t => {
+		const entityIntervalMap = new Map([[CHAR_B, [{ startPosition: 0, endPosition: 1 }]]]);
+		const outOfScope = computeOutOfScope(t, entityIntervalMap, new Map(), new Map(), []);
+		expect(outOfScope.has(CHAR_B)).toBe(true);
+		const r = { fromId: CHAR_A, toId: CHAR_B, startPosition: 1, endPosition: 1.5 };
+		const inWindow = isEdgeVisibleAtT(r, t);
+		expect(inWindow).toBe(t < 1.5);
+		expect(classifyGhostMode(r, { ...baseScope, t, entityIntervalMap, outOfScope }, { ...ghostingEdge, inWindow }))
+			.toBe(t < 1.5 ? null : 'past');
 	});
 
 	it('falls back to endpoint intervals when relationship has no temporal positions', () => {

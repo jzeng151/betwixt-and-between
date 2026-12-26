@@ -57,6 +57,19 @@ describe('POST /api/entities/batch — atomic multi-entity creation (D21)', () =
 		acts = await seedActs(currentDb, userId);
 	});
 
+	it('inserts acts by index and recomputes the timeline after the whole batch', async () => {
+		const [c] = await currentDb.insert(entities).values({ storyId: userId, type: 'Character', name: 'Ellie' }).returning();
+		await writeInterval(currentDb, { entityId: c.id, startActId: acts.act2, endActId: acts.act2 }, userId);
+		const res = await batchRoute.POST(mkEvent({ body: { entities: [
+			{ type: 'Act', name: 'Intro', position: 0 },
+			{ type: 'Act', name: 'Before intro', position: 0 }
+		] } }));
+		expect(await currentDb.select().from(intervals)).toMatchObject([{ startPosition: 4, endPosition: 5 }]);
+		expect(await res.json()).toMatchObject([{ name: 'Intro', position: 1 }, { name: 'Before intro', position: 0 }]);
+		const ordered = await currentDb.select().from(entities).where(eq(entities.type, 'Act')).orderBy(entities.position);
+		expect(ordered.map(a => a.position)).toEqual([0, 1, 2, 3, 4]);
+	});
+
 	it('happy path: 5 scenes inserted, returned in order with ids', async () => {
 		const payload = {
 			entities: [

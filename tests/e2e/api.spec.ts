@@ -54,12 +54,16 @@ test.describe('Entities API', () => {
 
 	test('POST accepts all valid entity types', async ({ request }) => {
 		const types = ['Character', 'Location', 'Event', 'Act', 'Scene', 'Note'] as const;
+		let actId: string | undefined;
 		for (const type of types) {
 			const res = await request.post('/api/entities', {
-				data: { type, name: `Test ${type}` }
+				data: { type, name: `Test ${type}`, parentId: type === 'Scene' ? actId : undefined }
 			});
 			expect(res.status()).toBe(201);
-			expect((await res.json()).type).toBe(type);
+			const row = await res.json();
+			expect(row.type).toBe(type);
+			if (type === 'Act') actId = row.id;
+			if (type === 'Scene') expect(row.parentId).toBe(actId);
 		}
 	});
 
