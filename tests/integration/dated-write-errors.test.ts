@@ -80,3 +80,25 @@ it.each(writes)('%s %s keeps the 400 message for reversed dates without logging'
 	expect(log).not.toHaveBeenCalled();
 	expect(await rows()).toEqual(before);
 });
+
+it('says that a range is gone when another tab deletes it during a resize', async () => {
+	const db = await createTestDb();
+	const user = await seedTestUser(db);
+	const storyId = user.id;
+	const { act0, act2 } = await seedActs(db, storyId);
+	const [one] = await db.insert(entities).values({ storyId, type: 'Character', name: 'One' }).returning();
+	const [range] = await db.insert(intervals).values({ storyId, entityId: one.id, startActId: act2, endActId: act2,
+		startPosition: 2, endPosition: 3 }).returning();
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	// The route has already found the range when it opens the transaction.
+	const store = Object.assign(Object.create(db), { transaction: async (run: Parameters<typeof db.transaction>[0]) => {
+		await db.delete(intervals);
+		return db.transaction(run);
+	} });
+	const event = { params: { id: range.id }, request: { json: async () => ({ startActId: act0 }) }, locals: { db: store, user } };
+	await expect((editRange as RequestHandler)(event as unknown as RequestEvent)).rejects.toMatchObject({
+		status: 404, body: { message: 'Interval not found.' }
+	});
+	expect(log).not.toHaveBeenCalled();
+	expect(await db.select().from(intervals)).toEqual([]);
+});

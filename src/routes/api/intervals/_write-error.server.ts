@@ -1,4 +1,4 @@
-import { error } from '@sveltejs/kit';
+import { error, isHttpError } from '@sveltejs/kit';
 import { TimelineInputError } from '$lib/server/intervals/types.js';
 import { isPgError } from '$lib/server/pg-errors.js';
 
@@ -7,6 +7,9 @@ import { isPgError } from '$lib/server/pg-errors.js';
 const positionMismatch = /^Provided (start|end)_position -?\d+(?:\.\d+)?(?:e[+-]?\d+)? does not match derived \d+(?:\.\d+)?(?:e[+-]?\d+)?(?: for FKs)?$/;
 
 export function failTimelineWrite(kind: 'interval' | 'relationship', err: unknown): never {
+	if (isHttpError(err)) throw err;
+	// Another tab can delete the range after the route has found it.
+	if (err instanceof Error && /^Interval not found: [\da-f-]+$/i.test(err.message)) error(404, 'Interval not found.');
 	if (err instanceof TimelineInputError) {
 		error(400, kind === 'interval' ? err.message : 'Choose a valid start and end for this relationship.');
 	}

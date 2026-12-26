@@ -26,9 +26,6 @@ export const POST: RequestHandler = async (event) => {
 		);
 		return json({ left, right });
 	} catch (err) {
-		if (err instanceof Error && err.message === `Interval not found: ${event.params.id}`) {
-			error(404, 'Interval not found.');
-		}
 		if (err instanceof Error && err.message.startsWith('splitInterval:')) {
 			error(400, 'Choose a split point inside the interval.');
 		}
