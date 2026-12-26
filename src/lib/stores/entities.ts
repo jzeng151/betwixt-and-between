@@ -279,7 +279,7 @@ function createEntityStore() {
 		// when the writer immediately follows it with a rename.
 		if ((patch.position !== undefined || patch.parentId !== undefined) &&
 			(updated.type === 'Act' || updated.type === 'Scene')) {
-			await list.beforeRelatedRead();
+			await list.beforeRelatedRead(id);
 			await refreshRelated();
 		}
 		return updated;

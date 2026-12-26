@@ -53,9 +53,20 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 	const reads = new Set<Set<string>>();
 	const removals = removalHistory();
 	let owed = false;
-	let quiet: PromiseWithResolvers<void> | undefined;
-	function beforeRelatedRead() {
-		if (owed) return (quiet ??= Promise.withResolvers<void>()).promise;
+	const waiting = new Map<() => void, string | undefined>();
+	function blocked(id?: string) {
+		return owed && [...writes].some((write) => id === undefined || write.id === id);
+	}
+	function beforeRelatedRead(id?: string) {
+		// A stuck save elsewhere must not delay a moved act's bars and links.
+		if (blocked(id)) return new Promise<void>((resolve) => waiting.set(resolve, id));
+	}
+	function release() {
+		for (const [resolve, id] of waiting) {
+			if (blocked(id)) continue;
+			waiting.delete(resolve);
+			resolve();
+		}
 	}
 	function clearWarning() {
 		if (get(missedReads).delete(reload)) missedReads.set(get(missedReads));
@@ -66,10 +77,9 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 	}
 	function check() {
 		owed = true;
+		release();
 		if (writes.size) return;
 		owed = false;
-		quiet?.resolve();
-		quiet = undefined;
 		return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
 	}
 	function begin(id?: string) {
@@ -133,6 +143,7 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 	function reset() {
 		reads.clear();
 		owed = false;
+		release();
 		clearWarning();
 	}
 	return { ...store, begin, read, beforeRelatedRead, protect, remove, reset, removeEntity, observe: removals.during, applyStaged };
