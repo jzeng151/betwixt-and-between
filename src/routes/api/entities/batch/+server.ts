@@ -1,3 +1,4 @@
+import { protectMapEndOnAppend } from '$lib/server/intervals/recompute.js';
 import { json, error } from '@sveltejs/kit';
 import { and, eq, sql } from 'drizzle-orm';
 import { entities } from '$lib/server/db/schema.js';
@@ -77,10 +78,7 @@ export const POST: RequestHandler = async (event) => {
 	await assertParentsOwned(db, storyId, parentIds);
 
 	// Insert + recompute in a single transaction (WM3 design doc atomicity).
-	// A mid-batch FK violation must leave NO partial inserts behind. No
-	// preSnapshot needed — recomputeIntervalsForAct is per-Act and does not
-	// shift any Act index, so map_anchors / map_events t_positions are
-	// unaffected.
+	// A mid-batch FK violation must leave NO partial inserts behind.
 	let created: (typeof entities.$inferSelect)[] = [];
 	try {
 		created = await db.transaction(async (tx) => {
@@ -109,6 +107,7 @@ export const POST: RequestHandler = async (event) => {
 							)
 						);
 				}
+				if (item.type === 'Act' && item.parentId == null) await protectMapEndOnAppend(tx, storyId);
 				const [row] = await tx
 					.insert(entities)
 					.values({

@@ -6,6 +6,7 @@ import { entities, mapAnchors, mapEvents, worldMaps } from '../../src/lib/server
 import { projectState, type ProjectionAnchor } from '../../src/lib/features/map/projection.js';
 import { createMapEvent, deleteMapAnchor, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
 import { GET as getAnchors } from '../../src/routes/api/maps/[id]/anchors/+server.js';
+import { POST as batchPost } from '../../src/routes/api/entities/batch/+server.js';
 import { POST } from '../../src/routes/api/entities/+server.js';
 import { DELETE, PATCH } from '../../src/routes/api/entities/[id]/+server.js';
 
@@ -55,6 +56,36 @@ async function addAct(position: number) {
 }
 
 describe('Map history across act changes', () => {
+	it.each(['single', 'batch'])('keeps a saved endpoint erasure with its act on %s append and reorder', async (mode) => {
+		const erased = { ...cell(1), biome: 'unset' };
+		await createMapEvent(db, storyId, worldMapId, paint(2.25, 1));
+		await createMapEvent(db, storyId, worldMapId, {
+			...paint(3, 1), payloadJsonb: { cells: [erased] }
+		});
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 2.5, isSynthetic: true, stateJsonb: { cells: [cell(1)] } });
+		const added = mode === 'single' ? await addAct(3) : (await (await batchPost(mkEvent(
+			{ db, userId: storyId }, { body: { entities: [{ type: 'Act', name: 'D', position: 3 }] } }
+		))).json())[0].id;
+		const appended = await history();
+		expect.soft(appended.anchors.some((a) => a.isSynthetic)).toBe(false);
+		expect.soft(appended.events[1].tPosition).toBeLessThan(3);
+		expect((await PATCH(request(added, { position: 0 }))).status).toBe(200);
+		expect((await history()).frame(4).cells).toEqual([erased]);
+	});
+
+	it('makes room for an endpoint snapshot without splitting ties on append', async () => {
+		const snapshots = await db.insert(mapAnchors).values([2.9999999999999996, 3].map((tPosition, x) => ({
+			worldMapId, tPosition, stateJsonb: { cells: [cell(x)] }
+		}))).returning();
+		await db.insert(mapEvents).values([paint(3, 2), paint(2.9999999999999996, 3)]);
+		await addAct(3);
+		const { anchors, events, frame } = await history();
+		expect(anchors.slice(1).map((a) => a.id)).toEqual(snapshots.map((a) => a.id));
+		expect(events.map((e) => e.tPosition)).toEqual(anchors.slice(1).map((a) => a.tPosition));
+		expect(anchors[2].tPosition).toBeLessThan(3);
+		expect(frame(3).cells).toEqual([cell(1)]);
+	});
+
 	it('pages the baseline before negative snapshots without hiding them at zero', async () => {
 		await db.insert(mapAnchors).values({ worldMapId, tPosition: -2, stateJsonb: { cells: [cell(1)] } });
 		const first = await (await getAnchors(request(worldMapId, undefined, '?limit=1'))).json();

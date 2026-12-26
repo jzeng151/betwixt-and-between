@@ -1,3 +1,4 @@
+import { protectMapEndOnAppend } from '$lib/server/intervals/recompute.js';
 import { json, error } from '@sveltejs/kit';
 import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
 import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
@@ -183,6 +184,7 @@ export const POST: RequestHandler = async (event) => {
 				}
 			}
 
+			if (type === 'Act' && parentId == null && !didActInsertBetween) await protectMapEndOnAppend(tx, storyId);
 			const insert = tx
 				.insert(entities)
 				.values({

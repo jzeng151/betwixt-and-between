@@ -608,16 +608,6 @@ export async function recomputeAllIntervals(
 	// and Act deletes). Scene reorders within an Act don't shift any Act
 	// index, so they never need this. See snapshotActOrdering docstring.
 	if (preSnapshot) {
-		// A checkpoint bakes events in the old order. Serialize with paints and
-		// undo on the same map rows so neither can publish a stale bake mid-move.
-		await db.execute(sql`
-			SELECT id FROM ${worldMaps} WHERE ${worldMaps.storyId} = ${storyId} ORDER BY id FOR UPDATE
-		`);
-		await db.execute(sql`
-			DELETE FROM ${mapAnchors} USING ${worldMaps}
-			WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
-				AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
-		`);
 		await recomputeMapHistory(db, storyId, preSnapshot, cache);
 	}
 
@@ -955,15 +945,24 @@ function reprojectTimes(
 			}
 			times.set(group[i], slot);
 		}
-		// Pack backwards even for the last act. An append does not reproject
-		// history, so a date on the boundary would switch owners on append.
-		let next = index + 1;
-		for (let i = group.length - 1; i >= count; i--) {
-			const t = group[i];
-			const target = times.get(t)!;
-			next = target < next ? target : previousPosition(next);
-			times.set(t, next);
-		}
+		packBefore(times, group.slice(count), index + 1);
+	}
+}
+
+// An append does not otherwise move any acts. Protect the old right endpoint
+// before it becomes the next act's opening, including dates saved by older builds.
+export async function protectMapEndOnAppend(db: Db, storyId: string) {
+	const before = await snapshotActOrdering(db, storyId);
+	if (before.size) await recomputeMapHistory(db, storyId, before);
+}
+
+function packBefore(times: Map<number, number>, group: number[], end: number) {
+	let next = end;
+	for (let i = group.length - 1; i >= 0; i--) {
+		const t = group[i];
+		const target = times.get(t)!;
+		next = target < next ? target : previousPosition(next);
+		times.set(t, next);
 	}
 }
 
@@ -971,20 +970,32 @@ async function recomputeMapHistory(
 	db: Db,
 	storyId: string,
 	preSnapshot: ActOrderingSnapshot,
-	cache: RecomputeCache
+	cache?: RecomputeCache
 ): Promise<void> {
-	// With no acts left, idle viewing still uses the latest authored time.
-	if (!cache.actIndex.size) return;
+	// A checkpoint bakes events in the old order. Serialize with paints and
+	// undo on the same map rows so neither can publish a stale bake mid-move.
+	await db.execute(sql`
+		SELECT id FROM ${worldMaps} WHERE ${worldMaps.storyId} = ${storyId} ORDER BY id FOR UPDATE
+	`);
+	await db.execute(sql`
+		DELETE FROM ${mapAnchors} USING ${worldMaps}
+		WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
+			AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
+	`);
+	if (cache && !cache.actIndex.size) return;
+	// An append only needs the old final act, including any occupied dates
+	// immediately below its endpoint.
+	const end = preSnapshot.size;
 	const anchors = await db
 		.select({ id: mapAnchors.id, worldMapId: mapAnchors.worldMapId, tPosition: mapAnchors.tPosition })
 		.from(mapAnchors)
 		.innerJoin(worldMaps, eq(mapAnchors.worldMapId, worldMaps.id))
-		.where(eq(worldMaps.storyId, storyId));
+		.where(and(eq(worldMaps.storyId, storyId), cache ? undefined : sql`${mapAnchors.tPosition} BETWEEN ${end - 1} AND ${end}`));
 	const events = await db
 		.select({ id: mapEvents.id, worldMapId: mapEvents.worldMapId, tPosition: mapEvents.tPosition })
 		.from(mapEvents)
 		.innerJoin(worldMaps, eq(mapEvents.worldMapId, worldMaps.id))
-		.where(eq(worldMaps.storyId, storyId));
+		.where(and(eq(worldMaps.storyId, storyId), cache ? undefined : sql`${mapEvents.tPosition} BETWEEN ${end - 1} AND ${end}`));
 
 	const timesByMap = new Map<string, Map<number, number>>();
 	function collect({ worldMapId, tPosition }: MapTime) {
@@ -996,7 +1007,10 @@ async function recomputeMapHistory(
 	anchors.forEach(collect);
 	events.forEach(collect);
 
-	for (const times of timesByMap.values()) reprojectTimes(times, preSnapshot, cache);
+	for (const times of timesByMap.values()) {
+		if (cache) reprojectTimes(times, preSnapshot, cache);
+		else if (times.has(end)) packBefore(times, [...times.keys()].sort((a, b) => a - b), end);
+	}
 
 	function changes(rows: MapTime[]): MapUpdate[] {
 		const updates: MapUpdate[] = [];
