@@ -71,7 +71,62 @@ async function confirmDelete() {
   await fireEvent.click(button('Confirm delete'));
 }
 
-it('waits for a running save but sends the revision from the question, then requires fresh confirmation', async () => {
+const path = `/api/whiteboards/${a.id}`;
+async function openSavedBoard() {
+  // PGlite restores its template from a Blob with arrayBuffer(), unlike jsdom's Blob.
+  vi.stubGlobal('Blob', (await import('node:buffer')).Blob);
+  const { createTestDb, seedTestUser } = await import('../helpers/test-db.js');
+  const { whiteboards } = await import('../../src/lib/server/db/schema.js');
+  const { GET: list } = await import('../../src/routes/api/whiteboards/+server.js');
+  const { GET, PUT, DELETE } = await import('../../src/routes/api/whiteboards/[id]/+server.js');
+  const { isHttpError } = await import('@sveltejs/kit');
+  const db = await createTestDb(), user = await seedTestUser(db);
+  await db.insert(whiteboards).values({ ...a, storyId: user.id });
+  async function request(input = path, init?: RequestInit) {
+    const url = new URL(input, 'http://localhost');
+    const handler = input === '/api/whiteboards' ? list : init?.method === 'PUT' ? PUT : init?.method === 'DELETE' ? DELETE : GET;
+    try {
+      return await handler({ locals: { db, user }, url, params: { id: a.id }, request: new Request(url.href, init) } as any);
+    } catch (error) {
+      if (!isHttpError(error)) throw error;
+      return Response.json(error.body, { status: error.status });
+    }
+  }
+  fetcher.mockImplementation(request);
+  await open();
+  return request;
+}
+
+it.each(['during autosave', 'after autosave', 'after a rival save'])('uses this tab’s acknowledged revision when confirming %s', async when => {
+  const request = await openSavedBoard();
+  const held = Promise.withResolvers<void>();
+  fetcher.mockImplementationOnce(async (url, init) => { await held.promise; return request(url, init); });
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'My edit' } });
+  await fireEvent.click(button('Delete board'));
+  await screen.findByText('Saving…');
+  if (when === 'during autosave') await fireEvent.click(button('Confirm delete'));
+  expect(deletes()).toEqual([]);
+  held.resolve();
+  if (when !== 'during autosave') {
+    await screen.findByText('Saved');
+    if (when === 'after a rival save') {
+      const rival = await request(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...latest, revision: 2 }) });
+      expect(rival.status).toBe(200);
+    }
+    await fireEvent.click(button('Confirm delete'));
+  }
+  await waitFor(() => expect(picker()).toBeEnabled());
+  expect(deletes()).toEqual([`${path}?revision=2`]);
+  if (when === 'after a rival save') {
+    expect(screen.getByRole('alert')).toHaveTextContent('Delete “Final outline” and its 2 elements?');
+    expect(await (await request()).json()).toMatchObject(latest);
+  } else {
+    expect(screen.queryByText(/changed elsewhere/)).not.toBeInTheDocument();
+    expect((await request()).status).toBe(404);
+  }
+}, 20_000);
+
+it('waits for a running save and requires fresh confirmation for a newer rival revision', async () => {
   await open();
   await fireEvent.change(screen.getByLabelText('Board name'), { target: { value: 'Scrap page' } });
   const save = Promise.withResolvers<Response>();
@@ -83,7 +138,7 @@ it('waits for a running save but sends the revision from the question, then requ
     expect(deletes()).toEqual([]);
     save.resolve(Response.json({ ...a, name: 'Scrap page', revision: 2 }));
     await saving; await vi.advanceTimersByTimeAsync(0);
-    expect(deletes()).toEqual([`/api/whiteboards/${a.id}?revision=1`]);
+    expect(deletes()).toEqual([`/api/whiteboards/${a.id}?revision=2`]);
     expect(screen.getByRole('alert')).toHaveTextContent('The board changed elsewhere. Nothing was deleted.');
     expect(screen.getByRole('alert')).toHaveTextContent('Delete “Final outline” and its 2 elements?');
     expect(button('Cancel')).toHaveFocus();
@@ -94,7 +149,7 @@ it('waits for a running save but sends the revision from the question, then requ
     fetcher.mockResolvedValueOnce(Response.json({ ok: true }));
     await fireEvent.click(button('Confirm delete'));
     await vi.advanceTimersByTimeAsync(0);
-    expect(deletes()).toEqual([1, 3].map(revision => `/api/whiteboards/${a.id}?revision=${revision}`));
+    expect(deletes()).toEqual([2, 3].map(revision => `/api/whiteboards/${a.id}?revision=${revision}`));
     expect(get(boardList)).toEqual([b]);
     expect(screen.getByText('Deleted “Final outline”.')).toBeInTheDocument();
   } finally { vi.useRealTimers(); }
@@ -158,14 +213,18 @@ it('counts the unsaved elements and retires only that draft on a delete 404', as
   await flushPendingWrites();
 });
 
-it('retires a delete question when a new local edit changes what would be lost', async () => {
-  await open(); await fireEvent.click(button('Delete board'));
+it.each(['name', 'text'])('retires the question when the local %s changes', async field => {
+  const request = await openSavedBoard();
+  await fireEvent.click(button('Delete board'));
   expect(button('Confirm delete')).toBeEnabled();
-  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Written after the question' } });
+  const change = { target: { value: 'Written after the question' } };
+  if (field === 'name') await fireEvent.change(screen.getByLabelText('Board name'), change);
+  else await fireEvent.input(screen.getByLabelText('Element text'), change);
   expect(screen.queryByRole('button', { name: 'Confirm delete' })).not.toBeInTheDocument();
   await saveBoard(a.id);
   expect(deletes()).toHaveLength(0);
-});
+  expect((await (await request()).json()).revision).toBe(2);
+}, 20_000);
 
 it('closes a discard question once Retry save succeeds without reloading the draft', async () => {
   await open();

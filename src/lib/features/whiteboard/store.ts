@@ -215,8 +215,10 @@ export async function deleteBoard(id: string, revision = get(boardDrafts)[id].re
       await Promise.allSettled(uploads.keys());
       if (saves.has(id)) await saves.get(id);
       signal.throwIfAborted();
+      const current = get(boardDrafts)[id];
+      if (current?.document !== draft.document || current.name !== draft.name) return null;
       clearTimeout(timers.get(id));
-      return storyFetch(`${url}?revision=${revision}`, { method: 'DELETE', signal }, { required: false });
+      return storyFetch(`${url}?revision=${Math.max(revision, current.revision)}`, { method: 'DELETE', signal }, { required: false });
     }).catch(() => null));
     if (!response || (!response.ok && response.status !== 404 && response.status !== 409)) return 'unknown';
     checkOnly = response.status === 409;
