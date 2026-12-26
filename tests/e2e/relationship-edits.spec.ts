@@ -187,3 +187,55 @@ for (const mode of ['create', 'edit']) {
 		}));
 	});
 }
+
+for (const [width, height] of [[1440, 940], [390, 844]]) {
+	test(`a bottom-right connection keeps Save reachable at ${width}x${height}`, async ({ page, request }) => {
+		await seed(request);
+		await page.setViewportSize({ width, height });
+		const graph = await openGraph(page);
+		if (width === 1440) await graph.getByRole('button', { name: 'Maximize' }).click();
+		const canvas = graph.getByRole('application');
+		const target = graph.getByRole('button', { name: 'Open Brine Character' });
+		const { x, y, width: w, height: h } = (await canvas.boundingBox())!;
+		// The first move seeds and refits the canvas. Place the target after that fit.
+		await target.press('ArrowRight');
+		await target.hover();
+		await page.mouse.down();
+		await page.mouse.move(x + w - 60, y + h - 45, { steps: 8 });
+		await page.mouse.up();
+		const source = graph.locator('.node-shell').filter({ hasText: 'Kestrel' });
+		await source.getByRole('button', { name: 'Open Kestrel Character' }).focus();
+		await source.getByRole('button', { name: 'Connect node' }).hover();
+		await page.mouse.down();
+		await page.mouse.move(x + w - 60, y + h - 45, { steps: 8 });
+		await page.mouse.up();
+		const form = graph.getByRole('dialog', { name: 'Define relationship' });
+		await expect(form).toBeVisible();
+		const button = form.getByRole('button', { name: 'Save' });
+		async function reachable() {
+			await expect(form).toBeInViewport({ ratio: 0.99 });
+			await expect.poll(() => button.evaluate(el => {
+				const r = el.getBoundingClientRect();
+				return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+			})).toBe(true);
+		}
+		await reachable();
+		await form.getByText('Advanced').click();
+		await reachable();
+		await form.getByRole('combobox').nth(1).selectOption({ label: 'Return' });
+		await button.click();
+		await expect(form.getByRole('alert')).toContainText('Set both');
+		await reachable();
+		if (width === 1440) {
+			await graph.getByRole('button', { name: 'Restore' }).click();
+			const edge = graph.locator('.resize-b');
+			await edge.hover();
+			await page.mouse.down();
+			await page.mouse.move(600, 1, { steps: 8 });
+			await page.mouse.up();
+			await expect.poll(() => form.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+			await button.scrollIntoViewIfNeeded();
+			await reachable();
+		}
+	});
+}

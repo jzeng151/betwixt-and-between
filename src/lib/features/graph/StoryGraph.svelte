@@ -406,6 +406,7 @@
   // ── Connect → rel-form ─────────────────────────────────────────────────────
   let saveError = $state('');
   let relFormElement = $state<HTMLDivElement>();
+  let formHeight = $state(0);
   const pendingVisible = $derived(pending && visibleEntityIds.has(pending.fromId) && visibleEntityIds.has(pending.toId));
 
   // Filtering cancels an unsubmitted connection. After a POST, only success
@@ -874,7 +875,9 @@
   <div
 	bind:this={relFormElement}
     class="rel-form"
-    style="left:{pending.sx}px; top:{pending.sy}px"
+    bind:offsetHeight={formHeight}
+    style:left="clamp(0px, {pending.sx}px, 100% - 260px)"
+    style:top="clamp(0px, {pending.sy}px, 100% - {formHeight}px)"
     onkeydown={onRelFormKeydown}
     role="dialog"
     tabindex="-1"
@@ -1226,9 +1229,15 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    min-width: 180px;
+    box-sizing: border-box;
+    width: min(260px, 100%);
+    max-height: 100%;
+    overflow: auto;
+    overflow-wrap: anywhere;
     z-index: 10;
   }
+
+  .rel-form > * { flex-shrink: 0; }
 
   .rel-form-heading {
     margin: 0;
@@ -1268,6 +1277,7 @@
     flex-shrink: 0;
   }
   .rel-form-temporal-row select {
+    min-width: 0;
     flex: 1;
   }
 
