@@ -155,3 +155,17 @@ it.each(['refused', 'lost'])('checks the notebook after a %s folder delete reply
 	}
 	expect(deletes).toEqual(['/api/notes/folders/harbour']);
 });
+
+it.each([act, folder])('returns focus after Escape in the $name question', async entry => {
+	const deletes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') deletes.push(url);
+		return Response.json(url === '/api/entities' ? [entry] : preview);
+	});
+	const { opener } = await edit(entry.id, /Delete (act|folder)/);
+	expect(question()).toContainElement(document.activeElement as HTMLElement);
+	await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+	expect(screen.queryByRole('dialog')).toBeNull();
+	expect(opener).toHaveFocus();
+	expect(deletes).toEqual([]);
+});

@@ -103,3 +103,12 @@ it.each(['refused', 'lost'])('retains the note on a %s reply when the server sti
   expect(deletes).toEqual(['/api/entities/rain']);
   expect(ui.getByText('Rainfall')).toBeVisible();
 });
+
+it('returns focus to Remove note on Escape without deleting', async () => {
+  const { ui, remove, deletes } = await openRemoval();
+  expect(ui.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement);
+  await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  expect(ui.queryByRole('dialog')).toBeNull();
+  expect(remove).toHaveFocus();
+  expect(deletes).toEqual([]);
+});

@@ -48,6 +48,19 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it('dismisses a note deletion with Escape and returns focus to the list button', async () => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  const remove = await ui.findByTitle('Delete entry');
+  remove.focus();
+  await fireEvent.click(remove);
+  expect(ui.getByText('Delete "Opening"?')).toBeVisible();
+  await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  expect(ui.queryByText('Delete "Opening"?')).toBeNull();
+  expect(remove).toHaveFocus();
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+});
+
 async function openNote() {
   const ui = render(Notes);
   await fireEvent.click(await ui.findByText('Drafts'));

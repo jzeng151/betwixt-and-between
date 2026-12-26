@@ -448,7 +448,12 @@
         <span class="entries-list-title">{selectedFolderName}</span>
         <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note" disabled={creatingEntry}>+</button>
       </div>
-      <div class="content-entry-list">
+      <div class="content-entry-list" role="presentation" onkeydown={event => {
+        if (event.key !== 'Escape' || !confirmDeleteEntryId || deletingEntry) return;
+        event.stopPropagation();
+        event.currentTarget.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();
+        confirmDeleteEntryId = null;
+      }}>
         {#each folderEntries as entry (entry.id)}
           <div
             class="content-entry-item"
