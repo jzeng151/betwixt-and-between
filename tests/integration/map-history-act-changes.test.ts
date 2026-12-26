@@ -55,7 +55,77 @@ async function addAct(position: number) {
 	return (await response.json()).id as string;
 }
 
+// PlayheadOverlay’s leftmost scrub is just above the idle paint time.
+const left = 9.313225746154785e-10;
+
 describe('Map history across act changes', () => {
+	it('shows a freeform stroke dragged fully left after deleting the first act with a snapshot', async () => {
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 0.5, stateJsonb: { cells: [cell(1)] } });
+		expect((await DELETE(request(acts.act0))).status).toBe(204);
+		await createMapEvent(db, storyId, worldMapId, {
+			kind: 'paint_stroke', tPosition: left, payloadJsonb: fillStroke()
+		});
+		const after = await history();
+		expect(after.frame(0).strokes).toHaveLength(0);
+		expect(after.frame(left).strokes).toHaveLength(1);
+		expect(after.frame(1).strokes).toHaveLength(1);
+		expect(after.anchors[1].tPosition).toBe(-0.5);
+	});
+
+	it('keeps an idle stroke erased after dragging fully left, before and after an unrelated cut', async () => {
+		const erased = { ...cell(1), biome: 'unset' };
+		await createMapEvent(db, storyId, worldMapId, paint(0, 1));
+		await createMapEvent(db, storyId, worldMapId, { ...paint(left, 1), payloadJsonb: { cells: [erased] } });
+		const before = await history();
+		expect(before.frame(0).cells).toEqual([cell(1)]);
+		expect(before.frame(left).cells).toEqual([erased]);
+		expect((await DELETE(request(acts.act2))).status).toBe(204);
+		const after = await history();
+		expect(after.events).toEqual(before.events);
+		expect(after.frame(1).cells).toEqual([erased]);
+	});
+
+	it('keeps distinct dates and exact ties through repeated cuts after a dense middle delete', async () => {
+		const more = await db.insert(entities).values(Array.from({ length: 24 }, (_, i) => ({
+			storyId, name: 'Next', position: i + 3, type: 'Act' as const
+		}))).returning();
+		const snaps = await db.insert(mapAnchors).values([1.2, 1.4, 1.6, 1.8].map((tPosition, x) => ({
+			worldMapId, tPosition, stateJsonb: { cells: [cell(x)] }
+		}))).returning();
+		await db.insert(mapEvents).values([paint(1.3, 4), paint(1.6, 5), paint(1.9, 6)]);
+		expect((await DELETE(request(acts.act1))).status).toBe(204);
+		for (const id of [acts.act0, acts.act2, ...more.slice(0, -1).map((a) => a.id)]) {
+			expect((await DELETE(request(id))).status).toBe(204);
+			const { anchors, events, frame } = await history();
+			expect(anchors.slice(1).map((a) => a.id)).toEqual(snaps.map((a) => a.id));
+			expect(events[0].tPosition).toBeGreaterThan(anchors[1].tPosition);
+			expect(events[0].tPosition).toBeLessThan(anchors[2].tPosition);
+			expect(events[1].tPosition).toBe(anchors[3].tPosition);
+			expect(events[2].tPosition).toBeGreaterThan(anchors[4].tPosition);
+			expect(events[2].tPosition).toBeLessThan(0);
+			expect(frame(0).cells).toEqual([cell(3), cell(6)]);
+		}
+	}, 15_000);
+
+	it('preserves interpolation at the opening between inherited and surviving keyframes', async () => {
+		await db.insert(mapEvents).values([0.5, 1.5].map((tPosition, x) => ({
+			worldMapId, kind: 'move_entity', tPosition,
+			payloadJsonb: { placement_id: 'marker', position: { x, y: 0.5 }, tween: 'linear' }
+		})));
+		expect((await DELETE(request(acts.act0))).status).toBe(204);
+		const after = await history();
+		expect(after.frame(0).artifactOverrides.get('marker')).toEqual({ x: 0.5, y: 0.5 });
+		expect(after.frame(0.5).artifactOverrides.get('marker')).toEqual({ x: 1, y: 0.5 });
+	});
+
+	it('never parks a moving snapshot on an existing prehistory date', async () => {
+		await db.insert(mapAnchors).values([-1_000_000, 0.5, 1.5].map((tPosition) => ({
+			worldMapId, tPosition, stateJsonb: { cells: [] }
+		})));
+		expect((await PATCH(request(acts.act1, { position: 0 }))).status).toBe(200);
+		expect((await history()).anchors.map((a) => a.tPosition)).toEqual([-Infinity, -1_000_000, 0.5, 1.5]);
+	});
+
 	it('allows redo at an undone prehistory date but not new negative dates', async () => {
 		const replay = { kind: 'paint_stroke' as const, tPosition: -1.25, payloadJsonb: fillStroke() };
 		await expect(createMapEvent(db, storyId, worldMapId, replay)).rejects.toMatchObject({ status: 400 });
@@ -141,9 +211,10 @@ describe('Map history across act changes', () => {
 		type Mark = { at: number; size: number };
 		const order = [acts.act0, acts.act1, acts.act2];
 		const log = new Map<string, Mark[]>();
+		const past: Mark[] = [];
 		let serial = 0;
 		async function populate(index: number) {
-			const marks = [0, 0.25, 0.75].map((at) => ({ at, size: ++serial / 1000 }));
+			const marks = [0, left, 0.25, 0.75, ...(index === order.length - 1 ? [1] : [])].map((at) => ({ at, size: ++serial / 1000 }));
 			log.set(order[index], marks);
 			await db.insert(mapEvents).values(marks.map(({ at, size }) => ({
 				worldMapId, kind: 'paint_stroke', tPosition: index + at, payloadJsonb: fillStroke({ brushSize: size })
@@ -151,10 +222,10 @@ describe('Map history across act changes', () => {
 		}
 		async function check(step: number, undone?: number) {
 			const { frame } = await history();
-			const expected: number[] = [];
+			const expected = past.filter((m) => m.size !== undone).map((m) => m.size);
 			for (const [i, id] of order.entries()) {
 				const marks = log.get(id)!;
-				for (const fraction of [0, 0.25, 0.5, 0.75, 0.999]) {
+				for (const fraction of [0, left, 0.25, 0.5, 0.75, 0.999]) {
 					const visible = marks.filter((m) => m.at <= fraction && m.size !== undone);
 					const got = frame(i + fraction).strokes.map((s) => s.brushSize);
 					expect(got, `step ${step}, act ${i}, fraction ${fraction}`).toEqual([...expected, ...visible.map((m) => m.size)]);
@@ -178,7 +249,7 @@ describe('Map history across act changes', () => {
 				const [removed] = order.splice(index, 1);
 				expect((await DELETE(request(removed))).status).toBe(204);
 				const moved = log.get(removed)!.map((m) => ({ ...m, at: index === 0 ? 0 : 1 }));
-				if (index === 0) log.get(order[0])!.unshift(...moved);
+				if (index === 0) past.push(...moved);
 				else log.get(order[index - 1])!.push(...moved);
 			} else if (op === 4) {
 				const to = (index + 1 + pick(order.length - 1)) % order.length;
@@ -260,11 +331,12 @@ describe('Map history across act changes', () => {
 		expect((await history()).frame(0).strokes).toEqual(opening);
 		await addAct(0);
 		const shifted = await history();
-		expect(shifted.frame(0.99999).strokes).toEqual([]);
+		expect(shifted.frame(0).strokes).toEqual(opening.slice(0, 2));
+		expect(shifted.frame(0.99999).strokes).toEqual(opening.slice(0, 2));
 		expect(shifted.frame(1).strokes).toEqual(opening);
 	});
 
-	it('can undo and replay paint between compressed snapshots after a further reorder', async () => {
+	it('can undo and replay paint between prehistory snapshots after a further reorder', async () => {
 		await db.insert(mapAnchors).values([0.1, 0.2, 0.3, 1].map((tPosition) => ({
 			worldMapId, tPosition, stateJsonb: { cells: [] }
 		})));
@@ -277,8 +349,8 @@ describe('Map history across act changes', () => {
 		const t = after.events[0].tPosition;
 		expect(t).toBeGreaterThan(after.anchors[2].tPosition);
 		expect(t).toBeLessThan(after.anchors[3].tPosition);
-		// The whole opening plays at once. Remove later snapshots to expose
-		// the intermediate paint, just as a writer editing the history can.
+		expect(t).toBe(-0.75);
+		// Remove later snapshots to expose the intermediate paint.
 		expect(after.frame(1).strokes).toHaveLength(0);
 		expect(after.frame(1.5).strokes).toHaveLength(0);
 		for (const anchor of after.anchors.slice(3)) {
@@ -294,7 +366,7 @@ describe('Map history across act changes', () => {
 		expect((await history()).frame(1).strokes).toEqual(exposed);
 	});
 
-	it('keeps idle paint at zero when moving scenes out of the first act, including undo and redo', async () => {
+	it('keeps idle paint made at zero when moving scenes out of the first act, including undo and redo', async () => {
 		const [scene] = await db.insert(entities).values({
 			storyId, type: 'Scene', parentId: acts.act0, name: 'Departure', position: 0
 		}).returning();
@@ -308,7 +380,7 @@ describe('Map history across act changes', () => {
 		const after = await history();
 		expect(after.frame(0).cells).toEqual(before.frame(1).cells);
 		const tPosition = after.events[0].tPosition;
-		expect(tPosition).toBeGreaterThan(0);
+		expect(tPosition).toBe(-1);
 		expect(after.events).toEqual(before.events.map((row) => ({ ...row, tPosition })));
 		expect(await db.select().from(mapEvents).where(eq(mapEvents.id, undone.id))).toEqual([{ ...undone, tPosition }]);
 		const [moved] = await db.select().from(entities).where(eq(entities.id, scene.id));
@@ -372,6 +444,9 @@ describe('Map history across act changes', () => {
 		expect(idle.anchors.map((a) => a.id)).toEqual(before.anchors.map((a) => a.id));
 		expect(idle.events.map((e) => e.id)).toEqual(before.events.map((e) => e.id));
 		expect(idle.frame(idle.events[2].tPosition).cells).toEqual([cell(2), cell(5)]);
+		expect(idle.events[2].tPosition).toBeLessThan(0);
+		await addAct(0);
+		expect((await history()).frame(0).cells).toEqual([cell(2), cell(5)]);
 	});
 
 	it('keeps same-time movement winners and undone keyframes across a middle delete', async () => {

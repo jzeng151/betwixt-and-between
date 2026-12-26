@@ -26,7 +26,6 @@
 import { error } from '@sveltejs/kit';
 import { sql, eq, and, isNull } from 'drizzle-orm';
 import { entities, intervals, relationships, mapAnchors, mapEvents, worldMaps } from '../db/schema.js';
-import { compareMapTimes, mapPlaybackTime, MAP_OPENING_WIDTH } from '$lib/features/map/projection.js';
 // Pure math (actRange, sceneRange, smartSnap) lives in
 // $lib/features/timeline/timeline-helpers so non-server code (drag-preview snap) can import it
 // without violating SvelteKit's $lib/server/* boundary.
@@ -892,12 +891,13 @@ async function recomputeRelationshipBoundsAll(
 type MapTime = { id: string; worldMapId: string; tPosition: number };
 type MapUpdate = { id: string; newT: number };
 
-// Adjacent non-negative double. A fixed epsilon can skip an authored time or
-// round straight back to the same boundary. Only step down from positive times.
+// A fixed epsilon can skip a real date. IEEE-754 bit order is reversed
+// for negative numbers; both signs of zero have the same predecessor.
 function previousPosition(t: number): number {
+	if (t === 0) return -Number.MIN_VALUE;
 	const bits = new DataView(new ArrayBuffer(8));
 	bits.setFloat64(0, t);
-	bits.setBigUint64(0, bits.getBigUint64(0) - BigInt(1));
+	bits.setBigUint64(0, bits.getBigUint64(0) + BigInt(t < 0 ? 1 : -1));
 	return bits.getFloat64(0);
 }
 
@@ -906,46 +906,34 @@ function reprojectTimes(
 	preSnapshot: ActOrderingSnapshot,
 	cache: RecomputeCache
 ) {
-	const actCount = cache.actIndex.size;
+	const first = preSnapshot.get(0);
+	const removedFirst = first && !cache.actIndex.has(first);
 	const byAct = new Map<number, number[]>();
 	for (const t of times.keys()) {
-		// The right endpoint belongs to the final act, not an extra act.
+		// The exact endpoint belongs to the last act, not an extra act.
 		const oldIdx = t === preSnapshot.size ? t - 1 : Math.floor(t);
 		const actId = preSnapshot.get(oldIdx);
 		let index: number;
-		if (actId) {
+		if (removedFirst && oldIdx <= 0) {
+			// Prehistory moves back only when another first act disappears.
+			index = -1;
+			times.set(t, t - 1);
+		} else if (actId) {
 			const newIdx = cache.actIndex.get(actId);
-			// A delete closes one gap. Join the preceding act's ending,
-			// or the successor's opening when there is no preceding act.
-			index = newIdx ?? Math.max(0, oldIdx - 1);
-			times.set(t, newIdx === undefined ? oldIdx : newIdx + (mapPlaybackTime(t) - oldIdx));
+			// A removed middle or last act joins its predecessor's ending.
+			index = newIdx ?? oldIdx - 1;
+			times.set(t, newIdx === undefined ? oldIdx : newIdx + (t - oldIdx));
 		} else {
 			// An insert can extend the axis over an already occupied slot.
-			if (t > actCount) continue;
-			index = Math.min(Math.floor(t), actCount - 1);
+			if (t < 0 || t > cache.actIndex.size) continue;
+			index = Math.min(Math.floor(t), cache.actIndex.size - 1);
 		}
 		const group = byAct.get(index);
 		if (group) group.push(t);
 		else byAct.set(index, [t]);
 	}
 	for (const [index, group] of byAct) {
-		group.sort(compareMapTimes);
-		// Rebuild the whole opening, including earlier cuts and any edits
-		// made at the integer since. Never subdivide a previously packed gap.
-		let count = 0;
-		while (count < group.length && times.get(group[count]) === index) count++;
-		const original = preSnapshot.get(index);
-		if (count === 1 && group[0] === index && original && cache.actIndex.get(original) === index) {
-			count = 0; // An unrelated act kept its ordinary, uncompressed opening.
-		}
-		for (let i = 0; i < count; i++) {
-			const slot = index + MAP_OPENING_WIDTH * (i + 1) / (count + 1);
-			if (slot <= (i ? times.get(group[i - 1])! : index) || slot >= index + MAP_OPENING_WIDTH) {
-				error(409, 'Too many map changes at this opening. Move some to another act and try again.');
-			}
-			times.set(group[i], slot);
-		}
-		packBefore(times, group.slice(count), index + 1);
+		packBefore(times, group.sort((a, b) => a - b), index + 1);
 	}
 }
 
@@ -982,7 +970,6 @@ async function recomputeMapHistory(
 		WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
 			AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
 	`);
-	if (cache && !cache.actIndex.size) return;
 	// An append only needs the old final act, including any occupied dates
 	// immediately below its endpoint.
 	const end = preSnapshot.size;
@@ -999,7 +986,7 @@ async function recomputeMapHistory(
 
 	const timesByMap = new Map<string, Map<number, number>>();
 	function collect({ worldMapId, tPosition }: MapTime) {
-		if (!Number.isFinite(tPosition) || tPosition < 0) return;
+		if (!Number.isFinite(tPosition)) return;
 		const times = timesByMap.get(worldMapId);
 		if (times) times.set(tPosition, tPosition);
 		else timesByMap.set(worldMapId, new Map([[tPosition, tPosition]]));
@@ -1020,33 +1007,15 @@ async function recomputeMapHistory(
 		}
 		return updates;
 	}
-	await recomputeMapAnchors(db, storyId, changes(anchors));
+	const moving = changes(anchors);
+	if (moving.length) {
+		// Parking must avoid both old and final dates, including prehistory.
+		const occupied = new Set(anchors.map((a) => a.tPosition));
+		for (const row of moving) occupied.add(row.newT);
+		await recomputeMapAnchors(db, storyId, moving, occupied);
+	}
 	await recomputeMapEvents(db, storyId, changes(events));
 }
-
-// Phase-1 parking base for the two-phase anchor write below. Each parked
-// row gets a UNIQUE value of (ANCHOR_PARK_BASE - i) where i is its index in
-// the updates[] list. Distinctness is guaranteed by construction — no
-// IEEE-754 collapse possible because these are small-magnitude integers
-// that are exactly representable in float8.
-//
-// History: the original fix shipped in commit a9c550f added a constant
-// offset (`t_position + 1e15`). Codex (chatgpt-codex-connector) correctly
-// flagged that as a P1 on commit adb43e0: float64 ULP at magnitude 1e15 is
-// ≈0.125, so two anchors at e.g. t=1.10 and t=1.11 both round to the same
-// parked value after `+ 1e15` (verified — `1e15 + 1.10 === 1e15 + 1.11`
-// in JS / float8). Phase 1 then tripped the same UNIQUE index it was meant
-// to dodge. Setting absolute per-row unique values sidesteps the entire
-// IEEE-754 spacing question — small-magnitude integer t_positions are
-// exactly representable regardless of how dense the original fractions
-// were.
-//
-// -1_000_000 is chosen to be (a) well outside any user-authored t_position
-// (those are non-negative — Acts are at integer index ≥ 0), (b) clearly
-// recognizable as "parked" if it ever shows up in DB inspection during a
-// crash, (c) small enough in magnitude that ANCHOR_PARK_BASE - i remains
-// exact for i well into the trillions.
-const ANCHOR_PARK_BASE = -1_000_000;
 
 // Postgres caps a statement at 65535 bind parameters; each VALUES row in the
 // bulk recompute UPDATEs below uses 2 (id, t_position). A heavily-painted map
@@ -1062,17 +1031,15 @@ export function chunked<T>(arr: T[], size: number): T[][] {
 	return out;
 }
 
-async function recomputeMapAnchors(db: Db, storyId: string, updates: MapUpdate[]) {
+async function recomputeMapAnchors(db: Db, storyId: string, updates: MapUpdate[], occupied: Set<number>) {
 	// Park every changed snapshot before writing any final times. This frees
 	// occupied slots even for swaps that cross chunk boundaries.
-	for (let start = 0; start < updates.length; start += BULK_UPDATE_CHUNK) {
-		const slice = updates.slice(start, start + BULK_UPDATE_CHUNK);
-		const parkValues = sql.join(
-			slice.map(
-				(u, j) => sql`(${u.id}::uuid, ${ANCHOR_PARK_BASE - (start + j)}::double precision)`
-			),
-			sql`, `
-		);
+	let slot = -1;
+	for (const slice of chunked(updates, BULK_UPDATE_CHUNK)) {
+		const parkValues = sql.join(slice.map((u) => {
+			while (occupied.has(slot)) slot--;
+			return sql`(${u.id}::uuid, ${slot--}::double precision)`;
+		}), sql`, `);
 		await db.execute(sql`
 			UPDATE ${mapAnchors}
 			SET t_position = v.t_position
@@ -1082,9 +1049,6 @@ async function recomputeMapAnchors(db: Db, storyId: string, updates: MapUpdate[]
 				AND ${worldMaps.storyId} = ${storyId}
 		`);
 	}
-	// Phase 2: write final values (chunked). All to-be-updated rows are parked at
-	// negatives, so the positive range is empty and no chunk boundary creates an
-	// intermediate UNIQUE-index collision.
 	for (const slice of chunked(updates, BULK_UPDATE_CHUNK)) {
 		const finalValues = sql.join(
 			slice.map((u) => sql`(${u.id}::uuid, ${u.newT}::double precision)`),

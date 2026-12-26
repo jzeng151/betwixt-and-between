@@ -1,21 +1,18 @@
-# 0016 — Keep authored map history when an act disappears
+# 0016 — Keep authored map history when acts change
 
-Map changes persist into later acts. Deleting the act where a writer painted must not delete the painting. This includes paint made with the playhead off (`t = 0`). Map history follows story time, not scene ownership: moving scenes as part of the delete does not move their act’s map changes to the destination.
+Deleting an act must not delete its snapshots, paint or movement. This includes paint made with the playhead off (`t = 0`). Map history follows story time, not scene ownership. Moving scenes during deletion does not move their act’s map changes to the destination.
 
-## Rule
+## Where the history goes
 
-- Keep every authored snapshot and event, including undone rows, in order on its map. Never move the baseline (`-Infinity`). Drop automatic checkpoints under the map lock when acts change: they summarize the old order (ADR 0013).
-- Reordering moves art with its act, so later acts in the new order inherit it.
-- When an act disappears, keep its history just **inside the end of the preceding act**. This includes deletion of the final act. The exact story endpoint belongs to the final act; on recompute, move it just inside too. Even an append that does not trigger recompute cannot take those changes away.
-- When the **first act** disappears, keep its history just **inside the start of its successor**, before that act’s opening changes. Playback shows the whole group at the exact opening. The integer itself stays free for new paint, including idle edits at zero, which play after the group.
-- With **no acts left**, keep the dates. Opening the idle map still shows its latest live history; making a new first act makes those dates playable again. No snapshot is flattened into the baseline.
+- **First act:** subtract one from the dates of that act and all earlier history. Changes before zero have already happened when playback starts. They belong to no act, so inserting, appending or reordering never moves them. Zero and a scrub just above zero are different dates, in ordinary numeric order.
+- **Middle or final act:** keep its changes just inside the end of the preceding act, after that act’s own changes and before the next opening. A later append cannot take them away.
+- **Only act:** the first-act rule applies, including its endpoint. With no acts left, the idle map shows the latest live history. A new first act opens with that same picture. Nothing is flattened into the baseline.
+- **Reorder:** art moves with its act, so later acts in the new order inherit it. The exact story end belongs to the last act. Before appending, move any saved endpoint just inside the old last act, including dates saved by older builds.
 
-## Ordering and limits
+## Ordering and playback
 
-Plan snapshots and events together per map. Give each distinct date its own slot and preserve ties. A snapshot wins over paint at its stored date; same-time events use creation time and ID. Only dates change, not commands, IDs, undo state or content. Park moving snapshots before placing them to satisfy the unique map/time index.
+Plan snapshots and events together per map, including undone rows. Preserve exact ties: a snapshot wins at its own date, and same-time events still use creation time and ID. Walk distinct dates from latest to earliest. If two dates round together, put the earlier one at the next lower representable number. This also keeps an ending strictly below the next opening. Park moving snapshots at distinct unused dates before placing any of them to satisfy the unique map/time index.
 
-Reserve the first `2^-20` of each act for the opening. Any positive offset smaller than that plays at the opening, including an existing date in that sliver. Spread the ordered group afresh across the entire sliver on each move, rather than repeatedly halving gaps. At the other end, work back from the exclusive boundary by consecutive representable dates. Repeated cuts therefore need space proportional to the number of distinct dates, not the number of edits. If an opening cannot fit, reject the transaction rather than merge dates. Negative times are not an option: redo posts the stored event date and rejects negative values.
+The baseline stays at `-Infinity` in storage. The anchors API sends `-Number.MAX_VALUE` so JSON cannot turn it into `null`, which compares like zero. Only act changes create negative dates. An inherited snapshot can be edited in place or removed. Redo can replay an undone event on its original map at its inherited date. Checkpoints summarize the old order, so discard them under the map lock and let painting rebuild them (ADR 0013).
 
-A checkpoint built using raw time bounds can miss an edit at the integer after an inherited snapshot. When packed and exact openings coexist, projection uses the authored log instead. Ordinary checkpoints remain usable otherwise.
-
-Movement keeps the positions at surviving keyframes. At an opening, the last keyframe in playback order wins. Crossing a removed act can speed up movement as the same distance spans less time; movement packed into a cut can appear instantaneous.
+Movement retains its positions at surviving keyframes. Shifting the first act into prehistory keeps the timing of movement across the opening. A middle or last cut compresses the removed span; movement over less time can speed up or look instantaneous.

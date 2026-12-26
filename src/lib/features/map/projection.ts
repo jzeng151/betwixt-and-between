@@ -132,7 +132,6 @@ export type AnchorState = {
 };
 
 export type ProjectionAnchor = {
-	isSynthetic?: boolean;
 	id: string;
 	tPosition: number;
 	createdAt: Date | string;
@@ -527,23 +526,6 @@ export type ProjectionPlacement = {
 
 // -- Implementation -----------------------------------------------------------
 
-// ADR 0016: inherited history occupies the first sliver INSIDE its act.
-// It plays at the opening, before any new edit at the exact integer (idle
-// paint uses zero). Within the sliver the stored dates still decide order.
-export const MAP_OPENING_WIDTH = 2 ** -20;
-
-export function mapPlaybackTime(t: number): number {
-	const start = Math.floor(t);
-	return t > start && t < start + MAP_OPENING_WIDTH ? start : t;
-}
-
-export function compareMapTimes(a: number, b: number): number {
-	if (a === b) return 0;
-	if (a === mapPlaybackTime(b)) return 1;
-	if (b === mapPlaybackTime(a)) return -1;
-	return a - b;
-}
-
 function toMillis(value: Date | string): number {
 	return typeof value === 'string' ? Date.parse(value) : value.getTime();
 }
@@ -572,10 +554,10 @@ function compareCreatedAt(
 function pickActiveAnchor(t: number, anchors: ProjectionAnchor[]): ProjectionAnchor | null {
 	let best: ProjectionAnchor | null = null;
 	for (const a of anchors) {
-		if (mapPlaybackTime(a.tPosition) > t) continue;
+		if (a.tPosition > t) continue;
 		if (
 			best === null ||
-			compareMapTimes(a.tPosition, best.tPosition) > 0 ||
+			a.tPosition > best.tPosition ||
 			(a.tPosition === best.tPosition && compareCreatedAt(a, best) > 0)
 		) {
 			best = a;
@@ -711,7 +693,7 @@ export function applyPaintStroke(strokes: StoredStroke[], payload: unknown): voi
 // Combined fold order: (t_position, created_at, id). Same rule on both fold
 // sites (read path + server snapshot) so last-write-wins is identical.
 function compareFoldOrder(a: ProjectionEvent, b: ProjectionEvent): number {
-	if (a.tPosition !== b.tPosition) return compareMapTimes(a.tPosition, b.tPosition);
+	if (a.tPosition !== b.tPosition) return a.tPosition - b.tPosition;
 	return compareCreatedAt(a, b);
 }
 
@@ -897,13 +879,12 @@ function foldMovement(
 
 		// Sort by (tPosition, createdAt, id), then collapse same-T runs
 		// last-write-wins so adjacent keyframes never share a tPosition.
-		const sorted = [...raw].sort((a, b) =>
-			compareMapTimes(a.tPosition, b.tPosition) || compareCreatedAt(a, b)
-		);
+		const sorted = [...raw].sort((a, b) => {
+			if (a.tPosition !== b.tPosition) return a.tPosition - b.tPosition;
+			return compareCreatedAt(a, b);
+		});
 		const kfs: Keyframe[] = [];
 		for (const kf of sorted) {
-			// Parsed keyframes are local copies. Collapse only after sorting.
-			kf.tPosition = mapPlaybackTime(kf.tPosition);
 			const last = kfs[kfs.length - 1];
 			if (last && last.tPosition === kf.tPosition) kfs[kfs.length - 1] = kf;
 			else kfs.push(kf);
@@ -1125,24 +1106,12 @@ export function projectState(
 	placements: ProjectionPlacement[] = [],
 	causal: CausalProjectionInput = EMPTY_CAUSAL
 ): RenderedState {
-	let anchor = pickActiveAnchor(t, anchors);
-	// Checkpoints use raw SQL time windows. They may omit a new zero-time
-	// stroke that plays AFTER an inherited snapshot. Replay the authored log
-	// instead when a packed opening could have changed the bake order.
-	if (anchor?.isSynthetic) {
-		const packed = (row: { tPosition: number }) => mapPlaybackTime(row.tPosition) !== row.tPosition;
-		const exact = (row: { tPosition: number }) => Number.isInteger(row.tPosition);
-		if ((anchors.some(packed) || events.some(packed)) && (anchors.some(exact) || events.some(exact))) {
-			anchor = pickActiveAnchor(t, anchors.filter((a) => !a.isSynthetic));
-		}
-	}
+	const anchor = pickActiveAnchor(t, anchors);
 
 	// Events strictly after the anchor's t_position, up to and including t.
 	// Same-T rule (CMT-5): anchor.tPosition itself is excluded.
 	const anchorT = anchor?.tPosition ?? Number.NEGATIVE_INFINITY;
-	const applicable = events.filter((e) =>
-		compareMapTimes(e.tPosition, anchorT) > 0 && mapPlaybackTime(e.tPosition) <= t
-	);
+	const applicable = events.filter((e) => e.tPosition > anchorT && e.tPosition <= t);
 
 	let baked: BakedFold;
 	if (
