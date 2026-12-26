@@ -155,6 +155,45 @@ it('waits for a running save and requires fresh confirmation for a newer rival r
   } finally { vi.useRealTimers(); }
 });
 
+it.each(['offline', 'timeout', 'rival save'])('includes the visible unsaved draft when checking again after %s', async mode => {
+  const request = await openSavedBoard();
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await fireEvent.change(screen.getByLabelText('Board name'), { target: { value: 'Local story' } });
+  await fireEvent.click(button('Duplicate element'));
+  await screen.findByText('Not saved');
+  await fireEvent.click(button('Delete board'));
+  const warning = 'Delete “Local story” and its 2 elements? This includes unsaved changes.';
+  expect.soft(button('Confirm delete').parentElement).toHaveTextContent(warning);
+  if (mode === 'timeout') {
+    vi.useFakeTimers();
+    try {
+      fetcher.mockReturnValueOnce(new Promise<Response>(() => {}));
+      await fireEvent.click(button('Confirm delete'));
+      await vi.advanceTimersByTimeAsync(30_000);
+    } finally { vi.useRealTimers(); }
+  } else {
+    fetcher.mockRejectedValueOnce(new Error('Offline'));
+    await fireEvent.click(button('Confirm delete'));
+  }
+  if (mode === 'rival save') {
+    const document = { ...a.document, elements: [{ ...sticky, text: 'Rival edit' }] };
+    const rival = await request(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...a, document }) });
+    expect(rival.status).toBe(200);
+  }
+  await fireEvent.click(await screen.findByRole('button', { name: 'Check again' }));
+  const confirm = await screen.findByRole('button', { name: 'Confirm delete' });
+  expect(confirm.parentElement).toHaveTextContent(warning);
+  if (mode === 'rival save') expect(confirm.parentElement).toHaveTextContent('The board changed elsewhere: it is saved as “Clues” with 1 element.');
+  else expect(confirm.parentElement).not.toHaveTextContent('changed elsewhere');
+  expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, name: 'Local story' });
+  expect(get(boardDrafts)[a.id].document.elements).toHaveLength(2);
+  expect((await request()).status).toBe(200);
+  await waitFor(() => expect(confirm).toBeEnabled(), { timeout: 3000 });
+  await fireEvent.click(confirm);
+  await waitFor(() => expect(get(boardDrafts)[a.id]).toBeUndefined());
+  expect((await request()).status).toBe(404);
+}, 20_000);
+
 it('rechecks a failed conflict read without deleting or clearing failed drafts on Cancel', async () => {
   await open();
   await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Local text' } });
@@ -170,7 +209,9 @@ it('rechecks a failed conflict read without deleting or clearing failed drafts o
   expect(screen.queryByRole('button', { name: 'Confirm delete' })).not.toBeInTheDocument();
   fetcher.mockResolvedValueOnce(Response.json(latest));
   await fireEvent.click(button('Check again'));
-  await screen.findByText(/Delete “Final outline” and its 2 elements/);
+  const question = (await screen.findByRole('button', { name: 'Confirm delete' })).parentElement;
+  expect(question).toHaveTextContent('Delete “Clues” and its 1 element? This includes unsaved changes.');
+  expect(question).toHaveTextContent('The board changed elsewhere: it is saved as “Final outline” with 2 elements.');
   expect(deletes()).toHaveLength(1);
   await fireEvent.click(button('Cancel'));
   expect(get(failedWrites)).toEqual(failures);

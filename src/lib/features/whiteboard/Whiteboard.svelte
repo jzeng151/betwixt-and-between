@@ -23,7 +23,7 @@
   let picker: { focus: () => void } | undefined = $state();
   let confirmation = $state.raw<{
     action: 'delete' | 'reload'; id: string; name: string; count: number; revision: number; opener: HTMLButtonElement;
-    source: Board; message?: string; retry?: 'unknown' | 'unavailable'; reviewing?: boolean;
+    source: Board; checked?: boolean; retry?: 'unknown' | 'unavailable'; reviewing?: boolean;
   } | null>(null);
   let cancelButton: HTMLButtonElement | undefined = $state();
   let boardSelect: HTMLSelectElement;
@@ -371,7 +371,7 @@
   async function apply(action: 'delete' | 'reload', id: string) {
     if (id !== board?.id || busy || uploading) return;
     const question = confirmation;
-    const name = question?.name ?? board.name;
+    const name = question && !board.dirty && question.revision > board.revision ? question.name : board.name;
     finish(true);
     error = '';
     try {
@@ -386,8 +386,7 @@
         }
         if (result) {
           const updated = { ...question, name: result.name, count: result.document.elements.length,
-            revision: result.revision, retry: undefined, reviewing: true,
-            message: result.revision !== question.revision ? 'The board changed elsewhere. Nothing was deleted.' : 'The board is still here.' };
+            revision: result.revision, retry: undefined, reviewing: true, checked: true };
           confirmation = updated;
           setTimeout(() => { if (confirmation === updated) confirmation = { ...updated, reviewing: false }; }, 1_000);
           return;
@@ -428,12 +427,21 @@
     {#if board?.error && !reloading}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button disabled={busy} onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button disabled={busy || uploading} onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
   {/if}
   <span class="announcement" role="status">{announcement}</span>
-  {#if confirmation && confirmation.id === board?.id}
+  {#if confirmation && board && confirmation.id === board.id}
     <div class="message" role="alert">
       {#if confirmation.retry}
         {confirmation.retry === 'unknown' ? "Couldn't confirm the deletion." : "Couldn't check the saved board. Nothing was deleted."}
       {:else if confirmation.action === 'delete'}
-        {confirmation.message ?? ''} Delete “{confirmation.name}” and its {confirmation.count} element{confirmation.count === 1 ? '' : 's'}?
+        {@const changed = confirmation.revision > board.revision}
+        {@const showSaved = changed && !board.dirty}
+        {@const count = showSaved ? confirmation.count : board.document.elements.length}
+        {#if confirmation.checked && !board.dirty}
+          {changed ? 'The board changed elsewhere. Nothing was deleted.' : 'The board is still here.'}
+        {/if}
+        Delete “{showSaved ? confirmation.name : board.name}” and its {count} element{count === 1 ? '' : 's'}?
+        {#if board.dirty}This includes unsaved changes.
+          {#if changed}The board changed elsewhere: it is saved as “{confirmation.name}” with {confirmation.count} element{confirmation.count === 1 ? '' : 's'}.{/if}
+        {/if}
       {:else}Discard your draft of “{confirmation.name}” and reload the saved board?{/if}
       <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>{confirmation.retry === 'unknown' ? 'Close' : 'Cancel'}</button>
       <button onclick={() => confirmation && apply(confirmation.action, confirmation.id)} disabled={busy || uploading || confirmation.reviewing}>{confirmation.retry ? 'Check again' : `Confirm ${confirmation.action}`}</button>
