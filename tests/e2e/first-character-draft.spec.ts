@@ -95,6 +95,34 @@ test('Cancel with a blurred edit and an attached note needs neither autosave nor
 	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
 });
 
+test('Done after a failed Cancel keeps later text and lets the writer switch stories', async ({ page, request }) => {
+	const row = await (await request.post('/api/entities', { data: {
+		type: 'Character', name: 'Cass', data: { motivation: 'Home' }
+	} })).json();
+	const target = await (await request.post('/api/stories', { data: { name: 'Next story' } })).json();
+	await page.goto('/app');
+	await page.getByRole('button', { name: /Cass Character/ }).click();
+	const win = page.getByRole('dialog', { name: 'Cass', exact: true });
+	const edit = win.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	await win.getByLabel('Motivation').fill('First');
+	const saved = page.waitForResponse(r => r.url().endsWith(`/api/entities/${row.id}`) && r.request().method() === 'PATCH' && r.ok());
+	await win.getByLabel('Timeline snippet').focus();
+	await saved;
+	await page.route(`**/api/entities/${row.id}`, r => r.fulfill({ status: 503 }), { times: 1 });
+	await win.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(win.getByRole('alert')).toContainText("Couldn't undo your changes");
+	await win.getByLabel('Timeline snippet').fill('Mine');
+	await win.getByRole('button', { name: 'Done editing' }).click();
+	await expect(edit).toBeVisible();
+	await page.getByTitle('Settings', { exact: true }).click();
+	const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+	await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+	await settings.getByRole('button', { name: `Open ${target.name}`, exact: true }).click();
+	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
+	expect(await (await request.get(`/api/entities/${row.id}`)).json()).toMatchObject({ data: { motivation: 'First', notes: 'Mine' } });
+});
+
 test('Tab through character controls to Cancel restores Motivation after a blur save', async ({ page, request }) => {
 	const row = await (await request.post('/api/entities', { data: {
 		type: 'Character', name: 'Aster', data: { motivation: 'Find home' }

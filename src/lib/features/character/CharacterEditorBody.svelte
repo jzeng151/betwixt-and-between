@@ -49,23 +49,24 @@
 		undoFailed = iconPickerOpen = false;
 		cancelling = undefined;
 		session.finish = async cancel => {
-			if (cancel && !cancelling) {
-				undoFailed = false;
-				cancelling = current.cancel();
-			}
+			if (cancel && !cancelling) cancelling = current.cancel();
 			if (cancelling) {
 				try {
 					const message = await cancelling;
 					if (current !== form) return false;
+					undoFailed = false;
 					notice = message ?? '';
 				} catch {
-					if (current === form) undoFailed = true;
-					return false;
+					if (current !== form) return false;
+					undoFailed = true;
 				} finally {
 					if (current === form) cancelling = undefined;
 				}
 			}
-			return !undoFailed && (!cancel || !keys.some(key => current.field(key).owned));
+			if (cancel) return !undoFailed && !keys.some(key => current.field(key).owned);
+			if (undoFailed) current.clearRestoreError();
+			undoFailed = false;
+			return true;
 		};
 		return () => {
 			session.finish = undefined;
@@ -139,9 +140,7 @@
 		{/if}
 
 		{#if undoFailed}
-			<p class="save-error" role="alert">Couldn't restore your original character details.
-				<button type="button" onclick={session.cancel}>Retry restore</button>
-			</p>
+			<p class="save-error" role="alert">Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.</p>
 		{:else if notice}<p role="status">{notice}</p>{/if}
 		{#each appearance.values() as attempt}
 			{#if attempt.id === id && attempt.retry}

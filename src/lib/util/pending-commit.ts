@@ -300,6 +300,10 @@ export function entityForm(entities: EntityStore, id: string) {
 		return Promise.allSettled(saves);
 	}
 
+	const restoreKey = Symbol(`entity:${id}:restore`);
+	function clearRestoreError() {
+		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
+	}
 	async function restore() {
 		const discard = [...fields.values()].filter(f => f.owned || (f.draft && inherited.has(f.draft.edit)));
 		// Cancel applies only to edits already present when the writer pressed it.
@@ -323,9 +327,8 @@ export function entityForm(entities: EntityStore, id: string) {
 			expected[key] = text;
 		}
 		const keys = Object.keys(expected);
-		const restoreKey = `entity:${id}:restore`;
-		if (keys.length) await trackWrite(Promise.resolve(entities.updateEntity(id, { data }, restoreKey, keys, { data: expected })), restoreKey);
-		else failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
+		if (keys.length) await trackWrite(Promise.resolve(entities.updateEntity(id, { data }, undefined, keys, { data: expected })), restoreKey);
+		else clearRestoreError();
 		for (const key of keys) field(key).restored(expected[key], undo.get(key)!.prior, edits);
 		changed ||= discard.some(f => f.conflict);
 		for (const [key, receipt] of undo) if (written.get(key) === receipt) written.delete(key);
@@ -337,7 +340,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		void trackWrite(result.catch(() => {}));
 		return result;
 	}
-	return { field, edit: (key: string, text: string) => field(key).edit(text), save, cancel };
+	return { field, edit: (key: string, text: string) => field(key).edit(text), save, cancel, clearRestoreError };
 }
 
 /** Links commit drafts; leaving waits for submitted writes without submitting text. */

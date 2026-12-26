@@ -457,6 +457,51 @@ it.each([false, true])('Done waits for Cancel and saves the newer typing (refuse
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
+const undoWarning = "Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.";
+
+it.each(['before reply', 'after reply', 'failed Done'])('Done keeps a new snippet after a refused undo: %s', async when => {
+	const view = open();
+	const release = await holdCancel(view, true);
+	const snippet = view.getByLabelText('Timeline snippet');
+	if (when === 'before reply') await type(snippet, 'Mine');
+	release();
+	const alert = await view.findByRole('alert');
+	expect.soft(alert).toHaveTextContent(undoWarning);
+	expect.soft(view.queryByText('Retry restore')).toBeNull();
+	if (when === 'after reply') await type(snippet, 'Mine');
+	if (when === 'failed Done') {
+		snippet.focus();
+		await fireEvent.input(snippet, { target: { value: 'Mine' } });
+		offline();
+	}
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	expect(view.queryByText(undoWarning)).toBeNull();
+	if (when === 'failed Done') {
+		await expect(flushPendingWrites()).rejects.toThrow();
+		await fireEvent.click(view.getByText('Retry'));
+	}
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data).toMatchObject({ motivation: 'Before Cancel', notes: 'Mine' });
+	await fireEvent.click(view.getByText('Edit'));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect((await saved()).data).toMatchObject({ motivation: 'Before Cancel', notes: 'Mine' });
+});
+
+it('a fresh Cancel after a refused undo also undoes the new snippet', async () => {
+	const view = open();
+	const release = await holdCancel(view, true);
+	release();
+	await view.findByText(undoWarning);
+	await type(view.getByLabelText('Timeline snippet'), 'Mine');
+	await vi.waitFor(async () => expect((await saved()).data.notes).toBe('Mine'));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
+});
+
 it('a refused restore leaves newer typing based on the last successful save', async () => {
 	const view = open();
 	const release = await holdCancel(view, true);
@@ -464,7 +509,7 @@ it('a refused restore leaves newer typing based on the last successful save', as
 	input.focus();
 	await fireEvent.input(input, { target: { value: 'Not lost' } });
 	release();
-	await view.findByText('Retry restore');
+	await view.findByText(undoWarning);
 	expect(input).toHaveValue('Not lost');
 	expect((await saved()).data.motivation).toBe('Before Cancel');
 	input.blur();

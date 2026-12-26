@@ -137,9 +137,9 @@ it.each(['pending', 'saved', 'retry'])('Cancel restores the starting values afte
 	await fireEvent.click(cancel);
 	respond(true);
 	if (state === 'retry') {
-		expect(await ui.findByRole('alert')).toHaveTextContent(/couldn't restore/i);
+		expect(await ui.findByRole('alert')).toHaveTextContent(/couldn't undo/i);
 		expect(saved.motivation).toBe('Leave forever');
-		await fireEvent.click(ui.getByRole('button', { name: 'Retry restore' }));
+		await fireEvent.click(cancel);
 	}
 	await flushPendingWrites();
 	expect(saved.motivation).toBe('Find home');
