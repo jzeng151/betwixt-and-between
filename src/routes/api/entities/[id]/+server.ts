@@ -7,7 +7,7 @@ import { lockStory } from '../create.server.js';
 import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import {
-	recomputeAllIntervals,
+	type Db, recomputeAllIntervals,
 	recomputeIntervalsForAct,
 	snapshotActOrdering,
 	chunked,
@@ -24,10 +24,51 @@ import {
 } from '$lib/server/style-validation.js';
 import type { RequestHandler } from './$types';
 
+// Lock the rows in the same order on preview and confirmation. The parent locks
+// also block new foreign keys until DELETE has finished comparing the snapshot.
+async function deletionPreview(tx: Db, storyId: string, id: string) {
+	const fields = { id: entities.id, type: entities.type, name: entities.name, data: sql<string>`${entities.data}::text` };
+	const [entry] = await tx.select(fields).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.id, id))).for('update');
+	if (!entry) error(404, 'Entity not found');
+	const children = entry.type !== 'Act' ? [] : await tx.select(fields).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.parentId, entry.id), eq(entities.type, 'Scene')))
+		.orderBy(entities.id).for('update');
+	const scenes = children.map(({ id, name }) => ({ id, name }));
+	const ids = [entry.id, ...children.map(row => row.id)];
+	const r = relationshipsTable, i = intervalsTable;
+	const anchored = (t: typeof r | typeof i) => or(eq(t.startActId, entry.id), eq(t.endActId, entry.id),
+		inArray(t.startSceneId, ids), inArray(t.endSceneId, ids));
+	const edges = await tx.select().from(r).where(and(eq(r.storyId, storyId),
+		or(inArray(r.fromId, ids), inArray(r.toId, ids), anchored(r)))).orderBy(r.id).for('update');
+	const ranges = await tx.select().from(i).where(and(eq(i.storyId, storyId),
+		or(inArray(i.entityId, ids), anchored(i)))).orderBy(i.id).for('update');
+	// Scene positions are derived. An unanchored fraction is the writer's own boundary.
+	const fraction = (n: number | null, scene: string | null) => n === null || scene ? null : (n % 1).toFixed(9);
+	const bounds = (row: typeof r.$inferSelect | typeof i.$inferSelect) => [row.id, row.startActId, row.startSceneId,
+		row.endActId, row.endSceneId, fraction(row.startPosition, row.startSceneId), fraction(row.endPosition, row.endSceneId)];
+	async function impact(move: boolean) {
+		const gone = new Set(move ? [entry.id] : ids);
+		const linked = edges.filter(e => gone.has(e.fromId) || gone.has(e.toId) || e.startActId === entry.id || e.endActId === entry.id || e.startSceneId === entry.id || e.endSceneId === entry.id);
+		const affected = ranges.filter(iv => gone.has(iv.entityId) || iv.startActId === entry.id || iv.endActId === entry.id || iv.startSceneId === entry.id || iv.endSceneId === entry.id);
+		const content = [storyId, entry, move, move ? ids : children,
+			linked.map(e => [bounds(e), e.fromId, e.toId, e.type, e.label, e.revealedAtPosition]),
+			affected.map(iv => [bounds(iv), iv.entityId])];
+		const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(content)));
+		const token = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+		const links = linked.filter(e => gone.has(e.fromId) || gone.has(e.toId)).length;
+		return { token, links, rescoped: linked.length - links, spans: affected.length };
+	}
+	return { name: entry.name, scenes, cascade: await impact(false), move: await impact(true) };
+}
+
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	if (!isUuid(event.params.id)) error(400, 'Invalid entity ID.');
+	if (event.url?.searchParams.has('deletePreview')) {
+		return json(await db.transaction(tx => deletionPreview(tx, storyId, event.params.id)), { headers: { 'Cache-Control': 'no-store' } });
+	}
 	const [entity] = await db
 		.select()
 		.from(entities)
@@ -151,6 +192,7 @@ export const PATCH: RequestHandler = async (event) => {
 		}
 		if (!Object.keys(updates).length) return entity;
 		const [row] = await tx.update(entities).set(updates).where(and(where, ...checks)).returning();
+		if (!row && expected === undefined) error(404, 'Entity not found');
 		if (!row && expected !== undefined) {
 			const [current] = await tx.select().from(entities).where(where);
 			if (!current) error(404, 'Entity not found');
@@ -198,8 +240,13 @@ export const DELETE: RequestHandler = async (event) => {
 	const requestedTarget = event.url.searchParams.get('moveScenesTo');
 	if (requestedTarget !== null && !isUuid(requestedTarget)) error(400, 'Choose a valid act for the scenes.');
 
-	await db.transaction(async (tx) => {
+	const token = event.url.searchParams.get('deleteToken');
+	const changed = await db.transaction(async (tx) => {
 		await lockStory(tx, storyId);
+		if (token !== null) {
+			const current = await deletionPreview(tx, storyId, event.params.id);
+			if (token !== (requestedTarget ? current.move : current.cascade).token) return json(current, { status: 409 });
+		}
 		const [entity] = await tx.select().from(entities)
 			.where(and(eq(entities.id, event.params.id), eq(entities.storyId, storyId)));
 		if (!entity) error(404, 'Entity not found');
@@ -444,5 +491,5 @@ export const DELETE: RequestHandler = async (event) => {
 		throw err;
 	});
 
-	return new Response(null, { status: 204 });
+	return changed ?? new Response(null, { status: 204 });
 };

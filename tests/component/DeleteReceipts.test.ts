@@ -1,3 +1,6 @@
+import { drizzle } from 'drizzle-orm/pglite';
+import { webcrypto } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { Blob } from 'node:buffer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
@@ -45,6 +48,7 @@ async function route(path: string, init: RequestInit = {}) {
 let send = route;
 beforeEach(async () => {
 	vi.stubGlobal('Blob', Blob);
+	vi.stubGlobal('crypto', webcrypto);
 	db = await createTestDb();
 	storyId = (await seedTestUser(db)).id;
 	({ act0: act, act1: target } = await seedActs(db, storyId));
@@ -436,4 +440,88 @@ it('keeps failed prose copyable through Escape and a stalled check, then finds t
 		read.release();
 		reply.release();
 	}
+});
+
+const preview = async (id: string) => (await route(`/api/entities/${id}?deletePreview=1`)).json();
+const remove = (id: string, token: string, moveTo?: string) => route(`/api/entities/${id}?deleteToken=${token}` +
+	(moveTo ? `&moveScenesTo=${moveTo}` : ''), { method: 'DELETE' });
+const patchEntry = (id: string, changes: unknown) => route(`/api/entities/${id}`, { method: 'PATCH', body: JSON.stringify(changes) });
+
+it('checks the entry, story and choice under the story lock, but accepts legacy deletes', async () => {
+	const other = await seedTestUser(db);
+	const otherAct = (await seedActs(db, other.id)).act0;
+	const path = `/api/entities/${otherAct}?deletePreview=1`;
+	expect((await route(path)).status).toBe(404);
+	const elsewhere = await entry.GET({ url: new URL(path, 'http://localhost'), params: { id: otherAct },
+		locals: { db, user: other } } as never);
+	const before = await preview(act);
+	expect(before.scenes).toEqual([{ id: scene, name: 'River' }]);
+	expect((await remove(act, (await elsewhere.json()).cascade.token)).status).toBe(409);
+	expect((await remove(target, before.cascade.token)).status).toBe(409);
+	expect((await remove(act, before.move.token)).status).toBe(409);
+	expect((await remove(otherAct, before.cascade.token)).status).toBe(404);
+	expect((await route(`/api/entities/${act}?expectedSceneIds=`, { method: 'DELETE' })).status).toBe(409);
+	expect((await route(`/api/entities/${act}?expectedSceneIds=${scene}`, { method: 'DELETE' })).status).toBe(204);
+	expect((await route(`/api/entities/${target}`, { method: 'DELETE' })).status).toBe(204);
+});
+
+it('compares text of scenes being deleted but not moved, and ignores pure reordering', async () => {
+	const [extra] = await db.insert(schema.entities).values({ storyId, type: 'Scene', name: 'Wind', parentId: act, position: 1 }).returning();
+	const before = await preview(act);
+	expect((await patchEntry(scene, { data: { body: 'New page' } })).status).toBe(200);
+	const stale = await remove(act, before.cascade.token);
+	expect(stale.status).toBe(409);
+	const fresh = await stale.json();
+	expect(fresh.move.token).toBe(before.move.token);
+	expect((await patchEntry(extra.id, { position: 0 })).status).toBe(200);
+	expect((await remove(act, fresh.cascade.token)).status).toBe(204);
+});
+
+it('compares link content and fractional ranges, not just their totals or computed positions', async () => {
+	const [link] = await db.insert(schema.relationships).values({ storyId, type: 'other', fromId: scene, toId: target }).returning();
+	const [span] = await db.insert(schema.intervals).values({ storyId, entityId: target, startActId: act, endActId: act,
+		startPosition: 0.25, endPosition: 1 }).returning();
+	const before = await preview(act);
+	expect(before.cascade).toMatchObject({ links: 1, spans: 1 });
+	await db.update(schema.relationships).set({ label: 'New link text' }).where(eq(schema.relationships.id, link.id));
+	const response = await remove(act, before.cascade.token);
+	expect(response.status).toBe(409);
+	const second = await response.json();
+	await db.update(schema.intervals).set({ startPosition: 0.5 }).where(eq(schema.intervals.id, span.id));
+	const newer = await remove(act, second.cascade.token);
+	expect(newer.status).toBe(409);
+	const third = await newer.json();
+	expect((await patchEntry(act, { position: 1 })).status).toBe(200);
+	expect((await remove(act, third.cascade.token)).status).toBe(204);
+});
+
+it.each(['save', 'delete'])('never accepts a racing text save and erases it: %s first', async first => {
+	const before = await preview(act);
+	expect(before.cascade?.token).toBeTruthy();
+	const save = () => patchEntry(scene, { name: 'Surviving revision' });
+	const del = () => remove(act, before.cascade.token);
+	const [a, b] = await Promise.all(first === 'save' ? [save(), del()] : [del(), save()]);
+	const [saved, deleted] = first === 'save' ? [a, b] : [b, a];
+	const result = await route(`/api/entities/${scene}`);
+	if (saved.ok) {
+		expect(deleted.status).toBe(409);
+		expect((await result.json()).name).toBe('Surviving revision');
+	} else {
+		expect(saved.status).toBe(404);
+		expect(deleted.status).toBe(204);
+		expect(result.status).toBe(404);
+	}
+});
+
+it('rejects an obsolete token before any cascade and locks story, entry, scenes and dependents', async () => {
+	const queries: string[] = [];
+	const logged = drizzle(db.$client, { schema, logger: { logQuery: q => queries.push(q) } });
+	const url = new URL(`/api/entities/${act}?deleteToken=obsolete`, 'http://localhost');
+	const result = await entry.DELETE({ url, params: { id: act }, locals: { db: logged, user: { id: storyId } } } as never);
+	expect(result.status).toBe(409);
+	expect((await route(`/api/entities/${scene}`)).status).toBe(200);
+	expect(queries.filter(q => /for update/i.test(q)).map(q => q.match(/from "(\w+)"/)?.[1])).toEqual([
+		'stories', 'entities', 'entities', 'relationships', 'intervals'
+	]);
+	expect(queries.some(q => /^delete/i.test(q))).toBe(false);
 });
