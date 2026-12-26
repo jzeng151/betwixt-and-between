@@ -2995,6 +2995,25 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		expect(projectState(1, rows, [], ctx).cells).toEqual(cells);
 	});
 
+	it('projects pre-story snapshots at zero identically from raw anchors and the GET response', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
+		const cells = [{ x: 1, y: 2, biome: 'plains' }];
+		await currentDb.insert(mapAnchors).values({
+			worldMapId: params.id, tPosition: -1.5, stateJsonb: { regions: [], cells }
+		});
+		const raw = await currentDb.select().from(mapAnchors)
+			.where(eq(mapAnchors.worldMapId, params.id)).orderBy(mapAnchors.tPosition);
+		const { rows } = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const ctx = { allowedFactions: new Map(), allowedRegions: new Set<string>() };
+		expect(raw[0].tPosition).toBe(-Infinity);
+		const expected = projectState(0, raw as Parameters<typeof projectState>[1], [], ctx);
+		expect(expected.cells).toEqual(cells);
+		expect(projectState(0, rows, [], ctx)).toEqual(expected);
+		expect(rows[0].tPosition).toBe(-Number.MAX_VALUE);
+		expect(rows[1].tPosition).toBe(-1.5);
+	});
+
 	it('P1 #3: -Infinity tPosition cursor encodes/decodes cleanly', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		await currentDb.insert(mapAnchors).values({

@@ -11,11 +11,11 @@ export const GET: RequestHandler = async (event) => {
 	const limitRaw = event.url.searchParams.get('limit');
 	const limit = limitRaw != null ? Number(limitRaw) : null;
 	const page = await listMapAnchors(db, storyId, event.params.id, { after, limit });
-	// JSON turns -Infinity into null, which compares like time zero. All authored
-	// times are non-negative. Keep the database value for the cursor only.
+	// JSON turns -Infinity into null, which compares like time zero. Keep the
+	// baseline before all map history and the database value for the cursor.
 	return json({
 		...page,
-		rows: page.rows.map((row) => row.tPosition === -Infinity ? { ...row, tPosition: -1 } : row)
+		rows: page.rows.map((row) => row.tPosition === -Infinity ? { ...row, tPosition: -Number.MAX_VALUE } : row)
 	});
 };
 
