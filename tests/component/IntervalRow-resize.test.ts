@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 import IntervalRow from '$lib/features/timeline/IntervalRow.svelte';
 import type { Interval } from '$lib/features/timeline/intervals-store.js';
 import type { Entity } from '$lib/stores/entities.js';
@@ -219,6 +220,39 @@ describe('IntervalRow resize handles', () => {
 		expect(fetchMock.mock.calls[1][1].body).toContain('"startPosition":0.2');
 		expect(fetchMock.mock.calls[1][1].body).toContain('"endPosition":0.9');
 		await waitFor(() => expect(onLockRelease).toHaveBeenCalledOnce());
+	});
+
+	it('finishes and tracks the last keyboard resize after the timeline unmounts', async () => {
+		const acts = [{ id: 'a', name: 'Setup' }, { id: 'b', name: 'Return' }] as Entity[];
+		const interval = {
+			id: 'in-return', entityId: 'storm', startActId: 'b', endActId: 'b', startPosition: 1, endPosition: 2
+		} as Interval;
+		let release!: () => void;
+		const first = new Promise<void>(resolve => { release = resolve; });
+		const sent: number[] = [];
+		globalThis.fetch = vi.fn(async (_url, options) => {
+			const { endPosition } = JSON.parse(options.body);
+			sent.push(endPosition);
+			if (sent.length === 1) await first;
+			return Response.json({ ...interval, endPosition });
+		});
+		const view = render(IntervalRow, { props: {
+			entity: { id: 'storm', type: 'Event', name: 'Storm' } as Entity,
+			intervals: [interval], idx: 0, trackWidthPx: 200, actCount: 2, acts,
+			scenesByActId: new Map(), colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+			tooltipFor: () => 'Storm · Return', posToFrac: value => value / 2,
+			fracToPos: value => value * 2, pxForRange: () => 100,
+			onLockAcquire: vi.fn(), onLockRelease: vi.fn(), onError: vi.fn()
+		} });
+		const end = view.getByRole('slider', { name: /Interval end/ });
+		for (let i = 0; i < 4; i++) await fireEvent.keyDown(end, { key: 'ArrowLeft' });
+		expect(end).toHaveAttribute('aria-valuenow', '1.6');
+		expect(sent).toEqual([1.9]);
+		view.unmount();
+		const leaving = flushPendingWrites();
+		release();
+		await leaving;
+		expect(sent).toEqual([1.9, 1.6]);
 	});
 
 	it('rebases a queued resize on an overlap-merged response', async () => {

@@ -8,6 +8,7 @@
 -->
 
 <script lang="ts">
+	import { trackWrite } from '$lib/stores/pending-writes.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -276,7 +277,9 @@
 			}
 		})();
 		state.last = request;
-		void request.catch((err) => onError((err as Error).message)).finally(() => {
+		// Each key is committed, even when the window closes between PATCHes.
+		// storyFetch reports failures; keep navigation waiting for the whole queue.
+		void trackWrite(request.catch((err) => onError((err as Error).message))).finally(() => {
 			if (keyboardResizes.get(iv.id)?.last === request) {
 				keyboardResizes.delete(iv.id);
 				onLockRelease();
@@ -306,7 +309,6 @@
 	onDestroy(() => {
 		cancelResize?.();
 		if (translating) onLockRelease();
-		for (const state of keyboardResizes.values()) state.queuedPatch = null;
 	});
 
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
