@@ -4,9 +4,11 @@ import { relationships } from '$lib/stores/relationships.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import NotesSection from '$lib/components/NotesSection.svelte';
+import { _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
 
 afterEach(() => {
   cleanup();
+  _resetPendingCommitRegistry();
   failedWrites.set([]);
   deletionChecks.clear();
   vi.useRealTimers();

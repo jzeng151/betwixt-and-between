@@ -12,6 +12,7 @@ import { GET as entries } from '../../src/routes/api/notes/entries/+server.js';
 import { GET as folders } from '../../src/routes/api/notes/folders/+server.js';
 import { GET as spans } from '../../src/routes/api/intervals/+server.js';
 import { entities } from '$lib/stores/entities.js';
+import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -57,6 +58,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	vi.useRealTimers();
 	cleanup();
+	_resetPendingCommitRegistry();
 	await Promise.allSettled(reads);
 	failedWrites.set([]);
 	vi.unstubAllGlobals();
@@ -99,6 +101,30 @@ it('keeps a moved scene and its failed draft through a 404 and failed refresh', 
 	expect(editor.getByPlaceholderText(/describing this scene/)).toBe(prose);
 	expect(prose).toHaveValue('Keep the river');
 	expect(editor.getByText('Retry')).toBeVisible();
+});
+
+async function parkScene() {
+	const window = render(EntityDetail, { entityId: scene, initialMode: 'edit' });
+	const prose = window.getByPlaceholderText(/describing this scene/);
+	send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{' } : init);
+	await fireEvent.input(prose, { target: { value: 'Only in the parked draft' } });
+	await fireEvent.blur(prose);
+	await window.findByText('Retry');
+	window.unmount();
+	await Promise.allSettled(reads);
+	send = route;
+	expect(requireSavedEntryDrafts).toThrow(/unsaved/);
+}
+
+it.each([true, false])('retires the parked scene draft only for a confirmed cascade: %s', async cascade => {
+	await parkScene();
+	const dialog = await openAct();
+	if (cascade) await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	await fireEvent.click(dialog.getByText('Delete'));
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect((await route(`/api/entities/${scene}`)).status).toBe(cascade ? 404 : 200);
+	if (cascade) expect(requireSavedEntryDrafts).not.toThrow();
+	else expect(requireSavedEntryDrafts).toThrow(/unsaved/);
 });
 
 async function attach(parent: string, name: string) {

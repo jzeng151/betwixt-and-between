@@ -7,6 +7,7 @@ import { intervals as intervalsStore } from '$lib/features/timeline/intervals-st
 import { relationships } from '$lib/stores/relationships.js';
 import { mapPlacements } from '$lib/stores/map-placements.js';
 import { notesStore } from '$lib/stores/notes.js';
+import { retireEntryDrafts } from '$lib/util/pending-commit.js';
 
 export const deletionChecks = new SvelteMap<string, { readonly check?: () => Promise<void> }>();
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -349,6 +350,7 @@ function createEntityStore() {
 		// Fence reads and dependent POSTs started before the deletion.
 		for (const key of gone) {
 			list.remove(key);
+			retireEntryDrafts(entities, key);
 			intervalsStore.removeEntity(key);
 			relationships.removeEntity(key);
 			mapPlacements.removeEntity(key);
