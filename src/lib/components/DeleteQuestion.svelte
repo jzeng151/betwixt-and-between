@@ -38,6 +38,8 @@
 	let error = $state('');
 	const folder = $derived(entity.type === 'Note' && isFolder(entity.data.isFolder));
 	let preview = $state<FolderPreview>();
+	let counted = $state(false);
+	const blocked = $derived(busy || reviewing || (folder ? !preview : !draft && !counted));
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
 	let moveTo = $state('');
@@ -52,11 +54,16 @@
 			return notesStore.previewFolder(entity.id).then(result => preview = result)
 				.catch(() => error = "Couldn't count the notes. Cancel and try again.");
 		}
-		if (entity.type !== 'Act') return;
-		const rows = get(entities);
+		if (draft) return;
+		counted = false;
+		const rows = entity.type === 'Act' ? get(entities) : [];
 		scenes = rows.filter(e => e.type === 'Scene' && e.parentId === entity.id).map(e => e.id);
 		targets = rows.filter(e => e.type === 'Act' && e.id !== entity.id);
 		moveTo = scenes.length ? targets[0]?.id ?? '' : '';
+		return bounded(() => Promise.all([intervals.load(), relationships.load()])).then(result => {
+			if (result) counted = true;
+			else error = "Couldn't count what goes with it. Cancel and try again.";
+		});
 	}
 	onMount(() => { void count(); });
 
@@ -106,7 +113,7 @@
 	}
 
 	async function confirm() {
-		if (busy || reviewing || (folder && !preview)) return;
+		if (blocked) return;
 		busy = true;
 		error = '';
 		const key = `delete-${folder ? 'folder' : entity.type.toLowerCase()}:${entity.id}`;
@@ -129,7 +136,7 @@
 </script>
 
 <div class="shade">
-	<div role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details" tabindex="-1"
+	<div role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details {title}-impact" tabindex="-1"
 		use:focusTrap={{ onEscape: close }}>
 		<strong id={title}>Delete {folder ? 'folder ' : ''}{entity.name}?</strong>
 		{#if folder}
@@ -138,13 +145,13 @@
 					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
 					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
 			{:else if !error}<p id="{title}-details">Counting notes…</p>{/if}
+		{:else if !draft && !counted}
+			{#if !error}<p id="{title}-details" role="status">Counting…</p>{/if}
 		{:else if entity.type === 'Note'}
 			<p id="{title}-details">{draft ? 'This removes the note from this draft.' : 'This deletes the note from the notebook too.'}
 				Cancel in the editor won’t restore it.</p>
 		{:else}
 			<p id="{title}-details">This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
-			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
-			{#if links}<p>Relationships removed: {links}.</p>{/if}
 			{#if scenes.length && targets.length}
 				<select aria-label="Scenes" bind:value={moveTo} disabled={busy || retry}>
 					{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
@@ -152,10 +159,14 @@
 				</select>
 			{:else if scenes.length}<p>The scenes will be deleted too.</p>{/if}
 		{/if}
+		<div id="{title}-impact" aria-live="polite">
+			{#if counted && spans}<p>Timeline intervals affected: {spans}.</p>{/if}
+			{#if counted && links}<p>Relationships removed: {links}.</p>{/if}
+		</div>
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>
 			<button type="button" bind:this={cancel} disabled={busy} onclick={close}>{retry ? 'Close' : 'Cancel'}</button>
-			<button type="button" disabled={busy || reviewing || (folder && !preview)} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
+			<button type="button" disabled={blocked} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
 		</div>
 	</div>
 </div>

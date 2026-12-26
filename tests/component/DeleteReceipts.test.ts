@@ -69,7 +69,9 @@ function edit(id: string) {
 }
 async function openAct() {
 	await fireEvent.click(edit(act).getByText('Delete act'));
-	return within(screen.getByRole('dialog'));
+	const dialog = within(screen.getByRole('dialog'));
+	await waitFor(() => expect(dialog.getByText('Delete')).toBeEnabled());
+	return dialog;
 }
 
 it('keeps a moved scene and its failed draft through a 404 and failed refresh', async () => {
@@ -142,7 +144,7 @@ it.each([true, false])('matches actual removed links and intervals when deleting
 		await db.insert(schema.intervals).values({ storyId, entityId, startActId: target, endActId: target,
 			startPosition: 1, endPosition: 2 });
 	}
-	await Promise.all([entities.load(), relationships.load(), intervals.load()]);
+	await entities.load(); // The Timeline has not been opened.
 	const dialog = await openAct();
 	const select = dialog.getByRole('combobox');
 	const counts = () => ['Relationships removed', 'Timeline intervals affected'].map(label =>
@@ -160,6 +162,65 @@ it.each([true, false])('matches actual removed links and intervals when deleting
 	expect(cascade).toEqual([3, 2]);
 });
 
+it.each(['/api/intervals', '/api/relationships'])('waits for both counts without moving focus: last %s', async last => {
+	await attach(act, 'Log');
+	const [writer] = await db.insert(schema.entities).values({ storyId, type: 'Character', name: 'Cinders' }).returning();
+	await db.insert(schema.intervals).values({ storyId, entityId: writer.id, startActId: act, endActId: act,
+		startPosition: 0, endPosition: 1 });
+	expect(get(intervals)).toHaveLength(0);
+	expect(get(relationships)).toHaveLength(0);
+	const hold = gate();
+	send = async (url, init) => {
+		const reply = await route(url, init);
+		if (url === last) await hold.ready;
+		return reply;
+	};
+	await fireEvent.click(edit(act).getByText('Delete act'));
+	const dialog = screen.getByRole('dialog');
+	const { getByText } = within(dialog);
+	const cancel = getByText('Cancel');
+	cancel.focus();
+	try {
+		expect(dialog).toHaveTextContent('Counting…');
+		await waitFor(() => expect(last === '/api/intervals' ? get(relationships) : get(intervals)).toHaveLength(1));
+		expect(dialog).not.toHaveTextContent(/intervals affected|Relationships removed/);
+		expect(getByText('Delete')).toBeDisabled();
+	} finally { hold.release(); }
+	await waitFor(() => expect(getByText('Delete')).toBeEnabled());
+	expect(dialog).toHaveTextContent('Timeline intervals affected: 1.');
+	expect(dialog).toHaveTextContent('Relationships removed: 1.');
+	expect(cancel).toHaveFocus();
+});
+
+it.each(['failure', 'timeout', 'cancel'])('does not allow a partial act count: %s', async outcome => {
+	const hold = gate();
+	send = async (url, init) => {
+		const reply = await route(url, init);
+		if (url === '/api/intervals') {
+			if (outcome === 'failure') throw new TypeError('lost reply');
+			await hold.ready;
+		}
+		return reply;
+	};
+	if (outcome === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	try {
+		await fireEvent.click(edit(act).getByText('Delete act'));
+		const dialog = within(screen.getByRole('dialog'));
+		expect(dialog.getByText('Delete')).toBeDisabled();
+		if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(30_001);
+		vi.useRealTimers();
+		if (outcome !== 'cancel') {
+			expect(await dialog.findByRole('alert')).toHaveTextContent("Couldn't count what goes with it. Cancel and try again.");
+			hold.release();
+			await Promise.allSettled(reads);
+			expect(dialog.getByText('Delete')).toBeDisabled();
+		}
+		await fireEvent.click(dialog.getByText('Cancel'));
+		expect(screen.queryByRole('dialog')).toBeNull();
+	} finally { hold.release(); }
+	expect((await route(`/api/entities/${act}`)).status).toBe(200);
+});
+
 function gate() {
 	let release!: () => void;
 	const ready = new Promise<void>(resolve => { release = resolve; });
@@ -174,6 +235,8 @@ async function questionFor(note: boolean, move: boolean) {
 		await fireEvent.click(ui.container.querySelector('summary')!);
 		const body = ui.getByPlaceholderText('Write the note…');
 		await fireEvent.click(ui.getByRole('button', { name: 'Remove note' }));
+		await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
+		expect(ui.getByRole('dialog')).toHaveTextContent('Relationships removed: 1.');
 		return { id, body };
 	}
 	edit(scene);
@@ -269,6 +332,7 @@ it('keeps failed prose copyable through Escape and a stalled check, then finds t
 		return route(url, init);
 	};
 	await fireEvent.click(ui.getByRole('button', { name: 'Remove note' }));
+	await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 	try {
 		await fireEvent.click(ui.getByText('Delete'));

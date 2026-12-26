@@ -42,6 +42,7 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
     if (url === '/api/relationships') return Response.json([{ id: 'rel', fromId: note.id, toId: 'host', type: 'note_of' }]);
     if (url === '/api/entities') return Response.json([note]);
+    if (url === '/api/intervals') return Response.json([]);
     if (init?.method === 'PATCH') {
       names.push(JSON.parse(init.body).name);
       if (names.length === 1) return new Response('', { status: 503 });
@@ -87,6 +88,7 @@ async function openRemoval(outcome: string | Promise<Response> = 'ok') {
   const remove = ui.getByRole('button', { name: 'Remove note' });
   remove.focus();
   await fireEvent.click(remove);
+  await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
   return { ui, remove, deletes };
 }
 
@@ -101,6 +103,7 @@ it('warns before removing a character note from the notebook even if editing is 
   expect(deletes).toEqual([]);
   expect(ui.getByText('Rainfall')).toBeVisible();
   await fireEvent.click(remove);
+  await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
   await fireEvent.click(ui.getByText('Delete'));
   expect(deletes).toEqual(['/api/entities/rain']);
   expect(await ui.findByText('No notes yet.')).toBeVisible();
@@ -124,6 +127,7 @@ it('keeps unsaved prose and Retry in the same editor after a refused deletion', 
   await fireEvent.blur(body);
   expect(await ui.findByText('Retry')).toBeVisible();
   await fireEvent.click(remove);
+  await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
   await fireEvent.click(ui.getByText('Delete'));
   await fireEvent.click(await ui.findByText('Close'));
   expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Unpublished prose');

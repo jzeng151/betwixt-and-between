@@ -33,6 +33,7 @@ async function edit(id: string, label: RegExp) {
 	const opener = screen.getByRole('button', { name: label });
 	opener.focus();
 	await fireEvent.click(opener);
+	if (id === act.id) await within(question()).findByText(/This act contains/);
 	return { onClose, opener };
 }
 
@@ -62,7 +63,7 @@ it('counts the scenes in the act editor and offers to move or delete them', asyn
 	expect(opener).toHaveFocus();
 	expect(deletes).toEqual([]);
 	await fireEvent.click(opener);
-	expect(within(question()).getByRole('combobox')).toHaveDisplayValue('Move to Bridge');
+	expect(await within(question()).findByRole('combobox')).toHaveDisplayValue('Move to Bridge');
 	await confirm();
 	await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
 	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=Hidden,River&moveScenesTo=b']);
@@ -202,6 +203,7 @@ it.each([true, false])('returns focus after deleting an act in the Wiki (empty: 
 	render(Wiki, { windowId: 'wiki', entityId: act.id });
 	await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 	await fireEvent.click(screen.getByRole('button', { name: 'Delete act' }));
+	await within(question()).findByText(/This act contains/);
 	await confirm();
 	expect(screen.queryByRole('dialog')).toBeNull();
 	expect(empty ? screen.getByText('Create a character') : screen.getByRole('searchbox')).toHaveFocus();
@@ -272,7 +274,7 @@ it.each([act, folder])('returns focus after Escape in the $name question', async
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method === 'DELETE') deletes.push(url);
-		return Response.json(url === '/api/entities' ? [entry] : preview);
+		return Response.json(url === '/api/entities' ? [entry] : entry === folder ? preview : []);
 	});
 	const { opener } = await edit(entry.id, /Delete (act|folder)/);
 	expect(question()).toContainElement(document.activeElement as HTMLElement);
@@ -326,7 +328,7 @@ it.each(['node', 'menu'])('checks which scenes the Story Graph %s will delete', 
 		await fireEvent.contextMenu(node);
 		await fireEvent.click(await screen.findByText('Delete…'));
 	}
-	expect(document.body).toHaveTextContent(/1 (child )?scene/i);
+	expect(await within(question()).findByText(/1 (child )?scene/i)).toBeVisible();
 	rows.push(scene('Hidden'));
 	await fireEvent.click(within(question()).getByRole('button', { name: /^Delete/ }));
 	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=River']);
