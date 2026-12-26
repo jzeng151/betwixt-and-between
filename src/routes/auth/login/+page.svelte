@@ -12,6 +12,7 @@
 	import symbolReverse from '$lib/assets/springtide/symbol-reverse.svg';
 	import { authClient } from '$lib/auth-client';
 	import { page } from '$app/state';
+	import { isLinkError } from './link-error.js';
 	import type { PageData } from './$types.js';
 
 	// Server-driven Google button visibility (Codex P2 fix). +page.server.ts
@@ -23,25 +24,66 @@
 
 	const theme = getPublicTheme();
 	let field = $state<HTMLInputElement>();
+	let confirmation = $state<HTMLHeadingElement>();
 	let email = $state('');
 	let loading = $state(false);
-	let error = $state('');
+	let error = $derived(isLinkError(page.url.searchParams.get('error'))
+		? 'This sign-in link no longer works. Enter your email to get a new link.'
+		: '');
 	let sent = $state(false);
 	const showGoogle = $derived(data.googleEnabled);
 	const signOutUnconfirmed = $derived(page.url.searchParams.get('signOut') === 'unconfirmed');
 
+	let resent = $state(false);
+	let until = $state(0);
+	let now = $state(0);
+	let limitedAddress = $state('');
+	const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
+	const waiting = $derived(remaining > 0 && (!limitedAddress || limitedAddress === email.toLowerCase()));
+	const warning = $derived(waiting && !limitedAddress
+		? 'Too many requests. Wait for the countdown to end, then try again.'
+		: error);
+
+	// A successful send should not delay a typo correction. A server limit applies to all sends.
+	function waitToSend(seconds: number, address = '') {
+		limitedAddress = address.toLowerCase();
+		now = Date.now();
+		until = now + seconds * 1000;
+	}
+
+	$effect(() => {
+		if (now >= until) return;
+		const timer = setTimeout(() => now = Date.now(), 1000);
+		return () => clearTimeout(timer);
+	});
+
 	async function handleMagicLink(e: Event) {
 		e.preventDefault();
-		if (loading) return;
+		if (loading || waiting) return;
 		loading = true;
 		error = '';
 
 		try {
-			const result = await authClient.signIn.magicLink({ email, callbackURL: '/app' });
-			if (result.error) {
-				error = result.error.message || 'We couldn’t send the link. Try again.';
+			let retryAfter = 0;
+			const result = await authClient.signIn.magicLink({
+				email,
+				callbackURL: '/app',
+				fetchOptions: {
+					onError: ({ response }) => {
+						const headers = response.headers;
+						retryAfter = Number(headers.get('X-Retry-After') ?? headers.get('Retry-After'));
+					}
+				}
+			});
+			if (result.error?.status === 429) {
+				waitToSend(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60);
+			} else if (result.error) {
+				error = 'We couldn’t send the link. Try again.';
 			} else {
+				resent = sent;
 				sent = true;
+				waitToSend(60, email);
+				void tick().then(() => confirmation?.focus());
 			}
 		} catch {
 			error = 'We couldn’t send the link. Try again.';
@@ -52,6 +94,7 @@
 
 	async function changeEmail() {
 		sent = false;
+		error = '';
 		await tick();
 		field?.focus();
 		field?.select();
@@ -82,22 +125,32 @@
 				<p class="error" role="alert">Your workspaces were closed, but sign-out could not be confirmed. You may still be signed in. <a href="/app">Return to the workspace</a> to try again.</p>
 			{/if}
 			{#if sent}
-				<div role="status">
+				<!-- Focus announces the heading and its description; avoid a second live announcement. -->
+				<div role="status" aria-live="off">
 					<MailCheck size={36} strokeWidth={1.5} aria-hidden="true" />
-					<h1>Check your email</h1>
-					<p>Open the link we sent to <strong>{email}</strong> to sign in to your workspace.</p>
+					<h1 bind:this={confirmation} tabindex="-1" aria-describedby="sent-address">Check your email</h1>
+					{#if resent}
+						<p id="sent-address">We sent another link to <strong>{email}</strong>. Open it to sign in.</p>
+					{:else}
+						<p id="sent-address">Open the link we sent to <strong>{email}</strong> to sign in to your workspace.</p>
+					{/if}
 				</div>
-				<button class="text-link" onclick={changeEmail}>Use a different email</button>
+				{#if warning}<p class="error" role="alert">{warning}</p>{/if}
+				<button class="primary" onclick={handleMagicLink} disabled={loading || waiting}>
+					{loading ? 'Sending…' : waiting ? `Resend link in ${remaining}s` : 'Resend link'}
+				</button>
+				<button class="text-link" onclick={changeEmail} disabled={loading}>Use a different email</button>
 			{:else}
 				<h1>Welcome to Betwixt</h1>
 				<p>We’ll email you a link to sign in to your writing workspace. No password needed.</p>
 				<form onsubmit={handleMagicLink}>
 					<label for="email">Email</label>
 					<input id="email" type="email" autocomplete="email" bind:this={field} bind:value={email}
-						placeholder="you@example.com" required disabled={loading} />
-					{#if error}<p class="error" role="alert">{error}</p>{/if}
-					<button class="primary" type="submit" disabled={loading || !email}>
-						<Mail size={18} aria-hidden="true" />{loading ? 'Sending…' : 'Send magic link'}
+						oninput={() => error = ''} placeholder="you@example.com" required disabled={loading} />
+					{#if warning}<p class="error" role="alert">{warning}</p>{/if}
+					<button class="primary" type="submit" disabled={loading || waiting || !email}>
+						<Mail size={18} aria-hidden="true" />
+						{loading ? 'Sending…' : waiting ? `Send magic link in ${remaining}s` : 'Send magic link'}
 					</button>
 				</form>
 				{#if showGoogle}
@@ -162,6 +215,7 @@
 	.error { color: var(--poppy); margin-bottom: 1.25rem; }
 	.error a { display: inline; text-decoration: underline; text-underline-offset: 3px; }
 	.text-link { margin-top: 1.25rem; }
+	[role='status'] { margin-bottom: 1.25rem; }
 	[role='status'] :global(svg) { color: var(--accent); margin-bottom: 1rem; }
 	@media (max-width: 52.5rem) {
 		.login { display: flex; flex-direction: column; }

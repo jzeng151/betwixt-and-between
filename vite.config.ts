@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { availableParallelism } from 'node:os';
+import { setFlagsFromString } from 'node:v8';
 
 const e2e = process.env.BETWIXT_E2E_PGLITE === '1';
 
@@ -23,6 +24,10 @@ export default defineConfig({
 			// inherit it and Vitest would ignore --maxWorkers on the command line.
 			name: 'cap-test-workers',
 			configureVitest({ vitest }) {
+				// PGlite threads can crash during Wasm code GC (nodejs/node#66366).
+				// Remove once our Node 24 builds include the V8 wrapper lifetime fix.
+				if (process.versions.node.startsWith('24.')) setFlagsFromString('--no-wasm-code-gc');
+
 				vitest.config.maxWorkers ??= Math.min(8, Math.max(1, availableParallelism() - 1));
 			}
 		}

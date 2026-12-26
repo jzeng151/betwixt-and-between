@@ -1,4 +1,4 @@
-import type { RelationshipType } from '$lib/server/db/schema.js';
+import type { EntityType, RelationshipType } from '$lib/server/db/schema.js';
 
 /**
  * Whether each relationship type is directed (A → B is meaningful and
@@ -31,3 +31,20 @@ export const DIRECTION: Record<RelationshipType, 'directed' | 'symmetric'> = {
 	note_of: 'directed',
 	part_of: 'directed'
 };
+
+// Check only new links and type changes: older links must remain editable.
+export function allowsRelationship(type: RelationshipType, from: EntityType, to: EntityType): boolean {
+	switch (type) {
+		case 'note_of': return from === 'Note';
+		case 'part_of': return from === 'Location' && to === 'Location';
+		case 'other': return true;
+		// The graph offers these for any two non-note items, even when the
+		// dedicated pickers and the edge reference list narrower combinations.
+		case 'allied_with':
+		case 'rivals':
+		case 'takes_place_at':
+		case 'caused_by':
+		case 'located_at':
+			return from !== 'Note' && to !== 'Note';
+	}
+}

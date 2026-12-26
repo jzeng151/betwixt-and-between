@@ -19,6 +19,6 @@ it('captures projected nodes and suppresses mystery, ghost, and disabled labels 
   expect(captured.nodes.map(n => [n.id, n.x, n.y, n.opacity, n.dashed])).toEqual([['mara', 20, 30, 1, true], ['oren', 240, 60, 0.18, false]]);
   expect(captured.edges.map(e => [e.id, e.label, e.arrow])).toEqual([['ghost', '', true], ['mystery', '', false], ['visible', 'Trust', true]]);
   await view.rerender({ showEdgeLabels: false });
-  expect(view.component.capture().edges.every(e => e.label === '')).toBe(true);
+  expect(view.component.capture().edges.map(e => [e.id, e.label, e.arrow])).toEqual([['ghost', '', true], ['mystery', '', false], ['visible', '', true]]);
   expect(captured.edges.find(e => e.id === 'visible')?.label).toBe('Trust');
 });

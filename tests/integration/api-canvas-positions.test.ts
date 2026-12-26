@@ -74,6 +74,41 @@ describe('/api/canvas-positions PUT', () => {
 		entityId = e.id;
 	});
 
+	it('exports all cards in a layout batch, including an existing card that moved', async () => {
+		const { GET: exportAccount } = await import('../../src/routes/api/export/+server.js');
+		const [other] = await currentDb.insert(entities).values({ storyId: userId, type: 'Character', name: 'Other' }).returning();
+		await route.PUT(mkEvent({ body: { entityId, x: 2, y: 3 } }));
+		const body = [
+			{ entityId, x: -12, y: 30, width: 142, height: 42 },
+			{ entityId: other.id, x: 300, y: 4, width: 142, height: 42 }
+		];
+		expect(await readJson(await route.PUT(mkEvent({ body })))).toHaveLength(2);
+		const snapshot = await readJson(await exportAccount(mkEvent()));
+		expect(snapshot.tables.canvasPositions).toHaveLength(2);
+		for (const row of body) expect(snapshot.tables.canvasPositions).toContainEqual(expect.objectContaining(row));
+	});
+
+	it('accepts 2,000 distinct owned cards but refuses 2,001 before writing', async () => {
+		const cards = await currentDb.insert(entities).values(Array.from({ length: 2001 }, (_, i) => ({
+			storyId: userId, type: 'Character' as const, name: `Card ${i}`
+		}))).returning({ id: entities.id });
+		const body = cards.map(({ id }, x) => ({ entityId: id, x, y: 10, width: 142, height: 42 }));
+		await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		expect(await readJson(await route.GET(mkEvent()))).toEqual([]);
+		const saved = await route.PUT(mkEvent({ body: body.slice(1) }));
+		expect(await readJson(saved)).toHaveLength(2000);
+	});
+
+	it('rejects a mixed-owner batch without changing any card', async () => {
+		const other = await seedTestUser(currentDb);
+		const [foreign] = await currentDb.insert(entities).values({ storyId: other.id, type: 'Character', name: 'Other' }).returning();
+		const row = { entityId, x: 1, y: 2, width: 142, height: 42 };
+		for (const body of [[row, { ...row, entityId: foreign.id }], [row, { ...row, x: 0.2 }], [row, row], Array(2001).fill(row)]) {
+			await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		}
+		expect(await currentDb.select().from(canvasPositions)).toEqual([]);
+	});
+
 	it('inserts a new position when entity has no row', async () => {
 		const res = await route.PUT(
 			mkEvent({ body: { entityId, x: 100, y: 200, width: 300, height: 150 } })
@@ -107,6 +142,22 @@ describe('/api/canvas-positions PUT', () => {
 		expect(rows[0].x).toBe(99);
 		expect(rows[0].y).toBe(88);
 	});
+
+	it('keeps saved dimensions on a move and updates only the requested size', async () => {
+		await route.PUT(mkEvent({ body: { entityId, x: 2, y: 3, width: 142, height: 42 } }));
+		await route.PUT(mkEvent({ body: { entityId, x: -4, y: 5 } }));
+		expect(await readJson(await route.GET(mkEvent()))).toMatchObject([{ x: -4, y: 5, width: 142, height: 42 }]);
+		const resized = await route.PUT(mkEvent({ body: { entityId, width: 250 } }));
+		expect(await readJson(resized)).toMatchObject({ width: 250, height: 42 });
+	});
+
+	it.each([null, { entityId: 'junk' }, { x: 0.5 }, { y: 2147483648 }, { width: '12' }, { height: null }])(
+		'rejects invalid position input %j with 400', async fields => {
+			const body = fields === null ? null : { entityId, ...fields };
+			await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+			expect(await readJson(await route.GET(mkEvent()))).toEqual([]);
+		}
+	);
 
 	it('rejects missing entityId with 400', async () => {
 		await expect(
