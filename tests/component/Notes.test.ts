@@ -550,3 +550,26 @@ it('offers both texts when a saved edit beats the background refresh to the serv
   expect(get(notesStore.saveState)).toBe('saved');
   expect(writes).toEqual([]);
 });
+
+it('does not steal focus when a delayed new note opens', async () => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  await ui.findByText('Opening');
+  const elsewhere = document.createElement('input');
+  document.body.appendChild(elsewhere);
+  let finish!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => { finish = resolve; });
+  vi.mocked(fetch).mockReturnValueOnce(held);
+  try {
+    const create = ui.getByTitle('New note');
+    create.focus();
+    await fireEvent.click(create);
+    elsewhere.focus();
+    finish(Response.json({ ...saved, id: 'new', name: 'Untitled', data: {} }));
+    await ui.findByPlaceholderText('Start writing...');
+    await tick();
+    expect(elsewhere).toHaveFocus();
+  } finally {
+    elsewhere.remove();
+  }
+});

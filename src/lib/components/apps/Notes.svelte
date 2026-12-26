@@ -76,7 +76,8 @@
       {
         label: 'New Note...',
         onSelect: async () => {
-          if (await selectFolder(id)) await addEntryInFolder(id);
+          const opener = document.activeElement;
+          if (await selectFolder(id)) await addEntryInFolder(id, opener);
         }
       },
       {
@@ -166,7 +167,7 @@
   }
 
   // Entries
-  async function addEntryInFolder(folderId: string) {
+  async function addEntryInFolder(folderId: string, opener = document.activeElement) {
     if (folderId !== selectedFolderId || creatingEntry) return;
     const action = navigation;
     creatingEntry = true;
@@ -176,7 +177,10 @@
       if (action === navigation && folderId === selectedFolderId && !selectedEntryId) {
         selectEntry(entry.id);
         await tick();
-        if (selectedEntryId === entry.id && !showNewFolderDialog) bodyInput?.focus();
+        const focus = document.activeElement;
+        if (selectedEntryId === entry.id && !showNewFolderDialog && (focus === opener || focus === document.body)) {
+          bodyInput?.focus();
+        }
       }
     } catch {
       entryCreateError = true;
