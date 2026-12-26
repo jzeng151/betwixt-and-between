@@ -5,6 +5,211 @@ const latest = new Map<symbol | string, Promise<unknown>>();
 const creations = new Map<string, Promise<unknown>>();
 export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string }>>([]);
 
+// Register the entire submission before its fetch starts. storyFetch owns
+// keyed failures, so a refusal unblocks the next save without double reporting.
+export function rowWriteQueue() {
+	const tails = new Map<string, Promise<void>>();
+	return function enqueue<T>(id: string, write: () => Promise<T>): Promise<T> {
+		const prior = tails.get(id) ?? Promise.resolve();
+		const run = prior.then(write);
+		const tail = trackWrite(run.then(() => {}, () => {}));
+		tails.set(id, tail);
+		void tail.then(() => {
+			if (tails.get(id) === tail) tails.delete(id);
+		});
+		return run;
+	};
+}
+
+// A list read can expose a new row before its POST returns. Remember
+// removals only while an overlapping request could still restore that row.
+export function removalHistory() {
+	const observers = new Set<Set<string>>();
+	return {
+		async during<T>(request: (removed: ReadonlySet<string>) => Promise<T>): Promise<T> {
+			const removed = new Set<string>();
+			observers.add(removed);
+			try {
+				return await request(removed);
+			} finally {
+				observers.delete(removed);
+			}
+		},
+		record(id: string) {
+			for (const removed of observers) removed.add(id);
+		}
+	};
+}
+
+// Retry uses the workspace's existing read-only warning, not failedWrites.
+type Reload = () => Promise<void>;
+export const missedReads = writable(new Set<Reload>());
+
+// A list requested before a write was answered cannot decide that row.
+// Keep the writer's result and check once after the last queued write.
+export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (row: T) => T, parents?: (row: T) => string[]) {
+	const store = writable<T[]>([]);
+	const writes = new Set<{ id?: string }>();
+	const reads = new Set<Set<string>>();
+	const removals = removalHistory();
+	let owed = false;
+	let quiet: PromiseWithResolvers<void> | undefined;
+	function beforeRelatedRead() {
+		if (owed) return (quiet ??= Promise.withResolvers<void>()).promise;
+	}
+	function clearWarning() {
+		if (get(missedReads).delete(reload)) missedReads.set(get(missedReads));
+	}
+	function protect(id: string) {
+		removals.record(`edit:${id}`);
+		for (const read of reads) read.add(id);
+	}
+	function check() {
+		owed = true;
+		if (writes.size) return;
+		owed = false;
+		quiet?.resolve();
+		quiet = undefined;
+		return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
+	}
+	function begin(id?: string) {
+		const write = { id };
+		writes.add(write);
+		if (reads.size) owed = true;
+		return (refresh = false) => {
+			if (id) protect(id);
+			writes.delete(write);
+			if (refresh || owed) return check();
+		};
+	}
+	async function read(fetchRows: () => Promise<T[]>) {
+		const protectedIds = new Set<string>();
+		reads.add(protectedIds);
+		if (writes.size) owed = true;
+		try {
+			const rows = await removals.during(async (removed) => (await fetchRows()).filter((row) =>
+				!removed.has(row.id) && !parents?.(row).some((id) => removed.has(`entity:${id}`))));
+			if (!reads.has(protectedIds)) return;
+			// A successful read supersedes outstanding earlier reads. A caller
+			// needn't wait for a later read that hasn't returned yet.
+			for (const read of reads) {
+				reads.delete(read);
+				if (read === protectedIds) break;
+			}
+			install(rows, protectedIds);
+		} finally {
+			reads.delete(protectedIds);
+		}
+	}
+	function install(rows: T[], protectedIds: Set<string>) {
+		const active = new Set([...writes].map((write) => write.id));
+		const keep = get(store).filter((row) => protectedIds.has(row.id) || active.has(row.id));
+		const saved = new Map(keep.map((row) => [row.id, row]));
+		const next: T[] = [];
+		for (const row of rows) {
+			if (protectedIds.has(row.id) || active.has(row.id)) {
+				const current = saved.get(row.id);
+				if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row) : current);
+				saved.delete(row.id);
+			} else next.push(row);
+		}
+		store.set([...next, ...saved.values()]);
+		if (!protectedIds.size && !active.size) clearWarning();
+	}
+	function applyStaged(rows: T[], changes: ReadonlySet<string>) {
+		reset();
+		const ids = new Set([...changes].filter((id) => id.startsWith('edit:')).map((id) => id.slice(5)));
+		install(rows.filter((row) => !parents?.(row).some((id) => changes.has(`entity:${id}`))), ids);
+		if (changes.size || writes.size) void check();
+	}
+	function remove(id: string) {
+		removals.record(id);
+		protect(id);
+	}
+	function removeEntity(id: string) {
+		removals.record(`entity:${id}`);
+		store.update((rows) => rows.filter((row) => !parents?.(row).includes(id)));
+	}
+	function reset() {
+		reads.clear();
+		owed = false;
+		clearWarning();
+	}
+	return { ...store, begin, read, beforeRelatedRead, protect, remove, reset, removeEntity, observe: removals.during, applyStaged };
+}
+
+type Data = Record<string, unknown>;
+
+// Editors submit whole JSON objects, including siblings copied from another
+// optimistic edit. Keep just this change, including explicit key removals.
+function dataEdit(before: Data, after: Data): (base: Data) => Data {
+	const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+	const changes = [...keys].filter((key) => before[key] !== after[key] &&
+		JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+	// The style picker edits individual keys inside the override object.
+	// Clearing the last setting omits `style`. That removes only the keys
+	// visible in the editor, not a setting introduced by a later refresh.
+	const style = changes.includes('style') && (after.style === undefined || typeof after.style === 'object')
+		? dataEdit((before.style ?? {}) as Data, (after.style ?? {}) as Data) : null;
+	const values = Object.fromEntries(changes.map((key) => [key, after[key]]));
+	return (base) => {
+		const result = { ...base, ...values };
+		for (const key of changes) {
+			if (!Object.hasOwn(after, key) || after[key] === undefined) delete result[key];
+		}
+		if (style) {
+			const next = style((base.style ?? {}) as Data);
+			if (Object.keys(next).length) result.style = next;
+			else delete result.style;
+		}
+		return result;
+	};
+}
+
+// Only keep a confirmed base while edits are queued. A refresh can advance
+// that base, but it must not erase local edits or adopt a refused one.
+export function pendingRowEdits<T extends { id: string; data: Data }>() {
+	type Edit = (base: T) => Partial<T>;
+	const rows = new Map<string, { saved: T; edits: Set<Edit> }>();
+	function refresh(row: T): T {
+		const pending = rows.get(row.id);
+		if (!pending) return row;
+		pending.saved = row;
+		let visible = pending.saved;
+		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };
+		return visible;
+	}
+	function queue(visible: T | undefined, patch: Partial<T>) {
+		if (!visible) return { queued: () => false, body: () => patch, finish: (saved?: T) => saved };
+		const { id } = visible;
+		const pending = rows.get(id) ?? { saved: visible, edits: new Set<Edit>() };
+		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data) : null;
+		const edit: Edit = (base) => data ? { ...patch, data: data(base.data ?? {}) } : patch;
+		pending.edits.add(edit);
+		let sent = pending.saved;
+		rows.set(id, pending);
+		return {
+			queued: () => pending.edits.size > 0,
+			body: () => {
+				sent = pending.saved;
+				return edit(sent);
+			},
+			finish(saved?: T) {
+				pending.edits.delete(edit);
+				// A queued full-object save must retain sibling fields seen while
+				// waiting. Apply the confirmed changes, not a copy of the old base.
+				if (saved && pending.edits.size && sent !== pending.saved) {
+					saved = { ...saved, data: dataEdit(sent.data, saved.data)(pending.saved.data) };
+				}
+				const result = refresh(saved ?? pending.saved);
+				if (!pending.edits.size) rows.delete(id);
+				return result;
+			}
+		};
+	}
+	return { queue, refresh };
+}
+
 // Retry identity follows JSON values, independent of object insertion order.
 export function writeRetryKey(operation: string, payload: unknown): string {
 	return `${operation}:${JSON.stringify(payload, (_key, value) =>

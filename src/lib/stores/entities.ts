@@ -1,9 +1,10 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { missedReads, pendingRowEdits, rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
 import { get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 import { relationships } from '$lib/stores/relationships.js';
+import { mapPlacements } from '$lib/stores/map-placements.js';
 import { notesStore } from '$lib/stores/notes.js';
 
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -25,77 +26,63 @@ export type Entity = {
 };
 
 function createEntityStore() {
-	const { subscribe, set, update } = writable<Entity[]>([]);
+	const pending = pendingRowEdits<Entity>();
+	const list = sharedList<Entity>(replaceSnapshot, pending.refresh);
+	const { subscribe, set, update } = list;
+	const deleting = new Set<string>();
+	const enqueue = rowWriteQueue();
 	let loadPromise: Promise<void> | null = null;
-	let rollbackPromise: Promise<void> | null = null;
 	let replacementPromise: Promise<void> | null = null;
 	let mutationRefreshPromise: Promise<void> | null = null;
-	let loadGeneration = 0;
-	// Per-entity update sequence. updateEntity applies an optimistic merge then
-	// installs the PATCH response; without sequencing, two edits to the same row
-	// racing on the wire can land out of order — e.g. a style save and an
-	// adjacent is_asset toggle both send full `data`, and a slow earlier
-	// response reinstalls a server row missing the other edit's field until a
-	// reload (Codex P2, PR #59). Track the newest in-flight seq per id and only
-	// apply the server row / roll back if our call is still the latest for it.
-	let updateSeq = 0;
-	const latestUpdate = new Map<string, number>();
-	// Per-entity PATCH chain. Like the placement store, multiple edits to one
-	// entity's `data` (e.g. a style save then an adjacent is_asset toggle) each
-	// send a full `data` object; the latestUpdate guard only suppresses applying
-	// a stale response locally — it does NOT stop the requests racing on the
-	// wire, so the DATABASE could keep the older `data` and the newer field
-	// disappears on reload (Codex P2). Chain each PATCH behind the prior in-flight
-	// one for the same id so requests reach the API in call order.
-	const updateChains = new Map<string, Promise<unknown>>();
-	function invalidateLoadAfterMutation() {
-		loadGeneration++;
-		loadPromise = null;
-		entityLoadStatus.set(get(entitySnapshotReady) ? 'ready' : 'idle');
+	// The workspace's refresh warning has a read-only Retry action. A saved
+	// move or deletion must not turn into a failed write if a read fails.
+	let snapshotStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+	let relatedRefreshFailed = false;
+	let relatedGeneration = 0;
+	function setSnapshotStatus(status: typeof snapshotStatus) {
+		snapshotStatus = status;
+		entityLoadStatus.set(status === 'ready' && (relatedRefreshFailed || get(missedReads).size) ? 'error' : status);
 	}
-	function markMutationReady() {
-		invalidateLoadAfterMutation();
-		entitySnapshotReady.set(true);
-		entityLoadStatus.set('ready');
+	missedReads.subscribe(() => setSnapshotStatus(snapshotStatus));
+	async function refreshRelated() {
+		const generation = ++relatedGeneration;
+		const results = await Promise.allSettled([intervalsStore.load(), relationships.load()]);
+		if (generation !== relatedGeneration) return;
+		relatedRefreshFailed = results.some((result) => result.status === 'rejected');
+		setSnapshotStatus(snapshotStatus);
 	}
 
-	function load({ fresh = false, rollback = false, replacement = false }: {
-		fresh?: boolean;
-		rollback?: boolean;
-		replacement?: boolean;
-	} = {}): Promise<void> {
-		if (fresh && !rollback && rollbackPromise) {
-			return rollbackPromise.catch(() => {}).then(() => load({ fresh: true, replacement }));
-		}
-		if (fresh && !replacement && replacementPromise) return replacementPromise;
+	function markMutationReady() {
+		entitySnapshotReady.set(true);
+		setSnapshotStatus('ready');
+	}
+
+	function load({ fresh = false, rollback = false, replacement = false } = {}): Promise<void> {
+		if (!replacement && replacementPromise) return replacementPromise;
 		if (loadPromise && !fresh) return loadPromise;
-		const generation = ++loadGeneration;
-		entityLoadStatus.set('loading');
-		const request = (async () => {
+		setSnapshotStatus('loading');
+		const request = list.read(async () => {
 			const res = await storyFetch('/api/entities');
 			if (!res.ok) throw new Error(`entities.load failed: ${res.status} ${await res.text()}`);
-			const data: Entity[] = await res.json();
-			if (generation !== loadGeneration) return;
-			set(data);
-			entitySnapshotReady.set(true);
-			entityLoadStatus.set('ready');
-		})().catch((error) => {
-			if (generation === loadGeneration) entityLoadStatus.set('error');
+			return res.json();
+		}).then(async () => {
+			if (request !== loadPromise) return;
+			loadPromise = null;
+			markMutationReady();
+			if (!fresh) {
+				const retry = [...get(missedReads)].filter((read) => read !== replaceSnapshot);
+				if (relatedRefreshFailed) retry.push(refreshRelated);
+				await Promise.allSettled(retry.map((read) => read()));
+			}
+		}, (error) => {
+			if (request === loadPromise) {
+				loadPromise = null;
+				setSnapshotStatus('error');
+			}
 			throw error;
 		});
 		loadPromise = request;
-		return request.finally(() => {
-			if (loadPromise === request) loadPromise = null;
-		});
-	}
-	function rollbackSnapshot(): Promise<void> {
-		if (rollbackPromise) return rollbackPromise;
-		const request = loadPromise ?? load({ fresh: true, rollback: true });
-		const pending = request.finally(() => {
-			if (rollbackPromise === pending) rollbackPromise = null;
-		});
-		rollbackPromise = pending;
-		return pending;
+		return request;
 	}
 	function replaceSnapshot(): Promise<void> {
 		const request = load({ fresh: true, replacement: true });
@@ -115,54 +102,20 @@ function createEntityStore() {
 		mutationRefreshPromise = pending;
 		return pending;
 	}
-	async function settleSnapshotBeforeCreate(): Promise<boolean> {
-		const pendingRollback = rollbackPromise;
-		let needsFreshSnapshot = loadPromise !== null && !pendingRollback;
-		if (pendingRollback) await pendingRollback.catch(() => { needsFreshSnapshot = true; });
-		const pendingReplacement = replacementPromise;
-		if (pendingReplacement) {
-			needsFreshSnapshot = true;
-			await pendingReplacement.catch(() => {});
-		}
-		if (loadPromise) needsFreshSnapshot = true;
-		markMutationReady();
-		return needsFreshSnapshot;
-	}
-	async function settleSnapshotBeforeMutation(): Promise<boolean> {
-		const pendingGeneration = loadGeneration;
-		let needsFreshSnapshot = false;
-		if (rollbackPromise) await rollbackPromise.catch(() => { needsFreshSnapshot = true; });
-		while (replacementPromise) {
-			needsFreshSnapshot = true;
-			await replacementPromise.catch(() => {});
-		}
-		if (pendingGeneration !== loadGeneration) needsFreshSnapshot = true;
-		invalidateLoadAfterMutation();
-		return needsFreshSnapshot;
-	}
-	function upsertEntities(created: Entity[]) {
-		const byId = new Map(created.map((entity) => [entity.id, entity]));
-		update((all) => {
-			const existing = new Set(all.map((entity) => entity.id));
-			return [
-				...all.map((entity) => byId.get(entity.id) ?? entity),
-				...created.filter((entity) => !existing.has(entity.id))
-			];
-		});
-	}
-
-	/** Install confirmed Notes endpoint writes before their best-effort full refresh. */
+	/** Notes asks for a fresh list after applying its receipt. Preserve any
+	 * EntityDetail write answered while queued reads were settling. */
 	async function applyNoteMutation(mutation: { saved: Entity } | { deletedId: string }) {
-		// Keep unrelated entities from a pending full snapshot, then overlay the confirmed write.
-		while (loadPromise || rollbackPromise || replacementPromise || mutationRefreshPromise) {
-			await Promise.allSettled([loadPromise, rollbackPromise, replacementPromise, mutationRefreshPromise]);
-		}
+		const changed = await list.observe(async (changed) => {
+			await Promise.allSettled([loadPromise, replacementPromise, mutationRefreshPromise]);
+			return changed;
+		});
 		markMutationReady();
 		if ('saved' in mutation) {
-			const current = get({ subscribe }).find((entity) => entity.id === mutation.saved.id);
-			// Another editor may have saved this note while its earlier response waited for a snapshot.
-			if (current && new Date(current.updatedAt).getTime() > new Date(mutation.saved.updatedAt).getTime()) return;
-			upsertEntities([mutation.saved]);
+			if (changed.has(mutation.saved.id) || changed.has(`edit:${mutation.saved.id}`)) return;
+			const row = pending.refresh(mutation.saved);
+			list.protect(row.id);
+			update((all) => all.some((e) => e.id === row.id)
+				? all.map((e) => e.id === row.id ? row : e) : [...all, row]);
 			return;
 		}
 		update((all) => {
@@ -175,8 +128,28 @@ function createEntityStore() {
 					if (entity.parentId && deleted.has(entity.parentId)) deleted.add(entity.id);
 				}
 			} while (deleted.size !== previousSize);
+			for (const id of deleted) list.remove(id);
 			return all.filter((entity) => !deleted.has(entity.id));
 		});
+	}
+
+	function installCreations(created: Entity[], removed: ReadonlySet<string>): boolean {
+		const current = get({ subscribe });
+		const existing = new Set(current.map((row) => row.id));
+		// A refresh may already have shown the new entry and allowed an edit
+		// or deletion. Its POST response predates either of those actions.
+		const added = created.filter((row) => !existing.has(row.id) && !removed.has(row.id) && !deleting.has(row.id));
+		for (const row of created) list.protect(row.id);
+		if (added.length) set([...current, ...added]);
+		markMutationReady();
+		// Only pre-existing siblings can have stale positions. The first act
+		// or the first scenes in an empty act need no extra read.
+		const ids = new Set(created.map((row) => row.id));
+		const parents = new Set(created.filter((row) => row.type === 'Scene').map((row) => row.parentId));
+		const addedAct = created.some((row) => row.type === 'Act');
+		return current.some((row) => !ids.has(row.id) && (
+			(addedAct && row.type === 'Act') || (row.type === 'Scene' && parents.has(row.parentId))
+		));
 	}
 
 	/**
@@ -203,25 +176,26 @@ function createEntityStore() {
 		if (options?.parentId !== undefined) body.parentId = options.parentId;
 		if (options?.position !== undefined) body.position = options.position;
 
-		const res = await storyFetch('/api/entities', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(body)
-		}, { retryKey: options?.retryKey });
-		if (!res.ok) throw new Error(await res.text());
-		const created: Entity = await res.json();
-		const needsFreshSnapshot = await settleSnapshotBeforeCreate();
-		if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
-		upsertEntities([created]);
-		if (options?.notes?.length) {
-			// The response is the confirmed character, not its newly attached notes.
-			// A failed refresh must not invite a second POST for an already saved draft.
-			void Promise.allSettled([refreshAfterMutation(), relationships.load()]);
-		} else if (needsFreshSnapshot) {
-			entitySnapshotReady.set(true);
-			await replaceSnapshot().catch(() => {});
-		}
-		return created;
+		const finish = list.begin();
+		let siblings = false;
+		return list.observe(async (removed) => {
+			const res = await storyFetch('/api/entities', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(body)
+			}, { retryKey: options?.retryKey });
+			if (!res.ok) throw new Error(await res.text());
+			const created: Entity = await res.json();
+			if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
+			siblings = installCreations([created], removed);
+			if (options?.notes?.length) {
+				// The response is the confirmed character, not its newly attached notes.
+				// A failed refresh must not invite a second POST for an already saved draft.
+				siblings = true;
+				void relationships.load().catch(() => {});
+			}
+			return created;
+		}).finally(() => finish(siblings));
 	}
 
 	/**
@@ -239,21 +213,20 @@ function createEntityStore() {
 			position?: number | null;
 		}>
 	): Promise<Entity[]> {
-		const res = await storyFetch('/api/entities/batch', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ entities: items })
-		});
-		if (!res.ok) throw new Error(await res.text());
-		const created: Entity[] = await res.json();
-		const needsFreshSnapshot = await settleSnapshotBeforeCreate();
-		if (created.some((entity) => entity.type === 'Note')) notesStore.invalidateEntries();
-		upsertEntities(created);
-		if (needsFreshSnapshot) {
-			entitySnapshotReady.set(true);
-			await replaceSnapshot().catch(() => {});
-		}
-		return created;
+		const finish = list.begin();
+		let siblings = false;
+		return list.observe(async (removed) => {
+			const res = await storyFetch('/api/entities/batch', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ entities: items })
+			});
+			if (!res.ok) throw new Error(await res.text());
+			const created: Entity[] = await res.json();
+			if (created.some((entity) => entity.type === 'Note')) notesStore.invalidateEntries();
+			siblings = installCreations(created, removed);
+			return created;
+		}).finally(() => finish(siblings));
 	}
 
 	/**
@@ -271,126 +244,74 @@ function createEntityStore() {
 		},
 		retryKey?: string
 	): Promise<Entity> {
-		const optimistic = patch;
-		const seq = ++updateSeq;
-		latestUpdate.set(id, seq);
-		update((all) =>
-			all.map((e) =>
-				e.id === id
-					? {
-							...e,
-							...(optimistic.name !== undefined ? { name: optimistic.name } : {}),
-							...(optimistic.data !== undefined
-								? { data: optimistic.data as Record<string, unknown> }
-								: {}),
-							...(optimistic.parentId !== undefined ? { parentId: optimistic.parentId } : {}),
-							...(optimistic.position !== undefined ? { position: optimistic.position } : {})
-						}
-					: e
-			)
-		);
+		const finish = list.begin(id);
+		const optimistic: Partial<Entity> = {
+			...(patch.name !== undefined ? { name: patch.name } : {}),
+			...(patch.data !== undefined ? { data: patch.data as Entity['data'] } : {}),
+			...(patch.parentId !== undefined ? { parentId: patch.parentId } : {}),
+			...(patch.position !== undefined ? { position: patch.position } : {})
+		};
+		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic);
+		update((all) => all.map((row) => row.id === id ? { ...row, ...optimistic } : row));
 
-		// Serialize the network write behind any in-flight PATCH for this same
-		// entity so requests reach the API in submission order (see updateChains).
-		// The optimistic merge above already ran synchronously, so the UI stays
-		// instant; only the fetch is gated.
-		const prior = updateChains.get(id) ?? Promise.resolve();
-		const run = (async () => {
-			await prior.catch(() => {});
+		const run = enqueue(id, async () => {
 			const res = await storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(patch)
+				body: JSON.stringify(edit.body())
 			}, { retryKey });
 			if (!res.ok) throw new Error(await res.text());
 			return (await res.json()) as Entity;
-		})();
-		// Count queued work before fetch starts. storyFetch tracks keyed failures;
-		// the non-rejecting tail only makes navigation wait for the entire PATCH.
-		updateChains.set(id, trackWrite(run.catch(() => {})));
+		});
 
-		let updated: Entity;
+		let updated: Entity | undefined;
 		try {
 			updated = await run;
 			if (updated.type === 'Note') notesStore.invalidateEntries();
-		} catch (err) {
-			// Only roll back via load() if a newer edit hasn't superseded ours —
-			// otherwise the reload would discard the newer optimistic value too.
-			if (latestUpdate.get(id) === seq) {
-				latestUpdate.delete(id);
-				updateChains.delete(id);
-				await rollbackSnapshot();
-			}
-			throw err;
+		} finally {
+			const visible = edit.finish(updated);
+			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
+			const recovery = finish(!updated && !edit.queued());
+			if (!updated) await recovery;
 		}
-		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
-		// Whether THIS patch was a structural Act/Scene change that the server
-		// recomputes interval bounds for. Captured before the supersede check so a
-		// later non-structural edit (e.g. a rename) can't make us skip the refresh.
-		const wasStructural =
-			(patch.position !== undefined || patch.parentId !== undefined) &&
-			(updated.type === 'Act' || updated.type === 'Scene');
-
-		// If a newer edit to this row was issued meanwhile, don't install our
-		// server row (it would clobber the newer optimistic value). But still
-		// refresh intervals if our patch was structural — the server already
-		// recomputed bounds, and the superseding edit (a rename) won't have, so
-		// the timeline would otherwise stay stale until a full reload (Codex P2).
-		if (latestUpdate.get(id) !== seq) {
-			// Safe to load even if the superseding edit also refreshes: intervals
-			// is a global store with its own loadToken, so concurrent loads can't
-			// clobber a newer view and the latest response wins. Worst case is one
-			// redundant fetch when two structural edits race — never stale data.
-			// Relationships ride along: the server recomputes scene-anchored
-			// caused_by start/end positions on a scene-within-act mutation too
-			// (Slice 5 PR-D), and the graph click-to-jump reads $relationships,
-			// so a stale store would jump to the old scene fraction (Codex P2).
-			const replacement = needsFreshSnapshot ? replaceSnapshot().catch(() => {}) : null;
-			if (wasStructural) await Promise.all([intervalsStore.load(), relationships.load()]);
-			if (replacement) await replacement;
-			return updated;
-		}
-		latestUpdate.delete(id);
-		updateChains.delete(id);
-		update((all) => all.map((e) => (e.id === id ? updated : e)));
-		if (needsFreshSnapshot) await replaceSnapshot().catch(() => {});
-		// Position/parentId changes on Act/Scene cascade to intervals on the
-		// server (sibling reorder + recompute, or scene cross-act move) AND to
-		// scene-anchored relationship positions (Slice 5 PR-D). Keep both stores
-		// in sync so the timeline bars and the graph click-to-jump agree.
-		if (wasStructural) {
-			await Promise.all([intervalsStore.load(), relationships.load()]);
+		// A structural edit recomputes bars and scene-anchored links even
+		// when the writer immediately follows it with a rename.
+		if ((patch.position !== undefined || patch.parentId !== undefined) &&
+			(updated.type === 'Act' || updated.type === 'Scene')) {
+			await list.beforeRelatedRead();
+			await refreshRelated();
 		}
 		return updated;
 	}
 
 	async function deleteEntity(id: string): Promise<void> {
-		const isNote = get({ subscribe }).some((entity) => entity.id === id && entity.type === 'Note');
+		const current = get({ subscribe });
+		const index = current.findIndex((entity) => entity.id === id);
+		const finish = list.begin(id);
+		deleting.add(id);
+		const removed = current[index];
 		update((all) => all.filter((e) => e.id !== id));
-		let res: Response;
 		try {
-			res = await storyFetch(`/api/entities/${id}`, { method: 'DELETE' });
+			const res = await storyFetch(`/api/entities/${id}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error(await res.text());
 		} catch (err) {
-			// Network error before any response — recover the optimistic remove.
-			await rollbackSnapshot();
+			deleting.delete(id);
+			if (removed) update((all) => all.some((row) => row.id === id) ? all : [
+				...all.slice(0, index), removed, ...all.slice(index)
+			]);
+			await finish(true);
 			throw err;
 		}
-		if (!res.ok) {
-			await rollbackSnapshot();
-			throw new Error(await res.text());
-		}
-		if (isNote) notesStore.invalidateEntries();
-		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
-		update((all) => all.filter((e) => e.id !== id));
-		if (needsFreshSnapshot) await replaceSnapshot().catch(() => {});
-		// Server-side delete cascades to intervals (entity_id / start_act_id /
-		// end_act_id are all CASCADE) and recomputes survivor positions for
-		// Act/Scene deletes. It also cascade-deletes relationships on an endpoint
-		// delete and recomputes / re-anchors scene-scoped relationship positions
-		// on an Act delete (incl. ?moveScenesTo). Both stores are separate
-		// writables, so reload both — otherwise survivor bars render at pre-delete
-		// positions and the graph keeps phantom or stale-positioned edges.
-		await Promise.all([intervalsStore.load(), relationships.load()]);
+		deleting.delete(id);
+		list.remove(id);
+		// The server cascades the delete even if a dependent POST response
+		// has not arrived yet. A later refresh alone cannot fence that reply.
+		intervalsStore.removeEntity(id);
+		relationships.removeEntity(id);
+		mapPlacements.removeEntity(id);
+		if (removed?.type === 'Note') notesStore.invalidateEntries();
+		void finish();
+		await refreshRelated();
 	}
 
 	return { subscribe, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
