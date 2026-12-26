@@ -30,8 +30,7 @@
  *      both the old and new parent acts.
  */
 
-import { alias } from 'drizzle-orm/pg-core';
-import { sql, eq, and, isNull, ne, isNotNull, or, inArray, lt, exists } from 'drizzle-orm';
+import { sql, eq, and, isNull, ne, or } from 'drizzle-orm';
 import { entities, intervals } from '../db/schema.js';
 import {
 	POSITION_EPSILON,
@@ -421,46 +420,12 @@ export async function reserveTimelineSlot(
 	return { position, count, renumbered: changes.length > 0 };
 }
 
-
-/** Scene ends follow their scenes; free and frozen dates stay put within their act.
- * Equal dates can be temporary: only discard a copy with identical anchors before the edit. */
-export async function prepareSceneEdit(
-	db: Db, storyId: string, actIds: string[],
-	edit?: { kind: 'delete'; sceneId: string } | { kind: 'reparent'; sourceId: string }
-) {
-	const copy = alias(intervals, 'copy');
-	await db.delete(intervals).where(and(
-		eq(intervals.storyId, storyId),
-		or(
-			and(inArray(intervals.startActId, actIds), isNotNull(intervals.startSceneId)),
-			and(inArray(intervals.endActId, actIds), isNotNull(intervals.endSceneId))
-		),
-		exists(db.select({ id: copy.id }).from(copy).where(and(
-			eq(copy.storyId, storyId), eq(copy.entityId, intervals.entityId), lt(copy.id, intervals.id),
-			eq(copy.startPosition, intervals.startPosition), eq(copy.endPosition, intervals.endPosition),
-			eq(copy.startActId, intervals.startActId), eq(copy.endActId, intervals.endActId),
-			sql`${copy.startSceneId} IS NOT DISTINCT FROM ${intervals.startSceneId}`,
-			sql`${copy.endSceneId} IS NOT DISTINCT FROM ${intervals.endSceneId}`
-		)))
-	));
-	for (const actId of actIds) {
-		const scenes = await orderedScenes(db, storyId, actId);
-		await anchorSceneEdges(db, storyId, actId, scenes, edit?.kind === 'reparent' && edit.sourceId === actId);
-		if (edit?.kind === 'delete') await shrinkSceneSpans(db, storyId, actId, scenes, edit.sceneId);
-	}
-}
-
-function orderedScenes(db: Db, storyId: string, actId: string) {
-	return db.select({ id: entities.id }).from(entities)
-		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
-		.orderBy(entities.position, entities.createdAt);
-}
-
 /** Move an endpoint inward before SET NULL freezes its old fraction. When
  * no other scene is covered, keep the existing frozen-span behaviour. */
-async function shrinkSceneSpans(
-	db: Db, storyId: string, actId: string, scenes: { id: string }[], sceneId: string
-) {
+export async function shrinkSceneSpans(db: Db, storyId: string, actId: string, sceneId: string) {
+	const scenes = await db.select({ id: entities.id }).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
+		.orderBy(entities.position, entities.createdAt);
 	const index = scenes.findIndex(s => s.id === sceneId);
 	if (index < 0) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
@@ -482,25 +447,6 @@ async function shrinkSceneSpans(
 			)
 		));
 	}
-}
-
-/** Pin the outer edge of a one-scene span. When the entire act disappears,
- * its start means the first moved scene, never the start of the destination. */
-async function anchorSceneEdges(
-	db: Db, storyId: string, actId: string, scenes: { id: string }[], movingWholeAct: boolean
-) {
-	if (!scenes.length) return;
-	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
-	await db.update(intervals).set({
-		startSceneId: sql`coalesce(${intervals.startSceneId}, ${scenes[0].id}::uuid)`,
-		endSceneId: sql`coalesce(${intervals.endSceneId}, ${intervals.startSceneId})`
-	}).where(and(sameAct, or(
-		and(movingWholeAct ? isNotNull(intervals.endSceneId) : eq(intervals.endSceneId, scenes[0].id),
-			isNull(intervals.startSceneId),
-			sql`${intervals.startPosition} = floor(${intervals.startPosition})`),
-		and(eq(intervals.startSceneId, scenes[scenes.length - 1].id), isNull(intervals.endSceneId),
-			sql`${intervals.endPosition} = ceil(${intervals.endPosition})`)
-	)));
 }
 
 /** Reparent a scene and refresh both acts in the caller's transaction. */
@@ -528,7 +474,6 @@ export async function moveSceneToAct(
 
 	const oldActId = scene.parentId;
 	newActId = target.id;
-	await prepareSceneEdit(db, storyId, [oldActId, newActId]);
 	const { position } = await reserveTimelineSlot(db, storyId, newActId, newPosition, scene.id);
 	await db.update(entities).set({ parentId: newActId, position })
 		.where(and(eq(entities.id, scene.id), eq(entities.storyId, storyId)));

@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { entities, mapAnchors, worldMaps } from '$lib/server/db/schema.js';
 import { sceneRange } from '$lib/features/timeline/timeline-helpers.js';
 import { isUuid } from '$lib/server/validation.js';
-import { prepareSceneEdit, reserveTimelineSlot } from '$lib/server/intervals/crud.js';
+import { reserveTimelineSlot, shrinkSceneSpans } from '$lib/server/intervals/crud.js';
 import { lockStory } from '../create.server.js';
 import { validateFields } from '../input.server.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -96,7 +96,6 @@ export const PATCH: RequestHandler = async (event) => {
 
 		const reorder = position !== undefined && (entity.type === 'Act' || entity.type === 'Scene');
 		const snapshot = reorder && entity.type === 'Act' ? await snapshotActOrdering(tx, storyId) : undefined;
-		if (reorder && entity.type === 'Scene' && entity.parentId) await prepareSceneEdit(tx, storyId, [entity.parentId]);
 		if (reorder) {
 			if (entity.type === 'Scene' && !entity.parentId) error(400, 'Choose an act for the scene.');
 			const slot = await reserveTimelineSlot(tx, storyId, entity.parentId, position, entity.id);
@@ -179,10 +178,8 @@ export const DELETE: RequestHandler = async (event) => {
 		// lives in the TARGET act, so the other side should follow it there
 		// rather than rescope to prev/next).
 		const movedScenes = new Map<string, number>();
-		if (moveScenesTo && sourceScenes.length) {
-			await prepareSceneEdit(tx, storyId, [entity.id, moveScenesTo], { kind: 'reparent', sourceId: entity.id });
-		} else if (entity.type === 'Scene' && entity.parentId) {
-			await prepareSceneEdit(tx, storyId, [entity.parentId], { kind: 'delete', sceneId: entity.id });
+		if (entity.type === 'Scene' && entity.parentId) {
+			await shrinkSceneSpans(tx, storyId, entity.parentId, entity.id);
 		}
 		let targetSceneCount = 0;
 
@@ -297,14 +294,18 @@ export const DELETE: RequestHandler = async (event) => {
 					const where = and(eq(intervalsTable.id, iv.id), eq(intervalsTable.storyId, storyId));
 					if (endInDeleted && moveScenesTo && start !== undefined) {
 						await tx.update(intervalsTable).set({
-							endActId: moveScenesTo, endSceneId: null,
+							endActId: moveScenesTo,
+							endSceneId: start === targetSceneCount - 1 && Number.isInteger(iv.endPosition) ? iv.startSceneId : null,
 							startPosition: sceneRange(start, targetSceneCount, targetPostIdx).start,
 							endPosition: targetPostIdx + 1
 						}).where(where);
 					} else if (startInDeleted && moveScenesTo && end !== undefined) {
+						// Only the disappearing act's start must follow the first moved scene.
+						const offset = targetSceneCount - sourceScenes.length;
+						const first = Number.isInteger(iv.startPosition) ? sourceScenes[0].id : null;
 						await tx.update(intervalsTable).set({
-							startActId: moveScenesTo, startSceneId: null,
-							startPosition: targetPostIdx,
+							startActId: moveScenesTo, startSceneId: first,
+							startPosition: first ? sceneRange(offset, targetSceneCount, targetPostIdx).start : targetPostIdx,
 							endPosition: sceneRange(end, targetSceneCount, targetPostIdx).end
 						}).where(where);
 					} else if (endInDeleted && prevAct) {

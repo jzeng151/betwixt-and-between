@@ -221,7 +221,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		return row.id;
 	}
 
-	it.each(['first', 'last'])('keeps a one-scene range on the %s scene when moving into a gap', async side => {
+	it.each(['first', 'last'])('keeps an explicitly anchored span on the %s scene when moving into a gap', async side => {
 		const pine = acts.act0, quartz = acts.act1;
 		await scene(pine, 'P1', 0);
 		const p2 = await scene(pine, 'P2', 1);
@@ -232,9 +232,9 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		const id = side === 'first' ? q1 : q2;
 		const iv = await writeInterval(currentDb, {
 			entityId: ellie, startActId: quartz, endActId: quartz,
-			...(side === 'first' ? { endSceneId: id } : { startSceneId: id })
+			startSceneId: id, endSceneId: id
 		}, userId);
-		await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: pine, position: 1 } }));
+		await move(id, pine, 1);
 		const [row] = await currentDb.select().from(intervals);
 		expect(row).toMatchObject({
 			id: iv.id, startActId: pine, endActId: pine, startSceneId: id, endSceneId: id,
@@ -283,22 +283,26 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		]);
 	});
 
-	it.each(['reorder', 'move', 'reparent'])('keeps a destination edge span on its own scene during %s', async action => {
+	it.each(['reorder', 'move', 'reparent', 'create', 'batch'])('keeps the destination act end during %s', async action => {
 		const first = await scene(acts.act0, 'First', 0);
 		const last = await scene(acts.act0, 'Last', 1);
 		const moving = await scene(acts.act1, 'Incoming', 0);
-		await writeInterval(currentDb, {
+		const span = await writeInterval(currentDb, {
 			entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: last
 		}, userId);
 		if (action === 'reparent') {
 			const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
-			await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }));
+			expect((await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))).status).toBe(204);
+		} else if (action === 'create' || action === 'batch') {
+			const body = { type: 'Scene', name: 'New', parentId: acts.act0, position: 2 };
+			const res = action === 'create' ? await POST(mkEvent({ body })) : await batchPost(mkEvent({ body: { entities: [body] } }));
+			expect(res.status).toBe(201);
 		} else {
-			const id = action === 'move' ? moving : first;
-			await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: acts.act0, position: 2 } }));
+			await move(action === 'move' ? moving : first, acts.act0, 2);
 		}
-		const [row] = await currentDb.select().from(intervals);
-		expect(row.endPosition).toBeCloseTo(action === 'reorder' ? 1 / 2 : 2 / 3);
+		expect(await rangeState()).toMatchObject([{
+			id: span.id, startSceneId: last, endSceneId: null, startPosition: action === 'reorder' ? 0 : 1 / 3, endPosition: 1
+		}]);
 	});
 
 	it.each(['earlier', 'later'])('moves a mixed scene and act range %s in the story', async direction => {
@@ -333,6 +337,75 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 	const rangeState = async () => (await currentDb.select().from(intervals).orderBy(intervals.id))
 		.map(({ id, startActId, startSceneId, endActId, endSceneId, startPosition, endPosition }) =>
 			({ id, startActId, startSceneId, endActId, endSceneId, startPosition, endPosition }));
+
+	async function move(id: string, parentId: string, position: number) {
+		const response = await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId, position } }));
+		expect(response.status).toBe(200);
+	}
+
+	it.each([[0, true], [0, false], [2, true], [2, false]] as const)(
+		'restores a split act after moving scene %i away and back (cross-act: %s)', async (index, cross) => {
+			const a = acts.act0;
+			const scenes = [await scene(a, 'S', 0), await scene(a, 'T', 1), await scene(a, 'U', 2)];
+			const whole = await writeInterval(currentDb, { entityId: ellie, startActId: a, endActId: a }, userId);
+			await timeline.splitInterval(currentDb, whole.id, index === 0 ? 2 / 3 : 1 / 3, userId);
+			const before = await rangeState();
+			const target = cross ? acts.act1 : a;
+			await move(scenes[index], target, cross ? 0 : 2 - index);
+			await move(scenes[index], a, index);
+			expect(await rangeState()).toEqual(before);
+		}
+	);
+
+	it.each(['return', 'reparent'])('keeps both act-start and scene-start spans after %s and a later insert', async action => {
+		const a = acts.act0;
+		const s = await scene(a, 'S', 0), u = await scene(a, 'U', 1), t = await scene(a, 'T', 2);
+		const span = await writeInterval(currentDb, { entityId: ellie, startActId: a, endActId: a, endSceneId: t }, userId);
+		await currentDb.insert(intervals).values({ ...span, id: crypto.randomUUID(), startSceneId: t, startPosition: 2 / 3 });
+		const before = await rangeState();
+		await move(s, acts.act1, 0);
+		await move(u, acts.act1, 1);
+		if (action === 'return') {
+			await move(u, a, 0);
+			await move(s, a, 0);
+			expect(await rangeState()).toEqual(before);
+		} else {
+			const url = new URL(`http://localhost/api/entities/${a}?moveScenesTo=${acts.act1}`);
+			expect((await idRoute.DELETE(mkEvent({ params: { id: a }, url }))).status).toBe(204);
+			expect(await rangeState()).toEqual(before.map(row => ({
+				...row, startActId: acts.act1, endActId: acts.act1, startSceneId: t, startPosition: 2 / 3
+			})));
+		}
+		const parentId = action === 'return' ? a : acts.act1;
+		expect((await POST(mkEvent({ body: { type: 'Scene', name: 'New', parentId } }))).status).toBe(201);
+		expect((await rangeState()).map(r => r.id)).toEqual(before.map(r => r.id));
+	});
+
+	it.each([137, 913])('restores mixed anchors in every departure and return order (seed %i)', async seed => {
+		const a = acts.act1;
+		const ids = [await scene(a, 'S', 0), await scene(a, 'T', 1), await scene(a, 'U', 2)];
+		const start = seed === 137;
+		// Keep the scene endpoint on its original side of the fixed endpoint.
+		const target = start ? acts.act0 : acts.act2;
+		const bounds = { startActId: a, endActId: a, ...(start ? { startSceneId: ids[1] } : { endSceneId: ids[1] }) };
+		await writeInterval(currentDb, { ...bounds, entityId: ellie }, userId);
+		const [other] = await currentDb.insert(entities).values({ storyId: userId, type: 'Character', name: 'Other' }).returning();
+		await writeInterval(currentDb, {
+			...bounds, entityId: other.id, ...(start ? { endPosition: 1.875 } : { startPosition: 1.125 })
+		}, userId);
+		const before = await rangeState();
+		const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+		for (const out of orders) for (const back of orders) {
+			for (const [i, j] of out.entries()) {
+				seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+				await move(ids[j], target, seed % (i + 1));
+			}
+			for (const [i, j] of back.entries()) {
+				await move(ids[j], a, back.slice(0, i).filter(k => k < j).length);
+			}
+			expect(await rangeState(), `${out} then ${back}`).toEqual(before);
+		}
+	}, 30000);
 
 	async function fixedAndAttached() {
 		const parentId = acts.act0;
@@ -521,28 +594,12 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			expect(rows.find(r => r.id === range.id)).toMatchObject({ startPosition: 0, endPosition: 1 / 3, endSceneId: null });
 			expect(rows.find(r => r.id !== range.id)).toMatchObject({ startPosition: 0, endPosition: 1 / 3, endSceneId: t });
 		});
-		if (action === 'create scene' || action === 'batch create') {
-			it(`${action}: keeps the original last scene covered once when appending`, async () => {
-				await scene(acts.act0, 'First', 0);
-				const last = await scene(acts.act0, 'Last', 1);
-				const span = await writeInterval(currentDb, {
-					entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: last
-				}, userId);
-				await currentDb.insert(intervals).values({ ...span, id: crypto.randomUUID() });
-				expect((await insert(last, 2)).status).toBe(201);
-				expect(await currentDb.select().from(intervals)).toMatchObject([{
-					startSceneId: last, endSceneId: last, startPosition: 1 / 3, endPosition: 2 / 3
-				}]);
-			});
-			continue;
-		}
+		if (action === 'create scene' || action === 'batch create') continue;
 
 		async function seedMove() {
-			const [s] = await currentDb.insert(entities).values({
-				storyId: userId, name: 'Moving', type: 'Scene', parentId: acts.act1, position: 0
-			}).returning();
+			const id = await scene(acts.act1, 'Moving', 0);
 			return writeInterval(currentDb, {
-				entityId: ellie, startActId: acts.act1, startSceneId: s.id, endActId: acts.act1, endSceneId: s.id
+				entityId: ellie, startActId: acts.act1, startSceneId: id, endActId: acts.act1, endSceneId: id
 			}, userId);
 		}
 
@@ -564,19 +621,6 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			for (const row of rows) expect(row).toMatchObject({
 				startPosition: 0.5, endPosition: 1, startSceneId: row.id === moving.id ? moving.startSceneId : null
 			});
-		});
-
-		it(`${action}: merges only true duplicates and keeps adjacent time spans`, async () => {
-			const moved = await seedMove();
-			const copy = crypto.randomUUID();
-			await currentDb.insert(intervals).values({ ...moved, id: copy });
-			const other = await writeInterval(currentDb, { entityId: ellie, startActId: acts.act2, endActId: acts.act2 }, userId);
-			await insert(moved.startSceneId!);
-			const rows = await currentDb.select().from(intervals).orderBy(intervals.startPosition);
-			expect(rows).toMatchObject([
-				{ startSceneId: moved.startSceneId, endSceneId: moved.endSceneId, startPosition: 0, endPosition: 1 },
-				{ id: other.id, startActId: acts.act2, endActId: acts.act2 }
-			]);
 		});
 
 		it(`${action}: allows a partial overlap without discarding either range`, async () => {
@@ -744,7 +788,11 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		for (const [i, act] of model.entries()) {
 			const count = [2, 3, 7][i];
 			for (let j = 0; j < count; j++) act.scenes.push(await scene(act.id, `S${j}`, j));
-			let span = await writeInterval(currentDb, { entityId: ellie, startActId: act.id, endActId: act.id }, userId);
+			// Both ends explicitly follow scenes. Mixed act/scene anchors have separate round-trip tests.
+			let span = await writeInterval(currentDb, {
+				entityId: ellie, startActId: act.id, endActId: act.id,
+				startSceneId: act.scenes[0], endSceneId: act.scenes[count - 1]
+			}, userId);
 			for (const id of act.scenes) spans.set(id, span.id);
 			await verify(`whole act ${i}`);
 			for (let j = 1; j < count; j++) {

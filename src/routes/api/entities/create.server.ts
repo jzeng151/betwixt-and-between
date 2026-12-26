@@ -5,7 +5,7 @@ import {
 	type Db, recomputeAllIntervals, recomputeIntervalsForAct, snapshotActOrdering,
 	chunked, BULK_UPDATE_CHUNK
 } from '$lib/server/intervals.js';
-import { prepareSceneEdit, reserveTimelineSlot } from '$lib/server/intervals/crud.js';
+import { reserveTimelineSlot } from '$lib/server/intervals/crud.js';
 import { validateParents } from './input.server.js';
 
 // Serialize structural changes even when there are no siblings to lock yet.
@@ -33,7 +33,6 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 	const affectedActs = [...new Set(items.flatMap(item =>
 		item.type === 'Scene' && item.parentId ? [item.parentId.toLowerCase()] : []
 	))];
-	if (affectedActs.length) await prepareSceneEdit(tx, storyId, affectedActs);
 	const rows: (typeof entities.$inferSelect)[] = [];
 	let shiftedActs = false;
 	let refresh = false;
