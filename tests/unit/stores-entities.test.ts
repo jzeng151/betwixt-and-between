@@ -884,6 +884,32 @@ describe('entities.updateEntity', () => {
 		intervalsLoad.mockRestore();
 	});
 
+	it('refreshes a moved act while an unrelated rename has not answered', async () => {
+		const act = entity({ id: 'act', name: 'Act', type: 'Act' });
+		const person = entity({ id: 'other', name: 'Jo' });
+		const pending = Promise.withResolvers<Response>();
+		const related: string[] = [];
+		globalThis.fetch = async (input) => {
+			const url = String(input);
+			if (url === '/api/entities/other') return pending.promise;
+			if (url === '/api/entities/act') return makeResponse({ ...act, position: 2 });
+			if (url === '/api/entities') return makeResponse([act, person]);
+			related.push(url);
+			return makeResponse([]);
+		};
+		await entities.load();
+		const rename = entities.updateEntity('other', { name: 'Kim' });
+		await entities.load();
+		const move = entities.updateEntity('act', { position: 2 });
+		try {
+			await vi.waitFor(() => expect(related).toContain('/api/intervals'), { interval: 1 });
+			await move;
+		} finally {
+			pending.resolve(makeResponse({ ...person, name: 'Kim' }));
+			await Promise.all([rename, move, entities.load()]);
+		}
+	});
+
 	it('starts snapshot recovery before a superseded structural refresh can fail', async () => {
 		const seed = [entity({ id: 'a1', name: 'Act', type: 'Act', data: {} })];
 		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse(seed)) as unknown as typeof fetch;
