@@ -39,7 +39,7 @@
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
-	import { entities } from '$lib/stores/entities.js';
+	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { writeRetryKey } from '$lib/stores/pending-writes.js';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
@@ -250,10 +250,10 @@
 		menu = { kind: 'snapshot', x, y, stageX: local.x, stageY: local.y };
 	}
 
-	function snapshotMoment(t: number): string {
+	function snapshotMoment(t: number, acts: Entity[]): string {
 		if (t === 0) return 'the story start';
-		const acts = getActs($entities);
-		if (t >= acts.length) return `story time ${t}`;
+		if (t === acts.length) return 'the story end';
+		if (t > acts.length) return `story time ${t}`;
 		const label = getSpotlightLabel(t, acts, getScenesByActId($entities));
 		return `${label} (t=${t.toFixed(2)})`;
 	}
@@ -279,9 +279,13 @@
 		// With the playhead off, the picture may be from later in the story.
 		const t = renderedState?.tPosition ?? 0;
 		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
-		const moment = snapshotMoment(tPosition);
+		const acts = getActs($entities);
+		const moment = snapshotMoment(tPosition, acts);
 		const snapshotMapId = mapId;
-		const conflict = `A snapshot already exists for ${moment}. Choose a different moment on the Timeline to save another.`;
+		const nextStep = acts.length
+			? 'Choose a different moment on the Timeline to save another.'
+			: 'Add an act to choose a different moment.';
+		const conflict = `A snapshot already exists for ${moment}. ${nextStep}`;
 		snapshotPending = true;
 		try {
 			// Other map windows can replace these shared rows independently. Check
@@ -350,7 +354,15 @@
 				!('isSynthetic' in row && row.isSynthetic)
 			);
 			if (existing) {
-				if (writeRetryKey('snapshot', existing.stateJsonb) === writeRetryKey('snapshot', stateJsonb)) {
+				// Older pictures omit empty lists and unassigned region links.
+				const saved = {
+					artifacts: [], chains: [], cells: [], strokes: [],
+					...existing.stateJsonb,
+					regions: (existing.stateJsonb.regions ?? []).map((r) => ({
+						locationId: null, faction_id: null, ...r
+					}))
+				};
+				if (writeRetryKey('snapshot', saved) === writeRetryKey('snapshot', stateJsonb)) {
 					flashInfo(`This picture is already saved for ${moment}. Nothing new to save.`);
 				} else {
 					actionError = conflict;

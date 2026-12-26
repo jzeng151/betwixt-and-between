@@ -10,6 +10,7 @@ import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
 import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
 import { projectState, type ProjectionEvent, type RenderedState } from '$lib/features/map/projection.js';
+import * as story from '$lib/story-structure.js';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
 import { fillStroke } from '../helpers/map-test-harness.js';
 
@@ -53,13 +54,13 @@ const baseline = {
 };
 const grass = { x: 1, y: 1, biome: 'Grass' };
 const erased = { ...grass, biome: 'unset' };
-const events: ProjectionEvent[] = [
+const events = [
 	{ id: 'a', tPosition: 1, kind: 'paint_cells', payloadJsonb: { cells: [grass] } },
 	{ id: 'b', tPosition: 2.25, kind: 'paint_cells', payloadJsonb: { cells: [erased, { ...grass, x: 2 }] } },
 	{ id: 'c', tPosition: 2.25, kind: 'paint_stroke', payloadJsonb: fillStroke() },
 	{ id: 'd', tPosition: 2.25, kind: 'paint_stroke', payloadJsonb: fillStroke({ mode: 'erase', textureKey: undefined }) },
 	{ id: 'e', tPosition: 2.25, kind: 'transfer_region', payloadJsonb: { region_id: region.id, new_faction_id: 'blue' } }
-].map((event) => ({ ...event, createdAt: '2026-01-02' }));
+].map((event) => ({ ...event, createdAt: '2026-01-02' })) satisfies ProjectionEvent[];
 
 beforeEach(() => mapAnchorsStore.applyPrefetched(region.mapId, [baseline]));
 
@@ -341,4 +342,40 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 	expect(message).toContain("Couldn't save the snapshot for story time 2.25. Try again.");
 	expect(message).not.toContain(error.message);
 	expect(log).toHaveBeenCalledWith(expect.any(String), error);
+});
+
+it.each<[string, MapAnchor['stateJsonb']]>([
+	['strokes', { regions: baseline.stateJsonb.regions, artifacts: [], chains: [], cells: [grass] }],
+	['owner and location', { regions: [{ region_id: region.id, polygon: region.polygon }] }],
+	['all optional lists', {}]
+])('recognizes a stored snapshot missing %s as already saved', async (_, stateJsonb) => {
+	const saved: MapAnchor = { ...baseline, tPosition: 2.25, stateJsonb };
+	mapAnchorsStore.applyPrefetched(region.mapId, [saved]);
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const regions = saved.stateJsonb.regions?.map((r) => ({ ...region, locationId: r.locationId ?? null })) ?? [];
+	worldMapStore.applyPrefetchedRegions(region.mapId, regions);
+	const props = windowProps('map-a');
+	const { view, snapshot } = await openMap(props.renderedState, props);
+	await snapshot();
+	expect(save).not.toHaveBeenCalled();
+	expect(view.queryByRole('alert')).toBeNull();
+	expect(view.getByRole('status').textContent).toContain('already saved');
+});
+
+it('offers a possible next step for an idle clash without acts', async () => {
+	vi.spyOn(story, 'getActs').mockReturnValue([]);
+	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error('An anchor already exists at this t_position'));
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	const message = view.getByRole('alert').textContent;
+	expect(message).not.toContain('Timeline');
+	expect(message).toMatch(/already exists.*add an act/i);
+});
+
+it('names the exact story end in the confirmation', async () => {
+	vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	playhead.scrubTo(1);
+	const { snapshot, view } = await openMap(projectState(1, [baseline], events, ctx));
+	await snapshot();
+	expect(view.getByRole('status').textContent).toContain('Snapshot saved for the story end');
 });
