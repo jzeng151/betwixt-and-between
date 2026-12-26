@@ -313,14 +313,20 @@
     void loadPositions();
   });
 
-  async function loadPositions() {
-    readFailed = false;
-    await positionsSaved(windowId);
+  async function readPositions() {
     type WinRow = { entityId: string; x: number; y: number; pinned: number };
     const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
     // Only a successful empty read permits a fresh layout.
     if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
-      (r.pinned !== 0 && r.pinned !== 1))) {
+      (r.pinned !== 0 && r.pinned !== 1))) return null;
+    return rows;
+  }
+
+  async function loadPositions() {
+    readFailed = false;
+    await positionsSaved(windowId);
+    const rows = await readPositions();
+    if (!rows) {
       readFailed = true;
       return;
     }
@@ -448,6 +454,7 @@
   //      the user sees their click "do nothing".
   //   2. Between click #1's finally (sets false) and click #2's body
   //      (sets true), the indicator flickered off for a microtask.
+  let layoutReadError = $state('');
   let layoutQueueDepth = $state(0);
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
@@ -459,6 +466,9 @@
     return queuePositions(windowId, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
+        const rows = await readPositions();
+        layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
+        if (!rows) return;
         const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
 
         // Build inputs from the current visible set. Notes excluded as in
@@ -486,17 +496,19 @@
           typeOrder
         });
 
-        if (newPositions.length === 0) return;
-        // Reserve pins and time-filtered cards, not former neighbors still in the position cache.
+        // Reset changes only the canvas. Reserve both positions for pins and
+        // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
+        const fixed = rows.filter(r => displayEntityIds.has(r.entityId) && !movingIds.has(r.entityId))
+          .map(({ entityId: id, x, y }) => ({ id, x, y }));
         const occupied = displayEntities.flatMap(({ id }) => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
           return position ? [position] : [];
         });
-        shiftClearOfOccupied(newPositions, occupied);
+        shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
-        const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
+        const res = !newPositions.length || await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(
@@ -513,7 +525,7 @@
         if (!res) return;
         // Show only saved positions, never over a move made since Apply.
         const updates: Record<string, NodePosition> = {};
-        for (const { id, x, y } of newPositions) {
+        for (const { id, x, y } of [...fixed, ...newPositions]) {
           if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
         }
         currentPositions = { ...currentPositions, ...updates };
@@ -912,7 +924,9 @@
   </div>
 </div>
 
-{#if exportError || positionError}<div class="graph-export-error" role="alert">{exportError || positionError}</div>{/if}
+{#if exportError || positionError || layoutReadError}
+  <div class="graph-export-error" role="alert">{exportError || positionError || layoutReadError}</div>
+{/if}
 {#if graphMenu}<ContextMenu items={graphMenuItems} x={graphMenu.x} y={graphMenu.y} onClose={() => (graphMenu = null)} />{/if}
 
 {#if contextMenu}

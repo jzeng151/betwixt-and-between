@@ -82,23 +82,34 @@ test('a map refresh picks up the new date without replacing the unfinished label
 	expect((await sent).postDataJSON()).toEqual({ label: 'Draft' });
 });
 
-test('Apply leaves room for a filtered card between two pins, including after reload', async ({ page, request }) => {
-	const { fromId, toId, ebb } = await seed(request);
-	async function neighbor(name: string) {
-		const { id } = await (await request.post('/api/entities', { data: { type: 'Character', name } })).json();
-		expect((await request.post('/api/relationships', { data: { fromId, toId: id, type: 'allied_with' } })).ok()).toBe(true);
-		return id;
-	}
-	const pin = await neighbor('Glimmer');
-	const hidden = await neighbor('Cinder');
-	expect((await request.post('/api/intervals', {
-		data: { entity_id: hidden, start_act_id: ebb, end_act_id: ebb }
-	})).ok()).toBe(true);
+async function neighbor(request: APIRequestContext, fromId: string, name: string) {
+	const { id } = await (await request.post('/api/entities', { data: { type: 'Character', name } })).json();
+	expect((await request.post('/api/relationships', { data: { fromId, toId: id, type: 'allied_with' } })).ok()).toBe(true);
+	return id;
+}
+
+async function focusedLayout(page: Page) {
 	const graph = await openGraph(page);
 	await graph.getByRole('button', { name: 'Open Kestrel Character' }).click({ button: 'right' });
 	await page.getByText('Open Focused Graph', { exact: true }).click();
 	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
 	const url = `/api/canvas-positions/window/${await focus.getAttribute('data-window-id')}`;
+	async function apply() {
+		const saved = page.waitForResponse(`${url}/batch`);
+		await focus.getByRole('button', { name: 'Apply layout' }).click();
+		expect((await saved).ok()).toBe(true);
+	}
+	return { focus, url, apply };
+}
+
+test('Apply leaves room for a filtered card between two pins, including after reload', async ({ page, request }) => {
+	const { fromId, toId, ebb } = await seed(request);
+	const pin = await neighbor(request, fromId, 'Glimmer');
+	const hidden = await neighbor(request, fromId, 'Cinder');
+	expect((await request.post('/api/intervals', {
+		data: { entity_id: hidden, start_act_id: ebb, end_act_id: ebb }
+	})).ok()).toBe(true);
+	const { focus, url, apply } = await focusedLayout(page);
 	// Cinder is at the midpoint. A position left by a former neighbor must not block the next row.
 	const fixed = [
 		{ entityId: fromId, x: -300, y: 0, pinned: 1 },
@@ -109,10 +120,25 @@ test('Apply leaves room for a filtered card between two pins, including after re
 	expect((await request.post(`${url}/batch`, { data: [...fixed, { entityId: toId, x: 200, y: 200 }] })).ok()).toBe(true);
 	await page.reload();
 	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(2);
+	const { hide, cinder } = await hideAtReturn(page, focus, 1);
+	await apply();
+	await hide.uncheck();
+	await expect(cinder).toBeVisible();
+	const positions = await (await request.get(url)).json();
+	for (const row of fixed) expect(positions).toContainEqual(expect.objectContaining(row));
+	expect.soft(positions).toContainEqual(expect.objectContaining({ entityId: toId, x: 0, y: 58 }));
+	await page.reload();
+	await expect(focus.locator('.node')).toHaveCount(4);
+	const brine = (await focus.locator('.node').filter({ hasText: 'Brine' }).boundingBox())!;
+	const other = (await cinder.boundingBox())!;
+	expect(brine.y).toBeGreaterThanOrEqual(other.y + other.height);
+});
+
+async function hideAtReturn(page: Page, focus: Locator, appearances: number) {
 	await focus.getByRole('button', { name: 'Maximize' }).click();
 	await page.getByTitle('Timeline', { exact: true }).click();
 	const timeline = page.locator('.window[aria-label="Timeline"]');
-	await expect(timeline.locator('.bar-wrapper')).toHaveCount(1);
+	await expect(timeline.locator('.bar-wrapper')).toHaveCount(appearances);
 	await timeline.locator('.scrub-toggle').click();
 	const rows = timeline.locator('.rows');
 	const box = (await rows.boundingBox())!;
@@ -125,19 +151,77 @@ test('Apply leaves room for a filtered card between two pins, including after re
 	const hide = focus.getByLabel('Hide out of scope');
 	await hide.check();
 	await expect(cinder).toHaveCount(0);
-	const saved = page.waitForResponse(`${url}/batch`);
+	return { hide, cinder };
+}
+
+for (const pinned of [false, true]) {
+	test(`Apply after Reset respects the saved ${pinned ? 'pin' : 'hidden neighbors'} on reload`, async ({ page, request }) => {
+		const { fromId, toId, ebb } = await seed(request);
+		const cinder = pinned ? null : await neighbor(request, fromId, 'Cinder');
+		const { focus, url, apply } = await focusedLayout(page);
+		const settings = focus.getByRole('button', { name: 'Toggle layout settings' });
+		const kestrel = focus.locator('.node-shell').filter({ hasText: 'Kestrel' });
+		const brine = focus.locator('.node-shell').filter({ hasText: 'Brine' });
+		const fixed = pinned ? { entityId: fromId, x: 320, y: 258, pinned: 1 } : { entityId: toId, x: 0, y: 0, pinned: 0 };
+		const stored = async () => (await request.get(url)).json();
+		if (pinned) {
+			expect((await request.post(`${url}/batch`, { data: [fixed, { entityId: toId, x: 50, y: 50 }] })).ok()).toBe(true);
+		} else {
+			await settings.click();
+			await apply();
+			for (const entity_id of [toId, cinder]) {
+				expect((await request.post('/api/intervals', { data: { entity_id, start_act_id: ebb, end_act_id: ebb } })).ok()).toBe(true);
+			}
+		}
+		expect(await stored()).toContainEqual(expect.objectContaining(fixed));
+		await page.reload();
+		if (pinned) {
+			await expect(kestrel.getByLabel('Pinned')).toBeVisible();
+			await focus.getByRole('button', { name: 'Maximize' }).click();
+			await settings.click();
+		} else {
+			await hideAtReturn(page, focus, 2);
+			await expect(focus.locator('.node')).toHaveCount(1);
+		}
+		await focus.getByRole('button', { name: 'Reset view' }).click();
+		await expect(kestrel).toHaveCSS('top', '200px');
+		expect(await stored()).toContainEqual(expect.objectContaining(fixed));
+		await apply();
+		if (pinned) {
+			await expect(kestrel).toHaveCSS('top', '258px');
+			// The first layout must clear both the reset pin and its saved position.
+			const y = await brine.evaluate(card => (card as HTMLElement).offsetTop);
+			for (const top of [200, 258]) expect(Math.abs(y - top)).toBeGreaterThanOrEqual(42);
+			await apply();
+		} else await focus.getByLabel('Hide out of scope').uncheck();
+		const after = await stored();
+		expect(after).toContainEqual(expect.objectContaining(fixed));
+		expect.soft(after).not.toContainEqual(expect.objectContaining({ ...fixed, entityId: pinned ? toId : fromId, pinned: 0 }));
+		for (const row of after) {
+			const card = focus.locator('.node-shell').filter({ has: page.locator(`[data-entity-id="${row.entityId}"]`) });
+			await expect.soft(card).toHaveCSS('left', `${row.x}px`);
+			await expect.soft(card).toHaveCSS('top', `${row.y}px`);
+		}
+		await page.reload();
+		const a = (await kestrel.boundingBox())!;
+		const b = (await brine.boundingBox())!;
+		expect(Math.abs(a.y - b.y)).toBeGreaterThanOrEqual(a.height);
+	});
+}
+
+test('Apply refuses to write when it cannot read the saved positions', async ({ page, request }) => {
+	await seed(request);
+	const { focus, url, apply } = await focusedLayout(page);
+	await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
+	await page.route(url, route => route.abort(), { times: 1 });
+	const writes: string[] = [];
+	page.on('request', req => { if (req.url().endsWith(`${url}/batch`)) writes.push(req.method()); });
 	await focus.getByRole('button', { name: 'Apply layout' }).click();
-	expect((await saved).ok()).toBe(true);
-	await hide.uncheck();
-	await expect(cinder).toBeVisible();
-	const positions = await (await request.get(url)).json();
-	for (const row of fixed) expect(positions).toContainEqual(expect.objectContaining(row));
-	expect.soft(positions).toContainEqual(expect.objectContaining({ entityId: toId, x: 0, y: 58 }));
-	await page.reload();
-	await expect(focus.locator('.node')).toHaveCount(4);
-	const brine = (await focus.locator('.node').filter({ hasText: 'Brine' }).boundingBox())!;
-	const other = (await cinder.boundingBox())!;
-	expect(brine.y).toBeGreaterThanOrEqual(other.y + other.height);
+	await expect(focus.getByRole('alert')).toContainText('Could not save graph positions');
+	expect(writes).toEqual([]);
+	expect(await (await request.get(url)).json()).toEqual([]);
+	await apply();
+	await expect(focus.getByRole('alert')).toHaveCount(0);
 });
 
 async function connect(graph: Locator) {
