@@ -1,5 +1,8 @@
 <script module lang="ts">
-	import { deletionChecks } from '$lib/stores/entities.js';
+	import { deletionChecks, entities, type Entity } from '$lib/stores/entities.js';
+	import { notesStore, type FolderPreview } from '$lib/stores/notes.js';
+	import { hasEntryDraft } from '$lib/util/pending-commit.js';
+	export const hasUnsavedChanges = (id: string) => notesStore.drafts.has(id) || hasEntryDraft(entities, id);
 	// Keep the mounted draft selectable. View mode would show the last saved text.
 	export const protectDraft = (id: string) => (node: HTMLElement) => {
 		if (!deletionChecks.has(id)) return;
@@ -18,17 +21,15 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { notesStore, type FolderPreview } from '$lib/stores/notes.js';
 	import { get } from 'svelte/store';
 	import { focusTrap } from '$lib/actions/focus-trap.js';
-	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
 	import { trackWrite } from '$lib/stores/pending-writes.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 
-	const { entity, onCancel, onDeleted, draft = false }: {
-		entity: Entity; draft?: boolean; onCancel: () => void; onDeleted: () => void;
+	const { entity, onCancel, onDeleted, draft = false, renaming = false }: {
+		entity: Entity; draft?: boolean; renaming?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
 	let cancel = $state<HTMLButtonElement>();
@@ -162,6 +163,10 @@
 		<div id="{title}-impact" aria-live="polite">
 			{#if counted && spans}<p>Timeline intervals affected: {spans}.</p>{/if}
 			{#if counted && links}<p>Relationships removed: {links}.</p>{/if}
+			{#if draft || renaming || hasUnsavedChanges(entity.id) || preview?.notes.some(hasUnsavedChanges)}<p>This includes unsaved changes.</p>{/if}
+			{#each $entities.filter(row => row.type === 'Scene' && removed.has(row.id) && hasUnsavedChanges(row.id)) as scene}
+				<p>Unsaved changes in "{scene.name}" are deleted too.</p>
+			{/each}
 		</div>
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>

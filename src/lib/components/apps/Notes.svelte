@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hasUnsavedChanges } from '../DeleteQuestion.svelte';
   import { deletionChecks } from '$lib/stores/entities.js';
   import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
@@ -352,6 +353,7 @@
                 <span>{countError}</span> <button onclick={() => countFolder(folder.id)}>Try again</button>
               {:else if preview}
                 <span>Delete "{folder.name}" and the {preview.notes.length} {preview.notes.length === 1 ? 'note' : 'notes'} inside?</span>
+                {#if preview.notes.some(hasUnsavedChanges)}This includes unsaved changes.{/if}
                 {#if preview.folders.length}Subfolders also deleted: {preview.folders.length}.{/if}
                 {#if preview.others.length}Other items also deleted: {preview.others.length}.{/if}
               {:else}Counting notes…{/if}
@@ -480,8 +482,10 @@
             >&times;</button>
           </div>
           {#if confirmDeleteEntryId === entry.id}
-            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${entry.name}?`}>
-              <span>Delete "{entry.name}"?</span>
+            {@const name = notesStore.drafts.get(entry.id)?.name ?? entry.name}
+            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${name}?`}>
+              <span>Delete "{name}"?{name !== entry.name ? ` It is saved as "${entry.name}".` : ''}</span>
+              {#if hasUnsavedChanges(entry.id)}<span>This includes unsaved changes.</span>{/if}
               <div class="confirm-delete-actions">
                 <button class="confirm-btn cancel" disabled={deletingEntry} onclick={() => (confirmDeleteEntryId = null)}>Cancel</button>
                 <button class="confirm-btn delete" disabled={deletingEntry} onclick={() => removeEntry(entry.id)}>Delete</button>

@@ -45,7 +45,7 @@
 	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
-	import DeleteQuestion, { isFolder, protectDraft } from './DeleteQuestion.svelte';
+	import DeleteQuestion, { hasUnsavedChanges, isFolder, protectDraft } from './DeleteQuestion.svelte';
 	let questionFor = $state<string>();
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
@@ -454,6 +454,7 @@
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{entity.name}</strong>?
+						{#if hasUnsavedChanges(entity.id)}This includes unsaved changes.{/if}
 					</span>
 					<div class="delete-confirm-btns">
 						<button

@@ -174,7 +174,7 @@
 	{/if}
 	{#if removing && !readOnly}
 		{@const note = removing}
-		<DeleteQuestion entity={note} draft={!!draft} onCancel={() => removing = undefined} onDeleted={() => removed(note.id)} />
+		<DeleteQuestion entity={note} draft={!!draft} renaming={renames.has(note.id)} onCancel={() => removing = undefined} onDeleted={() => removed(note.id)} />
 	{/if}
 	{#if createError}<p class="notes-error">{createError}</p>{/if}
 </section>

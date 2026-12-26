@@ -79,6 +79,10 @@ function fieldKey(id: string, field?: string) {
 	return `entity:${id}:${field === undefined ? 'name' : `data:${field}`}`;
 }
 
+export function hasEntryDraft(entities: EntityStore, id: string) {
+	return [...drafts.values()].some(({ owner }) => owner.entities === entities && owner.id === id);
+}
+
 export function retireEntryDrafts(entities: EntityStore, id: string) {
 	for (const [key, { owner }] of drafts) {
 		if (owner.entities !== entities || owner.id !== id) continue;

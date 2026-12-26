@@ -8,6 +8,9 @@ import * as schema from '$lib/server/db/schema.js';
 import * as entry from '../../src/routes/api/entities/[id]/+server.js';
 import { GET as list } from '../../src/routes/api/entities/+server.js';
 import { GET as edges } from '../../src/routes/api/relationships/+server.js';
+import { notesStore } from '$lib/stores/notes.js';
+import { GET as folderPreview } from '../../src/routes/api/notes/folders/[id]/+server.js';
+import { PATCH as saveNote } from '../../src/routes/api/notes/entries/[id]/+server.js';
 import { GET as entries } from '../../src/routes/api/notes/entries/+server.js';
 import { GET as folders } from '../../src/routes/api/notes/folders/+server.js';
 import { GET as spans } from '../../src/routes/api/intervals/+server.js';
@@ -27,7 +30,8 @@ async function route(path: string, init: RequestInit = {}) {
 	const url = new URL(path, 'http://localhost');
 	const method = init.method ?? 'GET';
 	const handler = path === '/api/entities' ? list : path === '/api/relationships' ? edges
-		: path === '/api/notes/entries' ? entries : path === '/api/notes/folders' ? folders
+		: url.pathname === '/api/notes/entries' ? entries : path === '/api/notes/folders' ? folders
+		: path.startsWith('/api/notes/folders/') ? folderPreview : path.startsWith('/api/notes/entries/') ? saveNote
 		: path === '/api/intervals' ? spans : method === 'DELETE' ? entry.DELETE : method === 'PATCH' ? entry.PATCH : entry.GET;
 	try {
 		return await handler({ url, request: new Request(url, init), params: { id: url.pathname.split('/').at(-1) },
@@ -57,8 +61,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.useRealTimers();
+	send = route;
 	cleanup();
 	_resetPendingCommitRegistry();
+	await notesStore.flushDrafts();
 	await Promise.allSettled(reads);
 	failedWrites.set([]);
 	vi.unstubAllGlobals();
@@ -105,6 +111,74 @@ it('keeps a moved scene and its failed draft through a 404 and failed refresh', 
 	expect(editor.getByText('Retry')).toBeVisible();
 });
 
+it.each(['act', 'scene'])('warns about an unsaved edit in the %s being deleted', async type => {
+	const editor = edit(type === 'act' ? act : scene);
+	const body = editor.getByPlaceholderText(/Tell .*story/);
+	send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{' } : init);
+	await fireEvent.input(body, { target: { value: 'Not stored yet' } });
+	await fireEvent.blur(body);
+	await editor.findByText('Retry');
+	await fireEvent.click(editor.getByText(`Delete ${type}`));
+	expect(await editor.findByText(/This includes unsaved changes/)).toBeVisible();
+	await fireEvent.click(editor.getAllByText('Cancel').at(-1)!);
+	expect(body).toHaveValue('Not stored yet');
+});
+
+it('identifies a failed attached title even though it did not reach storage', async () => {
+	const id = await attach(act, 'Before');
+	await Promise.all([entities.load(), relationships.load()]);
+	const ui = render(NotesSection, { entityId: act });
+	send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{' } : init);
+	await fireEvent.click(ui.getByRole('button', { name: 'Rename' }));
+	const title = ui.getByDisplayValue('Before');
+	await fireEvent.input(title, { target: { value: 'Unpublished' } });
+	await fireEvent.keyDown(title, { key: 'Enter' });
+	await ui.findByRole('alert');
+	await fireEvent.click(ui.getByRole('button', { name: 'Remove note' }));
+	await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
+	expect(ui.getByRole('dialog')).toHaveTextContent('This includes unsaved changes.');
+	expect((await (await route(`/api/entities/${id}`)).json()).name).toBe('Before');
+});
+
+it.each(['rename', 'body only', 'folder', 'Home'])('identifies an unsaved notebook draft after reopening: %s', async choice => {
+	const [folder] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Drafts', data: { isFolder: true } }).returning();
+	const [note] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Discarded scraps', parentId: folder.id }).returning();
+	await entities.load();
+	const notebook = render(Notes, { entryId: note.id });
+	const body = await notebook.findByLabelText('Note body');
+	send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{"body":false}' } : init);
+	if (choice === 'rename') await fireEvent.input(notebook.getByPlaceholderText('Entry title'), { target: { value: 'Final chapter outline' } });
+	await fireEvent.input(body, { target: { value: 'This is the only copy' } });
+	expect(await notesStore.flushDrafts()).toBe(false);
+	await notebook.findByText(/Couldn't save/);
+	notebook.unmount();
+	await notesStore.flushDrafts();
+	if (choice === 'Home') {
+		await fireEvent.click(edit(folder.id).getByText('Delete folder'));
+		await screen.findByText(/Also deleted: 1 note/);
+	} else {
+		const ui = render(Notes);
+		const folderName = await ui.findByText('Drafts');
+		if (choice === 'folder') {
+			await fireEvent.contextMenu(folderName);
+			await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
+			await ui.findByText(/Delete "Drafts" and the 1 note/);
+		} else {
+			await fireEvent.click(folderName);
+			await fireEvent.click(await ui.findByTitle('Delete entry'));
+			const question = ui.getByRole('group');
+			expect(question).toHaveTextContent(choice === 'rename'
+				? 'Delete "Final chapter outline"? It is saved as "Discarded scraps".' : 'Delete "Discarded scraps"?');
+			expect(question).toHaveTextContent('This includes unsaved changes.');
+			if (choice !== 'rename') expect(question).not.toHaveTextContent('saved as');
+		}
+	}
+	expect(document.body).toHaveTextContent('This includes unsaved changes.');
+	await fireEvent.click(screen.getAllByText('Cancel').at(-1)!);
+	expect(notesStore.drafts.get(note.id)?.body).toBe('This is the only copy');
+	expect((await (await route(`/api/entities/${note.id}`)).json()).name).toBe('Discarded scraps');
+});
+
 async function parkScene() {
 	const window = render(EntityDetail, { entityId: scene, initialMode: 'edit' });
 	const prose = window.getByPlaceholderText(/describing this scene/);
@@ -121,7 +195,13 @@ async function parkScene() {
 it.each([true, false])('retires the parked scene draft only for a confirmed cascade: %s', async cascade => {
 	await parkScene();
 	const dialog = await openAct();
-	if (cascade) await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	expect(dialog.queryByText(/unsaved changes/i)).toBeNull();
+	await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	expect(dialog.getByText('Unsaved changes in "River" are deleted too.')).toBeVisible();
+	if (!cascade) {
+		await fireEvent.change(dialog.getByRole('combobox'), { target: { value: target } });
+		expect(dialog.queryByText(/unsaved changes/i)).toBeNull();
+	}
 	await fireEvent.click(dialog.getByText('Delete'));
 	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 	expect((await route(`/api/entities/${scene}`)).status).toBe(cascade ? 404 : 200);
@@ -335,6 +415,7 @@ it('keeps failed prose copyable through Escape and a stalled check, then finds t
 	await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 	try {
+		expect(ui.getByRole('dialog')).toHaveTextContent('This includes unsaved changes.');
 		await fireEvent.click(ui.getByText('Delete'));
 		await committed.ready;
 		await vi.advanceTimersByTimeAsync(30_001);
