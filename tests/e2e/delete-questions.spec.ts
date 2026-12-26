@@ -47,7 +47,7 @@ test('a second tab’s saved prose survives a question already open in the first
 		await tab.locator('.entity-detail-host').getByRole('button', { name: 'Edit', exact: true }).click();
 	}
 	await page.getByRole('button', { name: 'Delete act', exact: true }).click();
-	const dialog = page.getByRole('dialog');
+	const dialog = page.getByRole('dialog', { name: 'Delete Gullspine?' });
 	const remove = dialog.getByRole('button', { name: 'Delete', exact: true });
 	await expect(remove).toBeEnabled();
 	const body = other.getByPlaceholder(/Tell Gullspine/);

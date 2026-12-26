@@ -46,7 +46,10 @@ for (const width of [1440, 320]) {
     await target(graph.getByRole('button',{name:'Connect node'}));
     await target(del);
     await del.click();
-    await expect(del).toHaveAttribute('title','Click again to confirm delete');
+    const question = graph.getByRole('dialog',{name:'Delete Knight?'});
+    await expect(question.getByRole('button',{name:'Delete',exact:true})).toBeEnabled();
+    await question.getByRole('button',{name:'Cancel'}).click();
+    await expect(question).toBeHidden();
     await node.click({button:'right'});
     await page.getByRole('menuitem',{name:'Recolor…'}).click();
     const swatches = page.locator('.entity-color-popover .swatch');

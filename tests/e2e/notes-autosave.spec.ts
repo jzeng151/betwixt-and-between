@@ -129,7 +129,9 @@ test('keyboard deletion shows the focused button and asks before removing the no
     await cancel.press('Enter');
     expect((await request.get(url)).status()).toBe(200);
     await remove.press('Space');
-    await notes.getByRole('button', { name: 'Delete', exact: true }).press('Enter');
+    const confirm = notes.getByRole('button', { name: 'Delete', exact: true });
+    await expect(confirm).toBeEnabled();
+    await confirm.press('Enter');
     await expect(notes.getByText(entry.name, { exact: true })).toHaveCount(0);
     expect((await request.get(url)).status()).toBe(404);
   } finally {
