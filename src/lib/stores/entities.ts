@@ -235,12 +235,12 @@ function createEntityStore() {
 		}).finally(() => finish(siblings));
 	}
 
+	type Expected = { name?: string; data?: Record<string, string | null> };
 	/**
 	 * Patch an entity. Locked 2026-04-29 — patch type now accepts
 	 * `parentId` and `position` (D19/Issue 13A). Optimistic update applies
 	 * all fields immediately; rollback via load() on !res.ok.
 	 */
-	type Expected = { name?: string; data?: Record<string, string | null> };
 	async function updateEntity(
 		id: string,
 		patch: {
@@ -265,7 +265,7 @@ function createEntityStore() {
 
 		let conflict = false;
 		const controller = expected && new AbortController();
-		let timer: ReturnType<typeof setTimeout>;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		const run = enqueue(id, async () => {
 			const base = expected && await expected;
 			const body = { ...edit.body(), expected: base };
@@ -294,7 +294,7 @@ function createEntityStore() {
 			if (updated.type === 'Note') notesStore.invalidateEntries();
 			if (conflict) throw Object.assign(new Error('This entry changed elsewhere.'), { current: updated });
 		} finally {
-			clearTimeout(timer!);
+			clearTimeout(timer);
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
 			const recovery = finish(!updated && !edit.queued());

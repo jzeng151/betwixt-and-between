@@ -61,7 +61,8 @@ function dropDraft(key: string) {
 	drafts.delete(key);
 	if (!drafts.size && typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 	const { entities, id, field } = draft.owner;
-	if (!('id' in entities)) failedWrites.update(all => all.filter(f => f.retryKey !== fieldKey(id, field)));
+	const retryKey = 'id' in entities ? key : fieldKey(id, field);
+	failedWrites.update(all => all.filter(f => f.retryKey !== retryKey));
 }
 
 type EntityStore = ReturnType<typeof editorEntities>;
@@ -119,7 +120,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 	const textOf = (entry?: Entity) => field === undefined ? entry?.name ?? '' : String(entry?.data[field] ?? '');
 	const row = confirmedRow(entities, id);
 
-	async function commitNow(submit?: SubmitField): Promise<void> {
+	async function commitNow(submit?: SubmitField, choosing = false): Promise<void> {
 		const draft = drafts.get(key);
 		if (!draft) return;
 		const { state, value, base } = draft;
@@ -145,28 +146,28 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			else await entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
 				expected.then(text => ({ data: { [field]: text } })));
 		}
-		const done = write().then(() => finish(), error => finish(error));
+		const done = write().then(() => finish(true), error => finish(false, error));
 		const attempt = { kind: 'saving' as const, sent: value, done };
 		setDraft(key, { ...draft, owner, state: attempt });
-		return trackWrite(done, retryKey);
+		return trackWrite(done, 'id' in entities ? key : retryKey);
 
-		function finish(error?: unknown) {
+		function finish(ok: boolean, error?: unknown) {
 			const current = drafts.get(key);
 			if (!current) return;
-			if (!error) onSaved?.(sent);
+			if (ok) onSaved?.(sent);
 			if (current.state !== attempt) {
-				if (!error) setDraft(key, { ...current, base: sent });
+				if (ok) setDraft(key, { ...current, base: sent });
 				return;
 			}
-			if (error) {
-				const latest = (error as { current?: Entity }).current ?? row();
+			if (!ok) {
+				const latest = (error as { current?: Entity } | undefined)?.current ?? row();
 				const text = textOf(latest);
 				if (latest && text !== current.base && text !== sent) {
-					setDraft(key, { ...current, state: { kind: 'conflict', saved: text } });
+					setDraft(key, { ...current, state: { kind: 'conflict', saved: choosing ? base : text } });
 					throw new Error(conflictMessage);
 				}
 				setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
-				throw error;
+				throw error instanceof Error ? error : new Error('Could not save this entry. Retry in Wiki.');
 			}
 			if (current.value === value) dropDraft(key);
 			else setDraft(key, { ...current, base: sent, state: { kind: 'typing' } });
@@ -178,11 +179,12 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		if (draft?.state.kind !== 'conflict') return;
 		const saved = textOf(row());
 		function choose(keep: boolean) {
-			if (!draft || drafts.get(key) !== draft || !row() || textOf(row()) !== saved) return;
+			const latest = row();
+			if (!draft || drafts.get(key) !== draft || !latest || textOf(latest) !== saved) return;
 			onSaved?.(undefined);
 			if (!keep) return cancel();
 			setDraft(key, { ...draft, base: saved, state: { kind: 'typing' } });
-			void commitNow().catch(() => {});
+			void commitNow(undefined, true).catch(() => {});
 		}
 		return { saved, changed: saved !== draft.state.saved, useSaved: () => choose(false), keepDraft: () => choose(true) };
 	}
@@ -207,7 +209,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
 		},
 		submit: commitNow,
-		get conflict() { return compare(); },
+		get conflict() { return drafts.get(key)?.owner.compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string) {
 			const draft = drafts.get(key);
@@ -253,18 +255,20 @@ export function entityForm(entities: EntityStore, id: string) {
 		// Collect the fields that pass their comparison into one PATCH. A
 		// second blur includes this window's still-unconfirmed fields, too.
 		const values: Record<string, string> = {};
-		let request: Promise<void> | undefined;
 		const bases: Record<string, Promise<string>> = {};
-		function submit(key: string, value: string, base: Promise<string>) {
+		const request = Promise.withResolvers<void>();
+		const saves = active.map(f => f.submit((key, value, base) => {
 			bases[key] = base;
 			values[key] = value;
-			return request ??= Promise.resolve().then(async () => {
-				const keys = Object.keys(values);
-				const data = Object.fromEntries(await Promise.all(keys.map(async k => [k, await bases[k]])));
-				await entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, { data });
-			});
+			return request.promise;
+		}));
+		const keys = Object.keys(values);
+		if (keys.length) {
+			const expected = Promise.all(keys.map(async k => [k, await bases[k]])).then(pairs => ({ data: Object.fromEntries(pairs) }));
+			const result = entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, expected);
+			void Promise.resolve(result).then(() => request.resolve(), request.reject);
 		}
-		return trackWrite(Promise.allSettled(active.map(f => f.submit(submit))));
+		return Promise.allSettled(saves);
 	}
 
 	async function restore() {
@@ -286,7 +290,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		}
 		const keys = Object.keys(expected);
 		const restoreKey = `entity:${id}:restore`;
-		if (keys.length) await trackWrite(entities.updateEntity(id, { data }, restoreKey, keys, { data: expected }), restoreKey);
+		if (keys.length) await trackWrite(Promise.resolve(entities.updateEntity(id, { data }, restoreKey, keys, { data: expected })), restoreKey);
 		else failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 		const changed = keys.length < written.size || discard.some(f => f.conflict);
 		written.clear();

@@ -266,3 +266,24 @@ it.each(['headers', 'response body'])('keeps a save with stalled %s retryable af
 		vi.useRealTimers();
 	}
 });
+
+it('queues a form save before an immediate drain of newer text', async () => {
+	const editor = open();
+	editor.edit('motivation', 'First');
+	const first = editor.save();
+	expect(get(entities)[0].data.motivation).toBe('First');
+	editor.edit('motivation', 'Next');
+	await drainPendingCommit(true);
+	await first;
+	expect(changes.map(d => d.motivation)).toEqual(['First', 'Next']);
+	expect(saved.motivation).toBe('Next');
+});
+
+it('a rejection without an error still keeps the draft retryable', async () => {
+	answer.mockRejectedValueOnce(undefined);
+	const editor = open();
+	editor.edit('motivation', 'Never reached the server');
+	await editor.save();
+	expect(editor.field('motivation').failed).toBe(true);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+});

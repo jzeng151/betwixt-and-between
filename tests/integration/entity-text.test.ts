@@ -208,3 +208,18 @@ it('a rival rename equal to an earlier own value still conflicts', async () => {
 	expect(field.conflict?.saved).toBe('Start');
 	expect((await saved()).name).toBe('Start');
 });
+
+it('shows the new comparison if the saved title changes again before Save my draft', async () => {
+	const field = entityField(entities, id);
+	field.edit('Mine');
+	await update({ name: 'Second' });
+	await expect(drainPendingCommit(true)).rejects.toThrow();
+	expect(field.conflict?.saved).toBe('Second');
+	await update({ name: 'Third' });
+	field.conflict!.keepDraft();
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(field.conflict?.saved).toBe('Third');
+	expect(field.conflict?.changed).toBe(true);
+	expect(field.value).toBe('Mine');
+	expect((await saved()).name).toBe('Third');
+});
