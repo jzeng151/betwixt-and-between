@@ -30,6 +30,8 @@ let userId: string;
 
 const { POST } = await import('../../src/routes/api/entities/+server.js');
 const { POST: batchPost } = await import('../../src/routes/api/entities/batch/+server.js');
+const intervalList = await import('../../src/routes/api/intervals/+server.js');
+const intervalRoute = await import('../../src/routes/api/intervals/[id]/+server.js');
 const idRoute = await import('../../src/routes/api/entities/[id]/+server.js');
 
 function mkEvent(overrides: { url?: URL; params?: Record<string, string>; body?: unknown } = {}): any {
@@ -385,6 +387,108 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			scenes.splice(position, count);
 			expect(await rangeState()).toEqual(before);
 		}
+	});
+
+	async function reparentPair(startPosition = 0.5, endPosition = 1) {
+		const u = await scene(acts.act0, 'U', 0);
+		const v = await scene(acts.act0, 'V', 1);
+		const s = await scene(acts.act1, 'S', 0);
+		const t = await scene(acts.act1, 'T', 1);
+		const fixed = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act0, startPosition, endPosition
+		}, userId);
+		const moved = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act1, endActId: acts.act1, startSceneId: s, endSceneId: t
+		}, userId);
+		const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
+		expect((await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))).status).toBe(204);
+		const rows = await rangeState();
+		expect(rows).toHaveLength(2);
+		expect(rows.find(r => r.id === fixed.id)).toMatchObject({ startPosition, endPosition });
+		expect(rows.find(r => r.id === moved.id)).toMatchObject({ startPosition: 0.5, endPosition: 1 });
+		return { u, v, s, t, fixed, moved, rows };
+	}
+
+	it('reads, exports and recomputes coinciding ranges without changing graph or map coverage', async () => {
+		const { rows, moved, s, t } = await reparentPair();
+		const archive = await import('../../src/routes/api/export/+server.js');
+		const graph = await import('../../src/lib/features/graph/scope.js');
+		const map = await import('../../src/lib/features/map/scene-ranges.js');
+		await currentDb.transaction(tx => timeline.recomputeAllIntervals(tx, userId));
+		expect(await rangeState()).toEqual(rows);
+		const listed: (typeof intervals.$inferSelect)[] = await (await intervalList.GET(mkEvent())).json();
+		const exported = await (await archive.GET(mkEvent())).json();
+		for (const ranges of [listed, exported.tables.intervals]) {
+			expect(ranges.map((r: { id: string }) => r.id).sort()).toEqual(rows.map(r => r.id));
+		}
+		const scenes = await currentDb.select().from(entities).where(eq(entities.parentId, acts.act0)).orderBy(entities.position);
+		const byAct = new Map([[acts.act0, scenes]]);
+		for (const ranges of [listed, listed.filter(r => r.id === moved.id)]) {
+			const scope = graph.buildEntityIntervalMap(ranges);
+			for (const at of [0.25, 0.5, 0.75, 1]) {
+				expect(graph.computeOutOfScope(at, scope, new Map(), new Map(), []).has(ellie)).toBe(at < 0.5 || at >= 1);
+			}
+			expect(new Set(ranges.flatMap(r => map.scenesInInterval(r, byAct)))).toEqual(new Set([s, t]));
+		}
+	});
+
+	for (const which of ['fixed', 'moved'] as const) {
+		it.each(['resize', 'move', 'split', 'delete'])(`coinciding ranges: %s only the ${which} row`, async op => {
+			const pair = await reparentPair();
+			const { u, v, s, rows } = pair;
+			const id = pair[which].id;
+			const other = rows.find(r => r.id !== id)!;
+			const params = { id };
+			expect((await (await intervalRoute.GET(mkEvent({ params }))).json()).id).toBe(id);
+			if (op === 'split') {
+				const split = await import('../../src/routes/api/intervals/[id]/split/+server.js');
+				const response = await split.POST(mkEvent({ params, body: { atPosition: 0.75 } }));
+				expect(await response.json()).toMatchObject({
+					left: { id, startPosition: 0.5, endPosition: 0.75 }, right: { startPosition: 0.75, endPosition: 1 }
+				});
+				expect(await rangeState()).toHaveLength(3);
+			} else if (op === 'delete') {
+				expect((await intervalRoute.DELETE(mkEvent({ params }))).status).toBe(204);
+				expect(await rangeState()).toEqual([other]);
+			} else {
+				const body = op === 'resize' ? { endSceneId: s, endPosition: 0.75 }
+					: { startSceneId: u, endSceneId: v, startPosition: 0, endPosition: 0.5 };
+				const res = await intervalRoute.PATCH(mkEvent({ params, body }));
+				expect(await res.json()).toMatchObject({ id, ...body, absorbed: [] });
+				expect(await rangeState()).toHaveLength(2);
+			}
+			expect(await rangeState()).toContainEqual(other);
+		});
+	}
+
+	it('moves a partly overlapping range without absorbing its old neighbor', async () => {
+		const { moved, fixed, v, s } = await reparentPair(0.25, 0.75);
+		const body = { startSceneId: v, endSceneId: s, startPosition: 0.25, endPosition: 0.75 };
+		const res = await intervalRoute.PATCH(mkEvent({ params: { id: moved.id }, body }));
+		expect(await res.json()).toMatchObject({ id: moved.id, ...body, absorbed: [] });
+		expect(await currentDb.select().from(intervals)).toContainEqual(fixed);
+	});
+
+	it('absorbs only the newly crossed neighbor when resizing across a third range', async () => {
+		const { fixed, moved } = await reparentPair(0.25, 0.75);
+		const body = { entityId: ellie, startActId: acts.act0, endActId: acts.act0, startPosition: 0, endPosition: 0.25 };
+		const neighbor = await (await intervalList.POST(mkEvent({ body }))).json();
+		const response = await intervalRoute.PATCH(mkEvent({
+			params: { id: moved.id }, body: { startSceneId: null, startPosition: 0.125 }
+		}));
+		expect(await response.json()).toMatchObject({ id: moved.id, startPosition: 0, endPosition: 1, absorbed: [neighbor.id] });
+		const remaining = await currentDb.select().from(intervals);
+		expect(remaining).toHaveLength(2);
+		expect(remaining).toContainEqual(fixed);
+	});
+
+	it('allows creating an adjacent range but still rejects a new overlap beside a coinciding pair', async () => {
+		const { rows } = await reparentPair();
+		const body = { entityId: ellie, startActId: acts.act0, endActId: acts.act0, startPosition: 0, endPosition: 0.75 };
+		await expect(intervalList.POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		expect(await rangeState()).toEqual(rows);
+		expect((await intervalList.POST(mkEvent({ body: { ...body, endPosition: 0.5 } }))).status).toBe(201);
+		expect(await rangeState()).toHaveLength(3);
 	});
 
 	for (const action of ['move scene', 'move scenes on act deletion', 'create scene', 'batch create']) {

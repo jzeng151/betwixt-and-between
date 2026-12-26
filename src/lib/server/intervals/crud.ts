@@ -18,7 +18,7 @@
  *
  *   2. updateInterval(db, id, patch, storyId)
  *      Chokepoint for UPDATE. Same validation surface as writeInterval plus
- *      same-entity overlap → union merge with absorbed-row reporting.
+ *      new same-entity overlap → union merge with absorbed-row reporting.
  *
  *   3. splitInterval(db, id, atPosition, storyId)
  *      Split a multi-act interval at an internal position. Resolves FKs from
@@ -200,11 +200,8 @@ export async function updateInterval(
 		}
 	}
 
-	// Same-entity overlap → merge into the union range (UX request: dragging
-	// the right edge of one bar past the left edge of another for the same
-	// character/event should join them rather than throwing). Adjacent
-	// intervals (touching at a boundary) do NOT trigger merge; the half-open
-	// `[a1, a2) ∩ [b1, b2) ≠ ∅` rule keeps boundary touch as no-overlap.
+	// A structural edit can leave two spans on the same dates. Only merge
+	// neighbors the writer newly crosses, not ones already overlapping.
 	const sameEntity = await db
 		.select()
 		.from(intervals)
@@ -212,6 +209,8 @@ export async function updateInterval(
 	const overlappers = sameEntity.filter(
 		(row) =>
 			row.id !== existing.id &&
+			(row.entityId !== existing.entityId ||
+				existing.endPosition <= row.startPosition || row.endPosition <= existing.startPosition) &&
 			derived.startPosition < row.endPosition &&
 			row.startPosition < derived.endPosition
 	);
