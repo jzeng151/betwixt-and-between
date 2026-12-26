@@ -42,6 +42,7 @@
 	import { onDestroy } from 'svelte';
 	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
+	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
@@ -204,20 +205,15 @@
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`);
 	}
 
-	async function rename(newName: string) {
-		if (!entity) return;
-		try {
-			await entities.updateEntity(entity.id, { name: newName });
-		} catch {
-			// store handles rollback via load()
-		}
-	}
+	const titleId = $derived(entity?.id);
+	const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
 	let confirmingDelete = $state(false);
 	let deleting = $state(false);
 	let deleteError = $state<string | null>(null);
 	let saving = $state(false);
 	let saveError = $state('');
+	let savedCharacterId = $state<string>();
 	async function finishEdit() {
 		if (!draft) {
 			mode = mode === 'view' ? 'edit' : 'view';
@@ -228,12 +224,40 @@
 		if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 		saving = true;
 		saveError = '';
+		savedCharacterId = undefined;
 		onDraftSaving?.(true);
 		try {
 			const created = await draft.save();
 			onDraftSaved?.(created.id);
+		} catch (error) {
+			if (error instanceof Error && error.name === 'CharacterDraftConflict' &&
+				'characterId' in error && error.characterId === draft.id) {
+				saveError = error.message;
+				savedCharacterId = draft.id;
+			} else {
+				saveError = "Couldn't save character. Your draft is still here. Try Done again.";
+			}
+		} finally {
+			saving = false;
+			onDraftSaving?.(false);
+		}
+	}
+
+	async function openSavedCharacter() {
+		if (!savedCharacterId || saving) return;
+		saving = true;
+		onDraftSaving?.(true);
+		try {
+			// The original create response was lost, so the saved row may
+			// not be present in this window yet. Keep the draft on failure.
+			await persistedEntities.refreshAfterMutation();
+			if (!$persistedEntities.some(row => row.id === savedCharacterId && row.type === 'Character')) {
+				saveError = 'Could not find the saved character. Your draft is still here.';
+				return;
+			}
+			onDraftSaved?.(savedCharacterId);
 		} catch {
-			saveError = "Couldn't save character. Your draft is still here. Try Done again.";
+			saveError = 'Could not load the saved character. Your draft is still here. Try opening it again.';
 		} finally {
 			saving = false;
 			onDraftSaving?.(false);
@@ -245,7 +269,9 @@
 		deleting = true;
 		deleteError = null;
 		try {
-			await persistedEntities.deleteEntity(entity.id);
+			const id = entity.id;
+			await persistedEntities.deleteEntity(id);
+			retireEntryDrafts(persistedEntities, id);
 			confirmingDelete = false;
 			onClose?.();
 		} catch (err) {
@@ -315,13 +341,33 @@
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
+			{#if savedCharacterId && onDraftSaved}
+				<button type="button" disabled={saving} onclick={openSavedCharacter}>Open saved character</button>
+			{/if}
 			<div class="entity-detail-title">
-				{#if mode === 'edit'}
-					<InlineEdit value={entity.name} onSave={rename} forceEditing />
+				{#if mode === 'edit' && title}
+					<InlineEdit value={entity.name} editor={title} forceEditing />
 				{:else}
 					<span class="entity-detail-title-text">{entity.name}</span>
 				{/if}
 			</div>
+			{#if title?.conflict}
+				<p role="alert">This title {title.conflict.changed ? 'changed again. Review the new saved title.' : 'changed elsewhere.'} {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
+				{#if mode === 'edit'}
+					<label>Saved text<input readonly value={title.conflict.saved} /></label>
+					<button type="button" onclick={title.conflict.useSaved}>Use saved text</button>
+					<button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
+				{/if}
+			{:else if title?.failed}
+				<p role="alert">
+					Couldn't save the title.
+					{#if mode === 'edit'}
+						<button type="button" onclick={() => title?.save(true)}>Retry</button>
+					{:else}
+						Choose Edit to retry.
+					{/if}
+				</p>
+			{/if}
 		</div>
 
 		{#if entity.type === 'Act'}

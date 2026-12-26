@@ -1,6 +1,6 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
+import { sharedList, missedReads, failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
 
 afterEach(() => failedWrites.set([]));
 
@@ -72,4 +72,47 @@ it('creation retries share an ID and in-flight request, then retire the ID on su
   failedWrites.set([]);
   await trackCreation('new preset', async (id) => { ids.push(id); });
   expect(ids[3]).not.toBe(ids[2]);
+});
+
+it('waits for a related write without Promise.withResolvers in the browser', async () => {
+  const list = sharedList(async () => {});
+  const finish = list.begin('act');
+  await list.read(async () => []);
+  const original = Object.getOwnPropertyDescriptor(Promise, 'withResolvers')!;
+  let waiting;
+  try {
+    Object.defineProperty(Promise, 'withResolvers', { value: undefined });
+    waiting = list.beforeRelatedRead();
+  } finally {
+    Object.defineProperty(Promise, 'withResolvers', original);
+    await finish();
+  }
+  await expect(waiting).resolves.toBeUndefined();
+});
+
+it('reset releases callers waiting for an overlapping write', async () => {
+  const list = sharedList(async () => {});
+  const finish = list.begin('act');
+  await list.read(async () => []);
+  const released = vi.fn();
+  const waiting = list.beforeRelatedRead()!.then(released);
+  list.reset();
+  await Promise.resolve();
+  expect(released).toHaveBeenCalledOnce();
+  await finish();
+  await waiting;
+});
+
+it.each(['success', 'reset'])('ignores a failed extra read superseded by %s', async (by) => {
+  const old = Promise.withResolvers<{ id: string }[]>();
+  const reload = (): Promise<void> => list.read(() => old.promise);
+  const list = sharedList(reload);
+  const finish = list.begin('act');
+  await list.read(async () => []);
+  const extra = finish();
+  if (by === 'reset') list.reset();
+  else await list.read(async () => [{ id: 'new' }]);
+  old.reject(new Error('stale'));
+  await extra;
+  expect(get(missedReads).has(reload)).toBe(false);
 });
