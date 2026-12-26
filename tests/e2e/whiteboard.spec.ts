@@ -14,6 +14,7 @@ test('creates multiple boards, groups and moves ideas, undoes changes, and reope
   if (!(await app.getByRole('textbox', { name: 'New board name' }).isVisible())) await app.getByRole('button', { name: 'New board', exact: true }).click();
   await app.getByRole('textbox', { name: 'New board name' }).fill('Mystery clues');
   await app.getByRole('button', { name: 'Create board', exact: true }).click();
+  await expect(app.getByRole('textbox', { name: 'Board name', exact: true })).toHaveValue('Mystery clues');
   const canvas = app.getByRole('application', { name: 'Whiteboard canvas' });
   await expect(canvas).toBeVisible();
   const box = (await canvas.boundingBox())!;
@@ -69,11 +70,47 @@ test('opens live entity and exact map references and keeps failed-save drafts re
   await expect(app.locator('.save-state')).toHaveText('Saved');
   await request.patch(`/api/entities/${entity.id}`, { data: { name: `${name} renamed` } });
   await page.reload(); await expect(app.getByRole('button', { name: `${name} renamed`, exact: true })).toBeVisible();
-  await page.route(`**/api/whiteboards/${id}`, route => route.request().method() === 'PUT' ? route.fulfill({ status: 409, json: { message: 'Changed in another tab' } }) : route.continue());
+  await page.route(`**/api/whiteboards/${id}`, route => route.request().method() === 'PUT' ? route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } }) : route.continue());
   await app.getByRole('textbox', { name: 'Board name', exact: true }).fill('Unsaved title'); await app.getByRole('textbox', { name: 'Board name', exact: true }).press('Tab');
-  await expect(app.getByRole('alert')).toContainText('Changed in another tab');
+  await expect(app.getByRole('alert')).toContainText('Temporarily unavailable');
   const download = page.waitForEvent('download'); await app.getByRole('button', { name: 'Download draft' }).click(); expect((await download).suggestedFilename()).toBe('Unsaved_title.json');
   await page.unroute(`**/api/whiteboards/${id}`); await app.getByRole('button', { name: 'Retry save' }).click(); await expect(app.locator('.save-state')).toHaveText('Saved');
+});
+
+test('offers download and confirmed reload instead of retrying over a newer board', async ({ page, request }) => {
+  const id = crypto.randomUUID(), path = `/api/whiteboards/${id}`;
+  const board = await (await request.post('/api/whiteboards', { data: { id, name: 'Initial' } })).json();
+  const app = await open(page);
+  const picker = app.getByRole('combobox', { name: 'Current board' });
+  await picker.selectOption(id);
+  const title = app.getByRole('textbox', { name: 'Board name', exact: true });
+  await expect(title).toHaveValue('Initial');
+  const latest = await request.put(path, { data: { name: 'Other tab', revision: board.revision, document: board.document } });
+  expect(latest.ok()).toBe(true);
+  await title.fill('My draft'); await title.press('Tab');
+  await expect(app.getByRole('alert')).toContainText('newer revision');
+  await expect(app.getByRole('button', { name: 'Retry save' })).toHaveCount(0);
+  await expect(title).toHaveValue('My draft');
+  const download = page.waitForEvent('download');
+  await app.getByRole('button', { name: 'Download draft' }).click();
+  expect((await download).suggestedFilename()).toBe('My_draft.json');
+  const reload = app.getByRole('button', { name: 'Reload saved board' });
+  await reload.press('Enter');
+  await expect(app.getByRole('alert').filter({ hasText: 'Discard' })).toContainText('My draft');
+  await expect(app.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(reload).toBeFocused();
+  await reload.press('Enter');
+  await expect(title).toHaveValue('My draft');
+  await page.keyboard.press('Tab');
+  await expect(app.getByRole('button', { name: 'Confirm reload' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(app.getByRole('status').filter({ hasText: 'Reloaded' })).toContainText('Other tab');
+  await expect(picker).toBeFocused();
+  await expect(title).toHaveValue('Other tab');
+  await expect(picker.locator('option:checked')).toHaveText('Other tab');
+  await expect(app.locator('.save-state')).toHaveText('Saved');
+  expect(await (await request.get(path)).json()).toEqual(await latest.json());
 });
 
 test('uploads images, cancels deletion when switching boards, and hides boards in another story', async ({ page, request }) => {
