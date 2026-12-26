@@ -5,8 +5,7 @@
     3. Timeline snippet: textarea (first line shows on this character's bars)
 
   Owns customHex / customHexError local state (UI-only — never persisted).
-  color, timelineLabel, notes are $bindable so the body holds the source
-  of truth for saveAll(). entityId scopes the usedColors collision map.
+  Color and label bindings save directly. The snippet saves on blur.
 -->
 
 <script lang="ts">
@@ -19,7 +18,8 @@
 		timelineLabel: TimelineLabelMode;
 		notes: string;
 		readOnly: boolean;
-		onSaveAll: () => Promise<void>;
+		onSaveNotes: () => Promise<void>;
+		onTextKeydown: (event: KeyboardEvent) => void;
 	}
 	let {
 		entityId,
@@ -27,7 +27,8 @@
 		timelineLabel = $bindable({ mode: 'name-and-note' } as TimelineLabelMode),
 		notes = $bindable(''),
 		readOnly,
-		onSaveAll
+		onSaveNotes,
+		onTextKeydown
 	}: Props = $props();
 	const instanceId = $props.id();
 	const modeName = `${instanceId}-timelineLabelMode`;
@@ -64,19 +65,17 @@
 			: null
 	);
 
-	async function chooseColor(hex: string) {
+	function chooseColor(hex: string) {
 		color = hex;
 		customHex = '';
 		customHexError = '';
-		await onSaveAll();
 	}
-	async function resetColor() {
+	function resetColor() {
 		color = null;
 		customHex = '';
 		customHexError = '';
-		await onSaveAll();
 	}
-	async function commitCustomHex() {
+	function commitCustomHex() {
 		const val = customHex.trim();
 		if (!val) { customHexError = ''; return; }
 		if (!HEX_COLOR_RE.test(val)) {
@@ -86,25 +85,22 @@
 		customHexError = '';
 		color = val.toLowerCase();
 		customHex = '';
-		await onSaveAll();
 	}
 	function handleHexKeydown(e: KeyboardEvent) {
 		if (e.key === 'Enter') commitCustomHex();
 		if (e.key === 'Escape') { customHex = ''; customHexError = ''; }
 	}
 
-	async function setTimelineMode(mode: 'name-only' | 'name-and-note' | 'custom') {
+	function setTimelineMode(mode: 'name-only' | 'name-and-note' | 'custom') {
 		if (mode === 'custom') {
 			const field = timelineLabel.mode === 'custom' ? timelineLabel.field : '';
 			timelineLabel = { mode: 'custom', field };
 		} else {
 			timelineLabel = { mode };
 		}
-		await onSaveAll();
 	}
-	async function commitCustomField(field: string) {
+	function commitCustomField(field: string) {
 		timelineLabel = { mode: 'custom', field: field.trim() };
-		await onSaveAll();
 	}
 
 	function timelineLabelDescription(tl: TimelineLabelMode): string {
@@ -257,7 +253,8 @@
 		class="field-textarea"
 		placeholder="One short line — appears on the timeline bar."
 		bind:value={notes}
-		onblur={onSaveAll}
+		onblur={onSaveNotes}
+		onkeydown={onTextKeydown}
 		rows="2"
 	></textarea>
 	<p class="field-hint">

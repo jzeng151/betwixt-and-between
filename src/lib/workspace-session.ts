@@ -51,11 +51,12 @@ async function saveWorkspace(id: string) {
 	if (get(windowStore).some(win => win.characterDraft)) {
 		throw new Error('Finish or cancel your character draft before signing out.');
 	}
+	// Name the unfinished entry before reporting a generic write failure.
+	requireSavedEntryDrafts();
 	for (const result of [...pending, ...writes]) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}
-	requireSavedEntryDrafts();
 	if (active && attempt === id) {
 		localStorage.setItem(workspaceId, id);
 		release?.();

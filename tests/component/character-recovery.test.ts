@@ -1,0 +1,295 @@
+import { Blob } from 'node:buffer';
+import { BroadcastChannel } from 'node:worker_threads';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import { GET as list, POST } from '../../src/routes/api/entities/+server.js';
+import { GET, PATCH, DELETE } from '../../src/routes/api/entities/[id]/+server.js';
+import { GET as edges, POST as link } from '../../src/routes/api/relationships/+server.js';
+import { GET as stories, POST as newStory } from '../../src/routes/api/stories/+server.js';
+import { closeWorkspaces, startWorkspaceSession } from '$lib/workspace-session.js';
+import { entities } from '$lib/stores/entities.js';
+import { relationships } from '$lib/stores/relationships.js';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
+import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
+import CharacterEditor from '$lib/features/character/CharacterEditor.svelte';
+import EntryWindow from './EntryWindow.svelte';
+import EntryStoryPicker from './EntryStoryPicker.svelte';
+
+vi.mock('$lib/os/preferences-sync.js', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/os/preferences-sync.js')>(), flushPendingPreferences: async () => {}
+}));
+vi.mock('$app/navigation', () => ({ invalidateAll: async () => {} }));
+
+let db: Awaited<ReturnType<typeof createTestDb>>;
+let user: NonNullable<App.Locals['user']>;
+let id: string;
+function event(body?: unknown, key = id): any {
+	return { locals: { db, user }, params: { id: key }, url: new URL('http://localhost/'), request: { json: async () => body } };
+}
+const saved = async () => (await GET(event())).json();
+const patch = vi.fn(async (key: string, body: unknown) => PATCH(event(body, key)));
+const offline = () => patch.mockRejectedValueOnce(new TypeError('Offline'));
+const remove = vi.fn(async (key: string) => DELETE(event(undefined, key)));
+
+beforeEach(async () => {
+	vi.stubGlobal('Blob', Blob);
+	db = await createTestDb();
+	user = { ...await seedTestUser(db), emailVerified: true };
+	id = (await (await POST(event({ type: 'Character', name: 'Cass', data: { affiliation: 'Guild', motivation: 'Home' } }))).json()).id;
+	remove.mockReset();
+	patch.mockReset();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const key = url.split('/').at(-1)!;
+		if (init?.method === 'PATCH') return patch(key, JSON.parse(String(init.body)));
+		if (init?.method === 'DELETE') return remove(key);
+		if (url === '/api/entities') return list(event());
+		if (url === '/api/relationships') return edges(event());
+		if (url === '/api/stories') return stories(event());
+		return Response.json([]);
+	});
+	await entities.load();
+});
+
+afterEach(async () => {
+	cleanup();
+	await flushPendingWrites().catch(() => {});
+	_resetPendingCommitRegistry();
+	failedWrites.set([]);
+	vi.unstubAllGlobals();
+});
+
+function open() {
+	const view = render(EntryWindow, { entityId: id });
+	return { ...view, ...within(view.container) };
+}
+
+async function type(input: HTMLElement, value: string) {
+	input.focus();
+	await fireEvent.input(input, { target: { value } });
+	input.blur();
+}
+
+it('keeps failed Motivation through minimize, restore, close and reopen for Retry', async () => {
+	const view = open();
+	offline();
+	await type(view.getByLabelText('Motivation'), 'Find the island');
+	await view.findByText('Retry');
+	await view.rerender({ entityId: id, minimized: true });
+	expect(view.queryByLabelText('Motivation')).toBeNull();
+	await view.rerender({ entityId: id, minimized: false });
+	expect.soft(view.getByLabelText('Motivation')).toHaveValue('Find the island');
+	view.unmount();
+	const again = open();
+	expect.soft(again.getByLabelText('Motivation')).toHaveValue('Find the island');
+	expect((await saved()).data.motivation).toBe('Home');
+	expect(patch).toHaveBeenCalledOnce();
+	await fireEvent.click(again.getByText('Retry'));
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('Find the island');
+});
+
+it('a failed value cannot overwrite a second window when editing a third field', async () => {
+	const a = open(), b = open();
+	offline();
+	await type(a.getByLabelText('Motivation'), 'First');
+	await a.findByText('Retry');
+	await type(b.getByLabelText('Motivation'), 'Second');
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('Second');
+	expect.soft(a.getByLabelText('Motivation')).toHaveValue('Second');
+	await type(a.getByLabelText('Timeline snippet'), 'Third');
+	await flushPendingWrites();
+	expect((await saved()).data).toMatchObject({ motivation: 'Second', notes: 'Third' });
+	expect(a.getByLabelText('Motivation')).toHaveValue('Second');
+});
+
+it('keeps a refused Motivation queued behind committed Affiliation for an explicit retry', async () => {
+	const view = open();
+	const committed = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, body) => {
+		const response = await PATCH(event(body, key));
+		committed.resolve();
+		await reply.promise;
+		return response;
+	}).mockResolvedValueOnce(new Response('Refused', { status: 400 }));
+	await type(view.getByPlaceholderText('Affiliation'), 'Rebels');
+	await committed.promise;
+	await type(view.getByLabelText('Motivation'), 'Save the town');
+	expect(patch).toHaveBeenCalledOnce();
+	reply.resolve();
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect((await saved()).data).toMatchObject({ affiliation: 'Rebels', motivation: 'Home' });
+	expect(view.getByLabelText('Motivation')).toHaveValue('Save the town');
+	view.unmount();
+	const again = open();
+	expect(again.getByLabelText('Motivation')).toHaveValue('Save the town');
+	await fireEvent.click(again.getByText('Retry'));
+	await flushPendingWrites();
+	expect((await saved()).data).toMatchObject({ affiliation: 'Rebels', motivation: 'Save the town' });
+});
+
+it('Cancel keeps the other window’s newer save and explains why', async () => {
+	const a = open(), b = open();
+	await type(a.getByLabelText('Motivation'), 'First');
+	await flushPendingWrites();
+	await type(b.getByLabelText('Motivation'), 'Second');
+	await flushPendingWrites();
+	await fireEvent.click(a.getByText('Cancel'));
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('Second');
+	expect(a.getByText(/kept the newer text/i)).toBeVisible();
+});
+
+it('typing the saved affiliation again clears a refused edit without another write', async () => {
+	const view = open();
+	offline();
+	const input = view.getByPlaceholderText('Affiliation');
+	await type(input, 'Rebels');
+	await view.findByText('Retry');
+	await type(input, 'Guild');
+	await flushPendingWrites();
+	expect(view.queryByText('Retry')).toBeNull();
+	expect(patch).toHaveBeenCalledOnce();
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+it.each([['Characters', 'Tab'], ['Characters', 'Done'], ['Details', 'Tab'], ['Details', 'Done']])(
+	'keeps an offline rename in %s after %s', async (host, action) => {
+		const view = host === 'Characters' ? render(CharacterEditor, { winId: 'w', entityId: id }) : open();
+		if (host === 'Characters') await fireEvent.click(view.getByText('Edit'));
+		const title = () => view.container.querySelector<HTMLInputElement>('.inline-edit-input')!;
+		offline();
+		title().focus();
+		await fireEvent.input(title(), { target: { value: 'New name' } });
+		if (action === 'Tab') view.getByPlaceholderText('Affiliation').focus();
+		else await fireEvent.click(view.getByText('Done'));
+		await expect(flushPendingWrites()).rejects.toThrow();
+		if (action === 'Done') await fireEvent.click(view.getByText('Edit'));
+		expect(title()).toHaveValue('New name');
+		expect((await saved()).name).toBe('Cass');
+		await fireEvent.click(view.getByText('Retry'));
+		await flushPendingWrites();
+		expect((await saved()).name).toBe('New name');
+	}
+);
+
+it.each(['Use saved text', 'Save my draft'])('offers %s after the server refuses stale Motivation', async choice => {
+	const view = open();
+	const input = view.getByLabelText('Motivation');
+	await fireEvent.input(input, { target: { value: 'Draft' } });
+	expect((await PATCH(event({ data: { affiliation: 'Guild', motivation: 'Other' } }))).ok).toBe(true);
+	await fireEvent.blur(input);
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect((await saved()).data.motivation).toBe('Other');
+	expect(view.getByLabelText('Saved text')).toHaveValue('Other');
+	expect(input).toHaveValue('Draft');
+	await fireEvent.click(view.getByText(choice));
+	await flushPendingWrites();
+	expect(requireSavedEntryDrafts).not.toThrow();
+	expect((await saved()).data.motivation).toBe(choice === 'Save my draft' ? 'Draft' : 'Other');
+});
+
+it('keeps typing enabled and preserves edits made during Cancel', async () => {
+	const view = open();
+	await type(view.getByLabelText('Motivation'), 'First');
+	await flushPendingWrites();
+	const resume = Promise.withResolvers<void>();
+	const refresh = entities.refreshAfterMutation;
+	const check = vi.spyOn(entities, 'refreshAfterMutation').mockImplementationOnce(async () => {
+		await resume.promise;
+		await refresh();
+	});
+	try {
+		await fireEvent.click(view.getByText('Cancel'));
+		expect(check).toHaveBeenCalled();
+		const input = view.getByLabelText('Motivation');
+		expect(input).toBeEnabled();
+		await fireEvent.input(input, { target: { value: 'While waiting' } });
+		resume.resolve();
+		await flushPendingWrites();
+		expect(view.getByLabelText('Motivation')).toHaveValue('While waiting');
+		await fireEvent.click(view.getByText('Done'));
+		await flushPendingWrites();
+		expect((await saved()).data.motivation).toBe('While waiting');
+	} finally {
+		resume.resolve();
+		check.mockRestore();
+	}
+});
+
+it.each(['failure', 'clash'])('blocks sign-out and story switching without sending a %s again', async reason => {
+	await newStory(event({ name: 'Next' }));
+	const view = open();
+	if (reason === 'failure') offline();
+	else await PATCH(event({ data: { motivation: 'Other' } }));
+	await type(view.getByLabelText('Motivation'), 'Unsaved');
+	await expect(flushPendingWrites()).rejects.toThrow();
+	vi.stubGlobal('navigator', { locks: { request: (_: string, ...args: any[]) => args.at(-1)({}), query: async () => ({ held: [] }) } });
+	vi.stubGlobal('BroadcastChannel', BroadcastChannel);
+	const stop = startWorkspaceSession();
+	try {
+		const revoke = vi.fn();
+		await expect.soft(closeWorkspaces(revoke)).rejects.toThrow(/Cass.*motivation/i);
+		expect(revoke).not.toHaveBeenCalled();
+		const stories = render(EntryStoryPicker, { id: user.id });
+		const progress = stories.container.querySelector('dialog')!;
+		progress.showModal = vi.fn();
+		progress.close = vi.fn();
+		const next = await stories.findByRole('button', { name: 'Open Next' });
+		await fireEvent.click(next);
+		await waitFor(() => expect(next).toBeEnabled());
+		expect(stories.container.querySelector('[role=alert]')).toHaveTextContent(/Cass.*motivation/i);
+		expect(patch).toHaveBeenCalledOnce();
+	} finally { stop(); }
+});
+
+it('retires a refused note field only after successful removal of the attached note', async () => {
+	const note = await (await POST(event({ type: 'Note', name: 'Sketch', data: { body: 'Map' } }))).json();
+	await link(event({ type: 'note_of', fromId: note.id, toId: id }));
+	await entities.load();
+	await relationships.load();
+	const view = open();
+	await fireEvent.click(view.container.querySelector('.note-summary')!);
+	offline();
+	await type(view.getByPlaceholderText('Write the note…'), 'Changed');
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(requireSavedEntryDrafts).toThrow(/Sketch/);
+	remove.mockResolvedValueOnce(new Response('Offline', { status: 503 }));
+	await fireEvent.click(view.getByRole('button', { name: 'Remove note' }));
+	await view.findByText("Couldn't remove note.");
+	expect(requireSavedEntryDrafts).toThrow(/Sketch/);
+	await fireEvent.click(view.getByRole('button', { name: 'Remove note' }));
+	await view.findByText('No notes yet.');
+	expect((await (await list(event())).json()).map((entry: { id: string }) => entry.id)).not.toContain(note.id);
+	await vi.waitFor(() => expect(requireSavedEntryDrafts).not.toThrow());
+	await flushPendingWrites();
+});
+
+it('saves a selected role immediately and undoes it with Escape from the snippet', async () => {
+	const view = open();
+	await fireEvent.change(view.getByLabelText('Character role'), { target: { value: 'Ally' } });
+	await flushPendingWrites();
+	expect((await saved()).data.role).toBe('Ally');
+	const snippet = view.getByLabelText('Timeline snippet');
+	snippet.focus();
+	await fireEvent.input(snippet, { target: { value: 'Discard' } });
+	await fireEvent.keyDown(snippet, { key: 'Escape' });
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
+	expect(view.getByText('Edit')).toBeVisible();
+});
+
+it('changing color alone does not submit text before blur', async () => {
+	const view = open();
+	const input = view.getByLabelText('Motivation');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Still typing' } });
+	await fireEvent.click(view.getAllByTestId(/^char-color-#/)[0]);
+	await flushPendingWrites();
+	expect((await saved()).data).toMatchObject({ motivation: 'Home', color: expect.any(String) });
+	expect(input).toHaveValue('Still typing');
+	await fireEvent.click(view.getByText('Cancel'));
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
+});

@@ -5,20 +5,23 @@ import CharacterEditor from '$lib/features/character/CharacterEditor.svelte';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
+import { _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
 
-const character = { id: 'cass', name: 'Cass', type: 'Character', data: { affiliation: 'Guild' } };
+const character = { id: 'cass', name: 'Cass', type: 'Character', data: { affiliation: 'Guild', role: '' } };
 const patches: Record<string, string>[] = [];
 let respond: (success: boolean) => void;
 
 beforeEach(async () => {
 	patches.length = 0;
+	let saved = character.data;
 	const gate = new Promise<boolean>(resolve => { respond = resolve; });
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-		if (init?.method !== 'PATCH') return Response.json(url === '/api/entities' ? [character] : []);
+		if (init?.method !== 'PATCH') return Response.json(url === '/api/entities' ? [{ ...character, data: saved }] : []);
 		const { data } = JSON.parse(String(init.body));
 		patches.push(data);
 		if (patches.length === 1 && !(await gate)) return new Response('Offline', { status: 503 });
-		return Response.json({ ...character, data: { ...data, role: 'Ally' } });
+		saved = { ...data, role: 'Ally' };
+		return Response.json({ ...character, data: saved });
 	});
 	await entities.load();
 });
@@ -26,6 +29,7 @@ beforeEach(async () => {
 afterEach(() => {
 	respond(false);
 	cleanup();
+	_resetPendingCommitRegistry();
 	failedWrites.set([]);
 	vi.unstubAllGlobals();
 });
@@ -64,6 +68,7 @@ it('keeps rejected Motivation text for retry', async () => {
 	await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
 	await waitFor(() => expect(patches[1].motivation).toBe('Win back the throne'));
 	await waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
+	await flushPendingWrites();
 	expect(get(failedWrites)).toHaveLength(0);
 });
 
@@ -184,5 +189,6 @@ it('Done establishes the next Cancel baseline without undoing an unrelated field
 	await entities.updateEntity('cass', { data: { ...get(entities)[0].data, body: 'Biography' } });
 	await fireEvent.click(ui.getByRole('button', { name: 'Cancel' }));
 	await flushPendingWrites();
-	expect(patches.at(-1)).toMatchObject({ affiliation: 'Rebels', motivation: '', body: 'Biography' });
+	expect(patches.at(-1)).toMatchObject({ affiliation: 'Rebels', body: 'Biography' });
+	expect(patches.at(-1)).not.toHaveProperty('motivation');
 });

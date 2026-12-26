@@ -1,27 +1,6 @@
-<!--
-  CharacterEditorBody — orchestrates the Character detail surface. Holds
-  the per-field draft state (role, affiliation, motivation, notes, avatar,
-  icon, color, timelineLabel) and owns the multi-field saveAll() commit.
-
-  Renders four section children:
-    - CharacterHeader (avatar + role + affiliation + icon-pick toggle)
-    - CharacterIconPicker (8-col icon grid, shown when iconPickerOpen)
-    - CharacterRelationshipsSection (REL_GROUPS chip rows + + picker)
-    - CharacterTimelinePrefs (color + show-on-timeline + snippet)
-  …plus the Motivation textarea inline.
-
-  Mounted by two wrappers:
-    - CharacterEditor.svelte's detail mode (chrome: name InlineEdit,
-      mode toggle, popout/close/delete)
-    - CharacterWikiEditor.svelte (used by EntityDetail, which provides
-      its own header/footer chrome)
-
-  Local field edits take precedence over store updates until their save
-  succeeds. Cancel also undoes fields already saved during this edit.
--->
-
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { entityForm } from '$lib/util/pending-commit.js';
 	import { editorEntities, getCharacterDraft } from './character-draft.js';
 	const entities = editorEntities();
 	const draft = getCharacterDraft();
@@ -38,160 +17,109 @@
 	const { entityId, readOnly = false }: Props = $props();
 	const motivationId = $props.id();
 
-	function readData(data: Record<string, unknown> | undefined): Record<string, string> {
-		return (data ?? {}) as Record<string, string>;
-	}
-
-	const entity = $derived($entities.find((e) => e.id === entityId));
-
-	let saveError = $state('');
-	let iconPickerOpen = $state(false);
-	let failure = $state<'save' | 'restore'>();
-
-	function storedFields(data: Record<string, unknown> | undefined) {
-		const d = readData(data);
-		const rawLabel = data?.timelineLabel as TimelineLabelMode | undefined;
-		let timelineLabel: TimelineLabelMode = { mode: 'name-and-note' };
-		if (rawLabel?.mode === 'name-only') timelineLabel = { mode: 'name-only' };
-		if (rawLabel?.mode === 'custom') {
-			timelineLabel = { mode: 'custom', field: typeof rawLabel.field === 'string' ? rawLabel.field : '' };
-		}
-		return {
-			role: d.role ?? '', affiliation: d.affiliation ?? '', motivation: d.motivation ?? '',
-			notes: d.notes ?? '', avatar: d.avatar ?? '', icon: d.icon ?? '',
-			color: typeof d.color === 'string' && HEX_COLOR_RE.test(d.color) ? d.color : null,
-			timelineLabel
-		};
-	}
-
-	type Edits = Partial<ReturnType<typeof storedFields>>;
-	let edits = $state<Edits>({});
-	let submitted: Edits | undefined;
-	const fields = $derived({ ...storedFields(entity?.data), ...edits });
-	let editingId: string | undefined;
-	$effect(() => {
-		if (editingId !== entityId) {
-			editingId = entityId;
-			submitted = undefined;
-			failure = undefined;
-			edits = {};
-		}
-		if (readOnly) {
-			edits = { ...submitted };
-			iconPickerOpen = false;
-			saveError = '';
-		}
+	const entity = $derived($entities.find(e => e.id === entityId));
+	const labels = { role: 'Role', affiliation: 'Affiliation', motivation: 'Motivation', notes: 'Timeline snippet' };
+	const keys = Object.keys(labels) as (keyof typeof labels)[];
+	const id = $derived(entityId);
+	const editing = $derived(!readOnly);
+	const form = $derived.by(() => {
+		// Register inherited drafts once per session, not on every store emission.
+		const currentId = id;
+		const open = editing;
+		return untrack(() => {
+			const editor = entityForm(entities, currentId);
+			if (open) for (const key of keys) editor.field(key);
+			return editor;
+		});
 	});
-
+	const failed = $derived(keys.some(key => form.field(key).failed));
 	let panel = $state<HTMLDivElement>();
-	const sessionId = $derived(readOnly || draft ? null : entityId);
-	const savedKeys = new Set<string>();
+	let iconPickerOpen = $state(false);
+	let saveError = $state('');
+	let notice = $state('');
+	let undoFailed = $state(false);
 	let cancelling = false;
-	let restoreValues: Record<string, unknown> | undefined;
+	let cancelButton: HTMLButtonElement | null;
 
-	function cancelButton() {
-		return panel?.closest('[data-entity-id]')?.querySelector<HTMLButtonElement>('.mode-cancel');
-	}
-
-	// Both hosts own the mode buttons. Capture only this editor's Cancel,
-	// before its host switches back to view mode (as Done also does).
+	// The two hosts own Done and Cancel. Delay their switch to view mode for
+	// Cancel only, so typing can continue while the saved version is checked.
 	$effect(() => {
-		if (!sessionId) return;
-		const cancel = cancelButton();
-		if (!cancel) return;
-		const original = untrack(() => entity?.data ?? {});
-		savedKeys.clear();
-		cancelling = false;
-		function cancelEdit() {
+		if (!editing || !panel) return;
+		const current = form;
+		const cancel = draft ? null : panel.closest('[data-entity-id]')?.querySelector<HTMLButtonElement>('.mode-cancel');
+		cancelButton = cancel ?? null;
+		notice = saveError = '';
+		undoFailed = cancelling = iconPickerOpen = false;
+		original = {};
+		let finished = false;
+		async function undo(event: Event) {
+			if (finished) return;
+			event.stopImmediatePropagation();
+			if (cancelling) return;
 			cancelling = true;
-			edits = {};
-			if (!savedKeys.size) return;
-			// Queue the original values behind any pending PATCH for the same
-			// character. Keep unrelated updates made during the edit.
-			restoreValues = Object.fromEntries([...savedKeys].map(key => [key, original[key]]));
-			void restoreFields();
+			undoFailed = false;
+			try {
+				const message = await current.cancel();
+				if (current !== form) return;
+				if (Object.keys(original).length) await saveAppearance(original);
+				if (current !== form) return;
+				retry = undefined;
+				notice = message ?? '';
+				if (keys.some(key => current.field(key).owned)) return;
+				finished = true;
+				cancel?.click();
+			} catch {
+				if (current === form) undoFailed = true;
+			} finally {
+				if (current === form) cancelling = false;
+			}
 		}
-		cancel.addEventListener('click', cancelEdit);
-		return () => cancel.removeEventListener('click', cancelEdit);
+		cancel?.addEventListener('click', undo);
+		return () => {
+			cancel?.removeEventListener('click', undo);
+			if (!finished && !cancelling) current.save();
+		};
 	});
 
-	function escapeMotivation(event: KeyboardEvent) {
-		if (draft || cancelling || event.key !== 'Escape' || event.isComposing) return;
-		const cancel = cancelButton();
-		if (!cancel || cancel.disabled) return;
+	function onTextKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.isComposing || !cancelButton) return;
 		event.preventDefault();
 		event.stopPropagation();
-		cancel.focus();
-		cancel.click();
-	}
-
-	async function restoreFields() {
-		if (!restoreValues) return;
-		const data = { ...entity?.data, ...restoreValues };
-		for (const key in restoreValues) if (restoreValues[key] === undefined) delete data[key];
-		await submit({}, data, 'restore');
+		cancelButton.click();
 	}
 
 	async function saveAll(event?: Event) {
 		if (readOnly || cancelling) return;
-		// Keyboard focus reaches Cancel before its click. Only save if the
-		// writer moves on without activating it in this editor.
-		const next = event instanceof FocusEvent && event.relatedTarget;
-		if (!draft && next instanceof HTMLElement && next === cancelButton()) {
-			const id = entityId;
-			next.addEventListener('blur', () => {
-				if (next.isConnected && entityId === id) void saveAll();
+		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
+			const current = form;
+			cancelButton.addEventListener('blur', () => {
+				if (current === form && !cancelling) current.save();
 			}, { once: true });
 			return;
 		}
-		if (!Object.keys(edits).length) return;
-		await saveFields();
+		await form.save();
 	}
 
-	async function saveFields() {
-		const attempt = { ...edits };
-		for (const key of Object.keys(attempt)) savedKeys.add(key);
-		const data: Record<string, unknown> = { ...entity?.data, ...fields };
-		if (!fields.color) delete data.color;
-		if (!fields.icon) delete data.icon;
-		await submit(attempt, data, 'save');
-	}
-
-	async function submit(attempt: Edits, data: Record<string, unknown>, action: 'save' | 'restore') {
-		if (!entityId) return;
-		failure = undefined;
-		saveError = '';
-		submitted = attempt;
-		try {
-			await entities.updateEntity(entityId, { data }, `entity:${entityId}:character-form`,
-				Object.keys(action === 'restore' ? (restoreValues ?? {}) : attempt));
-			if (submitted !== attempt) return;
-			submitted = undefined;
-			// An acknowledgement only covers the values sent, not subsequent typing.
-			for (const key of Object.keys(attempt) as (keyof Edits)[]) {
-				if (edits[key] === attempt[key]) delete edits[key];
-			}
-		} catch {
-			if (submitted === attempt) failure = action;
+	const data = $derived(entity?.data ?? {});
+	const color = $derived(typeof data.color === 'string' && HEX_COLOR_RE.test(data.color) ? data.color : null);
+	const timelineLabel = $derived((data.timelineLabel ?? { mode: 'name-and-note' }) as TimelineLabelMode);
+	let original: Record<string, unknown> = {};
+	let retry = $state<{ id: string; save: () => void }>();
+	async function saveAppearance(change: Record<string, unknown>) {
+		const next = { ...data, ...change };
+		const keys = Object.keys(change);
+		for (const key of keys) {
+			if (!(key in original)) original[key] = data[key];
+			if (!next[key]) delete next[key];
 		}
+		await entities.updateEntity(entityId, { data: next }, `entity:${entityId}:appearance`, keys);
 	}
-
-	async function onAvatarChange(dataUrl: string) {
-		edits.avatar = dataUrl;
-		edits.icon = '';
-		await saveAll();
-	}
-
-	async function pickIcon(id: string) {
-		edits.icon = id;
-		edits.avatar = '';
+	async function changeAppearance(change: Record<string, unknown>) {
 		iconPickerOpen = false;
-		await saveAll();
-	}
-	async function clearIcon() {
-		edits.icon = '';
-		iconPickerOpen = false;
-		await saveAll();
+		retry = undefined;
+		const target = id;
+		try { await saveAppearance(change); }
+		catch { retry = { id: target, save: () => changeAppearance(change) }; }
 	}
 </script>
 
@@ -199,36 +127,48 @@
 	<div bind:this={panel} class="char-detail" class:view-mode={readOnly}>
 		<CharacterHeader
 			entityName={entity.name}
-			avatar={fields.avatar}
-			icon={fields.icon}
-			bind:role={() => fields.role, value => edits.role = value}
-			bind:affiliation={() => fields.affiliation, value => edits.affiliation = value}
+			avatar={String(data.avatar ?? '')}
+			icon={String(data.icon ?? '')}
+			bind:role={() => form.field('role').value, value => form.edit('role', value)}
+			bind:affiliation={() => form.field('affiliation').value, value => form.edit('affiliation', value)}
 			{readOnly}
 			{iconPickerOpen}
 			onSaveAll={saveAll}
+			{onTextKeydown}
 			onToggleIconPicker={() => (iconPickerOpen = !iconPickerOpen)}
-			{onAvatarChange}
+			onAvatarChange={avatar => changeAppearance({ avatar, icon: '' })}
 		/>
 
 		{#if iconPickerOpen && !readOnly}
 			<CharacterIconPicker
-				selectedIcon={fields.icon}
-				onPick={pickIcon}
-				onClear={clearIcon}
+				selectedIcon={String(data.icon ?? '')}
+				onPick={icon => changeAppearance({ icon, avatar: '' })}
+				onClear={() => changeAppearance({ icon: '' })}
 			/>
 		{/if}
 
-		{#if failure === 'restore'}
-			<p class="save-error" role="alert">
-				Couldn't restore your original character details. Retry to undo your edits.
-				<button type="button" onclick={restoreFields}>Retry restore</button>
+		{#if undoFailed}
+			<p class="save-error" role="alert">Couldn't restore your original character details.
+				<button type="button" onclick={() => cancelButton?.click()}>Retry restore</button>
 			</p>
-		{:else if failure === 'save'}
-			<p class="save-error" role="alert">
-				Couldn't save these character details. Your edits are still here.
-				<button type="button" onclick={saveFields}>Retry</button>
+		{:else if notice}<p role="status">{notice}</p>{/if}
+		{#if retry?.id === id}
+			<p class="save-error" role="alert">Couldn't save the appearance. <button type="button" onclick={retry.save}>Retry</button></p>
+		{/if}
+		{#if failed}
+			<p class="save-error" role="alert">Couldn't save these character details. Your edits are still here.
+				<button type="button" onclick={() => form.save(true)}>Retry</button>
 			</p>
 		{/if}
+		{#each keys as key}
+			{@const conflict = form.field(key).conflict}
+			{#if conflict}
+				<p role="alert">{labels[key]} {conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'} Choose which text to keep.</p>
+				<label>Saved text<textarea readonly value={conflict.saved}></textarea></label>
+				<button type="button" onclick={conflict.useSaved}>Use saved text</button>
+				<button type="button" onclick={conflict.keepDraft}>Save my draft</button>
+			{/if}
+		{/each}
 		{#if saveError}<p class="save-error">{saveError}</p>{/if}
 
 		{#if draft}
@@ -241,10 +181,10 @@
 
 		<div class="details">
 			{#snippet timelineFields()}
-				<CharacterTimelinePrefs {entityId} {readOnly} onSaveAll={saveAll}
-					bind:color={() => fields.color, value => edits.color = value}
-					bind:timelineLabel={() => fields.timelineLabel, value => edits.timelineLabel = value}
-					bind:notes={() => fields.notes, value => edits.notes = value}
+				<CharacterTimelinePrefs {entityId} {readOnly} onSaveNotes={saveAll} {onTextKeydown}
+					bind:color={() => color, color => changeAppearance({ color })}
+					bind:timelineLabel={() => timelineLabel, timelineLabel => changeAppearance({ timelineLabel })}
+					bind:notes={() => form.field('notes').value, value => form.edit('notes', value)}
 				/>
 			{/snippet}
 			{#if readOnly}
@@ -260,23 +200,19 @@
 				<label class="field-label" for={motivationId}>Motivation</label>
 				<textarea
 					id={motivationId}
-					onkeydown={escapeMotivation}
+					onkeydown={onTextKeydown}
 					class="field-textarea"
 					placeholder="What drives this character?"
-					bind:value={() => fields.motivation, value => edits.motivation = value}
+					bind:value={() => form.field('motivation').value, value => form.edit('motivation', value)}
 					onblur={saveAll}
 					rows="3"
 				></textarea>
 			{:else}
 				<span class="field-label">Motivation</span>
-				<p class="field-display" class:field-empty={!fields.motivation}>
-					{fields.motivation || 'Not set.'}
+				<p class="field-display" class:field-empty={!form.field('motivation').value}>
+					{form.field('motivation').value || 'Not set.'}
 				</p>
 			{/if}
-			<!-- saveError renders once near the top of the body (line ~187,
-			     above the relationships section) — second render dropped
-			     2026-05-21 to avoid the same error string appearing in two
-			     places simultaneously. -->
 		</div>
 	</div>
 {/if}
