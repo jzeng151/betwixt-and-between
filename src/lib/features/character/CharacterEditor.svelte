@@ -37,8 +37,9 @@
   );
 
   let creating = $state(false);
-  async function createCharacter() {
-    if (creating) return;
+  async function createCharacter(event: MouseEvent) {
+    // A fast save can finish between clicks of the same pointer gesture.
+    if (creating || event.detail > 1) return;
     creating = true;
     createError = '';
     try {

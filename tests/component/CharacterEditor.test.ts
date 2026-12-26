@@ -277,6 +277,19 @@ describe('CharacterEditor — list mode create', () => {
 		}) as unknown as typeof fetch;
 	});
 
+	it('ignores the rest of a double-click after New finishes but accepts a new gesture', async () => {
+		const { getByText } = render(CharacterEditor, { winId: 'w1', entityId: null });
+		const create = getByText('+ New');
+		await fireEvent.click(create, { detail: 1 });
+		await waitFor(() => expect(openEntity).toHaveBeenCalledOnce());
+		expect(create).toBeEnabled();
+		await fireEvent.click(create, { detail: 2 });
+		expect(fetch).toHaveBeenCalledTimes(1);
+		await fireEvent.click(create, { detail: 1 });
+		await waitFor(() => expect(openEntity).toHaveBeenCalledTimes(2));
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
 	it('only creates one character when + New is activated twice during a save', async () => {
 		let release!: (response: Response) => void;
 		const pending = new Promise<Response>(resolve => { release = resolve; });
