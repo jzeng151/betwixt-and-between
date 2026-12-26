@@ -16,7 +16,8 @@ import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server
 import { POST as draw } from '../../src/routes/api/maps/[id]/regions/+server.js';
 import { PATCH as edit, DELETE as remove } from '../../src/routes/api/maps/[id]/regions/[rid]/+server.js';
 import { fillStroke, mkEvent, type TestCtx } from '../helpers/map-test-harness.js';
-import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
+import { DELETE as deleteAct } from '../../src/routes/api/entities/[id]/+server.js';
 
 let ctx: TestCtx;
 beforeAll(async () => {
@@ -392,4 +393,43 @@ it('returns 404 for another story’s map and leaves its rows untouched', async 
 	event.url.searchParams.set('story', other.id);
 	await expect(snapshot(event)).rejects.toMatchObject({ status: 404 });
 	expect(await history(id)).toEqual(before);
+});
+
+it('replays only edits captured in an inherited snapshot and rejects a stale redo after the next cut', async () => {
+	const { act0, act1 } = await seedActs(ctx.db, ctx.userId);
+	const [cause] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Event', name: 'Rain' }).returning();
+	const id = await newMap();
+	async function cut(act: string) {
+		expect((await deleteAct(request(act))).status).toBe(204);
+		await mapAnchorsStore.load(id);
+		await mapEventsStore.load(id, { actsChanged: true });
+	}
+	await open(id);
+	await mapEventsStore.create(id, { ...stroke(0.25), sourceEventId: cause.id });
+	await mapEventsStore.create(id, { ...grid, tPosition: 0.5 });
+	await mapEventsStore.create(id, stroke(0.5, 0.1));
+	await mapEventsStore.undo(id);
+	await mapAnchorsStore.create(id, { tPosition: 0.5 });
+	await cut(act0);
+	expect(get(mapEventsStore.redoStack)).toEqual([]);
+	expect(get(mapAnchorsStore).at(-1)?.tPosition).toBe(-0.5);
+	await expect(paint(request(id, stroke(-0.5, 0.1)))).rejects.toMatchObject({ status: 409 });
+	expect(await mapEventsStore.undo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
+	expect(await mapEventsStore.redo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
+	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
+	await checkReload(id);
+
+	await mapEventsStore.undo(id);
+	const earlier = await mapEventsStore.undo(id);
+	expect(earlier).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
+	// No snapshot at this date: the replay must still match the original cause.
+	await expect(paint(request(id, stroke(-0.75)))).rejects.toMatchObject({ status: 400 });
+	expect(await mapEventsStore.redo(id)).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
+	expect(get(mapEventsStore.redoStack)).toMatchObject([{ tPosition: -0.5 }]);
+	await cut(act1);
+	expect(await mapEventsStore.redo(id)).toBeNull();
+	await expect(paint(request(id, { ...grid, tPosition: -0.5 }))).rejects.toMatchObject({ status: 400 });
+	expect(get(mapEventsStore)).toMatchObject([stroke(-1.75)]);
+	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
+	await checkReload(id);
 });

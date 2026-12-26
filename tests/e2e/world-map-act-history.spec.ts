@@ -142,6 +142,32 @@ test('inserting an act drains a pending undo before reloading history', async ({
 	expect((await snapshot(page, map, path)).tPosition).toBe(1.5);
 });
 
+test('one alert explains a refused redo and why the remaining redo was cleared', async ({ page, request }) => {
+	const { maps, timeline, path, redo, events } = await openHistory(page, request);
+	const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+	const undone = page.waitForResponse(r => r.url().endsWith(`${path}/events/undo`));
+	await undo.click();
+	expect(await (await undone).json()).toMatchObject([{ tPosition: 1.25 }]);
+	expect((await request.post(`${path}/anchors`, { data: { tPosition: 1.25 } })).status()).toBe(201);
+	await redo.click();
+	const alert = maps.getByRole('alert');
+	await expect(alert).toContainText(/Redo failed:.*snapshot.*Timeline/);
+	await expect(redo).toBeEnabled();
+	await timeline.locator('.act-delete-btn').first().click({ force: true });
+	await timeline.locator('.delete-confirm .btn-danger').click();
+	await expect(alert).toContainText(/Redo failed:.*snapshot.*Redo cleared because the acts changed/);
+	await expect(redo).toBeDisabled();
+	await expect(maps.locator('.map-loading-overlay')).toBeHidden();
+	const saved = await events();
+	expect(saved).toMatchObject([{ tPosition: -0.5 }]);
+	await alert.getByRole('button').click();
+	await expect(alert).toBeHidden();
+	await page.reload();
+	await expect(undo).toBeEnabled();
+	await expect(redo).toBeDisabled();
+	expect(await events()).toEqual(saved);
+});
+
 test('a refused deletion leaves the open map and its redo at the original date', async ({ page, request }) => {
 	const { timeline, first, redo, events } = await openHistory(page, request);
 	// Supply a stale scene list to exercise the real server refusal.
