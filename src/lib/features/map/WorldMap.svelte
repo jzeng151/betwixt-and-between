@@ -25,6 +25,7 @@
 	} from '$lib/features/timeline/playhead-store.js';
 	import { jumpToCause } from '$lib/features/timeline/jump-to-cause.js';
 	import { get } from 'svelte/store';
+	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { windowStore } from '$lib/os/windows-store.js';
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
@@ -628,9 +629,28 @@
 	// confirmDelete around each loadMapRegions call.
 	let mapRegionsHealthy = $state(false);
 
+	// Only changes to the ordered act IDs can move map history.
+	const actOrder = $derived(acts.map((act) => act.id).join(','));
+	let previousActOrder: string | undefined;
+	let previousMapId: string | null = null;
+	let historyError = $state('');
 	$effect(() => {
 		const id = activeMapId;
+		const switching = previousMapId !== id;
+		const order = actOrder;
+		const actsChanged = previousActOrder !== undefined && previousActOrder !== order;
+		if (switching) historyError = '';
+		previousMapId = id;
+		if (actsChanged) {
+			idleAuthoredTimes = {};
+			cycleDataCache.clear();
+			cyclePrefetching.clear();
+			cycleFailed.clear();
+			cycleGeneration++;
+			cyclePreloadedMapId = null;
+		}
 		if (!id) {
+			previousActOrder = order;
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
 			layerPrefs.reset();
@@ -654,11 +674,24 @@
 		anchorsEventsSettled = false;
 		// Slice 3 E2 — layer prefs are independent of anchors/events; load
 		// in parallel. Failure is non-blocking (store returns defaults).
-		void layerPrefs.load(id).catch((err) => {
+		if (switching) void layerPrefs.load(id).catch((err) => {
 			if (cancelled) return;
 			console.error('Failed to load layer prefs:', err);
 		});
-		void Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id)])
+		const loadHistory = async () => {
+			if (cancelled) return;
+			previousActOrder = order;
+			if (actsChanged && !switching && get(mapEventsRedoStack).length) {
+				historyError = 'Redo cleared because the acts changed. Make the edit again at the new story time.';
+			}
+			await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id, { actsChanged })]);
+		};
+		// Entity detail removes acts optimistically. Wait for that write and any
+		// queued undo before reloading. A refusal restores the previous order.
+		const history = actsChanged
+			? flushPendingWrites().catch(() => {}).then(() => mapEventsStore.enqueue(loadHistory))
+			: loadHistory();
+		void history
 			.then(() => {
 				if (cancelled) return;
 				// Slice 2 D5: stores now page through completely via cursor
@@ -2739,6 +2772,12 @@
 			<div class="placement-error" role="alert">
 				{placementError}
 				<button type="button" onclick={() => (placementError = '')}>✕</button>
+			</div>
+		{/if}
+		{#if historyError}
+			<div class="placement-error" role="alert">
+				{historyError}
+				<button type="button" aria-label="Dismiss history error" onclick={() => (historyError = '')}>✕</button>
 			</div>
 		{/if}
 		{#if strokeError}

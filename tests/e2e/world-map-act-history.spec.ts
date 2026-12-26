@@ -26,10 +26,12 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	}
 	await page.addInitScript(({ userId, locationId }) => {
 		localStorage.setItem('tutorial-dismissed', 'true');
-		// Restore the location window first, then launch the desktop map after it loads.
+		// Open a second view through the location once the desktop map is ready.
 		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
-			{ id: locationId ? `world-map-${locationId}` : 'world-map', appId: 'world-map', entityId: locationId,
+			{ id: 'world-map', appId: 'world-map', entityId: null,
 				x: locationId ? 1110 : 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 },
+			...(locationId ? [{ id: `entity-detail-${locationId}`, appId: 'entity-detail', entityId: locationId,
+				x: 80, y: 10, width: 600, height: 730, minimized: false, maximized: false, zIndex: 101 }] : []),
 			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
 				minimized: false, maximized: false, zIndex: 102 }
 		] }));
@@ -38,7 +40,7 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	const maps = page.getByRole('dialog', { name: 'World Map', exact: true });
 	const timeline = page.getByRole('dialog', { name: 'Timeline', exact: true });
 	await expect(maps.first().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
-	if (twoWindows) await page.click('button[title="World Map"]');
+	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
