@@ -212,6 +212,7 @@ it('keeps typing enabled and preserves edits made during Cancel', async () => {
 		resume.resolve();
 		await flushPendingWrites();
 		expect(view.getByLabelText('Motivation')).toHaveValue('While waiting');
+		expect(view.queryByText(/changed elsewhere/i)).toBeNull();
 		await fireEvent.click(view.getByText('Done'));
 		await flushPendingWrites();
 		expect((await saved()).data.motivation).toBe('While waiting');
@@ -365,12 +366,12 @@ it('rejects malformed field lists and validates the merged data before committin
 	}
 });
 
-async function holdCancel(view: ReturnType<typeof open>) {
+async function holdCancel(view: ReturnType<typeof open>, refuse = false) {
 	await type(view.getByLabelText('Motivation'), 'Before Cancel');
 	await flushPendingWrites();
 	const written = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
 	patch.mockImplementationOnce(async (key, body) => {
-		const result = await PATCH(event(body, key));
+		const result = refuse ? new Response('Offline', { status: 503 }) : await PATCH(event(body, key));
 		written.resolve();
 		await reply.promise;
 		return result;
@@ -436,6 +437,88 @@ it.each([false, true])('Done waits for a Motivation restore before saving a new 
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
+it.each([false, true])('Done waits for Cancel and saves the newer typing (refused: %s)', async refused => {
+	const view = open();
+	const release = await holdCancel(view);
+	const input = view.getByLabelText('Motivation');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'After Cancel' } });
+	if (refused) offline();
+	await fireEvent.click(view.getByText('Done'));
+	expect.soft(input).toBeInTheDocument();
+	release();
+	await view.findByText('Edit');
+	if (refused) {
+		await expect(flushPendingWrites()).rejects.toThrow();
+		await fireEvent.click(await view.findByText('Retry'));
+	}
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('After Cancel');
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+it('a refused restore leaves newer typing based on the last successful save', async () => {
+	const view = open();
+	const release = await holdCancel(view, true);
+	const input = view.getByLabelText('Motivation');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Not lost' } });
+	release();
+	await view.findByText('Retry restore');
+	expect(input).toHaveValue('Not lost');
+	expect((await saved()).data.motivation).toBe('Before Cancel');
+	input.blur();
+	await expect(flushPendingWrites()).rejects.toThrow(); // Restore still failed.
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'Before Cancel' } } });
+	expect((await saved()).data.motivation).toBe('Not lost');
+});
+
+it('typing the restored text leaves no draft and Done sends no redundant save', async () => {
+	const view = open();
+	const release = await holdCancel(view);
+	await fireEvent.input(view.getByLabelText('Motivation'), { target: { value: 'Home' } });
+	release();
+	await flushPendingWrites();
+	expect(requireSavedEntryDrafts).not.toThrow();
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect(patch).toHaveBeenCalledTimes(2);
+	expect((await saved()).data.motivation).toBe('Home');
+});
+
+it('compares against empty text when Cancel removed a previously absent key', async () => {
+	await PATCH(event({ fields: ['motivation'], data: {} }));
+	await entities.load();
+	const view = open();
+	const release = await holdCancel(view);
+	await fireEvent.input(view.getByLabelText('Motivation'), { target: { value: 'After removal' } });
+	release();
+	await flushPendingWrites();
+	expect((await saved()).data).not.toHaveProperty('motivation');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: '' } } });
+	expect((await saved()).data.motivation).toBe('After removal');
+});
+
+it('a second window submitting during the restore can retry without a false conflict', async () => {
+	const first = open(), second = open();
+	const release = await holdCancel(first);
+	await type(second.getByLabelText('Motivation'), 'Second window');
+	release();
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(second.queryByText('Save my draft')).toBeNull();
+	expect(second.getByLabelText('Motivation')).toHaveValue('Second window');
+	expect((await saved()).data.motivation).toBe('Home');
+	await fireEvent.click(second.getByText('Retry'));
+	await flushPendingWrites();
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'Home' } } });
+	expect((await saved()).data.motivation).toBe('Second window');
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
 it('keeps the newer Motivation available for comparison if Done meets a conflict after Cancel', async () => {
 	const view = open();
 	const release = await holdCancel(view);
@@ -448,7 +531,7 @@ it('keeps the newer Motivation available for comparison if Done meets a conflict
 	release();
 	await view.findByText('Edit');
 	await expect(flushPendingWrites()).rejects.toThrow();
-	await entities.load();
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'Home' } } });
 	expect(view.getByText('After Cancel')).toBeVisible();
 	expect(view.getByLabelText('Saved text')).toHaveValue('Other tab');
 	expect((await saved()).data.motivation).toBe('Other tab');

@@ -231,6 +231,13 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
 		},
 		submit: commitNow,
+		restored(text: string, prior: string, edits: Set<symbol>) {
+			// A confirmed undo advances the base of typing that began while it was in flight.
+			const draft = drafts.get(key);
+			if (!draft || edits.has(draft.edit) || draft.base !== text) return;
+			if (draft.value === prior) dropDraft(key);
+			else setDraft(key, { ...draft, base: prior });
+		},
 		get conflict() { return drafts.get(key)?.owner.compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string) {
@@ -304,11 +311,13 @@ export function entityForm(entities: EntityStore, id: string) {
 		const current = row();
 		const data = { ...current?.data };
 		const expected: Record<string, string> = {};
+		let changed = false;
 		for (const [key, receipt] of undo) {
 			if (written.get(key) !== receipt) continue;
 			const { text, prior } = receipt;
 			const f = field(key);
-			if (data[key] !== text || (f.draft && !edits.has(f.draft.edit))) continue;
+			if (data[key] !== text) { changed = true; continue; }
+			if (f.draft && !edits.has(f.draft.edit)) continue;
 			if (prior) data[key] = prior;
 			else delete data[key];
 			expected[key] = text;
@@ -317,7 +326,8 @@ export function entityForm(entities: EntityStore, id: string) {
 		const restoreKey = `entity:${id}:restore`;
 		if (keys.length) await trackWrite(Promise.resolve(entities.updateEntity(id, { data }, restoreKey, keys, { data: expected })), restoreKey);
 		else failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
-		const changed = keys.length < undo.size || discard.some(f => f.conflict);
+		for (const key of keys) field(key).restored(expected[key], undo.get(key)!.prior, edits);
+		changed ||= discard.some(f => f.conflict);
 		for (const [key, receipt] of undo) if (written.get(key) === receipt) written.delete(key);
 		for (const f of discard) if (f.draft && edits.has(f.draft.edit)) f.cancel();
 		if (changed) return 'Some fields changed elsewhere. We kept the newer text.';
