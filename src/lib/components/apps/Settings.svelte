@@ -5,7 +5,7 @@
   import AccountSettings from './AccountSettings.svelte';
   import Stories from './Stories.svelte';
   import StoryExport from './StoryExport.svelte';
-  import { preferences, setPreference, getPreference, versionError } from '$lib/os/preferences-store.js';
+  import { preferences, setPreference, getCacheError, versionError } from '$lib/os/preferences-store.js';
   import {
     applyPreferencePatch,
     switchProfile,
@@ -25,7 +25,7 @@
     applyPreset
   } from '$lib/os/preferences-presets-client.js';
   import { accentForeground, applyPaletteVars } from '$lib/palette-vars.js';
-  import { PREFERENCES_DEFAULTS, type Editor, type ProfileSummary } from '$lib/types/preferences.js';
+  import { PREFERENCES_DEFAULTS, type ProfileSummary } from '$lib/types/preferences.js';
   import type { PresetSummary } from '$lib/appearance-presets.js';
   import {
     swatchesForGroup,
@@ -48,10 +48,7 @@
   const appearance = $derived($preferences.appearance);
 
   // Editor prefs are local-only (not part of the color customization feature).
-  let editor = $state<Editor>(getPreference('editor') as Editor);
-  $effect(() => {
-    setPreference('editor', { ...editor });
-  });
+  const editor = $derived($preferences.editor);
 
   function setTheme(theme: 'dark' | 'light') {
     applyPreferencePatch({ set: { appearance: { theme } } });
@@ -306,7 +303,10 @@
     }
   }
 
-  onMount(() => { void loadPresets(); });
+  onMount(() => {
+    getCacheError();
+    void loadPresets();
+  });
 
   // A list response can reflect another tab before this tab hydrates. Only
   // the local ID should trigger a refresh, never the response itself.
@@ -507,7 +507,7 @@
           <input
             type="checkbox"
             checked={editor.linkPreviewEnabled}
-            onchange={(e) => (editor = { ...editor, linkPreviewEnabled: (e.target as HTMLInputElement).checked })}
+            onchange={(e) => setPreference('editor', { ...editor, linkPreviewEnabled: e.currentTarget.checked })}
           />
           <span class="checkbox-label">Show link preview while editing</span>
         </label>

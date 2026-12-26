@@ -677,6 +677,20 @@ describe('T4 downgrade-state recovery on hydrate (codex)', () => {
 		expect(calls.at(-1)?.body.set.appearance.theme).toBe('light');
 	});
 
+	it('rechecks the cache and owner when another tab upgrades after startup', async () => {
+		const storage = memStorage({ 'btw:preferences': JSON.stringify({ schemaVersion: 5 }) });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		const saved = JSON.stringify({ schemaVersion: 6, future: true });
+		storage.setItem('btw:preferences', saved);
+		storage.setItem('btw:preferences:owner', 'other');
+		mockFetch(() => fakeRes(200, { data: {}, version: 1, userId: 'own', initialized: true }));
+		await hydratePreferences();
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe('other');
+		expect(get(versionError)).toBeInstanceOf(PreferencesVersionError);
+	});
+
 	it.each(['own', 'foreign'])('protects a newer %s cache and its owner through server hydration and edits', async (owner) => {
 		const saved = JSON.stringify({ schemaVersion: 99, appearance: { accentColor: '#123456' } });
 		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': owner });

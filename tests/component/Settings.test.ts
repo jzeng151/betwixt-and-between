@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/svelte';
+import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import Settings from '$lib/components/apps/Settings.svelte';
-import { versionError, PreferencesMigrationError } from '$lib/os/preferences-store.js';
+import { versionError, PreferencesMigrationError, __setStorageForTesting, __reloadFromStorageForTesting } from '$lib/os/preferences-store.js';
 import { __resetSyncForTesting, __setFetchForTesting, hydratePreferences } from '$lib/os/preferences-sync.js';
 
 vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
@@ -10,8 +10,24 @@ vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  versionError.set(null);
+  __setStorageForTesting(null);
+  __reloadFromStorageForTesting();
   __resetSyncForTesting();
+});
+
+it('opens without saving and warns if another tab upgrades before an editor change', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
+  let raw = JSON.stringify({ schemaVersion: 5 });
+  const setItem = vi.fn((_key: string, value: string) => { raw = value; });
+  __setStorageForTesting({ getItem: () => raw, setItem });
+  __reloadFromStorageForTesting();
+  const ui = render(Settings);
+  await fireEvent.click(ui.getByRole('button', { name: 'Editor' }));
+  expect(setItem).not.toHaveBeenCalled();
+  raw = JSON.stringify({ schemaVersion: 6 });
+  await fireEvent.click(ui.getByRole('checkbox', { name: /link preview/i }));
+  expect(setItem).not.toHaveBeenCalled();
+  expect(ui.getByRole('alert')).toHaveTextContent(/reload/i);
 });
 
 it('warns when the saved settings could not be upgraded', () => {

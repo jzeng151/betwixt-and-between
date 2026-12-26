@@ -105,7 +105,7 @@ export class PreferencesVersionError extends Error {
 	readonly codeMaxVersion: number;
 	constructor(storedVersion: number, codeMaxVersion: number) {
 		super(
-			`Stored preferences are version ${storedVersion}, but this build only reads up to version ${codeMaxVersion}. Update the app to read your saved preferences.`
+			`Stored preferences are version ${storedVersion}, but this build only reads up to version ${codeMaxVersion}. Update the app and reload to read your saved preferences.`
 		);
 		this.name = 'PreferencesVersionError';
 		this.storedVersion = storedVersion;
@@ -149,7 +149,7 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 export function setStoredOwner(userId: string, storage: StorageLike | null = _storage): void {
 	if (!storage) return;
 	try {
-		storage.setItem(OWNER_KEY, userId);
+		if (!getCacheError(storage)) storage.setItem(OWNER_KEY, userId);
 	} catch {
 		// Storage full / disabled — degrade silently; ownership re-stamps next hydrate.
 	}
@@ -241,7 +241,7 @@ export function saveToStorage(
 ): void {
 	if (!storage) return;
 	try {
-		storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		if (!getCacheError(storage)) storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
 	} catch {
 		// Storage full / disabled mid-session — silently degrade. The next
 		// successful save replaces the stale entry; we never block the user
@@ -262,7 +262,15 @@ function initialLoad(storage: StorageLike | null = _storage) {
 
 const _initial = initialLoad();
 let cacheError = _initial.error;
-export function getCacheError() { return cacheError; }
+// Another tab can upgrade the cache between this tab's startup and any save.
+export function getCacheError(storage: StorageLike | null = _storage) {
+	const { error } = initialLoad(storage);
+	if (error && storage === _storage) {
+		cacheError = error;
+		versionError.set(error);
+	}
+	return storage === _storage ? cacheError : error;
+}
 
 /**
  * The reactive preferences store. Subscribers re-render on every update. See
