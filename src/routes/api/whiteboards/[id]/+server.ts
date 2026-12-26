@@ -47,7 +47,7 @@ export const DELETE: RequestHandler = async event => {
   if (revisions.length > 1 || (revision !== undefined && (!/^\d+$/.test(revision) || Number(revision) > 2_147_483_647))) error(400, 'Invalid board revision.');
   const owned = and(eq(whiteboards.id, event.params.id), eq(whiteboards.storyId, storyId));
   const [deleted] = await event.locals.db.delete(whiteboards)
-    .where(and(owned, revision === undefined ? undefined : eq(whiteboards.revision, Number(revision)))).returning({ id: whiteboards.id });
+    .where(and(owned, revision === undefined ? undefined : eq(whiteboards.revision, Number(revision)))).returning();
   if (!deleted) {
     const [current] = await event.locals.db.select({ id: whiteboards.id }).from(whiteboards).where(owned);
     if (!current) error(404, 'Board not found.');
