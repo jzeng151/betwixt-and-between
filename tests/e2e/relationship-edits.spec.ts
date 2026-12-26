@@ -36,6 +36,52 @@ async function openGraph(page: Page) {
 	return graph;
 }
 
+async function openEdit(page: Page, focused = false) {
+	const graph = await openGraph(page);
+	if (focused) {
+		await graph.getByRole('button', { name: 'Open Kestrel Character' }).click({ button: 'right' });
+		await page.getByText('Open Focused Graph', { exact: true }).click();
+	}
+	const window = focused ? page.locator('.window').filter({ has: page.locator('.fg') }) : graph;
+	await window.getByRole('button', { name: 'Pact from Kestrel to Brine' }).press('Enter');
+	return window.getByRole('dialog', { name: 'Edit relationship' });
+}
+
+async function save(form: Locator) {
+	await form.getByRole('button', { name: 'Save' }).click();
+	await expect(form).toBeHidden();
+}
+
+for (const last of ['date', 'label']) {
+	test(`a stale ${last} edit keeps the other tab’s change`, async ({ page, context, request }) => {
+		const { id, ebb, home, scene } = await seed(request);
+		const label = await openEdit(page);
+		const date = await openEdit(await context.newPage(), true);
+		await label.getByLabel('Label').fill('Glass promise');
+		await date.getByLabel('Ends').selectOption(home);
+		await save(last === 'date' ? label : date);
+		await save(last === 'date' ? date : label);
+		expect(await (await request.get('/api/relationships')).json()).toMatchObject([{
+			id, label: 'Glass promise', startActId: ebb, startSceneId: scene, endActId: home, endSceneId: null
+		}]);
+	});
+}
+
+test('a map refresh picks up the new date without replacing the unfinished label', async ({ page, request }) => {
+	const { id, home } = await seed(request);
+	const form = await openEdit(page);
+	await form.getByLabel('Label').fill('Draft');
+	const url = `/api/relationships/${id}`;
+	expect((await request.patch(url, { data: { endActId: home, endSceneId: null } })).ok()).toBe(true);
+	await page.getByTitle('World Map', { exact: true }).click();
+	await expect(form.getByLabel('Ends')).toHaveValue(home);
+	await page.getByRole('dialog', { name: 'World Map', exact: true }).getByRole('button', { name: 'Close', exact: true }).click();
+	await expect(form.getByLabel('Label')).toHaveValue('Draft');
+	const sent = page.waitForRequest(url);
+	await save(form);
+	expect((await sent).postDataJSON()).toEqual({ label: 'Draft' });
+});
+
 test('Apply leaves room for a filtered card between two pins, including after reload', async ({ page, request }) => {
 	const { fromId, toId, ebb } = await seed(request);
 	async function neighbor(name: string) {

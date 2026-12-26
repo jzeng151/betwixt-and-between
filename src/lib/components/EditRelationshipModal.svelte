@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { focusTrap, isActiveFocusTrapTarget } from '$lib/actions/focus-trap.js';
-  import type { Relationship } from '$lib/stores/relationships.js';
+  import type { Relationship, relationships } from '$lib/stores/relationships.js';
   import type { RelationshipType } from '$lib/server/db/schema.js';
   import { REL_TYPES } from '$lib/relationship-colors.js';
 
@@ -17,19 +18,13 @@
     position: number;
   }
 
+  type Changes = Parameters<typeof relationships.updateRelationship>[1];
+
   interface Props {
     relationship: Relationship;
     acts: Act[];
     scenes?: Scene[];
-    onSave: (fields: {
-      type: RelationshipType;
-      label: string | null;
-      startActId: string | null;
-      startSceneId: string | null;
-      endActId: string | null;
-      endSceneId: string | null;
-      revealedAtPosition: number | null;
-    }) => Promise<void>;
+    onSave: (fields: Changes) => Promise<void>;
     onClose: () => void;
   }
 
@@ -44,21 +39,40 @@
   let editEndSceneId = $state('');
   let editRevealedAtPosition = $state<number | null>(null);
 
-  // Opening a map reloads the relationship store. An identical new object
-  // must not replace an unfinished edit in a parked graph window.
-  const sourceFields = ['id', 'type', 'label', 'startActId', 'startSceneId',
-    'endActId', 'endSceneId', 'revealedAtPosition'] as const;
+  // Keep each scene with its act, even when only the scene changed.
+  function changes(base: Relationship) {
+    const fields: Changes = {};
+    if (editType !== base.type) fields.type = editType;
+    if (editLabel !== (base.label ?? '')) fields.label = editLabel.trim() || null;
+    if (editRevealedAtPosition !== base.revealedAtPosition) fields.revealedAtPosition = editRevealedAtPosition;
+    if (editStartActId !== (base.startActId ?? '') || editStartSceneId !== (base.startSceneId ?? '')) {
+      fields.startActId = editStartActId || null;
+      fields.startSceneId = editStartSceneId || null;
+    }
+    if (editEndActId !== (base.endActId ?? '') || editEndSceneId !== (base.endSceneId ?? '')) {
+      fields.endActId = editEndActId || null;
+      fields.endSceneId = editEndSceneId || null;
+    }
+    return fields;
+  }
+
+  // A store refresh should update only the parts the writer hasn't changed.
   let previous: Relationship | undefined;
   $effect(() => {
-    if (previous && sourceFields.every(key => previous?.[key] === relationship[key])) return;
+    const base = previous;
+    const dirty = base?.id === relationship.id ? untrack(() => changes(base)) : {};
     previous = relationship;
-    editType = relationship.type;
-    editLabel = relationship.label ?? '';
-    editStartActId = relationship.startActId ?? '';
-    editStartSceneId = relationship.startSceneId ?? '';
-    editEndActId = relationship.endActId ?? '';
-    editEndSceneId = relationship.endSceneId ?? '';
-    editRevealedAtPosition = relationship.revealedAtPosition;
+    if (dirty.type === undefined) editType = relationship.type;
+    if (dirty.label === undefined) editLabel = relationship.label ?? '';
+    if (dirty.startActId === undefined) {
+      editStartActId = relationship.startActId ?? '';
+      editStartSceneId = relationship.startSceneId ?? '';
+    }
+    if (dirty.endActId === undefined) {
+      editEndActId = relationship.endActId ?? '';
+      editEndSceneId = relationship.endSceneId ?? '';
+    }
+    if (dirty.revealedAtPosition === undefined) editRevealedAtPosition = relationship.revealedAtPosition;
   });
 
   // Scenes selectable for the chosen start/end act. A scene's parent act must
@@ -75,6 +89,8 @@
 
   async function handleSave() {
     if (saving) return;
+    const fields = changes(relationship);
+    if (!Object.keys(fields).length) return onClose();
     if ((editStartActId && !editEndActId) || (!editStartActId && editEndActId)) {
       saveError = 'Set both a start and end act, or neither.';
       return;
@@ -82,17 +98,7 @@
     saving = true;
     saveError = '';
     try {
-      await onSave({
-        type: editType,
-        label: editLabel.trim() || null,
-        startActId: editStartActId || null,
-        // A scene only travels with its act. If no act is set the row is
-        // hidden and the scene is forced null (whole-act / timeless).
-        startSceneId: editStartActId ? editStartSceneId || null : null,
-        endActId: editEndActId || null,
-        endSceneId: editEndActId ? editEndSceneId || null : null,
-        revealedAtPosition: editRevealedAtPosition
-      });
+      await onSave(fields);
     } catch (err) {
       saveError = (err as Error)?.message ?? 'Save failed';
     } finally {

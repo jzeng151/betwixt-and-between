@@ -83,6 +83,7 @@ describe('graph dialog keyboard isolation', () => {
 			? dialog.getByRole('textbox')
 			: dialog.getAllByRole('combobox')[0];
 		if (kind === 'alias') await fireEvent.change(field, { target: { value: 'primary' } });
+		else await fireEvent.input(field, { target: { value: 'Ally' } });
 		return { dialog, field, onSave, onClose, container };
 	}
 
@@ -139,13 +140,14 @@ describe('EditRelationshipModal — scene scope (Slice 5 PR-B)', () => {
 		expect(Array.from(startScene.options).map((o) => o.value)).toEqual(['', A1S0]);
 	});
 
-	it('save forwards startSceneId / endSceneId', async () => {
-		const { getByText, onSave } = renderModal(
-			makeRel({ startActId: ACT0, startSceneId: A0S1, endActId: ACT0, endSceneId: A0S1 })
-		);
+	it('sends the parent acts with changed scenes', async () => {
+		const { getByText, getByLabelText, onSave } = renderModal(makeRel({ startActId: ACT0, endActId: ACT0 }));
+		for (const side of ['start', 'end']) {
+			await fireEvent.change(getByLabelText(`↳ ${side} scene`), { target: { value: A0S1 } });
+		}
 		await fireEvent.click(getByText('Save'));
 		expect(onSave).toHaveBeenCalledTimes(1);
-		expect(onSave.mock.calls[0][0]).toMatchObject({
+		expect(onSave.mock.calls[0][0]).toEqual({
 			startActId: ACT0,
 			startSceneId: A0S1,
 			endActId: ACT0,
@@ -153,11 +155,46 @@ describe('EditRelationshipModal — scene scope (Slice 5 PR-B)', () => {
 		});
 	});
 
-	it('no act selected: no scene row, save force-nulls the scene', async () => {
-		const { getByText, queryByLabelText, onSave } = renderModal(makeRel());
+	it('sends only the new end and its cleared scene, not a stale label or start', async () => {
+		const { getByText, getByLabelText, onSave } = renderModal(
+			makeRel({ label: 'Pact', startActId: ACT0, endActId: ACT0, endSceneId: A0S1 })
+		);
+		await fireEvent.change(getByLabelText('Ends'), { target: { value: ACT1 } });
+		await fireEvent.click(getByText('Save'));
+		expect(onSave).toHaveBeenCalledWith({ endActId: ACT1, endSceneId: null });
+	});
+
+	it('closes without submitting an unchanged relationship', async () => {
+		const onClose = vi.fn();
+		const onSave = vi.fn();
+		const { getByText } = render(EditRelationshipModal, { relationship: makeRel(), acts, onSave, onClose });
+		await fireEvent.click(getByText('Save'));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('refreshes untouched fields and preserves a draft label and date pair', async () => {
+		const rel = makeRel({ startActId: ACT0, endActId: ACT0 });
+		const { getByText, getByLabelText, rerender, onSave } = renderModal(rel);
+		await fireEvent.input(getByLabelText('Label'), { target: { value: 'Draft' } });
+		await fireEvent.change(getByLabelText('↳ start scene'), { target: { value: A0S1 } });
+		await rerender({ relationship: { ...rel, label: 'Other', type: 'rivals', startActId: ACT1, endActId: ACT1 } });
+		expect(getByLabelText('Label')).toHaveValue('Draft');
+		expect(getByLabelText('Type')).toHaveValue('rivals');
+		expect(getByLabelText('Ends')).toHaveValue(ACT1);
+		expect(getByLabelText('Starts')).toHaveValue(ACT0);
+		await fireEvent.click(getByText('Save'));
+		expect(onSave).toHaveBeenCalledWith({ label: 'Draft', startActId: ACT0, startSceneId: A0S1 });
+	});
+
+	it('clearing both acts hides and clears their scenes', async () => {
+		const { getByText, getByLabelText, queryByLabelText, onSave } = renderModal(
+			makeRel({ startActId: ACT0, startSceneId: A0S1, endActId: ACT1, endSceneId: A1S0 })
+		);
+		for (const side of ['Starts', 'Ends']) await fireEvent.change(getByLabelText(side), { target: { value: '' } });
 		expect(queryByLabelText('↳ start scene')).toBeNull();
 		await fireEvent.click(getByText('Save'));
-		expect(onSave.mock.calls[0][0]).toMatchObject({
+		expect(onSave.mock.calls[0][0]).toEqual({
 			startActId: null,
 			startSceneId: null,
 			endActId: null,
