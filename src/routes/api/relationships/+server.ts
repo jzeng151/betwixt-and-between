@@ -4,7 +4,7 @@ import { RelationshipType } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
-import { isPgError } from '$lib/server/pg-errors.js';
+import { failTimelineWrite } from '../intervals/_write-error.server.js';
 import { isUuid } from '$lib/server/validation.js';
 import { allowsRelationship } from '$lib/features/graph/edge-policy.js';
 import { resolveRelationshipBounds } from '$lib/server/intervals.js';
@@ -96,8 +96,7 @@ export const POST: RequestHandler = async (event) => {
 		startPosition = bounds.startPosition;
 		endPosition = bounds.endPosition;
 	} catch (err) {
-		if (isPgError(err)) throw err;
-		error(400, 'Choose a valid start and end for this relationship.');
+		failTimelineWrite('relationship', err);
 	}
 
 	let created;

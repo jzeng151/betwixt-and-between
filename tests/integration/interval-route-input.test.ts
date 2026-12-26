@@ -1,10 +1,12 @@
-import { beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestDb, seedActs, seedTestUser, type TestDb } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
 import * as collection from '../../src/routes/api/intervals/+server.js';
 import { GET, PATCH, DELETE } from '../../src/routes/api/intervals/[id]/+server.js';
 import { POST as split } from '../../src/routes/api/intervals/[id]/split/+server.js';
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 let db: TestDb;
 let storyId: string;
@@ -96,11 +98,31 @@ it.each(['split', 'merge'])('rolls back the first write when %s fails on its sec
 		CREATE TRIGGER stop_write BEFORE ${splitting ? 'INSERT' : 'UPDATE'} ON intervals
 		FOR EACH ROW EXECUTE FUNCTION stop_second_write();
 	`);
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
 	const request = splitting
 		? split(event(original.id, { atPosition: 1 }))
 		: PATCH(event(original.id, { endActId: acts.act2 }));
-	await expect(request).rejects.toMatchObject({ cause: { message: 'injected failure' } });
+	await expect(request).rejects.toMatchObject({
+		status: 500, body: { message: 'Could not save the interval. Please try again.' }
+	});
+	expect(log).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining({
+		cause: expect.objectContaining({ message: 'injected failure' })
+	}));
 	const { rows: signal } = await db.$client.query('SELECT is_called FROM second_write');
 	expect(signal).toEqual([{ is_called: true }]);
 	expect(await rows()).toEqual(before);
+});
+
+it.each(['POST', 'PATCH'])('%s preserves the validation message for a conflicting scene position', async method => {
+	const [scene] = await db.insert(entities).values({
+		storyId, type: 'Scene', name: 'Opening', parentId: acts.act0, position: 0
+	}).returning();
+	const body = { entityId, startActId: acts.act0, startSceneId: scene.id, startPosition: 0.5, endActId: acts.act2 };
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	const post = method === 'POST';
+	const response = post ? collection.POST(event('', body)) : PATCH(event((await span()).id, body));
+	await expect(response).rejects.toMatchObject({ status: 400, body: {
+		message: `Provided start_position 0.5 does not match derived 0${post ? ' for FKs' : ''}`
+	} });
+	expect(log).not.toHaveBeenCalled();
 });

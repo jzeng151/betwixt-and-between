@@ -4,7 +4,7 @@ import { intervals } from '$lib/server/db/schema.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isUuid } from '$lib/server/validation.js';
-import { isPgError } from '$lib/server/pg-errors.js';
+import { failTimelineWrite } from './_write-error.server.js';
 import { writeInterval } from '$lib/server/intervals.js';
 import type { RequestHandler } from './$types';
 
@@ -81,14 +81,6 @@ export const POST: RequestHandler = async (event) => {
 		);
 		return json(created, { status: 201 });
 	} catch (err) {
-		// writeInterval validates FKs against entities scoped by storyId — cross-
-		// user FKs surface as "entity_id not found" (400). Position drift,
-		// scene-parent mismatch, polymorphic FK violations also raise here, all as
-		// plain Errors with safe, user-facing messages → keep them 400. A driver
-		// error (malformed-UUID cast 22P02, CHECK, FK) is opaqued as a 500 so its
-		// raw message can't leak (2026-06 review — parity with the entities routes).
-		if ((err as { status?: number }).status) throw err;
-		if (isPgError(err)) throw err;
-		error(400, (err as Error).message);
+		failTimelineWrite('interval', err);
 	}
 };

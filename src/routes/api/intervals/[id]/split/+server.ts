@@ -3,6 +3,7 @@ import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isUuid } from '$lib/server/validation.js';
 import { splitInterval } from '$lib/server/intervals.js';
+import { failTimelineWrite } from '../../_write-error.server.js';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async (event) => {
@@ -31,6 +32,6 @@ export const POST: RequestHandler = async (event) => {
 		if (err instanceof Error && err.message.startsWith('splitInterval:')) {
 			error(400, 'Choose a split point inside the interval.');
 		}
-		throw err;
+		failTimelineWrite('interval', err);
 	}
 };

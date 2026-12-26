@@ -9,7 +9,7 @@
 
 import { eq, and } from 'drizzle-orm';
 import { intervals } from '../db/schema.js';
-import type { Db } from './types.js';
+import { TimelineInputError, type Db } from './types.js';
 
 /**
  * Reject an insert/update whose [start, end) intersects any existing interval
@@ -52,7 +52,7 @@ export async function assertNoOverlap(
 		if (excludeId && row.id === excludeId) continue;
 		// Half-open overlap: [a1, a2) ∩ [b1, b2) ≠ ∅  iff  a1 < b2 AND b1 < a2.
 		if (startPosition < row.endPosition && row.startPosition < endPosition) {
-			throw new Error(
+			throw new TimelineInputError(
 				`Overlap with existing interval ${row.id} [${row.startPosition}, ${row.endPosition}) for this entity. Existing interval covers ${row.startPosition}–${row.endPosition} on the story-time axis.`
 			);
 		}

@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { relationships, entities, RelationshipType } from '$lib/server/db/schema.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import { readJson } from '$lib/server/read-json.js';
-import { isPgError } from '$lib/server/pg-errors.js';
+import { failTimelineWrite } from '../../intervals/_write-error.server.js';
 import { isUuid } from '$lib/server/validation.js';
 import { allowsRelationship } from '$lib/features/graph/edge-policy.js';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -98,8 +98,7 @@ export const PATCH: RequestHandler = async (event) => {
 			startPosition = bounds.startPosition;
 			endPosition = bounds.endPosition;
 		} catch (err) {
-			if (isPgError(err)) throw err;
-			error(400, 'Choose a valid start and end for this relationship.');
+			failTimelineWrite('relationship', err);
 		}
 	}
 
