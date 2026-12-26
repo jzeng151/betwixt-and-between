@@ -37,6 +37,7 @@
   } from '$lib/stores/entity-aliases.js';
   import AliasModal from '$lib/components/AliasModal.svelte';
   import Legend from '$lib/features/graph/Legend.svelte';
+  import DeleteQuestion from '$lib/components/DeleteQuestion.svelte';
   import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
   import {
     buildEntityIntervalMap,
@@ -537,6 +538,7 @@
 
   async function onDeleteClick(e: MouseEvent, id: string) {
     e.stopPropagation();
+    if ($entities.some(e => e.id === id && e.type === 'Act')) return openDeleteConfirm(id);
     if (confirmDeleteId === id) {
       const focusId = focusAfterDelete(id);
       await entities.deleteEntity(id);
@@ -553,13 +555,13 @@
   // every child Scene. Single-click destruction is too easy to misfire on,
   // so the menu's "Delete…" entry opens a modal listing the exact blast
   // radius before the user confirms. Cancel closes; Delete actually runs.
+  let actQuestion = $state<{ entity: (typeof $entities)[number]; focus: string }>();
   let deleteConfirm = $state<{
     id: string;
     name: string;
     type: string;
     relCount: number;
     intervalCount: number;
-    childSceneCount: number;
   } | null>(null);
   let deleting = $state(false);
   let deleteError = $state('');
@@ -567,23 +569,19 @@
   function openDeleteConfirm(id: string) {
     const entity = $entities.find((e) => e.id === id);
     if (!entity) return;
+    if (entity.type === 'Act') { actQuestion = { entity, focus: focusAfterDelete(id) }; return; }
     const relCount = $relationships.filter(
       (r) => r.fromId === id || r.toId === id
     ).length;
     const intervalCount = $intervalsStore.filter(
       (iv) => iv.entityId === id || iv.startActId === id || iv.endActId === id
     ).length;
-    const childSceneCount =
-      entity.type === 'Act'
-        ? $entities.filter((e) => e.type === 'Scene' && e.parentId === id).length
-        : 0;
     deleteConfirm = {
       id,
       name: entity.name,
       type: entity.type,
       relCount,
-      intervalCount,
-      childSceneCount
+      intervalCount
     };
     deleting = false;
     deleteError = '';
@@ -1044,7 +1042,11 @@
   />
 {/if}
 
-{#if deleteConfirm}
+{#if actQuestion}
+  {@const target = actQuestion}
+  <DeleteQuestion entity={target.entity} onCancel={() => actQuestion = undefined}
+    onDeleted={() => { actQuestion = undefined; void restoreGraphFocus(target.focus); }} />
+{:else if deleteConfirm}
   {@const dc = deleteConfirm}
   {@const impacts = [
     { parts: [`The ${dc.type} `, { bold: dc.name }] },
@@ -1053,9 +1055,6 @@
       : []),
     ...(dc.intervalCount > 0
       ? [{ parts: [`${dc.intervalCount} timeline interval${dc.intervalCount === 1 ? '' : 's'} involving it (presence on the timeline disappears)`] }]
-      : []),
-    ...(dc.childSceneCount > 0
-      ? [{ parts: [{ bold: `${dc.childSceneCount} child Scene${dc.childSceneCount === 1 ? '' : 's'}` }, ' inside this Act — deleted along with the Act.'], warn: true }]
       : [])
   ] satisfies DeleteImpact[]}
   <DeleteConfirmDialog

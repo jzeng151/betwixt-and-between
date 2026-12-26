@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { get } from 'svelte/store';
 import { afterEach, expect, it, vi } from 'vitest';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
+import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites } from '$lib/stores/pending-writes.js';
 
@@ -168,4 +169,33 @@ it.each([act, folder])('returns focus after Escape in the $name question', async
 	expect(screen.queryByRole('dialog')).toBeNull();
 	expect(opener).toHaveFocus();
 	expect(deletes).toEqual([]);
+});
+
+it.each(['node', 'menu'])('checks which scenes the Story Graph %s will delete', async path => {
+	const deletes: string[] = [];
+	const rows = [act, scene('River')];
+	vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') {
+			deletes.push(url);
+			return new Response(null, { status: 409 });
+		}
+		return Response.json(url === '/api/entities' ? rows : []);
+	});
+	await entities.load();
+	render(StoryGraph);
+	const node = await screen.findByRole('button', { name: /Open Ledger/ });
+	node.focus();
+	if (path === 'node') {
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete node' }));
+	} else {
+		await fireEvent.contextMenu(node);
+		await fireEvent.click(await screen.findByText('Delete…'));
+	}
+	expect(document.body).toHaveTextContent(/1 (child )?scene/i);
+	rows.push(scene('Hidden'));
+	await fireEvent.click(within(question()).getByRole('button', { name: /^Delete/ }));
+	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=River']);
+	await waitFor(() => expect(question()).toHaveTextContent('2 scenes'));
+	expect(get(entities)).toEqual(rows);
 });

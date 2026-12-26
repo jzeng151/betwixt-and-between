@@ -19,7 +19,8 @@
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
 	let moveTo = $state('');
-	const spans = $derived($intervals.filter(i => i.startActId === entity.id || i.endActId === entity.id).length);
+	const spans = $derived($intervals.filter(i => i.entityId === entity.id || i.startActId === entity.id || i.endActId === entity.id).length);
+	const links = $derived($relationships.filter(r => r.fromId === entity.id || r.toId === entity.id).length);
 
 	// Freeze the choice and membership together, even if another window refreshes the store.
 	function count() {
@@ -55,18 +56,13 @@
 				return onDeleted();
 			}
 			const query = `expectedSceneIds=${scenes.join(',')}` + (moveTo ? `&moveScenesTo=${moveTo}` : '');
-			const res = await storyFetch(`/api/entities/${entity.id}?${query}`, { method: 'DELETE' },
-				{ retryKey: `delete-act:${entity.id}` });
+			const res = await storyFetch(`/api/entities/${entity.id}?${query}`, { method: 'DELETE' }, { retryKey: `delete-act:${entity.id}` });
 			if (res.status === 409) {
 				await entities.refreshAfterMutation();
-				count();
 				error = 'The scenes changed. Nothing was deleted. Review the new count.';
-				return;
+				return count();
 			}
-			if (!res.ok) {
-				error = "Couldn't delete the act. Check the act and try again.";
-				return;
-			}
+			if (!res.ok) return void (error = "Couldn't delete the act. Check the act and try again.");
 			await Promise.all([entities.refreshAfterMutation(), intervals.load(), relationships.load()]);
 			onDeleted();
 		} catch {
@@ -93,6 +89,7 @@
 		{:else}
 			<p>This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
 			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
+			{#if links}<p>Relationships removed: {links}.</p>{/if}
 			{#if scenes.length && targets.length}
 				<select aria-label="Scenes" bind:value={moveTo} disabled={busy}>
 					{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
