@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { get } from 'svelte/store';
+import { jumpToCause } from '../../src/lib/features/timeline/jump-to-cause.js';
+import { playhead } from '../../src/lib/features/timeline/playhead-store.js';
+import { traceRegionProvenance } from '../../src/lib/server/world-map-v3-provenance.js';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser, type TestDb } from '../helpers/test-db.js';
 import { fillStroke, mkEvent } from '../helpers/map-test-harness.js';
-import { entities, mapAnchors, mapEvents, worldMaps } from '../../src/lib/server/db/schema.js';
+import { entities, mapAnchors, mapEvents, relationships, worldMaps } from '../../src/lib/server/db/schema.js';
 import { projectState, type ProjectionAnchor } from '../../src/lib/features/map/projection.js';
 import { createMapEvent, deleteMapAnchor, updateMapAnchor, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
 import { GET as getAnchors } from '../../src/routes/api/maps/[id]/anchors/+server.js';
@@ -23,7 +27,7 @@ function request(id: string, body?: unknown, query = ''): Parameters<typeof DELE
 
 const cell = (x: number) => ({ x, y: 0, biome: 'Grass' });
 const paint = (tPosition: number, x: number) => ({
-	worldMapId, tPosition, kind: 'paint_cells', payloadJsonb: { cells: [cell(x)] }
+	worldMapId, tPosition, kind: 'paint_cells' as const, payloadJsonb: { cells: [cell(x)] }
 });
 
 async function history() {
@@ -59,6 +63,31 @@ async function addAct(position: number) {
 const left = 9.313225746154785e-10;
 
 describe('Map history across act changes', () => {
+	it('traces a prehistory transfer at zero and jumps to the surviving opening, not the negative date', async () => {
+		const [source, cause] = await db.insert(entities).values([
+			{ storyId, type: 'Event', name: 'Transfer' }, { storyId, type: 'Event', name: 'Cause' }
+		]).returning();
+		await db.insert(relationships).values({
+			storyId, type: 'caused_by', fromId: source.id, toId: cause.id,
+			startActId: acts.act1, endActId: acts.act1, startPosition: 1, endPosition: 2
+		});
+		await db.insert(mapEvents).values({
+			worldMapId, kind: 'transfer_region', sourceEventId: source.id, tPosition: 0.5,
+			payloadJsonb: { region_id: 'province', new_faction_id: 'new' }
+		});
+		expect((await DELETE(request(acts.act0))).status).toBe(204);
+		expect((await history()).events[0].tPosition).toBe(-0.5);
+		const result = await traceRegionProvenance(db, storyId, worldMapId, 'province', 0);
+		expect(result).toMatchObject({ status: 'found', jumpPosition: 0 });
+		if (result.status !== 'found') throw new Error('Missing cause');
+		try {
+			expect(jumpToCause({ type: 'caused_by', startPosition: result.jumpPosition })).toBe(true);
+			expect(get(playhead)).toBe(0);
+		} finally {
+			playhead.dismiss();
+		}
+	});
+
 	it('keeps the sole act’s endpoint before new paint on a replacement first act', async () => {
 		await DELETE(request(acts.act2));
 		await DELETE(request(acts.act1));
