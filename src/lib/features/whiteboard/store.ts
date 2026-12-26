@@ -105,6 +105,11 @@ export function editBoard(id: string, document: BoardDocument, name?: string, hi
   if (name !== undefined && (!name.trim() || name.trim().length > 100)) throw new Error('Use a name between 1 and 100 characters.');
   const invalid = documentError(document);
   if (invalid) throw new Error(invalid);
+  // Pan and zoom skip history without restoring a name (unlike undo and redo).
+  if (current.discarded && !history && name === undefined) {
+    patch(id, { document });
+    return;
+  }
   // ponytail: 20 whole-document undo snapshots; use operation history for larger boards.
   patch(id, { document, name: name ?? current.name, dirty: true, discarded: false,
     ...(history ? { undo: [...current.undo, { name: current.name, document: current.document }].slice(-20), redo: [] } : {}) });

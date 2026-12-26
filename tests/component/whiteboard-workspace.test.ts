@@ -159,6 +159,27 @@ it('clears a failed reload message when the next reload succeeds', async () => {
   expect(screen.queryByText(/Couldn't reload the saved board/)).not.toBeInTheDocument();
 });
 
+it('keeps autosave off while looking around a failed discard and resumes it on a text edit', async () => {
+  await open();
+  const text = screen.getByLabelText('Element text');
+  await fireEvent.input(text, { target: { value: 'Discard this' } });
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+  await saveBoard(a.id);
+  await fireEvent.click(button('Reload saved board'));
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await fireEvent.click(button('Confirm reload'));
+  await screen.findByText(/Couldn't reload the saved board/);
+  await fireEvent.wheel(screen.getByLabelText('Whiteboard canvas'), { deltaY: 20 });
+  await flushBoards();
+  expect.soft(warnsOnLeave()).toBe(false);
+  expect.soft(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+  await fireEvent.input(text, { target: { value: 'Keep this' } });
+  expect(warnsOnLeave()).toBe(true);
+  expect(screen.queryByText(/Couldn't reload/)).not.toBeInTheDocument();
+  await flushBoards();
+  expect(JSON.parse(fetcher.mock.calls.at(-1)![1]!.body as string).document.elements[0].text).toBe('Keep this');
+});
+
 it('tries a failed discard once on return and allows the writer to save the visible text instead', async () => {
   await open();
   await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'My draft' } });
