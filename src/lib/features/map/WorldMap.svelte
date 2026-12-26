@@ -399,7 +399,10 @@
 
 	// UI state
 	let activeMapId = $state<string | null>(null);
-	let showRegionForm = $state(false);
+	// The fields stay here while a Whiteboard link opens another map in this window.
+	let regionMap = $state.raw<{ id: string; name: string } | null>(null);
+	const showRegionForm = $derived(regionMap !== null && regionMap.id === activeMapId);
+	let parkedScenes: string | undefined;
 	let pendingPolygon: number[][] | null = $state(null);
 	let polygonDraftId: string | undefined;
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
@@ -505,6 +508,13 @@
 	$effect(() => {
 		void regionFormLocationId;
 		sceneDraft = null;
+		parkedScenes = undefined;
+	});
+	const sceneVersion = $derived(JSON.stringify([
+		[...savedScenes].sort(), acts.map(a => [a.id, scenesByAct.get(a.id)?.map(s => s.id)])
+	]));
+	$effect(() => {
+		if (regionMap && !showRegionForm) parkedScenes ??= sceneVersion;
 	});
 	// ── Store loads ───────────────────────────────────────────────────────
 
@@ -627,7 +637,6 @@
 			const place = toolbarLocation.offered() || regionLocation.offered() || pendingLink?.name;
 			mapNotice = place ? `“${place}” is saved. Choose it from Linked location to use it.` : '';
 			cancelCreateToolbarLocation();
-			resetRegionForm();
 		}
 		previousMapId = id;
 		previousActOrder = actOrder;
@@ -1592,9 +1601,10 @@
 	// Leaflet flow.
 
 	function handlePolygonCreated(latLngs: number[][]) {
+		if (regionMap || !activeMap) return;
 		pendingPolygon = latLngs;
 		polygonDraftId = crypto.randomUUID();
-		showRegionForm = true;
+		regionMap = activeMap;
 	}
 
 	function startPixiDraw(stageX?: number, stageY?: number) {
@@ -1934,15 +1944,15 @@
 	}
 
 	function startEditRegion(regionId: string) {
-		const region = $mapRegions.find((r) => r.id === regionId);
-		if (!region || !activeMapId) return;
+		const region = scopedRegions.find((r) => r.id === regionId);
+		if (regionMap || !region || !activeMap) return;
 		// Opening the edit form is region authoring: pin so cycling can't switch maps
 		// before Save sends this map's region id to a different map (Codex PR #72).
 		pinView();
 		editingRegionId = regionId;
 		regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
-		showRegionForm = true;
+		regionMap = activeMap;
 	}
 
 	async function handleDeleteRegion(regionId: string) {
@@ -1967,7 +1977,8 @@
 	}
 
 	function resetRegionForm() {
-		showRegionForm = false;
+		regionMap = null;
+		parkedScenes = undefined;
 		pendingPolygon = null;
 		polygonDraftId = undefined;
 		regionFormLocationId = null;
@@ -2243,7 +2254,7 @@
 	}
 
 	async function handleSaveRegion() {
-		if (!activeMapId || regionSaving || regionNewLocationBusy) return;
+		if (!showRegionForm || !activeMapId || regionSaving || regionNewLocationBusy) return;
 		const mapId = activeMapId;
 		const locationId = regionFormLocationId;
 		const draft = sceneDraft;
@@ -2251,6 +2262,14 @@
 		regionError = '';
 		let saved = false;
 		try {
+			if (parkedScenes !== undefined) await checkScenes();
+			if (!showRegionForm || scenesUnavailable) return;
+			if ((editingRegionId && (!mapRegionsHealthy || !scopedRegions.some(r => r.id === editingRegionId))) ||
+				(parkedScenes !== undefined && parkedScenes !== sceneVersion)) {
+				regionError = 'The region or its scenes changed. Cancel and check the map before editing again.';
+				return;
+			}
+			parkedScenes = undefined;
 			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId);
 			// Retry an interrupted scene save as an edit, never a second polygon.
 			editingRegionId = region.id;
@@ -2573,8 +2592,8 @@
 					isInScope={$isInScope}
 					events={causeEvents}
 					onEventCommitted={revealAuthoredTime}
-					onDrawHere={pixiDrawingActive ? undefined : startPixiDraw}
-					onEditRegion={(id) => startEditRegion(id)}
+					onDrawHere={pixiDrawingActive || regionMap ? undefined : startPixiDraw}
+					onEditRegion={regionMap ? undefined : startEditRegion}
 					onDeleteRegion={(id) => void handleDeleteRegion(id)}
 					onDrillIntoLocation={(locId) => {
 						// codex PR#57 iter3 P2: drillIntoLocation returns false
@@ -2730,7 +2749,7 @@
 				onSelect={(t) => { cancelPixiDraw(); activeTool = t; }}
 				onDraw={() => { if (pixiDrawingActive) cancelPixiDraw(); else { activeTool = 'select'; startPixiDraw(); } }}
 				drawing={pixiDrawingActive}
-				drawEnabled={!dataLoading && !mapLoading && !mapTransitionActive && !showRegionForm}
+				drawEnabled={!dataLoading && !mapLoading && !mapTransitionActive && !regionMap}
 				placeEnabled={!!activeMap?.locationId}
 				moveEnabled={!!activeMap?.locationId}
 				canUndo={canUndo && !mapLoading && !mapTransitionActive}
@@ -2747,6 +2766,9 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
+		{#if regionMap && !showRegionForm}
+			<div role="status" class="map-notice">Your unfinished region on “{regionMap.name}” is kept. Go back there to finish or cancel it before starting another.</div>
+		{/if}
 		{#if mapNotice}<div role="status" class="map-notice">{mapNotice}<button aria-label="Dismiss message" onclick={() => (mapNotice = '')}>✕</button></div>{/if}
 		{#if placementError}
 			<div class="placement-error" role="alert">
