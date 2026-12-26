@@ -462,6 +462,9 @@
     if (!winMapLoaded) return;
     flushMoves();
     const atClick = new Map(lastMove);
+    const visibleAtClick = graphNodes;
+    const pinsAtClick = pinnedSet;
+    const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
     layoutQueueDepth++;
     return queuePositions(windowId, async () => {
       try {
@@ -469,29 +472,28 @@
         const rows = await readPositions();
         layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
         if (!rows) return;
-        const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
-
-        // Build inputs from the current visible set. Notes excluded as in
-        // graphNodes; edges already filtered by displayEntityIds + Legend.
+        // A filter change doesn't change this Apply. Leaving the graph or
+        // moving a card before the batch goes out takes it out of the layout.
+        const candidates = visibleAtClick.filter(({ id }) =>
+          displayEntityIds.has(id) && lastMove.get(id) === atClick.get(id)
+        );
         // Over-estimate per-node rendered width: name @ ~9px/char +
         // 100px constant covers padding, gap, and the type-tag suffix.
-        const layoutNodes = graphNodes.map((e) => ({
+        const layoutNodes = candidates.map((e) => ({
           id: e.id,
           type: e.type,
           width: Math.max(180, e.name.length * 9 + 100),
           height: NODE_H
         }));
-        // Only include currently-visible entities. currentPositions accumulates
-        // stale entries from prior display states; stale pinned positions skew
-        // pinnedCentroid and shift the unpinned cluster away from visible pins.
-        const displayEntityIdSet = new Set(graphNodes.map((e) => e.id));
+        // Ignore stale positions from earlier views when centering on the pins.
+        const layoutIds = new Set(layoutNodes.map((e) => e.id));
         const positionsForCentroid = Object.entries(currentPositions)
-          .filter(([id]) => displayEntityIdSet.has(id))
+          .filter(([id]) => layoutIds.has(id))
           .map(([id, p]) => ({ id, x: p.x, y: p.y }));
 
         const newPositions = runLayout({
           nodes: layoutNodes,
-          pinnedIds: pinnedSet,
+          pinnedIds: new Set([...pinsAtClick, ...pinnedSet]),
           currentPositions: positionsForCentroid,
           typeOrder
         });

@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { clearAll } from './helpers/db.js';
+import { html5Drag } from './helpers/html5-drag.js';
 import { E2E_USER_HEADERS } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
@@ -206,6 +207,140 @@ for (const pinned of [false, true]) {
 		const a = (await kestrel.boundingBox())!;
 		const b = (await brine.boundingBox())!;
 		expect(Math.abs(a.y - b.y)).toBeGreaterThanOrEqual(a.height);
+	});
+}
+
+async function duringLayoutRead(page: Page, focus: Locator, url: string, change: () => Promise<void>) {
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const batches: string[][] = [];
+	page.on('request', r => {
+		if (r.url().endsWith(`${url}/batch`)) batches.push(r.postDataJSON().map((row: { entityId: string }) => row.entityId).sort());
+	});
+	await page.route(url, async route => {
+		const response = await route.fetch();
+		held.resolve();
+		await release.promise;
+		await route.fulfill({ response });
+	}, { times: 1 });
+	await focus.getByRole('button', { name: 'Apply layout' }).click();
+	try {
+		await held.promise;
+		await expect(focus.getByText('Laying out…')).toBeVisible();
+		await change();
+	} finally {
+		release.resolve();
+	}
+	await expect(focus.getByText('Laying out…')).toHaveCount(0);
+	return batches;
+}
+
+for (const change of ['reveal', 'hide', 'scrub', 'second Apply']) {
+	test(`Apply keeps the cards visible at each click during a layout read: ${change}`, async ({ page, request }) => {
+		const { fromId, toId, ebb } = await seed(request);
+		const id = await neighbor(request, fromId, 'Cinder');
+		expect((await request.post('/api/intervals', { data: { entity_id: id, start_act_id: ebb, end_act_id: ebb } })).ok()).toBe(true);
+		const { focus, url, apply } = await focusedLayout(page);
+		await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
+		await apply();
+		const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
+		for (let i = 0; i < 3; i++) await focus.getByRole('button', { name: 'Open Cinder Character' }).press('Shift+ArrowDown');
+		expect((await saved).ok()).toBe(true);
+		const cinderRow = async () => (await (await request.get(url)).json()).find((r: { entityId: string }) => r.entityId === id);
+		expect(await cinderRow()).toMatchObject({ x: -240, y: 96 });
+		await page.reload();
+		const { hide, cinder } = await hideAtReturn(page, focus, 1);
+		if (change === 'hide') await hide.uncheck();
+		const batches = await duringLayoutRead(page, focus, url, async () => {
+			if (change === 'scrub') {
+				const back = page.getByRole('button', { name: 'Step back', exact: true });
+				await back.press('Enter'); // Return boundary
+				await back.press('Enter'); // Ebb
+			} else await hide.setChecked(change === 'hide');
+			await expect(cinder).toHaveCount(change === 'hide' ? 0 : 1);
+			if (change === 'second Apply') {
+				await focus.getByRole('button', { name: 'Apply layout' }).click();
+				await hide.check();
+			}
+		});
+		const pair = [fromId, toId].sort();
+		const all = [...pair, id].sort();
+		expect.soft(batches).toEqual(change === 'second Apply' ? [pair, all] : [change === 'hide' ? all : pair]);
+		expect(await cinderRow()).toMatchObject({ x: -240, y: change === 'hide' || change === 'second Apply' ? 0 : 96 });
+	});
+}
+
+test('Apply skips former and newly added neighbors when a focal entry changes during a layout read', async ({ page, request }) => {
+	const { fromId, toId } = await seed(request);
+	await neighbor(request, fromId, 'Cinder');
+	await neighbor(request, toId, 'Elk');
+	const { focus, url } = await focusedLayout(page);
+	await focus.getByRole('button', { name: 'Maximize' }).click();
+	await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
+	await expect(focus.locator('.node').filter({ hasText: 'Cinder' })).toBeVisible();
+	const batches = await duringLayoutRead(page, focus, url, async () => {
+		await focus.getByRole('button', { name: 'Open Brine Character' }).press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Add to focal set' }).click();
+		await focus.getByRole('button', { name: 'Remove Kestrel from focal set' }).click();
+		await expect(focus.locator('.node').filter({ hasText: 'Cinder' })).toHaveCount(0);
+		await expect(focus.locator('.node').filter({ hasText: 'Elk' })).toBeVisible();
+	});
+	expect(batches).toEqual([[fromId, toId].sort()]);
+});
+
+test('Apply uses the type order at the click, not a reorder during a layout read', async ({ page, request }) => {
+	const { fromId } = await seed(request);
+	const { id } = await (await request.post('/api/entities', { data: { type: 'Location', name: 'Harbor' } })).json();
+	expect((await request.post('/api/relationships', { data: { fromId, toId: id, type: 'located_at' } })).ok()).toBe(true);
+	const { focus, url, apply } = await focusedLayout(page);
+	await focus.getByRole('button', { name: 'Maximize' }).click();
+	await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
+	const items = focus.locator('.type-order-item');
+	const harbor = async () => (await (await request.get(url)).json()).find((r: { entityId: string }) => r.entityId === id);
+	await duringLayoutRead(page, focus, url, async () => {
+		await html5Drag(page, items.filter({ hasText: 'Location' }), items.filter({ hasText: 'Character' }));
+		await expect(items.nth(2)).toContainText('Location');
+	});
+	expect.soft((await harbor()).y).toBeGreaterThan(0);
+	await apply();
+	expect((await harbor()).y).toBeLessThan(0);
+});
+
+for (const action of ['nudge', 'drag', 'pin', 'unpin']) {
+	test(`Apply leaves space for a card changed during a layout read: ${action}`, async ({ page, request }) => {
+		const { fromId, toId } = await seed(request);
+		const other = await neighbor(request, fromId, 'Cinder');
+		const { focus, url } = await focusedLayout(page);
+		expect((await request.post(`${url}/batch`, { data: [
+			{ entityId: fromId, x: 0, y: 0, pinned: action === 'unpin' ? 1 : 0 },
+			{ entityId: toId, x: 300, y: 0 }, { entityId: other, x: -300, y: 0 }
+		] })).ok()).toBe(true);
+		await page.reload();
+		await focus.getByRole('button', { name: 'Maximize' }).click();
+		await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
+		const card = focus.getByRole('button', { name: 'Open Kestrel Character' });
+		const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
+		const batches = await duringLayoutRead(page, focus, url, async () => {
+			if (action === 'nudge') await card.press('ArrowRight');
+			else if (action === 'drag') {
+				const box = (await card.boundingBox())!;
+				await page.mouse.move(box.x + 15, box.y + 15);
+				await page.mouse.down();
+				await page.mouse.move(box.x + 31, box.y + 15);
+				await page.mouse.up();
+			} else {
+				await card.press('Shift+F10');
+				await page.getByRole('menuitem', { name: action === 'pin' ? 'Pin to canvas' : 'Unpin from canvas' }).click();
+			}
+		});
+		expect((await saved).ok()).toBe(true);
+		expect.soft(batches).toEqual([[toId, other].sort()]);
+		const positions = await (await request.get(url)).json();
+		const moved = positions.find((row: { entityId: string }) => row.entityId === fromId);
+		expect(moved).toMatchObject({ y: 0, pinned: action === 'pin' ? 1 : 0 });
+		if (action === 'drag') expect(moved.x).toBeGreaterThan(0);
+		else expect(moved.x).toBe(action === 'nudge' ? 8 : 0);
+		for (const row of positions) if (row.entityId !== fromId) expect(Math.abs(row.y)).toBeGreaterThanOrEqual(42);
 	});
 }
 
