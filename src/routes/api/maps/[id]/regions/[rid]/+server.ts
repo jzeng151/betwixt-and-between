@@ -2,9 +2,10 @@ import { json, error } from '@sveltejs/kit';
 import { worldMaps, entities } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { readJson } from '$lib/server/read-json.js';
-import { isSelfIntersecting } from '$lib/server/validation.js';
-import { ensurePartOf, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
+import { isSelfIntersecting, isUuid } from '$lib/server/validation.js';
+import { ensurePartOf, lockLocationHierarchy, removeImpliedPartOf } from '$lib/server/location-hierarchy.js';
 import {
 	fanOutRegionDelete,
 	fanOutRegionGeometryUpdate
@@ -21,7 +22,7 @@ import type { RequestHandler } from './$types';
  * Cross-user access returns 404 (no existence leak).
  */
 async function assertOwnedRegion(
-	db: App.Locals['db'],
+	db: import('$lib/server/intervals.js').Db,
 	mapId: string,
 	regionId: string,
 	storyId: string
@@ -33,8 +34,9 @@ async function assertOwnedRegion(
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const region = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
-	if (!region) error(404, 'Region not found');
+	assertMapId(event.params.id);
+	const initial = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
+	if (!initial) error(404, 'Region not found');
 
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
@@ -45,6 +47,7 @@ export const PATCH: RequestHandler = async (event) => {
 		patch.locationId = null;
 		locationIdInPatch = true;
 	} else if (typeof body.locationId === 'string') {
+		if (!isUuid(body.locationId)) error(400, 'Choose a location from this story.');
 		// Verify locationId belongs to user AND is type='Location'.
 		// codex PR review iter 4: anchor JSON stores locationId verbatim;
 		// use `loc.id` (PG-canonical lowercase) so later string-equality
@@ -99,6 +102,11 @@ export const PATCH: RequestHandler = async (event) => {
 	let updated: AnchorRegionRow;
 	try {
 		updated = await db.transaction(async (tx) => {
+			if (locationIdInPatch) await lockLocationHierarchy(tx, storyId);
+			const region = locationIdInPatch
+				? await assertOwnedRegion(tx, event.params.id, event.params.rid, storyId)
+				: initial;
+			if (!region) error(404, 'Region not found');
 			// Slice 2 D2 PR-C (T6): write to anchor first so removeImpliedPartOf
 			// sees the post-update state.
 			await fanOutRegionGeometryUpdate(
@@ -119,11 +127,13 @@ export const PATCH: RequestHandler = async (event) => {
 					.select({ locationId: worldMaps.locationId })
 					.from(worldMaps)
 					.where(eq(worldMaps.id, event.params.id));
-				if (parentMap?.locationId && region.locationId) {
-					await removeImpliedPartOf(tx, storyId, region.locationId, parentMap.locationId);
-				}
+				// Apply the requested link first. Optional restoration must check the resulting hierarchy.
 				if (parentMap?.locationId && typeof patch.locationId === 'string') {
 					await ensurePartOf(tx, storyId, patch.locationId, parentMap.locationId);
+				}
+				// A link added since our first read may be manual. Don't clean up an unseen parent.
+				if (parentMap?.locationId && region.locationId && region.locationId === initial.locationId) {
+					await removeImpliedPartOf(tx, storyId, region.locationId, parentMap.locationId);
 				}
 			}
 
@@ -146,14 +156,16 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const region = await assertOwnedRegion(db, event.params.id, event.params.rid, storyId);
-	if (!region) error(404, 'Region not found');
+	assertMapId(event.params.id);
 
 	// Anchor DELETE + implied edge cleanup are atomic. Order: anchor delete
 	// must run BEFORE removeImpliedPartOf because the latter reads anchor
 	// JSON — if we removed the edge first and the anchor delete failed,
 	// we'd have a stranded region whose implied edge was already gone.
 	await db.transaction(async (tx) => {
+		await lockLocationHierarchy(tx, storyId);
+		const region = await assertOwnedRegion(tx, event.params.id, event.params.rid, storyId);
+		if (!region) error(404, 'Region not found');
 		await fanOutRegionDelete(tx, event.params.id!, storyId, event.params.rid!);
 		if (region.locationId) {
 			const [parentMap] = await tx

@@ -75,12 +75,10 @@ describe('walkAncestors', () => {
 		expect(walkAncestors(idx, 'zzz')).toEqual([]);
 	});
 
-	it('terminates at MAX_DEPTH against a malformed cycle', () => {
-		// Server validators prevent this; depth guard is defense-in-depth.
-		const cycle: Relationship[] = [mkRel('a', 'b'), mkRel('b', 'a')];
-		const idx = buildHierarchyIndex(cycle);
-		const result = walkAncestors(idx, 'a');
-		expect(result.length).toBeLessThanOrEqual(64);
+	it('stops before repeating any location, including the starting place', () => {
+		const idx = buildHierarchyIndex([mkRel('a', 'b'), mkRel('b', 'a'), mkRel('c', 'b')]);
+		expect(walkAncestors(idx, 'a')).toEqual(['b']);
+		expect(walkAncestors(idx, 'c')).toEqual(['a', 'b']);
 	});
 });
 
