@@ -187,6 +187,7 @@ test.describe('Timeline resize', () => {
 for (const [shape, spans] of [
 	['identical', [[0.1, 0.8], [0.1, 0.8]]],
 	['partial', [[0.1, 0.6], [0.35, 0.85]]],
+	['touching', [[0.1, 0.8], [0.2, 0.5], [0.5, 0.7]]],
 	['triple', [[0.1, 0.8], [0.1, 0.8], [0.1, 0.8]]]
 ] as const) {
 	test(`overlapping bars: select, resize and delete each ${shape} range by pointer`, async ({ page, request }) => {
@@ -214,6 +215,11 @@ for (const [shape, spans] of [
 		const win = await openTimeline(page);
 		const bars = win.locator('.bar-wrapper');
 		await expect(bars).toHaveCount(spans.length);
+		const unreachable = await bars.locator('.resize-handle').evaluateAll(handles => handles.filter(handle => {
+			const box = handle.getBoundingClientRect();
+			return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) !== handle;
+		}).map(handle => handle.getAttribute('aria-label')));
+		expect(unreachable).toEqual([]);
 		const labels = await bars.locator('.bar-activate').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
 		const ends = await bars.locator('.resize-handle--right').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
 		for (const range of ranges) {

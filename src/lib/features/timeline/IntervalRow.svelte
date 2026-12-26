@@ -70,15 +70,15 @@
 
 	let rowEl: HTMLDivElement | null = $state(null);
 
-	// Timeline supplies ranges in start order. Reuse a lane at a shared end
-	// point; once all lanes are free the next group can use the full row.
+	// Timeline supplies ranges in start order. Inside an overlapping group,
+	// touching handles need separate lanes. Adjacent groups still share a row.
 	const layout = $derived.by(() => {
 		const slots = new Map<string, { lane: number; ends: number[] }>();
 		let ends: number[] = [];
 		let height = 56;
 		for (const iv of intervals) {
 			if (ends.every(end => end <= iv.startPosition)) ends = [];
-			const free = ends.findIndex(end => end <= iv.startPosition);
+			const free = ends.findIndex(end => end < iv.startPosition);
 			const lane = free < 0 ? ends.length : free;
 			ends[lane] = iv.endPosition;
 			slots.set(iv.id, { lane, ends });
