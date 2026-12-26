@@ -378,7 +378,7 @@
 				{readOnly ? 'Choose Edit to compare the texts.' : 'Compare the saved text with your draft and choose which to keep.'}</p>
 			{#if !readOnly}
 				<label>Saved text<textarea readonly value={editor.conflict.saved}></textarea></label>
-				<button type="button" onclick={editor.cancel}>Use saved text</button>
+				<button type="button" onclick={editor.useSaved}>Use saved text</button>
 				<button type="button" onclick={editor.keepDraft}>Save my draft</button>
 			{/if}
 		</div>

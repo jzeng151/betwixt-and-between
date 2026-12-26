@@ -484,3 +484,148 @@ it('keeps both texts on a note precondition conflict and never drains over the s
   await flushPendingWrites();
   expect(patch).toHaveBeenCalledOnce();
 });
+
+it.each([
+  ['title', 'title'], ['body', 'body'], ['title', 'body']
+] as const)('shows queued edits immediately and waits for both response bodies: %s then %s', async (first, second) => {
+  const ui = openAlpha();
+  const wiki = render(Wiki, { entityId: null, windowId: 'wiki' });
+  const reading = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let server = alpha;
+  patch.mockImplementation(async (_, change) => {
+    const index = patch.mock.calls.length - 1;
+    server = { ...server, ...change };
+    const response = Response.json(server);
+    const json = response.json.bind(response);
+    response.json = async () => {
+      reading[index].resolve();
+      await release[index].promise;
+      return json();
+    };
+    return response;
+  });
+  async function submit(field: 'title' | 'body', text: string) {
+    const input = ui[field]();
+    await type(input, text);
+    if (field === 'title') await fireEvent.keyDown(input, { key: 'Enter' });
+    else input.blur();
+  }
+  await submit(first, 'First');
+  await reading[0].promise;
+  await submit(second, 'Second');
+  const expectedName = second === 'title' ? 'Second' : first === 'title' ? 'First' : 'Alpha';
+  const expectedBody = second === 'body' ? 'Second' : 'Mill';
+  expect.soft(get(entities)[0]).toMatchObject({ name: expectedName, data: { body: expectedBody } });
+  expect.soft(wiki.container.querySelector('.sidebar-list')).toHaveTextContent(expectedName);
+  expect.soft(patch).toHaveBeenCalledOnce();
+  const switched = vi.fn();
+  const switching = drainPendingCommit(true).then(switched);
+  release[0].resolve();
+  await reading[1].promise;
+  expect(switched).not.toHaveBeenCalled();
+  expect(get(entities)[0]).toMatchObject({ name: expectedName, data: { body: expectedBody } });
+  release[1].resolve();
+  await switching;
+  expect(switched).toHaveBeenCalledOnce();
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(server).toMatchObject({ name: expectedName, data: { body: expectedBody } });
+  expect(ui.queryByText(/changed elsewhere/)).toBeNull();
+});
+
+it.each(['title', 'body'] as const)('Escape after two queued offline failures restores the confirmed %s', async field => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  const offline = vi.fn().mockReturnValueOnce(first.promise).mockRejectedValue(new TypeError('Offline'));
+  vi.stubGlobal('fetch', offline);
+  await type(ui[field](), 'First');
+  ui[field]().blur();
+  await waitFor(() => expect(offline).toHaveBeenCalledOnce());
+  await type(ui[field](), 'Second');
+  ui[field]().blur();
+  first.reject(new TypeError('Offline'));
+  await ui.retry();
+  expect(ui[field]()).toHaveValue('Second');
+  await fireEvent.keyDown(ui[field](), { key: 'Escape' });
+  expect(ui[field]()).toHaveValue(field === 'title' ? alpha.name : alpha.data.body);
+  await flushPendingWrites();
+  expect(get(entities)[0]).toEqual(alpha);
+});
+
+it.each(['Second', 'Alpha'])('shows and saves %s even if the first queued title is refused', async value => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  patch.mockReturnValueOnce(first.promise);
+  await type(ui.title(), 'First');
+  ui.title().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await type(ui.title(), value);
+  ui.title().blur();
+  expect(get(entities)[0].name).toBe(value);
+  const switching = drainPendingCommit(true);
+  first.resolve(new Response('Rejected', { status: 422 }));
+  await switching;
+  await flushPendingWrites();
+  expect(patch.mock.calls.map(([, change]) => change.name)).toEqual(['First', value]);
+  expect(ui.title()).toHaveValue(value);
+  expect(ui.queryByRole('alert')).toBeNull();
+});
+
+it('clearing a pending title waits for the valid rename and retains it on refusal', async () => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  patch.mockReturnValueOnce(first.promise);
+  await type(ui.title(), 'First');
+  ui.title().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await type(ui.title(), '   ');
+  await fireEvent.keyDown(ui.title(), { key: 'Enter' });
+  expect(ui.title()).toHaveValue('First');
+  const switching = drainPendingCommit(true);
+  first.resolve(failure());
+  await expect(switching).rejects.toThrow();
+  await ui.retry();
+  expect(ui.title()).toHaveValue('First');
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { name: 'First' });
+});
+
+it('reports a different saved title received while two renames are queued', async () => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  patch.mockReturnValueOnce(first.promise);
+  await type(ui.title(), 'First');
+  ui.title().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await type(ui.title(), 'Second');
+  ui.title().blur();
+  expect(get(entities)[0].name).toBe('Second');
+  await entities.applyNoteMutation({ saved: { ...get(entities)[0], name: 'Elsewhere' } });
+  const switching = drainPendingCommit(true);
+  first.resolve(Response.json({ ...alpha, name: 'First' }));
+  await expect(switching).rejects.toThrow(/changed elsewhere/);
+  expect(ui.title()).toHaveValue('Second');
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Elsewhere');
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
+  await drainPendingCommit(true);
+  expect(ui.title()).toHaveValue('Elsewhere');
+  expect(get(entities)[0].name).toBe('Elsewhere');
+});
+
+it('does not restore a refused title when the queued body and rollback read fail', async () => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  const offline = vi.fn().mockReturnValueOnce(first.promise).mockRejectedValue(new TypeError('Offline'));
+  vi.stubGlobal('fetch', offline);
+  await type(ui.title(), 'Rejected');
+  ui.title().blur();
+  await waitFor(() => expect(offline).toHaveBeenCalledOnce());
+  await type(ui.body(), 'Second');
+  ui.body().blur();
+  first.resolve(new Response('Rejected', { status: 422 }));
+  await expect(flushPendingWrites()).rejects.toThrow();
+  expect(ui.getAllByRole('button', { name: 'Retry' })).toHaveLength(2);
+  await fireEvent.keyDown(ui.title(), { key: 'Escape' });
+  await fireEvent.keyDown(ui.body(), { key: 'Escape' });
+  expect(get(entities)[0]).toEqual(alpha);
+  await flushPendingWrites();
+});

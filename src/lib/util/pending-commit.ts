@@ -5,6 +5,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { notesStore } from '$lib/stores/notes.js';
+import type { Entity } from '$lib/stores/entities.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -35,15 +36,20 @@ interface Draft {
 		name: string;
 		cancel: () => void;
 		keepDraft: () => void;
+		useSaved: () => void;
 	};
 	base: string;
 	state:
 		| { kind: 'typing' }
 		| { kind: 'saving'; sent: string; done: Promise<void> }
 		| { kind: 'failed'; sent: string }
-		| { kind: 'conflict'; saved: string };
+		| { kind: 'conflict'; saved: string; submitted?: string };
 }
 const drafts = new SvelteMap<string, Draft>();
+// A queued edit's starting row may itself be an optimistic write that fails.
+// Follow exact row identities, never text equality, back to its predecessor.
+const rejectedRows = new WeakMap<Entity, Entity>();
+
 function warnAboutDrafts(event: BeforeUnloadEvent) {
 	event.preventDefault();
 	event.returnValue = '';
@@ -118,14 +124,14 @@ class DraftConflict extends Error {
 export function entityField(entities: EntityStore, id: string, field?: string) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner = { entities, id, field, name: '', commitNow, cancel, keepDraft };
+	const owner = { entities, id, field, name: '', commitNow, cancel, keepDraft, useSaved };
 	const row = () => get(entities).find(entry => entry.id === id);
 
-	async function write(value: string, base: string) {
+	async function write(value: string, base: string, pending?: string) {
 		const before = row();
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 		const saved = field === undefined ? before.name : String(before.data[field] ?? '');
-		if (saved !== base && saved !== value) throw new DraftConflict(saved);
+		if (saved !== base && saved !== value && saved !== pending) throw new DraftConflict(saved);
 		if (before.type === 'Note' && field === 'body' && 'applyNoteMutation' in entities) {
 			const response = await storyFetch(`/api/notes/entries/${id}`, {
 				method: 'PATCH',
@@ -143,35 +149,70 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
 		const request = entities.updateEntity(id, patch, retryKey);
 		const optimistic = row();
+		// An incoming snapshot can be replaced by the queued PATCH response.
+		// Keep that version for comparison, excluding our own optimistic edits.
+		let elsewhere: string | undefined;
+		const unsubscribe = pending === undefined ? undefined : entities.subscribe(rows => {
+			const entry = rows.find(entry => entry.id === id);
+			if (!entry) return;
+			const text = field === undefined ? entry.name : String(entry.data[field] ?? '');
+			if (text !== base && text !== pending && text !== value) elsewhere = text;
+		});
 		try {
 			await request;
 		} catch (error) {
 			// A failed rollback read can leave our optimistic row in the store.
 			// Restore only that exact row, never a refresh or someone else's edit.
-			if ('applyNoteMutation' in entities && optimistic !== before && row() === optimistic) {
-				await entities.applyNoteMutation({ saved: before });
+			if ('applyNoteMutation' in entities && optimistic && optimistic !== before) {
+				const restored = rejectedRows.get(before) ?? before;
+				rejectedRows.set(optimistic, restored);
+				if (row() === optimistic) await entities.applyNoteMutation({ saved: restored });
 			}
+			if (elsewhere !== undefined) throw new DraftConflict(elsewhere);
 			throw error;
+		} finally {
+			unsubscribe?.();
 		}
+		return elsewhere;
 	}
 
 	async function commitNow(): Promise<void> {
 		const draft = drafts.get(key);
 		if (!draft) return;
 		const { state, value } = draft;
-		if (state.kind === 'saving') {
-			if (state.sent === value) return state.done;
-			// Wait for the previous outcome, but never send text typed since blur.
-			await state.done.catch(() => {});
-			if (drafts.get(key)?.value === value) await commitNow();
-			return;
-		}
 		if (state.kind === 'conflict') throw new DraftConflict(state.saved);
 		const sent = field === undefined ? value.trim() : value;
-		if (field === undefined && !sent) return dropDraft(key);
-		const done = write(sent, draft.base).then(() => {
+		let pending: string | undefined;
+		if (state.kind === 'saving') {
+			if (state.sent === value) return state.done;
+			// The Notes endpoint needs the previous response for expectedBody.
+			// Other fields go straight to the store: it updates the list now and
+			// serializes the PATCHes (including reading their response bodies).
+			if (field === 'body' && row()?.type === 'Note' && 'applyNoteMutation' in entities) {
+				await state.done.catch(() => {});
+				if (drafts.get(key)?.value === value) await commitNow();
+				return;
+			}
+			pending = field === undefined ? state.sent.trim() : state.sent;
+		}
+		if (field === undefined && !sent) {
+			cancel();
+			if (state.kind === 'saving') return state.done;
+			return;
+		}
+		const done = write(sent, draft.base, pending).then(elsewhere => {
 			const current = drafts.get(key);
-			if (current?.state !== attempt) return;
+			if (current?.state.kind !== 'saving') return;
+			if (current.state !== attempt) {
+				// A queued edit can still fail. Its retry must compare with the
+				// last acknowledged value, not with the start of the queue.
+				setDraft(key, { ...current, base: sent });
+				return;
+			}
+			if (elsewhere !== undefined) {
+				setDraft(key, { ...current, base: sent, state: { kind: 'conflict', saved: elsewhere, submitted: sent } });
+				throw new DraftConflict(elsewhere);
+			}
 			if (current.value === value) dropDraft(key);
 			else setDraft(key, { ...current, base: sent, state: { kind: 'typing' } });
 		}, error => {
@@ -190,11 +231,22 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		return done;
 	}
 
+	function useSaved() {
+		const draft = drafts.get(key);
+		if (draft?.state.kind !== 'conflict') return;
+		const { saved, submitted } = draft.state;
+		if (submitted === undefined) return cancel();
+		// The queued write already reached storage. Restore the other version
+		// only after the writer has explicitly chosen it.
+		setDraft(key, { ...draft, value: saved, base: submitted, state: { kind: 'typing' } });
+		void trackWrite(commitNow().catch(() => {}));
+	}
+
 	function keepDraft() {
 		const draft = drafts.get(key);
 		if (draft?.state.kind !== 'conflict') return;
 		// A further change since the comparison needs a new decision.
-		setDraft(key, { ...draft, base: draft.state.saved, state: { kind: 'typing' } });
+		setDraft(key, { ...draft, base: draft.state.submitted ?? draft.state.saved, state: { kind: 'typing' } });
 		void trackWrite(commitNow().catch(() => {}));
 	}
 
@@ -217,6 +269,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			return state?.kind === 'conflict' ? state : undefined;
 		},
 		keepDraft,
+		useSaved,
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, current: string) {
 			const draft = drafts.get(key);
