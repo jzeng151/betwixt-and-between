@@ -197,6 +197,7 @@
 	// them. canUndo follows the live event log; canRedo follows the client
 	// redo stack the store maintains.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
+	const uncertain = mapEventsStore.uncertain;
 	let canUndo = $derived($mapEventsStore.length > 0);
 	let canRedo = $derived($mapEventsRedoStack.length > 0);
 
@@ -210,7 +211,7 @@
 		try {
 			await mapEventsStore[action](mapId);
 		} catch {
-			historyError = action === 'undo' ? 'Undo failed. Try again.' : 'Redo failed. Try again.';
+			if (!$uncertain) historyError = action === 'undo' ? 'Undo failed. Try again.' : 'Redo failed. Try again.';
 		} finally {
 			// Some chunks may have reached the server before a redo failed.
 			invalidateCycleCache(mapId);
@@ -1544,7 +1545,7 @@
 	// A snapshot in that window would persist an empty regions[] for a
 	// map that actually has regions.
 	let dataLoading = $derived(
-		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
+		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy || !!$uncertain
 	);
 
 	// Bug 2 — the saved layer config AND the placements load on their own
@@ -1557,7 +1558,7 @@
 	// `placementsLoading` is declared with the placements loader below.
 	let mapLoading = $derived(
 		activeMapId != null &&
-			($layerPrefs.status === 'loading' ||
+			($uncertain === activeMapId || $layerPrefs.status === 'loading' ||
 				!anchorsEventsSettled ||
 				!regionsSettled ||
 				!factionsSettled ||
@@ -2493,7 +2494,11 @@
 			ondragover={handleAssetDragOver}
 			ondrop={handleAssetDrop}
 		>
-		{#if mapLoadingOverlayVisible}
+		{#if $uncertain && $uncertain === activeMapId}
+			<div class="map-loading-overlay" role="alert">Couldn’t confirm map history.
+				<button onclick={() => mapEventsStore.recheck().catch(() => {})}>Check again</button>
+			</div>
+		{:else if mapLoadingOverlayVisible}
 			<!-- Bug 2: cover the canvas while the saved layer config AND the
 			     placements load, so the user sees an intentional loading state
 			     instead of layers/markers flashing or popping in.

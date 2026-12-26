@@ -164,6 +164,96 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		expect(globalThis.fetch).toHaveBeenCalledOnce();
 	});
 
+	it('reloads a lost single paint before choosing the next Undo target', async () => {
+		failedWrites.set([]);
+		const a = event('A', 'map');
+		const b = { ...event('B', 'map'), createdAt: '2026-01-02T00:00:00.000Z', commandId: 'B' };
+		mapEventsStore.applyPrefetched('map', [a]);
+		const targets: string[] = [];
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/anchors')) return resp({ rows: [] });
+			if (init?.method !== 'POST') return resp({ rows: [a, b] });
+			const input = JSON.parse(String(init.body));
+			if (!String(url).endsWith('/undo')) {
+				b.id = input.draftId ?? b.id;
+				throw new Error('lost paint');
+			}
+			targets.push(input.commandId ?? input.eventId);
+			return input.commandId === 'B' ? resp([b]) : resp('not latest', false, 409);
+		}) as typeof fetch;
+		await mapEventsStore.create('map', { tPosition: 0, kind: 'paint_cells', commandId: 'B', payloadJsonb: {} }).catch(() => {});
+		expect.soft(get(mapEventsStore)).toEqual([a, b]);
+		await mapEventsStore.undo('map').catch(() => {});
+		expect(targets).toEqual(['B']);
+		expect(get(mapEventsStore)).toEqual([a]);
+	});
+
+	it('ends the pending wait but blocks leaving and stale Undo when both receipt and refresh fail', async () => {
+		failedWrites.set([]);
+		mapEventsStore.applyPrefetched('A', [event('a', 'A')]);
+		let writes = 0;
+		globalThis.fetch = vi.fn(async (_, init) => {
+			if (init?.method !== 'POST') return resp('offline', false, 503);
+			writes++;
+			return new Response('{');
+		}) as typeof fetch;
+		await expect(mapEventsStore.create('A', { tPosition: 0, kind: 'paint_cells', payloadJsonb: {} })).rejects.toThrow();
+		await expect.soft(flushPendingWrites()).rejects.toThrow();
+		await mapEventsStore.undo('A').catch(() => {});
+		expect(writes).toBe(1);
+	});
+
+	it.each(['lost', 'cut off', 'invalid row', 'never ends'])('checks the saved paint before leaving or undoing (reply: %s)', async failure => {
+		failedWrites.set([]);
+		const old = { ...event('old', 'A'), commandId: 'previous' };
+		const live: MapEvent[] = [old];
+		mapEventsStore.applyPrefetched('A', [old]);
+		const targets: string[] = [];
+		const chunks = [256, 1].map((length, i) => ({
+			tPosition: 1, kind: 'paint_cells' as const, commandId: 'drag',
+			payloadJsonb: { cells: Array.from({ length }, (_, x) => ({ x: x % 32, y: Math.floor(x / 32) + i * 8, biome: 'Grass' })), command_complete: i === 1 }
+		}));
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/anchors')) return resp({ rows: [] });
+			if (init?.method !== 'POST') return resp({ rows: [...live] });
+			const input = JSON.parse(String(init.body));
+			if (String(url).endsWith('/undo')) {
+				targets.push(input.commandId);
+				return input.commandId === 'drag' ? resp(live.splice(1).reverse()) : resp('not latest', false, 409);
+			}
+			const saved = { ...event(input.draftId ?? `row-${live.length}`, 'A'), ...input,
+				createdAt: `2026-01-02T00:00:0${live.length}.000Z` };
+			live.push(saved);
+			if (live.length === 2) {
+				if (failure === 'lost') throw new Error('reply lost');
+				if (failure === 'cut off') return new Response('{');
+				if (failure === 'invalid row') return resp({});
+				return { ...resp(saved), json: () => new Promise(() => {}) };
+			}
+			return resp(saved);
+		}) as typeof fetch;
+		vi.useFakeTimers();
+		try {
+			const save = mapEventsStore.createCommand('A', chunks).catch(() => {});
+			let left = false;
+			const leaving = flushPendingWrites().then(() => { left = true; }, () => {});
+			await vi.advanceTimersByTimeAsync(29_999);
+			if (failure === 'never ends') {
+				expect(left).toBe(false);
+				expect(live).toHaveLength(2);
+			}
+			await vi.advanceTimersByTimeAsync(1);
+			expect(get(mapEventsStore).map(r => r.id)).toEqual(live.map(r => r.id));
+			expect(live).toHaveLength(3);
+			expect(live.slice(1).map(r => r.payloadJsonb)).toEqual(chunks.map(c => c.payloadJsonb));
+			expect(left).toBe(true);
+			await Promise.all([save, leaving]);
+			await mapEventsStore.undo('A');
+			expect(targets).toEqual(['drag']);
+			expect(get(mapEventsStore)).toEqual([old]);
+		} finally { vi.useRealTimers(); }
+	});
+
 	it.each(['paint', 'redo'])('leaving waits for both %s chunks including their response bodies', async (operation) => {
 		failedWrites.set([]);
 		const chunks = [0, 1].map((x) => ({
@@ -210,7 +300,7 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		mapEventsStore.applyPrefetched('A', chunks);
 		globalThis.fetch = vi.fn(async (url, init) => {
 			if (String(url).endsWith('/undo')) return resp(live.splice(0).reverse());
-			if (init?.method !== 'POST') return resp({ rows: [], next_cursor: null });
+			if (init?.method !== 'POST') return resp({ rows: String(url).endsWith('/events') ? [...live] : [], next_cursor: null });
 			if (failLast && !failure.startsWith('lost') && live.length === 1) {
 				failLast = false;
 				return resp('unavailable', false, 500);
@@ -228,7 +318,11 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 			return resp(saved);
 		}) as typeof fetch;
 		await mapEventsStore.undo('A');
-		if (failLast) await expect(mapEventsStore.redo('A')).rejects.toThrow('unavailable');
+		if (failure.startsWith('lost')) {
+			await mapEventsStore.redo('A');
+			expect(get(mapEventsStore)).toEqual(live);
+			expect(get(mapEventsStore.redoStack)).toEqual([]);
+		} else if (failLast) await expect(mapEventsStore.redo('A')).rejects.toThrow('unavailable');
 		if (failure.endsWith('undo')) await mapEventsStore.undo('A');
 		await mapEventsStore.redo('A');
 		expect(live.map((r) => r.payloadJsonb)).toEqual(chunks.map((r) => r.payloadJsonb));

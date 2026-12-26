@@ -1,6 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
-import { mapWrite } from './map-write.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
 // store.
@@ -51,6 +50,57 @@ function compareEvents(a: MapEvent, b: MapEvent): number {
 
 function createMapEventsStore() {
 	const store = writable<MapEvent[]>([]);
+	const uncertain = writable<string | null>(null);
+	async function bounded<T>(run: (signal: AbortSignal) => Promise<T>, ms = 30_000) {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout>;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => { controller.abort(); reject(new Error('Map request timed out.')); }, ms);
+		});
+		try { return await Promise.race([run(controller.signal), timeout]); }
+		finally { clearTimeout(timer!); }
+	}
+
+	async function recheck(mapId: string) {
+		if (lastLoadedMapId !== mapId) return;
+		const token = ++loadToken;
+		uncertain.set(mapId);
+		const [rows, anchors] = await bounded(() => Promise.all([prefetch(mapId), mapAnchorsStore.prefetch(mapId)]), 5_000);
+		if (lastLoadedMapId !== mapId || token !== loadToken) return;
+		mapAnchorsStore.applyPrefetched(mapId, anchors);
+		applyPrefetched(mapId, rows);
+		return rows;
+	}
+
+	// Track the receipt too. Missing bytes are not a rejection: look up the exact edit.
+	async function postHistory(mapId: string, key: string, data: EventInput | { eventId: string } | { commandId: string }, undo?: MapEvent[]) {
+		const request = bounded<MapEvent[] | { status: number; message: string }>(async signal => {
+			const res = await storyFetch(`/api/maps/${mapId}/events${undo ? '/undo' : ''}`, {
+				method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), signal
+			}, { required: false });
+			if (!res.ok) return { status: res.status, message: await errorMessage(res) };
+			const result = await res.json();
+			const rows: MapEvent[] = undo ? result : [result];
+			if (!Array.isArray(rows) || !rows.length || rows.some(r => !r?.id || r.worldMapId !== mapId)) throw new Error('Incomplete map reply.');
+			return rows;
+		}).catch(async err => {
+			const live = await recheck(mapId);
+			if (!live) throw err;
+			if (undo && undo.every(r => !live.some(e => e.id === r.id))) return [...undo].reverse();
+			const saved = 'draftId' in data && live.find(r => r.id === data.draftId);
+			if (saved) return [saved];
+			throw err;
+		});
+		const outcome = await trackWrite(request.then(result => {
+			if ('status' in result && result.status !== 409 && result.status !== 422) throw new Error(result.message);
+			return result;
+		}), key);
+		if (Array.isArray(outcome)) return outcome;
+		if (!undo) throw new Error(outcome.message);
+		await recheck(mapId);
+		return [];
+	}
+
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55.
 	let lastLoadedMapId: string | null = null;
 	// Monotonic load token (mirrors map-anchors-store). lastLoadedMapId alone has an
@@ -91,7 +141,7 @@ function createMapEventsStore() {
 	// response bodies and gaps between chunks. The individual requests already
 	// record retryable failures; this barrier must not add a second failure.
 	function gesture<T>(task: () => Promise<T>): Promise<T> {
-		const result = enqueue(task);
+		const result = enqueue(() => get(uncertain) ? Promise.reject(new Error('Check map history before editing.')) : task());
 		void trackWrite(opChain);
 		return result;
 	}
@@ -125,6 +175,7 @@ function createMapEventsStore() {
 		} while (cursor != null);
 		if (stale()) return;
 		store.set(collected);
+		uncertain.set(null);
 	}
 
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55
@@ -172,11 +223,7 @@ function createMapEventsStore() {
 		try {
 			const body = JSON.stringify(input);
 			const key = input.draftId ? `map-redo:${mapId}:${input.commandId ?? input.draftId}` : `map-event:${mapId}:${body}`;
-			const res = await mapWrite(`/api/maps/${mapId}/events`, {
-				method: 'POST', headers: { 'Content-Type': 'application/json' }, body
-			}, key);
-			if (!res.ok) throw new Error(`Failed to create event: ${await errorMessage(res)}`);
-			result = await res.json();
+			[result] = await postHistory(mapId, key, { ...input, draftId: input.draftId ?? crypto.randomUUID() });
 		} catch (err) {
 			// The body can also be lost after the headers arrive.
 			if (lastLoadedMapId === mapId) store.update((rows) => rows.filter((r) => r.id !== tempId));
@@ -249,23 +296,12 @@ function createMapEventsStore() {
 
 		let undone: MapEvent[];
 		try {
-			const res = await mapWrite(`/api/maps/${mapId}/events/undo`, {
-				method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target)
-			}, `map-undo:${mapId}:${JSON.stringify(target)}`);
-			if (res.status === 422) {
-				rollback();
-				return null;
-			}
-			if (!res.ok) throw new Error(`Failed to undo: ${await errorMessage(res)}`);
-			undone = await res.json();
+			undone = await postHistory(mapId, `map-undo:${mapId}:${JSON.stringify(target)}`, target, predicted);
 		} catch (err) {
 			rollback();
 			throw err;
 		}
-		if (undone.length === 0) {
-			rollback();
-			return null;
-		}
+		if (undone.length === 0) return null;
 		const undoneIds = new Set(undone.map((e) => e.id));
 		// Latest popped event (commit DESC) is what callers historically
 		// got back — preserve that for return-shape compatibility.
@@ -380,10 +416,12 @@ function createMapEventsStore() {
 			redoStore.set([]);
 		}
 		store.set(rows);
+		uncertain.set(null);
 	}
 
 	function reset(): void {
 		lastLoadedMapId = null;
+		uncertain.set(null);
 		redoStackForMapId = null;
 		redoStore.set([]);
 		store.set([]);
@@ -396,7 +434,8 @@ function createMapEventsStore() {
 	}
 
 	return {
-		subscribe: store.subscribe,
+		subscribe: store.subscribe, uncertain,
+		recheck: () => enqueue(() => recheck(get(uncertain) ?? '')),
 		load,
 		prefetch,
 		applyPrefetched,

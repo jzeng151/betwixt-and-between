@@ -394,7 +394,7 @@ test('retry after a lost region reply saves only one polygon', async ({ page, re
 	expect(map.regions.map((r: { polygon: number[][] }) => r.polygon)).toEqual([draft.polygon]);
 });
 
-test('retry after a lost undo reply leaves the previous gesture alone', async ({ page, request }) => {
+test('recheck after a lost undo reply leaves the previous gesture alone without a second undo', async ({ page, request }) => {
 	await clearAll(request);
 	const id = await seedMap(request, 'Strait');
 	const url = `/api/maps/${id}/events`;
@@ -413,11 +413,10 @@ test('retry after a lost undo reply leaves the previous gesture alone', async ({
 		expect((await route.fetch()).ok()).toBe(true);
 		await route.abort();
 	}, { times: 1 });
+	const refresh = page.waitForResponse(`**${url}`);
 	await button.click();
-	await expect(win.getByRole('alert')).toContainText(/undo.*try again/i);
-	const retry = page.waitForResponse(`**${url}/undo`);
-	await button.click();
-	expect((await retry).ok()).toBe(true);
+	expect((await refresh).ok()).toBe(true);
+	await expect(win.locator('.history-button', { hasText: 'Redo' })).toBeEnabled();
 	await expect(win.getByRole('alert')).toBeHidden();
 	const { rows } = await (await request.get(url)).json();
 	expect(rows.map((row: { id: string }) => row.id)).toEqual([ids[0]]);
@@ -537,4 +536,29 @@ test('recheck duplicate labels describe the actual copy before and after', async
 	await duplicate.click();
 	await expect(win.getByLabel('Active map', { exact: true })).not.toHaveValue(id);
 	await expect(win.getByRole('status').filter({ hasText: description })).toBeVisible();
+});
+
+test('recheck history after a conflicting undo and block it while the check fails', async ({ page, request }) => {
+	const { id, win } = await openDatedMap(page, request);
+	const url = `/api/maps/${id}/events`;
+	const newer = await request.post(url, { data: {
+		tPosition: 2, kind: 'paint_cells', commandId: crypto.randomUUID(),
+		payloadJsonb: { cells: [{ x: 1, y: 0, biome: 'water_grass' }] }
+	} });
+	expect(newer.ok()).toBe(true);
+	const button = win.locator('.history-button', { hasText: 'Undo' });
+	await page.route(`**${url}`, route => route.fulfill({ status: 503 }));
+	const conflict = page.waitForResponse(`**${url}/undo`);
+	await button.click();
+	expect((await conflict).status()).toBe(409);
+	const again = win.getByRole('button', { name: 'Check again' });
+	await expect(again).toBeVisible();
+	await expect(button).toBeDisabled();
+	await page.unroute(`**${url}`);
+	await again.click();
+	await expect(button).toBeEnabled();
+	const retry = page.waitForResponse(`**${url}/undo`);
+	await button.click();
+	expect((await retry).ok()).toBe(true);
+	expect((await (await request.get(url)).json()).rows).toMatchObject([{ tPosition: 1.25 }]);
 });
