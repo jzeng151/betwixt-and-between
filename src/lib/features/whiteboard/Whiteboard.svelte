@@ -362,6 +362,7 @@
     await tick(); cancelButton?.focus();
   }
   $effect(() => {
+    if (confirmation?.action === 'reload' && !board?.dirty) confirmation = null;
     if (confirmation?.action === 'delete' && (board?.document !== confirmation.source.document || board?.name !== confirmation.source.name)) confirmation = null;
   });
   function cancelConfirmation() {

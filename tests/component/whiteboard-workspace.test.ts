@@ -167,6 +167,20 @@ it('retires a delete question when a new local edit changes what would be lost',
   expect(deletes()).toHaveLength(0);
 });
 
+it('closes a discard question once Retry save succeeds without reloading the draft', async () => {
+  await open();
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Keep this draft' } });
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Offline' }, { status: 503 }));
+  await saveBoard(a.id);
+  await fireEvent.click(button('Reload saved board'));
+  expect(button('Confirm reload')).toBeEnabled();
+  await fireEvent.click(button('Retry save'));
+  await screen.findByText('Saved');
+  expect(screen.queryByText(/Discard your draft/)).not.toBeInTheDocument();
+  expect(screen.getByLabelText('Element text')).toHaveValue('Keep this draft');
+  expect(fetcher.mock.calls.filter(([, init]) => !init?.method)).toHaveLength(2);
+});
+
 it('keeps the destination active when the initial board finishes loading late', async () => {
   const late = Promise.withResolvers<Response>();
   fetcher.mockResolvedValueOnce(Response.json([a, b])).mockReturnValueOnce(late.promise);
