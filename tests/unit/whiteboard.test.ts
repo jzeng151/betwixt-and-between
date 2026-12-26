@@ -226,7 +226,7 @@ it('keeps edits made during a save, retries failed drafts, and allows saving aft
   });
 });
 
-it('does not retry a discarded draft on flush, and allows saving again if the reload fails', async () => {
+it('lets the writer leave with a discarded draft and saves only on explicit retry after a failed reload', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const reload = Promise.withResolvers<Response>();
   const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board))
@@ -241,11 +241,25 @@ it('does not retry a discarded draft on flush, and allows saving again if the re
   reload.reject(new Error('Offline'));
   await expect(discarding).rejects.toThrow('Offline');
   expect.soft(await retry).toBe(false);
-  await expect.soft(leaving).rejects.toThrow(/whiteboard/i);
+  await leaving; await flushBoards(); await flushPendingWrites();
   expect.soft(fetcher).toHaveBeenCalledTimes(3);
   expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, name: 'My draft', error: 'Unavailable' });
-  expect(await saveBoard(id)).toBe(true);
+  expect(await saveBoard(id, true)).toBe(true);
   expect(JSON.parse(fetcher.mock.calls[3][1].body)).toMatchObject({ revision: 1, name: 'My draft' });
+});
+
+it('ignores a discarded conflict when leaving but protects a new edit after the failed reload', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockResolvedValueOnce(Response.json({}, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ...board, revision: 2 })).mockRejectedValueOnce(new Error('Offline'));
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id); editBoard(id, board.document, 'Discarded');
+  expect(await saveBoard(id)).toBe(false);
+  await expect(loadBoard(id, true)).rejects.toThrow('Offline');
+  await flushBoards(); await flushPendingWrites();
+  editBoard(id, board.document, 'Keep me');
+  await expect(flushBoards()).rejects.toThrow(/newer revision/);
+  expect(fetcher).toHaveBeenCalledTimes(4);
 });
 
 it('stops a save loop before sending the next edit when reload is confirmed', async () => {
@@ -279,7 +293,7 @@ it('does not revive a discarded save when another board delays the flush with an
   await expect(reload).rejects.toThrow('Offline');
   upload.resolve(Response.json({ url: `/api/maps/file/${crypto.randomUUID()}_1790395600000.png`, width: 40, height: 20 }));
   await adding;
-  await expect.soft(leaving).rejects.toThrow(/whiteboard/i);
+  await leaving; await flushPendingWrites();
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url]) => url)).toEqual([`/api/whiteboards/${other}`]);
   expect(get(boardDrafts)[id].dirty).toBe(true);
 });

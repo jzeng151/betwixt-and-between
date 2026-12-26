@@ -3,9 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { get } from 'svelte/store';
 import { worldMapStore } from '$lib/features/map/store.js';
 import Whiteboard from '$lib/features/whiteboard/Whiteboard.svelte';
-import { activeBoardId, boardDrafts, boardList, editBoard, loadBoard, saveBoard } from '$lib/features/whiteboard/store.js';
+import { activeBoardId, boardDrafts, boardList, editBoard, loadBoard, saveBoard, flushBoards } from '$lib/features/whiteboard/store.js';
 import { emptyDocument } from '$lib/features/whiteboard/model.js';
-import { failedWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 
 vi.mock('$lib/features/map/store.js', async () => ({
   worldMaps: (await import('svelte/store')).writable([]), worldMapStore: { loadMaps: vi.fn(async () => {}) }
@@ -90,6 +90,45 @@ it('keeps Retry loading available when the list arrives after the map request fa
   await fireEvent.click(button('Retry loading'));
   await screen.findByLabelText('Whiteboard canvas');
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+const warnsOnLeave = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+
+it('never saves a discarded deletion after the reload fails behind another board', async () => {
+  await open();
+  vi.useFakeTimers();
+  try {
+    fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+    await fireEvent.click(button('Delete element'));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(warnsOnLeave()).toBe(true);
+    await fireEvent.click(button('Reload saved board'));
+    const read = Promise.withResolvers<Response>();
+    fetcher.mockReturnValueOnce(read.promise);
+    await fireEvent.click(button('Confirm reload'));
+    await fireEvent.change(picker(), { target: { value: b.id } });
+    read.reject(new Error('Offline'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(picker()).toHaveValue(b.id);
+    expect.soft(warnsOnLeave()).toBe(false);
+    await expect.soft(flushPendingWrites()).resolves.toBeUndefined();
+    await flushBoards();
+    expect.soft(get(boardDrafts)[a.id].dirty).toBe(true);
+    await fireEvent.keyDown(button('sticky: First'), { key: 'Enter' });
+    await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Keep this' } });
+    expect(warnsOnLeave()).toBe(true);
+    fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+    await expect(flushBoards()).rejects.toThrow(/whiteboard/i);
+    expect.soft(get(boardDrafts)[b.id].dirty).toBe(true);
+    await expect(flushPendingWrites()).rejects.toThrow(/failed/i);
+    cleanup();
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushBoards(); await flushPendingWrites();
+    const puts = fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect.soft(puts.map(([url]) => url)).toEqual([a, b, b].map(board => `/api/whiteboards/${board.id}`));
+    expect(JSON.parse(puts.at(-1)![1]!.body as string).document.elements[0].text).toBe('Keep this');
+    expect(warnsOnLeave()).toBe(false);
+  } finally { vi.useRealTimers(); }
 });
 
 it('closing during a confirmed reload never saves the discarded deletion', async () => {

@@ -5,7 +5,7 @@ import { failedWrites, trackCreation, trackWrite, writeRetryKey } from '$lib/sto
 import { documentError, assignFrame, type Point, type Board, type BoardDocument, type BoardElement } from './model.js';
 
 type Snapshot = Pick<Board, 'name' | 'document'>;
-type Draft = Board & { dirty: boolean; saving: boolean; conflict: boolean; error: string; undo: Snapshot[]; redo: Snapshot[] };
+type Draft = Board & { dirty: boolean; discarded: boolean; saving: boolean; conflict: boolean; error: string; undo: Snapshot[]; redo: Snapshot[] };
 export const boardList = writable<Array<{ id: string; name: string }>>([]);
 export const boardDrafts = writable<Record<string, Draft>>({});
 export const activeBoardId = writable<string | null>(null);
@@ -14,9 +14,9 @@ activeBoardId.subscribe(id => {
   if (id && typeof window !== 'undefined') try { sessionStorage.setItem(selectionKey(), id); } catch { /* Storage may be disabled. */ }
 });
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
-const loads = new SvelteMap<string, { task: Promise<void>; discard: boolean }>();
+const loads = new SvelteMap<string, Promise<void>>();
 export function reloadingBoard(id: string) {
-  return loads.get(id)?.discard === true;
+  return loads.has(id);
 }
 const saves = new Map<string, Promise<boolean>>();
 const uploads = new SvelteMap<Promise<void>, string>();
@@ -24,6 +24,10 @@ export function uploadingImage(id: string) {
   return [...uploads.values()].includes(id);
 }
 const key = (id: string) => `whiteboard:${id}`;
+function needsSave(draft: Draft) { return draft.dirty && !draft.discarded; }
+function clearFailure(id: string) {
+  failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+}
 function warn(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = ''; }
 function patch(id: string, values: Partial<Draft>) {
   boardDrafts.update(all => ({ ...all, [id]: { ...all[id], ...values } }));
@@ -31,7 +35,7 @@ function patch(id: string, values: Partial<Draft>) {
 }
 function updateUnloadGuard() {
   if (typeof window !== 'undefined') {
-    if (uploads.size || Object.values(get(boardDrafts)).some(d => d.dirty)) window.addEventListener('beforeunload', warn);
+    if (uploads.size || Object.values(get(boardDrafts)).some(needsSave)) window.addEventListener('beforeunload', warn);
     else window.removeEventListener('beforeunload', warn);
   }
 }
@@ -65,23 +69,24 @@ export async function loadBoards() {
 }
 export async function loadBoard(id: string, discard = false) {
   const pending = loads.get(id);
-  if (pending) return pending.task;
+  if (pending) return pending;
   const draft = get(boardDrafts)[id];
-  if (draft && !discard) return;
+  if (draft && !discard && !draft.discarded) return;
+  if (draft) {
+    patch(id, { discarded: true });
+    clearFailure(id);
+  }
   clearTimeout(timers.get(id));
   const task = (async () => {
     if (saves.has(id)) await saves.get(id);
-    const board: Board = discard ? await readBoard(id, 30_000) : await responseData(await storyFetch(`/api/whiteboards/${id}`));
+    const board: Board = draft ? await readBoard(id, 30_000) : await responseData(await storyFetch(`/api/whiteboards/${id}`));
     // Even a confirmed discard applies only to the draft the writer saw.
     const current = get(boardDrafts)[id];
     if (current?.document !== draft?.document || current?.name !== draft?.name || current?.undo !== draft?.undo) return;
-    patch(id, { ...board, dirty: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
-    if (discard) {
-      boardList.update(all => all.map(b => b.id === id ? { id, name: board.name } : b));
-      failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
-    }
+    patch(id, { ...board, dirty: false, discarded: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
+    if (draft) boardList.update(all => all.map(b => b.id === id ? { id, name: board.name } : b));
   })().finally(() => loads.delete(id));
-  loads.set(id, { task, discard });
+  loads.set(id, task);
   return task;
 }
 export async function createBoard(name: string) {
@@ -90,7 +95,7 @@ export async function createBoard(name: string) {
   }, { required: false })));
   const draft = get(boardDrafts)[board.id];
   boardList.update(all => [...all.filter(b => b.id !== board.id), { id: board.id, name: draft?.name ?? board.name }]);
-  if (!draft) patch(board.id, { ...board, dirty: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
+  if (!draft) patch(board.id, { ...board, dirty: false, discarded: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
   activeBoardId.set(board.id);
   return board.id;
 }
@@ -101,7 +106,7 @@ export function editBoard(id: string, document: BoardDocument, name?: string, hi
   const invalid = documentError(document);
   if (invalid) throw new Error(invalid);
   // ponytail: 20 whole-document undo snapshots; use operation history for larger boards.
-  patch(id, { document, name: name ?? current.name, dirty: true,
+  patch(id, { document, name: name ?? current.name, dirty: true, discarded: false,
     ...(history ? { undo: [...current.undo, { name: current.name, document: current.document }].slice(-20), redo: [] } : {}) });
   clearTimeout(timers.get(id));
   timers.set(id, setTimeout(() => { void saveBoard(id); }, 500));
@@ -114,21 +119,21 @@ export function undoBoard(id: string, redo = false) {
   editBoard(id, previous.document, previous.name, false);
   patch(id, { [redo ? 'redo' : 'undo']: from.slice(0, -1), [redo ? 'undo' : 'redo']: [...to, { name: current.name, document: current.document }] });
 }
-export function saveBoard(id: string): Promise<boolean> {
+export function saveBoard(id: string, retry = false): Promise<boolean> {
   clearTimeout(timers.get(id));
-  // Closing, switching stories and Retry must not write the draft being discarded.
-  const load = loads.get(id);
-  if (load?.discard) return load.task.then(() => !get(boardDrafts)[id]?.dirty, () => false);
-  if (saves.has(id)) return saves.get(id)!;
   const draft = get(boardDrafts)[id];
+  if (draft?.discarded) {
+    if (!retry || reloadingBoard(id)) return Promise.resolve(false);
+    patch(id, { discarded: false, conflict: false });
+  } else if (draft?.conflict) return Promise.resolve(false);
+  if (saves.has(id)) return saves.get(id)!;
   if (!draft?.dirty) return Promise.resolve(true);
-  if (draft.conflict) return Promise.resolve(false);
   const task = (async () => {
     patch(id, { saving: true, error: '' });
     try {
       while (get(boardDrafts)[id]?.dirty) {
-        if (reloadingBoard(id)) return false;
         const submitted = get(boardDrafts)[id];
+        if (submitted.discarded) return false;
         const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) });
         let saved: Board;
         if (response.status === 409) {
@@ -140,7 +145,7 @@ export function saveBoard(id: string): Promise<boolean> {
             return false;
           }
           saved = latest;
-          failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+          clearFailure(id);
         } else saved = await responseData(response);
         const current = get(boardDrafts)[id];
         patch(id, { revision: saved.revision, dirty: current.document !== submitted.document || current.name !== submitted.name });
@@ -148,7 +153,11 @@ export function saveBoard(id: string): Promise<boolean> {
       }
       return true;
     } catch (cause) { patch(id, { error: cause instanceof Error ? cause.message : 'Could not save. Your draft is kept in this session.' }); return false; }
-    finally { patch(id, { saving: false }); saves.delete(id); }
+    finally {
+      // A retry sent before confirmation can fail after the writer discarded it.
+      if (get(boardDrafts)[id]?.discarded) clearFailure(id);
+      patch(id, { saving: false }); saves.delete(id);
+    }
   })();
   saves.set(id, task);
   return task;
@@ -180,14 +189,12 @@ export function uploadBoardImage(id: string, file: File, position: Point, captio
   return task;
 }
 export async function flushBoards() {
-  // A discard that fails during another board's upload needs a fresh save decision.
-  const discarding = new Set([...loads.keys()].filter(reloadingBoard));
   const uploaded = await Promise.allSettled(uploads.keys());
-  const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(({ id }) =>
-    discarding.has(id) && !reloadingBoard(id) ? false : saveBoard(id)));
+  await Promise.all(Object.values(get(boardDrafts)).filter(needsSave).map(b => saveBoard(b.id)));
+  const unsaved = Object.values(get(boardDrafts)).filter(needsSave);
   if (uploaded.some(result => result.status === 'rejected')) throw new Error('An image could not be uploaded. Retry the upload before leaving.');
-  if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
-  if (results.some(ok => !ok)) throw new Error('Save or download your whiteboard drafts before leaving.');
+  if (unsaved.some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
+  if (unsaved.length) throw new Error('Save or download your whiteboard drafts before leaving.');
 }
 export async function deleteBoard(id: string) {
   await Promise.allSettled(uploads.keys());
