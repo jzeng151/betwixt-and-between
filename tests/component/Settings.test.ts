@@ -144,6 +144,7 @@ it.each(['GET', 'body', 'profiles', 'PATCH', 'discard'])('unlocks Settings after
     expect(button('Retry save')).toBeDisabled();
     await vi.advanceTimersByTimeAsync(1);
     expect(ui.getByRole('alert')).toHaveTextContent(/ghost trails.*connection/i);
+    expect(ui.getByRole('alert').textContent?.includes('The last save may already have been stored.')).toBe(stage === 'PATCH');
     for (const name of ['Discard my change', 'Retry save', 'Account', 'Stories']) expect(button(name)).toBeEnabled();
   } finally {
     vi.useRealTimers();

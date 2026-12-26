@@ -274,7 +274,7 @@ async function requestSettings(url: string, init?: RequestInit) {
 	});
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => { controller.abort(); reject(new Error(connectionWarning)); }, 30_000);
+		timer = setTimeout(() => { reject(new DOMException(connectionWarning, 'TimeoutError')); controller.abort(); }, 30_000);
 	});
 	return Promise.race([request, deadline]).finally(() => clearTimeout(timer));
 }
@@ -773,11 +773,14 @@ async function flushNow(): Promise<'retry' | void> {
 				profileId: serverProfileId ?? undefined
 			})
 		}));
-	} catch {
+	} catch (e) {
 		// Network failure — requeue and retry with backoff so the edit isn't
 		// stranded in localStorage until the user happens to edit again (codex).
 		requeue(patch);
 		_status.set('offline');
+		if (get(profileConflict) && e instanceof DOMException && e.name === 'TimeoutError') {
+			return showConflict(`${connectionWarning} The last save may already have been stored.`);
+		}
 		scheduleRetry();
 		return;
 	}
