@@ -15,7 +15,6 @@
 	import type { MapEvent } from '$lib/features/map/map-events-store.js';
 	import type { MapPlacement } from '$lib/types/map-placement.js';
 	import { entities } from '$lib/stores/entities.js';
-	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { isInScope } from '$lib/os/scope-store.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -653,7 +652,6 @@
 		let cancelled = false;
 		projectionCtxHealthy = false;
 		anchorsEventsSettled = false;
-		if (waitingForWrites) return;
 		// Slice 3 E2 — layer prefs are independent of anchors/events; load
 		// in parallel. Failure is non-blocking (store returns defaults).
 		void layerPrefs.load(id).catch((err) => {
@@ -1777,25 +1775,6 @@
 		};
 	});
 
-	// The last window left open may be showing the closed window's rows.
-	// Wait for story writes and the entire brush command before reloading.
-	const mapWindowCount = $derived($windowStore.filter((w) => w.appId === 'world-map').length);
-	let shared = false;
-	let waitingForWrites = $state(false);
-	$effect(() => {
-		const restore = shared && mapWindowCount === 1;
-		shared = mapWindowCount > 1;
-		if (!restore || !activeMapId) return;
-		let cancelled = false;
-		waitingForWrites = true;
-		void flushPendingWrites().catch(() => {}).then(() => mapEventsStore.enqueue(async () => {
-			if (cancelled || !activeMapId) return;
-			waitingForWrites = false;
-			await switchMap(activeMapId);
-		}));
-		return () => { cancelled = true; waitingForWrites = false; };
-	});
-
 	// ── Auto-select map ────────────────────────────────────────────────────
 	//
 	// Initial selection runs ONCE, with explicit priority — merging this with
@@ -2573,7 +2552,6 @@
 					onReady={(mapId) => (waterReadyMapId = mapId)}
 				/>
 				<PixiRegionLayer
-					snapshotHistory={{ anchors: $mapAnchorsStore, events: $mapEventsStore }}
 					regions={scopedRegions}
 					{renderedState}
 					mapId={activeMapId}

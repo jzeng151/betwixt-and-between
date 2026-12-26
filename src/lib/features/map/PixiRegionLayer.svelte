@@ -33,14 +33,13 @@
 	import { easeToward } from './ease.js';
 	import { hexToRgb, rgbToTint, easeRgb, type Rgb } from './color-ease.js';
 	import { factions as factionsStore, type Faction } from './factions-store.js';
-	import { mapEventsStore, type MapEvent } from './map-events-store.js';
-	import { mapAnchorsStore, type MapAnchor } from './map-anchors-store.js';
-	import { windowStore } from '$lib/os/windows-store.js';
+	import { mapEventsStore } from './map-events-store.js';
+	import { mapAnchorsStore } from './map-anchors-store.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
-	import { flushPendingWrites, writeRetryKey } from '$lib/stores/pending-writes.js';
+	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
 	import type { MapRegion, ProvenanceResult } from './types.js';
@@ -56,7 +55,6 @@
 	let {
 		regions,
 		renderedState,
-		snapshotHistory,
 		mapId,
 		dataLoading = false,
 		reducedMotion = false,
@@ -72,16 +70,11 @@
 	}: {
 		regions: MapRegion[];
 		renderedState: RenderedState | null;
-		snapshotHistory: { anchors: MapAnchor[]; events: MapEvent[] };
 		mapId: string | null;
 		// Slice 5 PR-E — the user's Events, for the "set cause" authoring picker.
 		// {id,name} only; WorldMap passes $entities filtered to type='Event'.
 		events?: { id: string; name: string }[];
-		// Codex P2 on PR #55 (commit d849ea0): true while anchors/events
-		// for this map are still loading. snapshotWorldState() reads
-		// renderedState ownership; if loads are in flight, that ownership
-		// is incomplete and a snapshot persists silently-wrong null
-		// faction_ids. Gate menu + function on this signal.
+		// Until the map has loaded, the displayed date may still be provisional.
 		dataLoading?: boolean;
 		// Cinematic Spotlight PR1 — prefers-reduced-motion: snap the tint/scope-dim
 		// to target (τ→0) instead of gliding (jump-cut).
@@ -264,19 +257,12 @@
 		if (snapshotPending) return;
 		actionError = null;
 		actionInfo = null;
-		if ($windowStore.filter((w) => w.appId === 'world-map').length !== 1) {
-			actionError = 'Close the other map window, then save the snapshot.';
-			return;
-		}
-		const { anchors, events } = snapshotHistory;
-		if (!mapId || dataLoading || !anchors.length || anchors.some((r) => r.worldMapId !== mapId) ||
-			events.some((r) => r.worldMapId !== mapId)) {
+		if (!mapId || dataLoading) {
 			actionError = 'Map data is still loading — try again in a moment.';
 			return;
 		}
 		// With the playhead off, the picture may be from later in the story.
-		const picture = renderedState;
-		const t = picture?.tPosition ?? 0;
+		const t = renderedState?.tPosition ?? 0;
 		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
 		const acts = getActs($entities);
 		const moment = snapshotMoment(tPosition, acts);
@@ -293,51 +279,15 @@
 			void mapEventsStore.enqueue(async () => { brushIdle = true; });
 			const pending = await Promise.race([flushPendingWrites(), true]).catch(() => false);
 			if (destroyed || mapId !== snapshotMapId) return;
-			if (pending || !brushIdle || dataLoading || picture !== renderedState) {
+			if (pending || !brushIdle || dataLoading) {
 				actionError = 'Still saving your changes. Try again in a moment.';
 				return;
 			}
-			const renderedRegionMap = new Map(picture?.regions.map((r) => [r.regionId, r.factionId]));
-			const ownedRegionCount = [...renderedRegionMap.values()].filter((f) => f !== null).length;
-			// A snapshot can become the first record of the geometry. It also
-			// replaces every event up to and including its date, so keep all art.
-			const stateJsonb = {
-				regions: regions.map((r) => ({
-					region_id: r.id,
-					faction_id: renderedRegionMap.get(r.id) ?? null,
-					polygon: r.polygon,
-					locationId: r.locationId ?? null
-				})),
-				artifacts: [],
-				chains: [],
-				cells: picture?.cells ?? [],
-				strokes: picture?.strokes ?? []
-			};
-			// Automatic checkpoints can be replaced. Avoid a failed write for an
-			// authored snapshot, even when Postgres returned the keys in a new order.
-			const existing = anchors.find((row) =>
-				row.tPosition === tPosition &&
-				!('isSynthetic' in row && row.isSynthetic)
-			);
-			if (existing) {
-				// Older pictures omit empty lists and unassigned region links.
-				const saved = {
-					artifacts: [], chains: [], cells: [], strokes: [],
-					...existing.stateJsonb,
-					regions: (existing.stateJsonb.regions ?? []).map((r) => ({
-						locationId: null, faction_id: null, ...r
-					}))
-				};
-				if (writeRetryKey('snapshot', saved) === writeRetryKey('snapshot', stateJsonb)) {
-					flashInfo(`This picture is already saved for ${moment}. Nothing new to save.`);
-				} else {
-					actionError = conflict;
-				}
-				return;
-			}
-			await mapAnchorsStore.create(snapshotMapId, { tPosition, stateJsonb });
+			const saved = await mapAnchorsStore.create(snapshotMapId, { tPosition });
 			if (destroyed || mapId !== snapshotMapId) return;
-			const count = stateJsonb.regions.length;
+			const savedRegions = saved.stateJsonb.regions ?? [];
+			const count = savedRegions.length;
+			const ownedRegionCount = savedRegions.filter((r) => r.faction_id != null).length;
 			flashInfo(
 				`Snapshot saved for ${moment} — ${count} region${count === 1 ? '' : 's'}, ${ownedRegionCount} owned`
 			);
