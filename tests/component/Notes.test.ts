@@ -99,7 +99,7 @@ it('does not resubmit a saved title when the body changes mid-save', async () =>
   await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Next' } });
   release();
   await saving;
-  expect(patches).toEqual([{ name: 'New' }, { body: 'Next', expectedBody: 'Original' }]);
+  expect(patches).toEqual([{ name: 'New', expectedName: 'Opening' }, { body: 'Next', expectedBody: 'Original' }]);
 });
 
 it('keeps typing in a newly listed note when its creation refresh finishes', async () => {
@@ -583,4 +583,40 @@ it.each([1, 2])('warns before deleting the folder and its %i notes', async (coun
   await fireEvent.contextMenu(await ui.findByText('Drafts'));
   await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
   expect(ui.getByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
+});
+
+it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
+  const ui = await openNote();
+  const title = ui.getByPlaceholderText('Entry title');
+  const body = ui.getByPlaceholderText('Start writing...');
+  const both = action.includes('both');
+  failSave = true;
+  await fireEvent.input(title, { target: { value: 'Local' } });
+  if (both) await fireEvent.input(body, { target: { value: 'My body' } });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const reload = vi.spyOn(notesStore, 'loadEntries');
+  await entities.updateEntity('note', { name: 'Attached title', data: { body: 'Other body' } });
+  await reload.mock.results[0].value;
+  await tick();
+  failSave = false;
+  if (action === 'edit body') await fireEvent.input(body, { target: { value: 'Independent' } });
+  const retry = await notesStore.flushDrafts();
+  expect(saved.name).toBe('Attached title');
+  expect(retry).toBe(false);
+  expect(title).toHaveValue('Local');
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Attached title');
+  if (both) {
+    expect(body).toHaveValue('My body');
+    expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
+  }
+  const replace = action === 'replace both';
+  await fireEvent.click(ui.getByText(replace ? 'Save my draft' : 'Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  expect(saved.name).toBe(replace ? 'Local' : 'Attached title');
+  expect(saved.data.body).toBe(replace ? 'My body' : action === 'edit body' ? 'Independent' : 'Other body');
+  expect(title).toHaveValue(saved.name);
+  if (replace) {
+    const calls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/entries/note'));
+    expect(JSON.parse(calls.at(-1)![1]!.body as string)).toMatchObject({ expectedName: 'Attached title', expectedBody: 'Other body' });
+  }
 });

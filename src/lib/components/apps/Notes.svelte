@@ -55,8 +55,8 @@
     selectedEntryId ? $noteEntries.find((e: NoteEntry) => e.id === selectedEntryId) ?? null : null
   );
 
-  const conflict = $derived(selectedEntry && notesStore.hasBodyConflict(selectedEntry) ? selectedEntry : null);
-  const otherConflict = $derived($noteEntries.find(notesStore.hasBodyConflict));
+  const conflict = $derived(selectedEntry && notesStore.conflicts(selectedEntry));
+  const otherConflict = $derived($noteEntries.find(notesStore.conflicts));
 
   $effect(() => {
     if (!entryId) return;
@@ -313,7 +313,7 @@
     {/if}
     <div class="save-status" role="status">
       {#if conflict}
-        This note changed elsewhere. Compare the saved text with your draft below and choose which to keep.
+        This note changed elsewhere. Choose which version to keep for all changes shown.
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;
@@ -342,12 +342,19 @@
         placeholder="Entry title"
       />
       {#if conflict}
-        <label class="saved-text">Saved text
-          <textarea readonly value={conflict.body}></textarea>
-        </label>
+        {#if conflict.name}
+          <label class="saved-text">Saved title
+            <input readonly value={selectedEntry.name} />
+          </label>
+        {/if}
+        {#if conflict.body}
+          <label class="saved-text">Saved text
+            <textarea readonly value={selectedEntry.body}></textarea>
+          </label>
+        {/if}
         <div class="entry-actions">
-          <button onclick={() => conflict && notesStore.resolveBody(conflict, 'saved')}>Use saved text</button>
-          <button onclick={() => conflict && notesStore.resolveBody(conflict, 'draft')}>Save my draft</button>
+          <button onclick={() => selectedEntry && notesStore.resolveConflict(selectedEntry, 'saved')}>Use saved text</button>
+          <button onclick={() => selectedEntry && notesStore.resolveConflict(selectedEntry, 'draft')}>Save my draft</button>
         </div>
       {/if}
       <textarea
@@ -601,9 +608,9 @@
   /* ── Content area ─────────────────────────────────────────────────────── */
 
   .saved-text { display: grid; gap: 4px; margin: 0 14px; }
-  .saved-text textarea {
+  .saved-text textarea { min-height: 5em; }
+  .saved-text input, .saved-text textarea {
     min-width: 0;
-    min-height: 5em;
     font: inherit;
     color: inherit;
     background: var(--color-surface-2);

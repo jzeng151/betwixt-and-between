@@ -21,11 +21,13 @@ export type NoteEntry = {
 
 type NoteDraft = Partial<Pick<NoteEntry, 'name' | 'body'>>;
 
+type PendingDraft = NoteDraft & { expectedName?: string; expectedBody?: string };
+
 function createNotesStore() {
 	const folders = writable<NoteFolder[]>([]);
 	const entries = writable<NoteEntry[]>([]);
 	// Drafts survive closing Notes until saved or explicitly discarded.
-	const drafts = new SvelteMap<string, NoteDraft & { expectedBody?: string }>();
+	const drafts = new SvelteMap<string, PendingDraft>();
 	const saveState = writable<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	const saving = new Map<string, Promise<boolean>>();
@@ -56,31 +58,50 @@ function createNotesStore() {
 		saveState.set(saving.size ? 'saving' : saveErrors.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
 	}
 
-	function hasBodyConflict(entry: NoteEntry) {
+	function conflicts(entry: NoteEntry) {
 		const draft = drafts.get(entry.id);
-		return draft?.expectedBody !== undefined && draft.expectedBody !== entry.body && draft.body !== entry.body;
+		if (!draft) return null;
+		const name = draft.expectedName !== undefined && draft.expectedName !== entry.name && draft.name?.trim() !== entry.name;
+		const body = draft.expectedBody !== undefined && draft.expectedBody !== entry.body && draft.body !== entry.body;
+		return name || body ? { name, body } : null;
 	}
 
-	function resolveBody(entry: NoteEntry, choice: 'draft' | 'saved') {
-		const draft = drafts.get(entry.id);
-		if (!draft || saving.has(entry.id) || !hasBodyConflict(entry)) return;
-		if (choice === 'draft') {
-			drafts.set(entry.id, { ...draft, expectedBody: entry.body });
-		} else if (draft.name !== undefined) {
-			drafts.set(entry.id, { name: draft.name });
-		} else {
-			drafts.delete(entry.id);
-			saveErrors.delete(entry.id);
-			failedWrites.update((errors) => errors.filter((failure) => failure.retryKey !== `note-draft:${entry.id}`));
-			updateSaveState();
+	function clearDraft(id: string) {
+		drafts.delete(id);
+		saveErrors.delete(id);
+		failedWrites.update((errors) => errors.filter((failure) => failure.retryKey !== `note-draft:${id}`));
+		updateSaveState();
+	}
+
+	function resolveConflict(entry: NoteEntry, choice: 'draft' | 'saved') {
+		const conflict = conflicts(entry);
+		if (!conflict || saving.has(entry.id)) return;
+		const next = { ...drafts.get(entry.id) };
+		if (conflict.name) {
+			if (choice === 'draft') next.expectedName = entry.name;
+			else {
+				delete next.name;
+				delete next.expectedName;
+			}
 		}
+		if (conflict.body) {
+			if (choice === 'draft') next.expectedBody = entry.body;
+			else {
+				delete next.body;
+				delete next.expectedBody;
+			}
+		}
+		if (next.name === undefined && next.body === undefined) return clearDraft(entry.id);
+		drafts.set(entry.id, next);
 		void flushDrafts(entry.id);
 	}
 
 	function editDraft(id: string, draft: NoteDraft) {
 		const next = { ...drafts.get(id), ...draft };
-		// Remember the body the writer started with, not the one visible at retry.
-		if (draft.body !== undefined) next.expectedBody ??= get(entries).find((e) => e.id === id)?.body;
+		// Each field starts from the saved value visible when typing began.
+		const entry = get(entries).find((e) => e.id === id);
+		if (draft.name !== undefined) next.expectedName ??= entry?.name;
+		if (draft.body !== undefined) next.expectedBody ??= entry?.body;
 		drafts.set(id, next);
 		saveErrors.delete(id);
 		updateSaveState();
@@ -96,7 +117,7 @@ function createNotesStore() {
 			if (active) return active;
 			if (!drafts.has(noteId)) return true;
 			const current = get(entries).find((e) => e.id === noteId);
-			if (current && hasBodyConflict(current)) {
+			if (current && conflicts(current)) {
 				saveErrors.add(noteId);
 				updateSaveState();
 				return false;
@@ -109,7 +130,10 @@ function createNotesStore() {
 						await updateEntry(noteId, draft, `note-draft:${noteId}`);
 						// Keep only edits that weren't in this successful PATCH.
 						const remaining = { ...drafts.get(noteId) };
-						if (remaining.name === draft.name) delete remaining.name;
+						if (remaining.name === draft.name) {
+							delete remaining.name;
+							delete remaining.expectedName;
+						}
 						if (remaining.body === draft.body) {
 							delete remaining.body;
 							delete remaining.expectedBody;
@@ -260,9 +284,12 @@ function createNotesStore() {
 		return entry;
 	}
 
-	async function updateEntry(id: string, updates: NoteDraft & { expectedBody?: string; folderId?: string | null }, retryKey?: string): Promise<void> {
+	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
 		const payload: Record<string, unknown> = {};
-		if (updates.name !== undefined) payload.name = updates.name;
+		if (updates.name !== undefined) {
+			payload.name = updates.name;
+			payload.expectedName = updates.expectedName;
+		}
 		if (updates.body !== undefined) {
 			payload.body = updates.body;
 			payload.expectedBody = updates.expectedBody;
@@ -279,8 +306,11 @@ function createNotesStore() {
 		// Typing during this save starts from our own acknowledged text. A 409
 		// supplies the competing saved row instead, even if the list is stale.
 		const draft = drafts.get(id);
-		if (res.ok && draft && updates.body !== undefined && retryKey) {
-			drafts.set(id, { ...draft, expectedBody: updates.body });
+		if (res.ok && draft && retryKey) {
+			const next = { ...draft };
+			if (updates.name !== undefined) next.expectedName = data.name;
+			if (updates.body !== undefined) next.expectedBody = updates.body;
+			drafts.set(id, next);
 		}
 		entryVersions.set(id, ++version);
 		entries.update((all) =>
@@ -322,8 +352,8 @@ function createNotesStore() {
 		drafts,
 		saveState,
 		editDraft,
-		hasBodyConflict,
-		resolveBody,
+		conflicts,
+		resolveConflict,
 		flushDrafts,
 		loadFolders,
 		loadEntries,
