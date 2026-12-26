@@ -470,3 +470,56 @@ it('merges seeded overlapping full and folder reads by timestamp, then request o
 		}
 	}
 });
+
+it('reconciles seeded moves, stale reads, lost DELETE replies and 404s without losing drafts', async () => {
+	let seed = 4242;
+	const roll = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) < 0x80000000;
+	const preview = { notes: ['n'], folders: [], others: [] };
+	for (let run = 0; run < 100; run++) {
+		const old = { id: 'n', name: 'Old', data: { body: 'Old' }, parentId: 'a', updatedAt: 1 };
+		const moved = { ...old, name: 'Moved', data: { body: 'New' }, parentId: 'b', updatedAt: 2 };
+		const lost = roll();
+		const exists = lost && roll();
+		const survives = exists || roll();
+		const current = exists ? old : moved;
+		const typed = `Typed ${run}`;
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse([old]));
+		noteEntries.set([]);
+		await notesStore.loadEntries();
+		let release!: () => void;
+		let checking = false;
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (init?.method === 'DELETE') {
+				checking = true;
+				if (lost) throw new TypeError('lost');
+				return makeResponse({}, false, 404);
+			}
+			if (init?.method === 'PATCH') return makeResponse({}, false, 503);
+			if (url === '/api/entities') return makeResponse([]);
+			if (!checking) return new Promise<Response>(resolve => { release = () => resolve(makeResponse([old])); });
+			if (url === '/api/notes/folders') return makeResponse([{ id: exists ? 'a' : 'b' }]);
+			return makeResponse(survives ? [current] : []);
+		});
+		const delayed = notesStore.loadEntries(roll() ? 'a' : undefined);
+		await Promise.resolve();
+		notesStore.editDraft('n', { name: typed });
+		await notesStore.deleteFolder('a', preview);
+		release();
+		await delayed;
+		if (survives) {
+			expect(get(noteEntries), `run ${run}`).toMatchObject([{ id: 'n', body: current.data.body, folderId: current.parentId }]);
+			expect(notesStore.drafts.get('n')?.name).toBe(typed);
+			globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({ ...current, name: typed, updatedAt: 3 }));
+			if (!exists) {
+				expect(await notesStore.flushDrafts()).toBe(false);
+				await notesStore.resolveConflict(get(noteEntries)[0], 'draft');
+			}
+			expect(await notesStore.flushDrafts()).toBe(true);
+			expect(get(noteEntries)[0].name).toBe(typed);
+		} else {
+			expect(get(noteEntries)).toEqual([]);
+			expect(notesStore.drafts.has('n')).toBe(false);
+		}
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	}
+});

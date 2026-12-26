@@ -250,24 +250,25 @@
   }
 
   async function removeFolder(id: string) {
-    if (!preview || deletingFolder || confirmDeleteFolderId !== id) return;
+    const pending = notesStore.uncertainDeletes.get(id);
+    if (deletingFolder || (!pending && (!preview || confirmDeleteFolderId !== id))) return;
     deletingFolder = true;
     try {
-      if (!await notesStore.deleteFolder(id, preview)) {
-        countError = 'Folder contents changed. Check the count again.';
-        preview = null;
-        return;
-      }
-      confirmDeleteFolderId = null;
-      if (selectedFolderId === id || (selectedFolderId && preview.folders.includes(selectedFolderId))) {
-        selectedFolderId = null;
-        selectedEntryId = null;
-      } else if (selectedEntryId && preview.notes.includes(selectedEntryId)) selectedEntryId = null;
+      const result = await notesStore.deleteFolder(id, pending ?? preview ?? undefined);
+      if (result !== 'deleted') {
+        confirmDeleteFolderId = id;
+        countError = result === 'changed' ? 'Folder contents changed. Check the count again.'
+          : "Couldn't delete the folder. Check the count before trying again.";
+      } else confirmDeleteFolderId = null;
+      if (selectedEntryId && !selectedEntry) selectedEntryId = null;
+      if (selectedEntry) selectedFolderId = selectedEntry.folderId;
+      else if (!$noteFolders.some(folder => folder.id === selectedFolderId)) selectedFolderId = null;
     } catch {
-      countError = "Couldn't delete the folder. Check the count before trying again.";
-      preview = null;
+      // Keep the check available even if the folder disappeared from the sidebar.
+      confirmDeleteFolderId = null;
     } finally {
       deletingFolder = false;
+      preview = null;
     }
   }
 
@@ -370,7 +371,12 @@
       <div role="alert">Couldn't create the note. Check the folder and try again.</div>
     {/if}
     <div class="save-status" role="status">
-      {#if deletingNote}
+      {#if notesStore.uncertainDeletes.size}
+        {#each notesStore.uncertainDeletes.keys() as id (id)}
+          <span>We don't know whether "{$noteFolders.find(f => f.id === id)?.name ?? 'this folder'}" was deleted. Your text is kept as unsaved.</span>
+          <button disabled={deletingFolder} onclick={() => removeFolder(id)}>Check again</button>
+        {/each}
+      {:else if deletingNote}
         Deleting folder… This note is read-only.
       {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.

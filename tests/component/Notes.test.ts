@@ -820,3 +820,82 @@ it.each(['full first', 'folder first'])('opens one moved note with its newest te
   expect.soft(ui.getByPlaceholderText('Entry title')).toHaveValue('Moved');
   expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('New text');
 });
+
+it.each(['lost', '404'])('keeps the failed draft of a moved note after a %s folder delete reply', async (reply) => {
+  failedWrites.set([]);
+  const ui = await openNote();
+  const remove = await promptDelete(ui);
+  await ui.findByText(/1 note inside/);
+  const editor = ui.getByPlaceholderText('Start writing...');
+  await fireEvent.input(editor, { target: { value: 'Unsent paragraph' } });
+  failSave = true;
+  saved = { ...saved, name: 'Moved', parentId: 'research' };
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'DELETE') {
+      if (reply === 'lost') throw new TypeError('Connection lost');
+      return new Response('', { status: 404 });
+    }
+    if (url === '/api/notes/folders') return Response.json([folders[1]]);
+    return normal(url, init);
+  });
+  const deleting = vi.spyOn(notesStore, 'deleteFolder');
+  await fireEvent.click(remove);
+  await deleting.mock.results[0].value.catch(() => {});
+  await tick();
+  expect.soft(get(notesStore.saveState)).not.toBe('saved');
+  expect.soft(notesStore.drafts.get('note')?.body).toBe('Unsent paragraph');
+  expect.soft(ui.queryByText('Drafts')).toBeNull();
+  expect.soft(get(notesStore.entries)).toMatchObject([{ id: 'note', folderId: 'research', name: 'Moved' }]);
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Unsent paragraph');
+  failSave = false;
+  expect(await notesStore.flushDrafts()).toBe(true);
+  expect(saved.data.body).toBe('Unsent paragraph');
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
+it('unlocks after a timed-out deletion and checks again without deleting later typing', async () => {
+  failedWrites.set([]);
+  const ui = await openNote();
+  const remove = await promptDelete(ui);
+  await ui.findByText(/1 note inside/);
+  const editor = ui.getByPlaceholderText('Start writing...');
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  let deletes = 0;
+  let offline = true;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'DELETE') {
+      deletes++;
+      return new Promise<Response>(() => {});
+    }
+    if (offline) throw new TypeError('Offline');
+    if (url === '/api/notes/entries' || url === '/api/notes/folders') return Response.json([]);
+    return normal(url, init);
+  });
+  vi.useFakeTimers();
+  try {
+    await fireEvent.click(remove);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(editor).toHaveAttribute('readonly');
+    const drain = vi.fn();
+    void flushPendingWrites().then(drain, drain);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect.soft(drain).toHaveBeenCalledOnce();
+    expect(editor).not.toHaveAttribute('readonly');
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(ui.getByText(/don't know whether/i)).toBeVisible();
+  expect(get(notesStore.saveState)).not.toBe('saved');
+  expect(editor).toHaveValue('Original');
+  await fireEvent.input(editor, { target: { value: 'After timeout' } });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  offline = false;
+  await fireEvent.click(ui.getByRole('button', { name: 'Check again' }));
+  await ui.findByText(/This note was deleted/);
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('After timeout');
+  expect(deletes).toBe(1);
+  await fireEvent.click(ui.getByText('Discard draft'));
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});

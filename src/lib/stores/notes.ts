@@ -33,6 +33,8 @@ function createNotesStore() {
 	const saveState = writable<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 	const deletingNotes = new SvelteSet<string>();
+	const uncertainDeletes = new SvelteMap<string, FolderPreview>();
+	const uncertain = (id: string) => [...uncertainDeletes.values()].some(target => target.notes.includes(id));
 	const saving = new Map<string, Promise<boolean>>();
 	const saveErrors = new Set<string>();
 	const entryVersions = new Map<string, number>();
@@ -52,17 +54,17 @@ function createNotesStore() {
 	}
 
 	function warnAboutDrafts(event: BeforeUnloadEvent) {
-		if (!drafts.size) return;
+		if (!drafts.size && !uncertainDeletes.size) return;
 		event.preventDefault();
 		event.returnValue = '';
 	}
 
 	function updateSaveState() {
 		if (typeof window !== 'undefined') {
-			if (drafts.size) window.addEventListener('beforeunload', warnAboutDrafts);
+			if (drafts.size || uncertainDeletes.size) window.addEventListener('beforeunload', warnAboutDrafts);
 			else window.removeEventListener('beforeunload', warnAboutDrafts);
 		}
-		saveState.set(saving.size ? 'saving' : saveErrors.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
+		saveState.set(saving.size ? 'saving' : saveErrors.size || uncertainDeletes.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
 	}
 
 	function conflicts(entry: NoteEntry) {
@@ -169,7 +171,7 @@ function createNotesStore() {
 			if (active) return active;
 			if (!drafts.has(noteId)) return true;
 			const current = get(entries).find((e) => e.id === noteId);
-			if (drafts.get(noteId)?.deleted || (current && conflicts(current))) {
+			if (uncertain(noteId) || drafts.get(noteId)?.deleted || (current && conflicts(current))) {
 				saveErrors.add(noteId);
 				updateSaveState();
 				return false;
@@ -207,11 +209,11 @@ function createNotesStore() {
 			updateSaveState();
 			return task;
 		}));
-		return results.every(Boolean);
+		return (id !== undefined || !uncertainDeletes.size) && results.every(Boolean);
 	}
 
-	async function fetchFolders(): Promise<NoteFolder[]> {
-		const res = await storyFetch('/api/notes/folders');
+	async function fetchFolders(options?: RequestInit): Promise<NoteFolder[]> {
+		const res = await storyFetch('/api/notes/folders', options);
 		if (!res.ok) throw new Error('Failed to load folders');
 		const data = await res.json();
 		return data.map((r: Record<string, unknown>) => ({
@@ -276,6 +278,7 @@ function createNotesStore() {
 		for (const [id, entry] of merged) {
 			if (loaded.has(id) || (folderId && entry.folderId !== folderId) || superseded(entry.folderId)
 				|| (entryVersions.get(id) ?? 0) > startedVersion) continue;
+			if (deletingNotes.has(id) || uncertain(id)) continue;
 			if (!drafts.has(id)) merged.delete(id);
 			else if (!folderId && !saving.has(id)) markDeleted(id);
 		}
@@ -326,43 +329,93 @@ function createNotesStore() {
 		return preview;
 	}
 
-	async function deleteFolder(id: string, preview?: FolderPreview): Promise<boolean> {
-		const entryIds = preview?.notes ?? get(entries).filter((entry) => entry.folderId === id).map((entry) => entry.id);
-		// Stay read-only even if Notes is closed and reopened during the request.
-		if (entryIds.some((key) => deletingNotes.has(key))) return false;
-		for (const key of entryIds) deletingNotes.add(key);
+	async function withDeadline<T>(ms: number, run: (signal: AbortSignal) => Promise<T>) {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout>;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => { controller.abort(); reject(new Error('Timed out')); }, ms);
+		});
 		try {
-			return await removeFolder(id, entryIds, preview);
+			return await Promise.race([run(controller.signal), timeout]);
 		} finally {
-			for (const key of entryIds) deletingNotes.delete(key);
+			clearTimeout(timer!);
 		}
 	}
 
-	async function removeFolder(id: string, entryIds: string[], preview?: FolderPreview) {
-		await Promise.all(entryIds.map((entryId) => flushDrafts(entryId)));
-		// A changed preview needs a new confirmation, not a failed-write warning.
-		const deletion = storyFetch(`/api/notes/folders/${id}`, {
-			method: 'DELETE',
+	// A missing folder doesn't imply a missing note: it may have moved since preview.
+	async function reconcileDeletion(id: string, preview: FolderPreview) {
+		const request = ++entryLoadRequest;
+		const [currentFolders, rows] = await withDeadline(5_000, async (signal) => {
+			const options = { signal, cache: 'no-store' } as const;
+			const [list, response] = await Promise.all([fetchFolders(options), storyFetch('/api/notes/entries', options)]);
+			if (!response.ok) throw new Error('Could not check notes');
+			const data: Record<string, unknown>[] = await response.json();
+			return [list, data.map(row => asEntry(row, request))] as const;
+		});
+		const live = new Map(rows.map(row => [row.id, row]));
+		const remaining = new Set(currentFolders.map(folder => folder.id));
+		const merged = new Map(get(entries).map(entry => [entry.id, entry]));
+		for (const key of preview.notes) {
+			entryVersions.set(key, ++version);
+			const row = live.get(key);
+			const old = merged.get(key);
+			if (row) merged.set(key, old ? newerRow(old, row) : row);
+			else if (uncertainDeletes.has(id) && drafts.has(key)) {
+				// Typing after a timeout wasn't part of the confirmed deletion.
+				markDeleted(key);
+			} else {
+				merged.delete(key);
+				clearDraft(key);
+			}
+		}
+		++folderLoadRequest;
+		folders.set(currentFolders);
+		entries.set([...merged.values()]);
+		void entities.refreshAfterMutation().catch(() => {});
+		return remaining.has(id) ? 'present' : 'deleted';
+	}
+
+	async function deleteFolder(id: string, preview?: FolderPreview) {
+		const pending = uncertainDeletes.get(id);
+		const target = pending ?? preview ?? {
+			notes: get(entries).filter(entry => entry.folderId === id).map(entry => entry.id), folders: [], others: []
+		};
+		if (target.notes.some(key => deletingNotes.has(key))) return 'changed';
+		for (const key of target.notes) deletingNotes.add(key);
+		try {
+			const result = await trackWrite(pending ? reconcileDeletion(id, target) : removeFolder(id, target, preview),
+				`delete-folder:${id}`);
+			uncertainDeletes.delete(id);
+			return result;
+		} catch (error) {
+			uncertainDeletes.set(id, target);
+			throw error;
+		} finally {
+			for (const key of target.notes) deletingNotes.delete(key);
+			updateSaveState();
+		}
+	}
+
+	async function removeFolder(id: string, target: FolderPreview, preview?: FolderPreview) {
+		await Promise.all(target.notes.map(key => flushDrafts(key)));
+		const res = await withDeadline(30_000, signal => storyFetch(`/api/notes/folders/${id}`, {
+			method: 'DELETE', signal,
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(preview)
-		}, { required: false }).then((res) => {
-			if (res.status === 409) return false;
-			if (!res.ok && res.status !== 404) throw new Error('Failed to delete folder');
-			return true;
-		});
-		if (!await trackWrite(deletion, `delete-folder:${id}`)) return false;
-		const removed = new Set([id, ...entryIds, ...(preview?.folders ?? [])]);
-		for (const entryId of entryIds) {
-			clearDraft(entryId);
-			entryVersions.set(entryId, ++version);
+		}, { required: false })).catch(() => null);
+		if (res?.status === 409) return 'changed';
+		if (!res?.ok) return reconcileDeletion(id, target);
+		const removed = new Set([id, ...target.notes, ...target.folders]);
+		for (const key of target.notes) {
+			clearDraft(key);
+			entryVersions.set(key, ++version);
 		}
 		++folderLoadRequest;
 		folders.update((all) => all.filter((f) => !removed.has(f.id)));
 		entries.update((all) => all.filter((e) => !removed.has(e.id)));
 		await entities.applyNoteMutation({ deletedId: id });
-		// A failed reference refresh must not turn a successful note write into an unsaved draft.
 		await entities.refreshAfterMutation().catch(() => {});
-		return true;
+		return 'deleted';
 	}
 
 	async function createEntry(name: string, folderId: string | null, body = '', retryKey?: string): Promise<NoteEntry> {
@@ -446,6 +499,7 @@ function createNotesStore() {
 		createFolder,
 		renameFolder,
 		deletingNotes,
+		uncertainDeletes,
 		previewFolder,
 		deleteFolder,
 		createEntry,
