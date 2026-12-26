@@ -197,6 +197,24 @@ it('Cancel keeps typing started while the refresh is still pending', async () =>
 	expect((await saved()).data.motivation).toBe('After Cancel');
 });
 
+it('Cancel leaves an edit submitted while earlier saves were still running', async () => {
+	const form = entityForm(entities, id);
+	const gate = hold();
+	form.edit('motivation', 'One');
+	const first = form.save();
+	await gate.started;
+	form.edit('affiliation', 'Two');
+	const second = form.save();
+	const cancelling = form.cancel();
+	form.edit('affiliation', 'Keep me');
+	const third = form.save();
+	gate.release();
+	await Promise.all([first, second, third, cancelling]);
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ ...initial, affiliation: 'Keep me' });
+	expect(form.field('affiliation').value).toBe('Keep me');
+});
+
 it('Cancel cannot roll back a later save made during its refresh', async () => {
 	const form = entityForm(entities, id);
 	form.edit('role', 'Scout');

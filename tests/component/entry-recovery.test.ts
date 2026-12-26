@@ -393,3 +393,16 @@ it.each([400, 503])('reports a %i immediately even if the recovery list stalls a
 	expect(ui.body).toHaveValue('Shorter');
 	expect(entities.confirmed(id)?.data.body).toBe('Shorter');
 });
+
+it('keeps unfinished text local when a parent passes the same props again', async () => {
+	const props = { entityId: id, field: 'body', kind: 'textarea' as const };
+	const view = render(EditableField, props);
+	const input = view.container.querySelector('textarea')!;
+	input.focus();
+	await fireEvent.input(input, { target: { value: '' } });
+	await view.rerender({ ...props });
+	await flushPendingWrites();
+	expect((await saved()).data.body).toBe('Stream');
+	await fireEvent.keyDown(input, { key: 'Escape' });
+	expect(input).toHaveValue('Stream');
+});

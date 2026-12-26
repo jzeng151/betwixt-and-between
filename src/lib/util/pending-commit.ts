@@ -297,10 +297,8 @@ export function entityForm(entities: EntityStore, id: string) {
 		const discard = [...fields.values()].filter(f => f.owned || (f.draft && inherited.has(f.draft.edit)));
 		// Cancel applies only to edits already present when the writer pressed it.
 		const edits = new Set(discard.map(f => f.draft!.edit));
-		for (const f of discard) {
-			const state = f.draft?.state;
-			if (state?.kind === 'saving') await state.done.catch(() => {});
-		}
+		// Collect every running save first: one submitted while we wait is newer than Cancel.
+		await Promise.allSettled(discard.map(f => f.draft?.state.kind === 'saving' ? f.draft.state.done : undefined));
 		const undo = new Map(written);
 		if ('refreshAfterMutation' in entities && (undo.size || discard.some(f => f.conflict))) await entities.refreshAfterMutation();
 		const current = row();

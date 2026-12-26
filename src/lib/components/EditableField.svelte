@@ -111,12 +111,13 @@
 	const editorId = $derived(entityId);
 	const editorField = $derived(field);
 	const editor = $derived(entityField(entities, editorId, editorField));
+	const locked = $derived(readOnly);
 	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);
 
 	// Firefox can remove a focused input without firing blur (e.g. Ctrl+W).
 	$effect(() => {
-		if (readOnly) return;
+		if (locked) return;
 		const active = editor;
 		return () => active.save();
 	});
