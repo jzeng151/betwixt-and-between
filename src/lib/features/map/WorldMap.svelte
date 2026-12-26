@@ -518,7 +518,7 @@
 	$effect(() => {
 		if (regionMap && !showRegionForm && sceneDraft) parkedScenes ??= sceneState;
 	});
-	const editedRegion = $derived(scopedRegions.find(r => r.id === editingRegionId));
+	const editedRegion = $derived.by(() => scopedRegions.find(r => r.id === editingRegionId));
 	$effect(() => {
 		if (!editedRegion || regionSaving || regionFormLocationId !== originalLocationId) return;
 		if (sceneDraft && originalLocationId !== editedRegion.locationId) regionError = 'The scenes changed. Check them, then save.';
