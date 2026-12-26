@@ -970,14 +970,16 @@ async function recomputeMapHistory(
 		WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}
 			AND ${worldMaps.storyId} = ${storyId} AND ${mapAnchors.isSynthetic}
 	`);
-	// An append only needs the old final act, including any occupied dates
-	// immediately below its endpoint.
+	// An append only retimes the old final act, but inherited snapshots
+	// also occupy negative dates that cannot be used for parking.
 	const end = preSnapshot.size;
 	const anchors = await db
 		.select({ id: mapAnchors.id, worldMapId: mapAnchors.worldMapId, tPosition: mapAnchors.tPosition })
 		.from(mapAnchors)
 		.innerJoin(worldMaps, eq(mapAnchors.worldMapId, worldMaps.id))
-		.where(and(eq(worldMaps.storyId, storyId), cache ? undefined : sql`${mapAnchors.tPosition} BETWEEN ${end - 1} AND ${end}`));
+		.where(and(eq(worldMaps.storyId, storyId), cache ? undefined : sql`(
+			${mapAnchors.tPosition} < 0 OR ${mapAnchors.tPosition} BETWEEN ${end - 1} AND ${end}
+		)`));
 	const events = await db
 		.select({ id: mapEvents.id, worldMapId: mapEvents.worldMapId, tPosition: mapEvents.tPosition })
 		.from(mapEvents)

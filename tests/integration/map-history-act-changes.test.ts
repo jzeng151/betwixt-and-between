@@ -230,6 +230,17 @@ describe('Map history across act changes', () => {
 		expect((await history()).frame(4).cells).toEqual([erased]);
 	});
 
+	it('can append after a first cut leaves a snapshot in the first parking slot', async () => {
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 0, stateJsonb: { cells: [cell(1)] } });
+		expect((await DELETE(request(acts.act0))).status).toBe(204);
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 2, stateJsonb: { cells: [cell(2)] } });
+		await addAct(3);
+		const { anchors, frame } = await history();
+		expect(anchors.map((a) => a.tPosition)).toEqual([-Infinity, -1, 1.9999999999999998]);
+		expect(frame(0).cells).toEqual([cell(1)]);
+		expect(frame(2).cells).toEqual([cell(2)]);
+	});
+
 	it('makes room for an endpoint snapshot without splitting ties on append', async () => {
 		const snapshots = await db.insert(mapAnchors).values([2.9999999999999996, 3].map((tPosition, x) => ({
 			worldMapId, tPosition, stateJsonb: { cells: [cell(x)] }
