@@ -327,3 +327,43 @@ it.each(['lost reply', 'truncated reply', 'offline read'])('checks the scene lis
 	expect(input).toHaveValue('Clue\nClue\nReveal');
 	expect(view.queryByText('Save scenes')).toBeNull();
 });
+
+it('focuses the adjacent act after deletion and Add act after the final deletion', async () => {
+	const view = await openTimeline();
+	let rows = [...entries];
+	vi.stubGlobal('fetch', vi.fn(async (url: string, options) => {
+		if (options?.method === 'DELETE') {
+			const id = url.split('?')[0].split('/').pop();
+			rows = rows.filter((row) => row.id !== id && row.parentId !== id);
+			return new Response(null, { status: 204 });
+		}
+		return Response.json(url === '/api/entities' ? rows : []);
+	}));
+	for (const [name, target] of [['Setup', 'Return'], ['Return', 'Add act']]) {
+		await fireEvent.click(view.getByRole('button', { name: `Delete ${name}` }));
+		const confirm = view.getByRole('button', { name: 'Delete' });
+		confirm.focus();
+		await fireEvent.click(confirm);
+		await waitFor(() => expect(confirm).not.toBeInTheDocument());
+		expect(view.getByRole('button', { name: target })).toHaveFocus();
+	}
+});
+
+it('moves focus from a removed scene to its sibling or parent, not away from other controls', async () => {
+	const view = await openTimeline();
+	const opening = view.getByRole('button', { name: /Select Opening/ });
+	opening.focus();
+	let rows = entries.filter((row) => row.id !== 's1');
+	vi.stubGlobal('fetch', vi.fn(async () => Response.json(rows)));
+	await entities.load({ fresh: true });
+	await waitFor(() => expect(opening).not.toBeInTheDocument());
+	expect(view.getByRole('button', { name: /Select Hook/ })).toHaveFocus();
+	rows = rows.filter((row) => row.id !== 's2');
+	await entities.load({ fresh: true });
+	await waitFor(() => expect(view.getByRole('button', { name: 'Setup' })).toHaveFocus());
+	const add = view.getByRole('button', { name: 'Add act' });
+	add.focus();
+	rows = rows.filter((row) => row.id !== 'a');
+	await entities.load({ fresh: true });
+	expect(add).toHaveFocus();
+});

@@ -219,9 +219,50 @@
 		}
 	}
 
-	async function confirmDelete() {
+	// Read the focused item's old index before Svelte removes its DOM node.
+	let header: HTMLDivElement;
+	$effect.pre(() => {
+		const currentActs = acts;
+		const currentScenes = scenesByActId;
+		const focused = document.activeElement;
+		if (!header || !focused) return;
+		const scene = focused.closest<HTMLElement>('.scene-cell');
+		if (scene && scene.closest('.scenes-row') === header.nextElementSibling) {
+			const group = scene.parentElement!;
+			const actId = group.dataset.actId!;
+			if ([...currentScenes.values()].some((list) => list.some((row) => row.id === scene.dataset.entityId))) return;
+			const index = [...group.children].indexOf(scene);
+			void tick().then(() => {
+				if (!header || document.activeElement !== document.body) return;
+				const cells = group.querySelectorAll<HTMLElement>('.scene-cell');
+				const parent = [...header.querySelectorAll<HTMLElement>('.act-col-header')]
+					.find((column) => column.dataset.entityId === actId);
+				(cells[index] ?? cells[cells.length - 1] ?? parent?.querySelector<HTMLButtonElement>('.act-name') ?? addControl())?.focus();
+			});
+			return;
+		}
+		const column = focused.closest<HTMLElement>('.act-col-header');
+		if (column && header.contains(column) && !currentActs.some((row) => row.id === column.dataset.entityId)) {
+			void focusAfterDelete([...header.children].indexOf(column));
+		}
+	});
+
+	function addControl() {
+		return header?.closest('.timeline')?.querySelector<HTMLButtonElement>('.act-add-btn');
+	}
+
+	async function focusAfterDelete(index: number) {
+		await tick();
+		if (!header || document.activeElement !== document.body) return;
+		const names = header.querySelectorAll<HTMLButtonElement>('.act-name');
+		(names[index] ?? names[names.length - 1] ?? addControl())?.focus();
+	}
+
+	async function confirmDelete(event: MouseEvent) {
 		if (!deletingActId || deletingInProgress || stalePrompt) return;
 		const id = deletingActId;
+		const restoreFocus = document.activeElement === event.currentTarget || document.activeElement === document.body;
+		const index = acts.findIndex((act) => act.id === id);
 		const moveScenesTo = deletingSceneCount > 0 && reparentTarget !== '__delete__' ? reparentTarget : null;
 		const query = new URLSearchParams({ expectedSceneIds: expectedSceneIds.join(',') });
 		if (moveScenesTo) query.set('moveScenesTo', moveScenesTo);
@@ -245,6 +286,7 @@
 		}
 		cancelDelete();
 		showSavedChange({ kind: 'delete', id, moveScenesTo });
+		if (restoreFocus) void focusAfterDelete(index);
 		await refreshAfterSave();
 	}
 
@@ -716,7 +758,7 @@
 	</div>
 {/if}
 
-<div class="acts-header">
+<div class="acts-header" bind:this={header}>
 	{#each acts as act, actIdx (act.id)}
 		{@const sceneCount = scenesByActId.get(act.id)?.length ?? 0}
 		{@const totalWeight = weights?.reduce((sum, weight) => sum + weight, 0) ?? 0}
