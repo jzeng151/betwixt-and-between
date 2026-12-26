@@ -54,13 +54,18 @@ async function story() {
 	const writes: string[] = [], edits: unknown[] = [];
 	const first = Promise.withResolvers<void>(), stored = Promise.withResolvers<void>();
 	const next = Promise.withResolvers<void>();
-	const network = { lose: false, offline: false, skip: false };
+	const network = { lose: false, offline: false, skip: false, hold: false, lists: 0 };
 	const reads = new Set<Promise<Response>>();
+	const single = vi.spyOn(store, 'createEntity'), multiple = vi.spyOn(store, 'createEntities');
 	drain = async () => {
 		first.resolve();
 		next.resolve();
 		await flushPendingWrites().catch(() => {});
-		await vi.waitFor(() => expect(reads.size).toBe(0));
+		await Promise.allSettled([...single.mock.results, ...multiple.mock.results].map(result => result.value));
+		await vi.waitFor(() => {
+			expect(document.querySelector('.act-add-btn[aria-disabled="true"]')).toBeNull();
+			expect(reads.size).toBe(0);
+		});
 	};
 	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
 		const url = new URL(path, 'http://localhost');
@@ -71,14 +76,18 @@ async function story() {
 			if (path === '/api/relationships') return Response.json([]);
 			const read = Promise.resolve(path === '/api/entities' ? list(event) : ranges(event));
 			reads.add(read);
-			return read.finally(() => reads.delete(read));
+			return read.finally(() => {
+				if (path === '/api/entities') network.lists++;
+				reads.delete(read);
+			});
 		}
 		if (init.method === 'PATCH') { edits.push(JSON.parse(String(init.body))); return resize(event); }
 		const index = writes.push(path);
+		if (index === 1 && network.hold) await first.promise;
 		if (index > 1) await next.promise;
 		if (network.skip) return new Response(null, { status: 502 });
 		const reply = await (init.method === 'DELETE' ? remove : path.endsWith('/batch') ? batch : add)(event);
-		if (index === 1) { stored.resolve(); await first.promise; }
+		if (index === 1) { stored.resolve(); await first.promise; if (network.hold) await next.promise; }
 		if (network.lose) throw new TypeError('Dropped answer');
 		return reply;
 	});
@@ -172,16 +181,87 @@ it('keeps Delete off across reopen, then ignores the Add reply after 30 seconds'
 		expect(other.queryByText('Delete')).toBeNull();
 		for (const [fn] of deadlines) if (typeof fn === 'function') fn();
 		await view.findByText(warning);
-		await fireEvent.click(del);
-		await fireEvent.click(button(other, 'Delete'));
+		expect(del).toHaveAttribute('aria-disabled', 'true');
+		// Another panel can still delete the act while Timeline is locked.
+		await store.deleteEntity(del.closest<HTMLElement>('.act-col-header')!.dataset.entityId!);
 		await waitFor(() => expect(view.queryByText('Act 3')).toBeNull());
-		await waitFor(() => expect(other.queryByText(saving)).toBeNull());
 	} finally { first.resolve(); }
 	await flushPendingWrites().catch(() => {});
 	await creation.mock.results[0].value;
+	await waitFor(() => expect(button(other, 'Add act')).not.toHaveAttribute('aria-disabled', 'true'));
 	expect(view.queryByText('Act 3')).toBeNull();
 	expect(pendingEditMode.size).toBe(0);
 	expect(writes).toHaveLength(2);
+}, 30_000);
+
+it.each(['insert', 'batch', 'add', 'insert error', 'failed final read'])('does not repeat a creation held before the handler past 30 seconds: %s', async kind => {
+	const { view, first, next, stored, writes, network, rows } = await story();
+	network.hold = true;
+	if (kind !== 'insert') next.resolve();
+	const clock = vi.spyOn(globalThis, 'setTimeout');
+	if (kind === 'batch') {
+		await fireEvent.click(view.getAllByText('Break into scenes')[0]);
+		await fireEvent.input(view.getByPlaceholderText('One scene name per line'), { target: { value: 'Clue\nReveal' } });
+		await fireEvent.click(button(view, 'Save scenes'));
+	} else if (kind === 'add') await fireEvent.click(button(view, 'Add act'));
+	else await insert(view);
+	expect(writes).toHaveLength(1);
+	const deadlines = clock.mock.calls.filter(([, ms]) => ms === 30_000);
+	clock.mockRestore();
+	const before = network.lists;
+	for (const [fn] of deadlines) if (typeof fn === 'function') fn();
+	await view.findByText(warning, { exact: false });
+	await vi.waitFor(() => expect(network.lists).toBeGreaterThan(before));
+	if (kind === 'batch') await fireEvent.click(view.getByText(/^(Working…|Save scenes|Check scenes)$/));
+	else if (kind === 'add') await fireEvent.click(button(view, 'Add act'));
+	else await fireEvent.keyDown(view.getByPlaceholderText('Act name'), { key: 'Enter' });
+	await vi.waitFor(() => expect(writes.length > 1 || !!view.queryByText('Check again')).toBe(true));
+	expect(writes).toHaveLength(1);
+	if (kind === 'add') cleanup();
+	const current = kind === 'add' ? open() : view;
+	const retry = await current.findByRole('button', { name: 'Check again' });
+	const previous = network.lists;
+	await fireEvent.click(retry);
+	await vi.waitFor(() => expect(network.lists).toBeGreaterThan(previous));
+	await current.findByRole('button', { name: 'Check again' });
+	expect(button(current, 'Add act')).toHaveAttribute('aria-disabled', 'true');
+	expect(current.getByRole('slider', { name: /Interval end: Ellie/ })).toHaveAttribute('aria-disabled', 'true');
+	network.skip = kind === 'insert error';
+	network.offline = kind === 'failed final read';
+	const finalRead = vi.spyOn(store, 'refreshAfterMutation');
+	first.resolve();
+	if (network.offline) {
+		await vi.waitFor(() => expect(finalRead).toHaveBeenCalled());
+		await expect(finalRead.mock.results[0].value).rejects.toThrow('Offline');
+		expect(button(current, 'Add act')).toHaveAttribute('aria-disabled', 'true');
+		network.offline = false;
+		await fireEvent.click(await current.findByRole('button', { name: 'Check again' }));
+	}
+	if (kind === 'insert') {
+		await stored.promise;
+		await fireEvent.click(button(current, 'Check again'));
+		await current.findByText('Middle');
+		await waitFor(() => expect(current.queryByPlaceholderText('Act name')).toBeNull());
+		expect(button(current, 'Add act')).toHaveAttribute('aria-disabled', 'true');
+		next.resolve();
+	}
+	const unlocked = () => waitFor(() => expect(button(current, 'Add act')).not.toHaveAttribute('aria-disabled', 'true'));
+	await unlocked();
+	if (network.skip) {
+		const field = current.getByPlaceholderText('Act name');
+		expect(field).toBeEnabled();
+		expect(field).toHaveValue('Middle');
+		network.skip = false;
+		await fireEvent.keyDown(field, { key: 'Enter' });
+		await unlocked();
+	}
+	expect(writes).toHaveLength(kind === 'insert error' ? 2 : 1);
+	const saved = (await rows()).filter(row => row.type === (kind === 'batch' ? 'Scene' : 'Act'));
+	const expected = kind === 'batch' ? ['Clue', 'Reveal'] : kind === 'add' ? ['Setup', 'Return', 'Act 3'] : ['Setup', 'Middle', 'Return'];
+	expect(saved.map(row => row.name)).toEqual(expected);
+	for (const name of expected) expect(current.getByText(name)).toBeInTheDocument();
+	expect(current.queryByPlaceholderText('Act name')).toBeNull();
+	expect(current.queryByText('Check again')).toBeNull();
 }, 30_000);
 
 it.each(['batch', 'delete'])('reports an unclear %s without calling it a move', async kind => {
@@ -225,6 +305,7 @@ it.each(['stored', 'offline', 'missing'])('checks the exact insert before closin
 	else {
 		await view.findByText('Middle');
 		await waitFor(() => expect(view.queryByPlaceholderText('Act name')).toBeNull());
+		if (kind === 'stored') expect(button(view, 'Middle')).toHaveFocus();
 	}
 	expect(writes).toHaveLength(1);
 }, 30_000);

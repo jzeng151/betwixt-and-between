@@ -99,13 +99,16 @@ intervals.subscribe(() => failedWrites.update(errors => errors.filter(error => {
 })));
 
 const unknownOrder = Symbol();
+let creating = false;
 export const orderWarning = "Couldn't confirm the change. Check the acts and scenes.";
 export async function checkAgain(loadRanges = intervals.load) {
 	const pending = [...unchecked];
 	unchecked.clear();
 	try {
 		if (pending.includes('order')) {
+			if (creating) unchecked.add('order');
 			await refreshTimelineStores(loadRanges);
+			if (!creating) unchecked.delete('order');
 			changingOrder.delete(unknownOrder);
 		} else await withRefreshLimit(intervals.load());
 		for (const id of pending) saving.delete(id);
@@ -131,22 +134,27 @@ function refused(error: unknown) {
 	return error instanceof Error && Number(error.cause) >= 400 && Number(error.cause) < 500;
 }
 
-// Creations are tracked and installed by the entity store, even after our deadline.
-export async function writeOrder<T>(request: Promise<T>, warning = orderWarning) {
+// A read cannot rule out a POST still on its way. Keep the guard until a read after it ends.
+export async function writeOrder<T>(request: Promise<T>, method: 'POST' | 'PATCH' | 'DELETE' = 'POST') {
 	try {
-		return await withRefreshLimit(request);
+		if (method !== 'POST') return await request; // send already limits and aborts these
+		creating = true;
+		return await withRefreshLimit(request.finally(() => { creating = false; }));
 	} catch (error) {
 		if (refused(error)) throw error;
-		changingOrder.add(unknownOrder);
 		unchecked.add('order');
+		if (creating) {
+			await checkAgain();
+			await request.catch(() => {});
+			unchecked.add('order');
+		}
 		await checkAgain();
-		throw new Error(warning);
+		throw new Error(method === 'PATCH' ? "Couldn't confirm the move. Check the order." : orderWarning);
 	}
 }
 
 export function changeOrder(method: 'PATCH' | 'DELETE', path: string, body?: unknown, key = `${method}:${path}`) {
-	const request = send(`/api/entities${path}`, method, body, false);
-	return trackWrite(writeOrder(request, method === 'PATCH' ? "Couldn't confirm the move. Check the order." : orderWarning), key);
+	return trackWrite(writeOrder(send(`/api/entities${path}`, method, body, false), method), key);
 }
 
 // Hold only this range, including while checking an ambiguous response. Never replay a write.

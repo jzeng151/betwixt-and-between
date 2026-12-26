@@ -301,9 +301,13 @@
 
 	let uncertainInsert = $state<{ name: string; ids: string[] } | null>(null);
 	$effect(() => {
-		const row = insertingAtIdx == null ? null : acts[insertingAtIdx];
+		if (insertingAtIdx == null || insertError || (savingInsert && !unchecked.has('order'))) return;
+		const row = acts[insertingAtIdx];
 		if (row && uncertainInsert && row.name === uncertainInsert.name && insertName.trim() === row.name &&
-			!uncertainInsert.ids.includes(row.id)) cancelInsert();
+			!uncertainInsert.ids.includes(row.id)) {
+			void focusAct(insertingAtIdx);
+			cancelInsert();
+		}
 	});
 	function openInsertAt(idx: number | null) {
 		uncertainInsert = null;
@@ -319,7 +323,7 @@
 		savingInsert = true;
 		insertError = null;
 		const position = insertingAtIdx;
-		const ids = acts.map(act => act.id);
+		uncertainInsert = { name, ids: acts.map(act => act.id) };
 		reorderError = null;
 		try {
 			const created = await writeOrder(entities.createEntity('Act', name, { position }));
@@ -328,10 +332,8 @@
 			cancelInsert();
 			void focusAct(position);
 		} catch (error) {
-			if (error instanceof Error && !error.cause) {
-				uncertainInsert = { name, ids };
-				reorderError = orderWarning;
-			} else insertError = 'Could not confirm the insert. Check the act list before trying again.';
+			if (error instanceof Error && !error.cause) reorderError = orderWarning;
+			else insertError = 'Could not confirm the insert. Check the act list before trying again.';
 			return;
 		} finally {
 			savingInsert = false;
