@@ -12,6 +12,7 @@
 	import { getContext, onDestroy, onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { PIXI_STAGE_CONTEXT, MAP_LAYER_Z, type PixiStageContext } from './pixi-context.js';
+	import { loadTileTextures } from './tile-textures.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import { createTerrainShimmerFilter } from './terrain-shimmer.js';
 	import {
@@ -149,23 +150,15 @@
 		const targetMapId = activeMap.id;
 		if (!hidden) onReady?.(null);
 		(async () => {
-			let texMap: Record<string, unknown> = {};
-			if (urls.size > 0) {
-				try {
-					texMap = await PIXI!.Assets.load([...urls]);
-				} catch (_) {
-					texMap = {};
-				}
-			}
+			const texMap = await loadTileTextures(PIXI!.Assets, urls);
 			if (cancelled || !layer) return;
 			layer.removeChildren().forEach((c) => c.destroy());
 			// Flat fallback (cells whose tile didn't load) drawn under the sprites.
 			const g = new PIXI!.Graphics();
 			for (const it of items) {
-				const tex = it.url ? texMap[it.url] : null;
+				const tex = it.url ? texMap.get(it.url) : null;
 				if (tex) {
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					const sprite = new PIXI!.Sprite(tex as any);
+					const sprite = new PIXI!.Sprite(tex);
 					sprite.x = it.x * cellW;
 					sprite.y = it.y * cellH;
 					sprite.width = cellW;

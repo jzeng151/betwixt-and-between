@@ -1,4 +1,6 @@
+import { bounded } from './map-write.js';
 import { storyFetch } from '$lib/story-fetch.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
 // store.
@@ -23,6 +25,7 @@ export type MapEvent = {
 };
 
 export type EventInput = {
+	draftId?: string;
 	tPosition: number;
 	kind: EventKind;
 	payloadJsonb: unknown;
@@ -48,6 +51,49 @@ function compareEvents(a: MapEvent, b: MapEvent): number {
 
 function createMapEventsStore() {
 	const store = writable<MapEvent[]>([]);
+	const uncertain = writable<string | null>(null);
+	let recoverUndo: ((rows: MapEvent[]) => void) | undefined;
+	async function recheck(mapId: string) {
+		if (lastLoadedMapId !== mapId) return;
+		const token = ++loadToken;
+		uncertain.set(mapId);
+		const [rows, anchors] = await bounded(() => Promise.all([prefetch(mapId), mapAnchorsStore.prefetch(mapId)]), 5_000);
+		if (lastLoadedMapId !== mapId || token !== loadToken) return;
+		mapAnchorsStore.applyPrefetched(mapId, anchors);
+		recoverUndo?.(rows);
+		applyPrefetched(mapId, rows);
+		return rows;
+	}
+
+	// Track the receipt too. Missing bytes are not a rejection: look up the exact edit.
+	async function postHistory(mapId: string, key: string, data: EventInput | { eventId: string } | { commandId: string }, undo?: MapEvent[]) {
+		const request = bounded<MapEvent[] | { status: number; message: string }>(async signal => {
+			const res = await storyFetch(`/api/maps/${mapId}/events${undo ? '/undo' : ''}`, {
+				method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), signal
+			}, { required: false });
+			if (!res.ok) return { status: res.status, message: await errorMessage(res) };
+			const result = await res.json();
+			const rows: MapEvent[] = undo ? result : [result];
+			if (!Array.isArray(rows) || !rows.length || rows.some(r => !r?.id || r.worldMapId !== mapId)) throw new Error('Incomplete map reply.');
+			return rows;
+		}).catch(async err => {
+			const live = await recheck(mapId);
+			if (!live) throw err;
+			if (undo && undo.every(r => !live.some(e => e.id === r.id))) return [...undo].reverse();
+			const saved = 'draftId' in data && live.find(r => r.id === data.draftId);
+			if (saved) return [saved];
+			throw err;
+		});
+		const outcome = await trackWrite(request.then(result => {
+			if ('status' in result && result.status !== 409 && result.status !== 422) throw new Error(result.message);
+			return result;
+		}), key);
+		if (Array.isArray(outcome)) return outcome;
+		if (!undo) throw new Error(outcome.message);
+		await recheck(mapId);
+		return [];
+	}
+
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55.
 	let lastLoadedMapId: string | null = null;
 	// Monotonic load token (mirrors map-anchors-store). lastLoadedMapId alone has an
@@ -61,6 +107,8 @@ function createMapEventsStore() {
 	// new event is authored (which clears the stack). Scoped to the
 	// currently-loaded map.
 	const redoStore = writable<MapEvent[]>([]);
+	// Each re-post gets its own row id. Retrying the same stack entry keeps it.
+	const redoIds = new WeakMap<MapEvent, string>();
 	let redoStackForMapId: string | null = null;
 	// Invalidates grid history still in flight when the map geometry changes.
 	let gridRedoGeneration = 0;
@@ -82,15 +130,25 @@ function createMapEventsStore() {
 		return result;
 	}
 
+	// Keep story changes and sign-out behind the whole queued gesture, including
+	// response bodies and gaps between chunks. The individual requests already
+	// record retryable failures; this barrier must not add a second failure.
+	function gesture<T>(task: () => Promise<T>): Promise<T> {
+		const result = enqueue(() => get(uncertain) ? Promise.reject(new Error('Check map history before editing.')) : task());
+		void trackWrite(opChain);
+		return result;
+	}
+
 	// Pages through /api/maps/[id]/events until next_cursor is null. See
 	// map-anchors-store.ts for the lastLoadedMapId rationale (Codex P1 on
 	// PR #55).
-	async function load(mapId: string): Promise<void> {
+	async function load(mapId: string, { actsChanged = false } = {}): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
 		const stale = () => lastLoadedMapId !== mapId || token !== loadToken;
-		// Switching maps invalidates the redo stack.
-		if (redoStackForMapId !== mapId) {
+		// Undone rows aren't in the server's event list, so after an act edit
+		// there is no authoritative date at which to replay them.
+		if (actsChanged || redoStackForMapId !== mapId) {
 			redoStackForMapId = mapId;
 			redoStore.set([]);
 		}
@@ -110,6 +168,8 @@ function createMapEventsStore() {
 		} while (cursor != null);
 		if (stale()) return;
 		store.set(collected);
+		recoverUndo = undefined;
+		uncertain.set(null);
 	}
 
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55
@@ -125,14 +185,14 @@ function createMapEventsStore() {
 	// stayed. Serializing also keeps optimism instant: with the chain idle the
 	// task runs on the next microtask, so the optimistic insert is immediate.
 	function create(mapId: string, input: EventInput): Promise<MapEvent> {
-		return enqueue(() => createImpl(mapId, input));
+		return gesture(() => createImpl(mapId, input));
 	}
 	function createCommand(mapId: string, inputs: EventInput[]): Promise<void> {
-		return enqueue(async () => {
+		return gesture(async () => {
 			for (const input of inputs) await createImpl(mapId, input);
 		});
 	}
-	async function createImpl(mapId: string, input: EventInput): Promise<MapEvent> {
+	async function createImpl(mapId: string, input: EventInput, clearRedo = true): Promise<MapEvent> {
 		// Optimistic insert: render the painted cells immediately instead of
 		// waiting for the POST round-trip. Without this the brush had a visible
 		// lag between releasing the gesture and the terrain appearing (the POST
@@ -153,43 +213,26 @@ function createMapEventsStore() {
 		if (lastLoadedMapId === mapId) {
 			store.update((rows) => [...rows, optimistic].sort(compareEvents));
 		}
-		let res: Response;
+		let result: MapEvent & { invalidatedAnchorIds?: string[]; checkpointCreated?: boolean; replayed?: boolean };
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(input)
-			});
+			const body = JSON.stringify(input);
+			const key = input.draftId ? `map-redo:${mapId}:${input.commandId ?? input.draftId}` : `map-event:${mapId}:${body}`;
+			[result] = await postHistory(mapId, key, { ...input, draftId: input.draftId ?? crypto.randomUUID() });
 		} catch (err) {
-			// Network failure — roll back the optimistic row.
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
+			// The body can also be lost after the headers arrive.
+			if (lastLoadedMapId === mapId) store.update((rows) => rows.filter((r) => r.id !== tempId));
 			throw err;
 		}
-		if (!res.ok) {
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
-			throw new Error(`Failed to create event: ${await errorMessage(res)}`);
-		}
-		// codex P2 (PR #58): the server drops synthetic anchors at/after this
-		// event's tPosition and returns their ids. Evict them from the anchors
-		// store so projectState doesn't keep picking a stale snapshot that
-		// excludes the just-authored event. Strip the field before storing —
-		// it's not part of the MapEvent shape.
-		const { invalidatedAnchorIds, checkpointCreated, ...created } = (await res.json()) as MapEvent & {
-			invalidatedAnchorIds?: string[];
-			checkpointCreated?: boolean;
-		};
+		const { invalidatedAnchorIds, checkpointCreated, replayed, ...created } = result;
 		if (lastLoadedMapId !== mapId) return created;
+		// A replay cannot tell us which checkpoints the original response invalidated.
 		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
-		else if (checkpointCreated) mapAnchorsStore.resyncAfterWrite(mapId);
+		else if (checkpointCreated || replayed) mapAnchorsStore.resyncAfterWrite(mapId);
 		// Swap the provisional row for the server row in one update so the
 		// terrain never flickers off between the two.
-		store.update((rows) => [...rows.filter((r) => r.id !== tempId), created].sort(compareEvents));
+		store.update((rows) => [...rows.filter((r) => r.id !== tempId && r.id !== created.id), created].sort(compareEvents));
 		// New event authored — invalidate the redo stack (D3 contract).
-		if (redoStackForMapId === mapId) redoStore.set([]);
+		if (clearRedo && redoStackForMapId === mapId) redoStore.set([]);
 		return created;
 	}
 
@@ -208,13 +251,11 @@ function createMapEventsStore() {
 		});
 	}
 
-	// Slice 2 D3 (T7) — pop the latest live event from the server, push
-	// onto the redo stack. Surfaces 422 ("No events to undo") to callers
-	// unchanged so the UI can disable the undo button on empty stack.
-	function undo(mapId: string): Promise<MapEvent | null> {
-		return enqueue(() => undoImpl(mapId));
+	// Extra queued Undos on empty history are silent, unlike a server conflict.
+	function undo(mapId: string) {
+		return gesture(() => undoImpl(mapId));
 	}
-	async function undoImpl(mapId: string): Promise<MapEvent | null> {
+	async function undoImpl(mapId: string): Promise<MapEvent | 'refreshed' | null> {
 		const gridGeneration = gridRedoGeneration;
 		// Optimistic undo: predict the command group the server will pop — the
 		// latest live event plus any events sharing its commandId — and remove
@@ -227,43 +268,41 @@ function createMapEventsStore() {
 		// is hammered past the start of history). The Undo button + Ctrl+Z both
 		// no-op cleanly. Serialization above means `current` already reflects
 		// every prior undo in the queue.
-		if (lastLoadedMapId === mapId && current.length === 0) return null;
-		const latestLocal = current.length ? current[current.length - 1] : null;
-		let predicted: MapEvent[] = [];
-		if (latestLocal && lastLoadedMapId === mapId) {
-			const gid = latestLocal.commandId ?? null;
-			predicted = gid ? current.filter((r) => (r.commandId ?? null) === gid) : [latestLocal];
-			const ids = new Set(predicted.map((r) => r.id));
-			store.update((rows) => rows.filter((r) => !ids.has(r.id)));
-		}
+		if (lastLoadedMapId !== mapId || !current.length) return null;
+		// Projection order is story time, not commit order. A retroactive edit
+		// can be the newest gesture even when it is first in the projection.
+		const latestLocal = current.reduce((a, b) => {
+			const diff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+			return diff > 0 || (diff === 0 && a.id > b.id) ? a : b;
+		});
+		const commandIdToUndo = latestLocal.commandId;
+		const target = commandIdToUndo ? { commandId: commandIdToUndo } : { eventId: latestLocal.id };
+		const predicted = commandIdToUndo ? current.filter((r) => r.commandId === commandIdToUndo) : [latestLocal];
+		const ids = new Set(predicted.map((r) => r.id));
+		store.update((rows) => rows.filter((r) => !ids.has(r.id)));
 		const rollback = () => {
-			if (lastLoadedMapId === mapId && predicted.length) {
-				store.update((rows) => [...rows, ...predicted].sort(compareEvents));
+			if (lastLoadedMapId === mapId) {
+				store.update((rows) => [...rows.filter((r) => !ids.has(r.id)), ...predicted].sort(compareEvents));
 			}
 		};
 
-		let res: Response;
+		let undone: MapEvent[];
+		const key = `map-undo:${mapId}:${JSON.stringify(target)}`;
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events/undo`, { method: 'POST' });
+			undone = await postHistory(mapId, key, target, predicted);
 		} catch (err) {
+			// Only an unknown write, not a refused Undo, can have committed.
+			if (get(uncertain) === mapId && get(failedWrites).some(e => e.retryKey === key)) {
+				recoverUndo = rows => {
+					if (rows.some(r => ids.has(r.id))) return;
+					rememberUndo(mapId, [...predicted].reverse(), ids, gridGeneration);
+					failedWrites.update(errors => errors.filter(e => e.retryKey !== key));
+				};
+			}
 			rollback();
 			throw err;
 		}
-		if (res.status === 422) {
-			rollback();
-			return null;
-		}
-		if (!res.ok) {
-			rollback();
-			throw new Error(`Failed to undo: ${await errorMessage(res)}`);
-		}
-		// Slice 3 B5: server returns an array. Length 1 for standalone events;
-		// length N for chunked brush strokes that share a command_id.
-		const undone = (await res.json()) as MapEvent[];
-		if (undone.length === 0) {
-			rollback();
-			return null;
-		}
+		if (undone.length === 0) return 'refreshed';
 		const undoneIds = new Set(undone.map((e) => e.id));
 		// Latest popped event (commit DESC) is what callers historically
 		// got back — preserve that for return-shape compatibility.
@@ -293,93 +332,67 @@ function createMapEventsStore() {
 		void mapAnchorsStore.load(mapId).catch((err) => {
 			console.error('anchor re-sync after undo failed; projection may be stale until reload', err);
 		});
-		// Push each undone row onto the redo stack individually. Grouped
-		// redo (replaying the whole stroke with a fresh command_id) lands
-		// with the brush UX in PR C; for now redo pops one event at a
-		// time and the user sees the chunks come back individually.
-		const redoable = undone.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration);
-		if (redoStackForMapId === mapId) {
-			redoStore.update((stack) => [...stack, ...redoable]);
-		} else {
-			redoStackForMapId = mapId;
-			redoStore.set(redoable);
+		return rememberUndo(mapId, undone, undoneIds, gridGeneration);
+	}
+
+	function rememberUndo(mapId: string, undone: MapEvent[], undoneIds: Set<string>, gridGeneration: number) {
+		const latest = undone[0];
+		// After a partial redo, the unsent tail is still on the stack. Reunite
+		// it with the committed prefix before assigning the next command id.
+		// A lost reply can put one chunk in BOTH lists: keep the server copy.
+		const stack = redoStackForMapId === mapId ? get(redoStore) : [];
+		const group = latest.commandId;
+		const tail = group ? stack.filter((row) => row.commandId === group && !undoneIds.has(redoIds.get(row)!)) : [];
+		const commandId = group ? crypto.randomUUID() : null;
+		const redoable = [...tail, ...undone]
+			.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)
+			.map((row) => commandId ? { ...row, commandId } : row);
+		redoStackForMapId = mapId;
+		redoStore.set([...stack.filter((row) => !group || row.commandId !== group), ...redoable]);
+		if (group) {
+			failedWrites.update((errors) => errors.filter((e) => e.retryKey !== `map-redo:${mapId}:${group}`));
 		}
 		return latest;
 	}
 
-	// Re-POSTs the most recently undone event. Server has no redo state;
-	// this creates a fresh row (new id + created_at, same t_position +
-	// payload). Returns null if the redo stack is empty for this map.
+	// Re-post one command, oldest chunk first so the completion marker lands last.
 	function redo(mapId: string): Promise<MapEvent | null> {
-		return enqueue(() => redoImpl(mapId));
+		return gesture(() => redoImpl(mapId));
 	}
 	async function redoImpl(mapId: string): Promise<MapEvent | null> {
 		const gridGeneration = gridRedoGeneration;
 		if (redoStackForMapId !== mapId) return null;
-		let popped: MapEvent | undefined;
-		redoStore.update((stack) => {
-			popped = stack[stack.length - 1];
-			return stack.slice(0, -1);
-		});
-		if (!popped) return null;
-		const poppedRow = popped;
-		// Optimistic: re-add the event to the store NOW (temp id) so the terrain
-		// reappears without waiting for the re-POST (the redo delay QA flagged).
-		// Swapped for the server row on success; on failure remove it and push
-		// the event back onto the redo stack so the user can retry.
-		const tempId = `temp:${crypto.randomUUID()}`;
-		const optimistic: MapEvent = {
-			...poppedRow,
-			id: tempId,
-			createdAt: new Date().toISOString()
-		};
-		if (lastLoadedMapId === mapId) {
-			store.update((rows) => [...rows, optimistic].sort(compareEvents));
-		}
-		const rollback = () => {
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
-			if (poppedRow.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration) {
-				redoStore.update((stack) => [...stack, poppedRow]);
-			}
-		};
-
-		// `create` would clear the redo stack on success — we just popped
-		// from it, so the clear is a no-op. Use the raw POST so the
-		// behavior stays explicit.
-		let res: Response;
+		const stack = get(redoStore);
+		const first = stack.at(-1);
+		if (!first) return null;
+		let start = stack.length - 1;
+		while (first.commandId && start > 0 && stack[start - 1].commandId === first.commandId) start--;
+		const pending = stack.slice(start);
+		redoStore.set(stack.slice(0, start));
+		let created: MapEvent | null = null;
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					tPosition: poppedRow.tPosition,
-					kind: poppedRow.kind,
-					payloadJsonb: poppedRow.payloadJsonb,
-					sourceEventId: poppedRow.sourceEventId
-				})
-			});
+			while (pending.length) {
+				const row = pending[pending.length - 1];
+				const draftId = redoIds.get(row) ?? crypto.randomUUID();
+				redoIds.set(row, draftId);
+				created = await createImpl(mapId, {
+					draftId,
+					tPosition: row.tPosition,
+					kind: row.kind as EventKind,
+					payloadJsonb: row.payloadJsonb,
+					sourceEventId: row.sourceEventId,
+					commandId: row.commandId
+				}, false);
+				pending.pop();
+			}
+			return created;
 		} catch (err) {
-			rollback();
+			if (redoStackForMapId === mapId &&
+				(first.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)) {
+				redoStore.update((rows) => [...rows, ...pending]);
+			}
 			throw err;
 		}
-		if (!res.ok) {
-			rollback();
-			throw new Error(`Failed to redo: ${await errorMessage(res)}`);
-		}
-		// Redo re-POSTs the event, so it can invalidate synthetic anchors too
-		// (codex P2, PR #58) — evict them client-side just like create().
-		const { invalidatedAnchorIds, checkpointCreated, ...created } = (await res.json()) as MapEvent & {
-			invalidatedAnchorIds?: string[];
-			checkpointCreated?: boolean;
-		};
-		if (lastLoadedMapId !== mapId) return created;
-		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
-		else if (checkpointCreated) mapAnchorsStore.resyncAfterWrite(mapId);
-		// Swap the provisional row for the server row in one update.
-		store.update((rows) => [...rows.filter((r) => r.id !== tempId), created].sort(compareEvents));
-		return created;
 	}
 
 	// Cycle staged-prefetch (Codex PR #72 #505) — see map-anchors-store.ts. `prefetch`
@@ -409,10 +422,14 @@ function createMapEventsStore() {
 			redoStore.set([]);
 		}
 		store.set(rows);
+		recoverUndo = undefined;
+		uncertain.set(null);
 	}
 
 	function reset(): void {
 		lastLoadedMapId = null;
+		recoverUndo = undefined;
+		uncertain.set(null);
 		redoStackForMapId = null;
 		redoStore.set([]);
 		store.set([]);
@@ -425,7 +442,8 @@ function createMapEventsStore() {
 	}
 
 	return {
-		subscribe: store.subscribe,
+		subscribe: store.subscribe, uncertain,
+		recheck: () => enqueue(() => recheck(get(uncertain) ?? '')),
 		load,
 		prefetch,
 		applyPrefetched,

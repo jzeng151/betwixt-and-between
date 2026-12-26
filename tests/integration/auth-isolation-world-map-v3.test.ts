@@ -253,7 +253,7 @@ describe('auth isolation: World Map v3 endpoints', () => {
 					}
 				})
 			)
-		).rejects.toMatchObject({ status: 400, body: { message: /Polymorphic FK violation/ } });
+		).rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/choose an event/i) } });
 	});
 
 	it('rejects source_event_id pointing at another user Event', async () => {
@@ -274,7 +274,7 @@ describe('auth isolation: World Map v3 endpoints', () => {
 					}
 				})
 			)
-		).rejects.toMatchObject({ status: 400, body: { message: /Entity not found/ } });
+		).rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/choose an event/i) } });
 	});
 
 	// ── Happy path for User A (sanity) ──────────────────────────────────────

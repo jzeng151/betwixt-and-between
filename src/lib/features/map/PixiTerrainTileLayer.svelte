@@ -19,6 +19,7 @@
 	import { getContext, onDestroy, onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { PIXI_STAGE_CONTEXT, MAP_LAYER_Z, type PixiStageContext } from './pixi-context.js';
+	import { loadTileTextures } from './tile-textures.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import {
 		loadTerrainManifest,
@@ -153,21 +154,13 @@
 		const targetMapId = activeMap.id;
 		if (!hidden) onReady?.(null);
 		(async () => {
-			let texMap: Record<string, unknown> = {};
-			if (urls.size > 0) {
-				try {
-					texMap = await PIXI!.Assets.load([...urls]);
-				} catch (_) {
-					texMap = {}; // a bad url just leaves those cells flat
-				}
-			}
+			const texMap = await loadTileTextures(PIXI!.Assets, urls);
 			if (cancelled || !layer) return;
 			layer.removeChildren().forEach((c) => c.destroy());
 			for (const it of items) {
-				const tex = texMap[it.url];
+				const tex = texMap.get(it.url);
 				if (!tex) continue;
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				const sprite = new PIXI!.Sprite(tex as any);
+				const sprite = new PIXI!.Sprite(tex);
 				sprite.x = it.x * cellW;
 				sprite.y = it.y * cellH;
 				sprite.width = cellW;

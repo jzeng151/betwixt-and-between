@@ -1,5 +1,6 @@
 import { error, json } from '@sveltejs/kit';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { traceRegionProvenance } from '$lib/server/world-map-v3-provenance.js';
 import type { RequestHandler } from './$types';
 
@@ -12,6 +13,7 @@ import type { RequestHandler } from './$types';
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 	const regionId = event.url.searchParams.get('regionId');
 	const tRaw = event.url.searchParams.get('t');
 	if (!regionId) error(400, 'regionId is required');

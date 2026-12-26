@@ -15,6 +15,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import {
 	worldMapStore,
 	worldMaps,
@@ -47,6 +48,41 @@ beforeEach(() => {
 	mapRegions.set([]);
 	worldMaps.set([]);
 	globalThis.fetch = vi.fn().mockResolvedValue(makeResponse([])) as unknown as typeof fetch;
+});
+
+describe('map edits', () => {
+	it('does not block leaving after a refused location link', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({ message: 'Default already exists' }, false, 409));
+		await expect(worldMapStore.updateMap('A', { locationId: 'taken' })).rejects.toThrow('Default already exists');
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
+	it('keeps a region visible when the delete cannot reach the server', async () => {
+		const row = region('r', 'A');
+		mapRegions.set([row]);
+		globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('offline'));
+		await expect(worldMapStore.deleteRegion('A', 'r')).rejects.toThrow('offline');
+		expect(get(mapRegions)).toEqual([row]);
+	});
+
+	it('keeps the map and its regions when the delete cannot reach the server', async () => {
+		worldMaps.set([{ id: 'A', name: 'Harbor' } as never]);
+		mapRegions.set([region('r', 'A')]);
+		globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('offline'));
+		await expect(worldMapStore.deleteMap('A')).rejects.toThrow('offline');
+		expect(get(worldMaps).map((m) => m.name)).toEqual(['Harbor']);
+		expect(get(mapRegions)).toHaveLength(1);
+	});
+
+	it('updates the derived positions with a variant scope without reverting a rename', async () => {
+		worldMaps.set([{ id: 'A', name: 'Harbor', startPosition: null, endPosition: null } as never]);
+		const scope = { startActId: 'a', endActId: 'b' };
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({
+			id: 'A', name: 'Old', ...scope, startPosition: 1, endPosition: 3
+		}));
+		await worldMapStore.updateMap('A', scope);
+		expect(get(worldMaps)[0]).toMatchObject({ name: 'Harbor', ...scope, startPosition: 1, endPosition: 3 });
+	});
 });
 
 describe('loadMaps status', () => {
