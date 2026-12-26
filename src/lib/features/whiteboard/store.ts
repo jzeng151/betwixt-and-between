@@ -44,7 +44,7 @@ async function responseData(response: Response) {
   if (!response.ok) throw new Error(data.message ?? 'Could not save the board. Try again.');
   return data;
 }
-async function readBoard(id: string, timeoutMs: number, priorSave?: Promise<boolean>): Promise<Board> {
+async function withDeadline<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
@@ -53,11 +53,15 @@ async function readBoard(id: string, timeoutMs: number, priorSave?: Promise<bool
       controller.abort();
     }, timeoutMs);
   });
-  try {
-    const read = () => storyFetch(`/api/whiteboards/${id}`, { signal: controller.signal }).then(responseData);
-    const ready = priorSave ? priorSave.then(() => { controller.signal.throwIfAborted(); return read(); }) : read();
-    return await Promise.race([ready, timeout]);
-  } finally { clearTimeout(timer!); }
+  try { return await Promise.race([run(controller.signal), timeout]); }
+  finally { clearTimeout(timer!); }
+}
+function readBoard(id: string, timeoutMs: number, priorSave?: Promise<boolean>): Promise<Board> {
+  return withDeadline(timeoutMs, async signal => {
+    if (priorSave) await priorSave;
+    signal.throwIfAborted();
+    return responseData(await storyFetch(`/api/whiteboards/${id}`, { signal }));
+  });
 }
 export async function loadBoards() {
   const boards: Array<{ id: string; name: string }> = await responseData(await storyFetch('/api/whiteboards'));
@@ -202,12 +206,34 @@ export async function flushBoards() {
   if (unsaved.some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
   if (unsaved.length) throw new Error('Save or download your whiteboard drafts before leaving.');
 }
-export async function deleteBoard(id: string) {
-  await Promise.allSettled(uploads.keys());
-  clearTimeout(timers.get(id));
-  if (saves.has(id)) await saves.get(id);
-  const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'DELETE' }, { retryKey: key(id) });
-  if (response.status !== 404) await responseData(response);
+export async function deleteBoard(id: string, revision = get(boardDrafts)[id].revision, checkOnly = false): Promise<Board | 'unknown' | 'unavailable' | undefined> {
+  const draft = get(boardDrafts)[id];
+  const url = `/api/whiteboards/${id}`;
+  if (!checkOnly) {
+    // Track only the bounded attempt. A refusal isn't a failed draft save.
+    const response = await trackWrite(withDeadline(30_000, async signal => {
+      await Promise.allSettled(uploads.keys());
+      if (saves.has(id)) await saves.get(id);
+      signal.throwIfAborted();
+      clearTimeout(timers.get(id));
+      return storyFetch(`${url}?revision=${revision}`, { method: 'DELETE', signal }, { required: false });
+    }).catch(() => null));
+    if (!response || (!response.ok && response.status !== 404 && response.status !== 409)) return 'unknown';
+    checkOnly = response.status === 409;
+  }
+  if (checkOnly) {
+    // Refresh the question, never the writer's draft.
+    const latest = await withDeadline(10_000, async signal => {
+      const response = await storyFetch(url, { signal });
+      if (response.status === 404) return null;
+      const board: Board = await responseData(response);
+      return board?.id === id && Number.isInteger(board.revision) && Array.isArray(board.document?.elements) ? board : undefined;
+    }).catch(() => undefined);
+    if (latest !== null) return latest ?? 'unavailable';
+  }
+  const current = get(boardDrafts)[id];
+  if (current?.document !== draft.document || current.name !== draft.name) return 'unknown';
+  clearFailure(id);
   boardList.update(all => all.filter(b => b.id !== id));
   patch(id, { dirty: false });
   boardDrafts.update(all => { const next = { ...all }; delete next[id]; return next; });

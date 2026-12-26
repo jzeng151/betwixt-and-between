@@ -9,7 +9,7 @@
   import { whiteboardCommands, type WhiteboardCommand } from './commands.js';
   import { windowStore } from '$lib/os/windows-store.js';
   import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage, uploadingImage, reloadingBoard } from './store.js';
-  import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
+  import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type Board, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
 
   const tools = [{ id: 'select', label: 'Select', icon: MousePointer2 }, { id: 'pan', label: 'Pan', icon: Hand }, { id: 'sticky', label: 'Sticky note', icon: StickyNote }, { id: 'text', label: 'Text', icon: Type }, { id: 'rectangle', label: 'Rectangle', icon: Square }, { id: 'ellipse', label: 'Ellipse', icon: Circle }, { id: 'arrow', label: 'Arrow', icon: ArrowUpRight }, { id: 'pen', label: 'Pen', icon: Pencil }, { id: 'frame', label: 'Frame', icon: Frame }];
   let tool = $state('select'), selected = $state<string[]>([]), error = $state('');
@@ -21,7 +21,10 @@
   let textInput: HTMLTextAreaElement | undefined = $state();
   let nameInput: HTMLInputElement | undefined = $state();
   let picker: { focus: () => void } | undefined = $state();
-  let confirmation = $state<{ action: 'delete' | 'reload'; id: string; name: string; opener: HTMLButtonElement } | null>(null);
+  let confirmation = $state.raw<{
+    action: 'delete' | 'reload'; id: string; name: string; count: number; revision: number; opener: HTMLButtonElement;
+    source: Board; message?: string; retry?: 'unknown' | 'unavailable'; reviewing?: boolean;
+  } | null>(null);
   let cancelButton: HTMLButtonElement | undefined = $state();
   let boardSelect: HTMLSelectElement;
   let announcement = $state('');
@@ -355,21 +358,40 @@
   async function ask(action: 'delete' | 'reload', opener: HTMLButtonElement) {
     if (!board || busy) return;
     announcement = '';
-    confirmation = { action, id: board.id, name: board.name, opener };
+    confirmation = { action, id: board.id, name: board.name, count: board.document.elements.length, revision: board.revision, source: board, opener };
     await tick(); cancelButton?.focus();
   }
+  $effect(() => {
+    if (confirmation?.action === 'delete' && (board?.document !== confirmation.source.document || board?.name !== confirmation.source.name)) confirmation = null;
+  });
   function cancelConfirmation() {
     confirmation?.opener.focus(); confirmation = null;
   }
   async function apply(action: 'delete' | 'reload', id: string) {
     if (id !== board?.id || busy || uploading) return;
-    const name = board.name;
-    confirmation = null;
+    const question = confirmation;
+    const name = question?.name ?? board.name;
     finish(true);
     error = '';
     try {
-      if (action === 'delete') { managing = true; await deleteBoard(id); }
-      else await loadBoard(id, true);
+      if (action === 'delete') {
+        if (!question || question.reviewing) return;
+        managing = true;
+        const result = await deleteBoard(id, question.revision, !!question.retry);
+        if (result && confirmation !== question) return;
+        if (typeof result === 'string') {
+          confirmation = { ...question, retry: question.retry === 'unknown' ? 'unknown' : result };
+          return;
+        }
+        if (result) {
+          const updated = { ...question, name: result.name, count: result.document.elements.length,
+            revision: result.revision, retry: undefined, reviewing: true,
+            message: result.revision !== question.revision ? 'The board changed elsewhere. Nothing was deleted.' : 'The board is still here.' };
+          confirmation = updated;
+          setTimeout(() => { if (confirmation === updated) confirmation = { ...updated, reviewing: false }; }, 1_000);
+          return;
+        }
+      } else { confirmation = null; await loadBoard(id, true); }
       if ($activeBoardId === id || !$activeBoardId) {
         clearSelection();
         announcement = action === 'delete' ? `Deleted “${name}”.` : `Reloaded “${board?.name}”.`;
@@ -378,6 +400,7 @@
     finally {
       if (action === 'delete') managing = false;
       await tick();
+      if (confirmation && $activeBoardId === id) cancelButton?.focus();
       if (announcement && ($activeBoardId === id || !$activeBoardId)) boardSelect?.focus();
     }
   }
@@ -406,9 +429,13 @@
   <span class="announcement" role="status">{announcement}</span>
   {#if confirmation && confirmation.id === board?.id}
     <div class="message" role="alert">
-      {confirmation.action === 'delete' ? `Delete “${confirmation.name}” and all its elements?` : `Discard your draft of “${confirmation.name}” and reload the saved board?`}
-      <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>Cancel</button>
-      <button onclick={() => confirmation && apply(confirmation.action, confirmation.id)} disabled={busy || uploading}>Confirm {confirmation.action}</button>
+      {#if confirmation.retry}
+        {confirmation.retry === 'unknown' ? "Couldn't confirm the deletion." : "Couldn't check the saved board. Nothing was deleted."}
+      {:else if confirmation.action === 'delete'}
+        {confirmation.message ?? ''} Delete “{confirmation.name}” and its {confirmation.count} element{confirmation.count === 1 ? '' : 's'}?
+      {:else}Discard your draft of “{confirmation.name}” and reload the saved board?{/if}
+      <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>{confirmation.retry === 'unknown' ? 'Close' : 'Cancel'}</button>
+      <button onclick={() => confirmation && apply(confirmation.action, confirmation.id)} disabled={busy || uploading || confirmation.reviewing}>{confirmation.retry ? 'Check again' : `Confirm ${confirmation.action}`}</button>
     </div>
   {/if}
   {#if loading}<p role="status">Loading boards…</p>{:else if board}

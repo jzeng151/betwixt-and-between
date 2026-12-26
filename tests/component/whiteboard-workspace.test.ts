@@ -64,6 +64,109 @@ it.each(['delete', 'reload'])('closes the %s prompt and clears the selection whe
   await saveBoard(b.id);
 });
 
+const latest = { ...a, revision: 3, name: 'Final outline', document: { ...a.document, elements: [sticky, { ...sticky, id: crypto.randomUUID(), text: 'Second' }] } };
+const deletes = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([url]) => url);
+async function confirmDelete() {
+  await fireEvent.click(button('Delete board'));
+  await fireEvent.click(button('Confirm delete'));
+}
+
+it('waits for a running save but sends the revision from the question, then requires fresh confirmation', async () => {
+  await open();
+  await fireEvent.change(screen.getByLabelText('Board name'), { target: { value: 'Scrap page' } });
+  const save = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(save.promise).mockResolvedValueOnce(Response.json({}, { status: 409 })).mockResolvedValueOnce(Response.json(latest));
+  const saving = saveBoard(a.id);
+  vi.useFakeTimers();
+  try {
+    await confirmDelete();
+    expect(deletes()).toEqual([]);
+    save.resolve(Response.json({ ...a, name: 'Scrap page', revision: 2 }));
+    await saving; await vi.advanceTimersByTimeAsync(0);
+    expect(deletes()).toEqual([`/api/whiteboards/${a.id}?revision=1`]);
+    expect(screen.getByRole('alert')).toHaveTextContent('The board changed elsewhere. Nothing was deleted.');
+    expect(screen.getByRole('alert')).toHaveTextContent('Delete “Final outline” and its 2 elements?');
+    expect(button('Cancel')).toHaveFocus();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(button('Confirm delete')).toBeDisabled();
+    await flushPendingWrites();
+    await vi.advanceTimersByTimeAsync(1);
+    fetcher.mockResolvedValueOnce(Response.json({ ok: true }));
+    await fireEvent.click(button('Confirm delete'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deletes()).toEqual([1, 3].map(revision => `/api/whiteboards/${a.id}?revision=${revision}`));
+    expect(get(boardList)).toEqual([b]);
+    expect(screen.getByText('Deleted “Final outline”.')).toBeInTheDocument();
+  } finally { vi.useRealTimers(); }
+});
+
+it('rechecks a failed conflict read without deleting or clearing failed drafts on Cancel', async () => {
+  await open();
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Local text' } });
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await saveBoard(a.id);
+  await waitFor(() => expect(get(failedWrites)).toHaveLength(1));
+  failedWrites.update(errors => [...errors, { retryKey: `whiteboard:${b.id}`, message: 'Other draft' }]);
+  const failures = get(failedWrites);
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 409 })).mockRejectedValueOnce(new Error('Offline'));
+  await confirmDelete();
+  await screen.findByText(/Couldn't check the saved board/);
+  expect(button('Cancel')).toBeEnabled();
+  expect(screen.queryByRole('button', { name: 'Confirm delete' })).not.toBeInTheDocument();
+  fetcher.mockResolvedValueOnce(Response.json(latest));
+  await fireEvent.click(button('Check again'));
+  await screen.findByText(/Delete “Final outline” and its 2 elements/);
+  expect(deletes()).toHaveLength(1);
+  await fireEvent.click(button('Cancel'));
+  expect(get(failedWrites)).toEqual(failures);
+  expect(screen.getByLabelText('Element text')).toHaveValue('Local text');
+  expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, revision: 1 });
+});
+
+it('stops waiting after 30 seconds, checks without another delete and treats 404 as gone', async () => {
+  await open();
+  const late = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(late.promise);
+  vi.useFakeTimers();
+  try {
+    await confirmDelete();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(picker()).toBeDisabled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(picker()).toBeEnabled();
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't confirm the deletion");
+    expect(button('Close')).toBeEnabled();
+    await flushPendingWrites();
+    fetcher.mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    await fireEvent.click(button('Check again'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deletes()).toHaveLength(1);
+    expect(get(boardList)).toEqual([b]);
+    expect(get(boardDrafts)[a.id]).toBeUndefined();
+  } finally { late.resolve(Response.json({ ok: true })); vi.useRealTimers(); }
+});
+
+it('counts the unsaved elements and retires only that draft on a delete 404', async () => {
+  await open(); await fireEvent.click(button('Delete element'));
+  await fireEvent.click(button('Delete board'));
+  expect(screen.getByRole('alert')).toHaveTextContent('Delete “Clues” and its 0 elements?');
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 404 }));
+  await fireEvent.click(button('Confirm delete'));
+  await waitFor(() => expect(get(boardList)).toEqual([b]));
+  expect(deletes()).toEqual([`/api/whiteboards/${a.id}?revision=1`]);
+  expect(get(boardDrafts)[a.id]).toBeUndefined();
+  await flushPendingWrites();
+});
+
+it('retires a delete question when a new local edit changes what would be lost', async () => {
+  await open(); await fireEvent.click(button('Delete board'));
+  expect(button('Confirm delete')).toBeEnabled();
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Written after the question' } });
+  expect(screen.queryByRole('button', { name: 'Confirm delete' })).not.toBeInTheDocument();
+  await saveBoard(a.id);
+  expect(deletes()).toHaveLength(0);
+});
+
 it('keeps the destination active when the initial board finishes loading late', async () => {
   const late = Promise.withResolvers<Response>();
   fetcher.mockResolvedValueOnce(Response.json([a, b])).mockReturnValueOnce(late.promise);
