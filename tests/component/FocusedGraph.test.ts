@@ -465,7 +465,8 @@ it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves
 	expect(button(/Open A/).parentElement!.style.left).toBe(left);
 	if (outcome !== 'saved') {
 		expect(otherLeft).toBe(before);
-		expect(warning).toMatch(/save/i);
+		if (outcome === 'moved while stalled') expect(warning).toBeUndefined();
+		else expect(warning).toMatch(/save/i);
 	} else expect(otherLeft).not.toBe(before);
 });
 
@@ -553,7 +554,7 @@ async function pendingLayout(graph: string, pinned = 0, stall = false) {
 }
 
 for (const graph of ['focused', 'story']) {
-	it.each(['before', 'pressed', 'during', 'after', 'second Apply', 'Escape', 'pointercancel', 'refused', 'timeout'])(
+	it.each(['before', 'pressed', 'during', 'after', 'two cards', 'second Apply', 'Escape', 'pointercancel', 'refused', 'timeout'])(
 		`${graph}: respects a drag across a layout reply (%s)`, async phase => {
 			const { card, apply, release, layouts, stored, moves } = await pendingLayout(graph, 0, phase === 'timeout');
 			const other = graphButton(/Open B/);
@@ -566,6 +567,7 @@ for (const graph of ['focused', 'story']) {
 			};
 			try {
 				if (phase === 'before') await finishLayout();
+				if (phase === 'two cards') await fireEvent.keyDown(other, { key: 'ArrowLeft' });
 				const start = left(card);
 				await fireEvent.pointerDown(card, pointer);
 				if (phase === 'pressed') {
@@ -578,23 +580,27 @@ for (const graph of ['focused', 'story']) {
 				if (phase === 'second Apply') await apply();
 				if (!['before', 'pressed', 'after'].includes(phase)) await finishLayout();
 				if (phase === 'Escape' || phase === 'pointercancel') {
+					expect(left(card)).toBe(dragged);
 					if (phase === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
 					else await fireEvent.pointerCancel(card, pointer);
 				}
+				if (phase === 'timeout') expect(screen.getByRole('alert')).toHaveTextContent(/Move a card to try again/);
 				const atRelease = left(card);
 				await fireEvent.pointerUp(card, pointer);
 				if (phase === 'after') release();
 				await flushPositions();
 				const cancelled = phase === 'Escape' || phase === 'pointercancel';
 				const expected = cancelled ? layouts[0].find(row => row.entityId === 'A')!.x : dragged;
+				if (phase === 'timeout') expect(screen.queryByRole('alert')).toBeNull();
 				expect(stored.get('A')?.x).toBe(expected);
 				expect(atRelease).toBe(expected);
 				expect(left(card)).toBe(expected);
-				expect(moves).toHaveLength(cancelled ? 0 : 1);
+				expect(moves).toHaveLength(cancelled ? 0 : phase === 'two cards' ? 2 : 1);
 				expect(layouts).toHaveLength(phase === 'second Apply' ? 2 : 1);
 				if (phase === 'refused' || phase === 'timeout') expect(left(other)).toBe(original);
 				else {
-					expect(left(other)).not.toBe(original);
+					if (phase === 'two cards') expect(left(other)).toBe(original - 8);
+					else expect(left(other)).not.toBe(original);
 					expect(left(other)).toBe(stored.get('B')?.x);
 				}
 			} finally {

@@ -9,7 +9,7 @@ const moves = new Set<() => void>();
 const timedOut = new SvelteSet<string>();
 
 export function timeoutWarning(prefix: string) {
-	if ([...timedOut].some(key => key.startsWith(prefix))) return "Couldn't save the last card positions. Move a card to try again.";
+	if (timedOut.has(prefix)) return "Couldn't save the last card positions. Move a card to try again.";
 }
 
 // Story switching drains the navigation registry. Sign-out calls only
@@ -61,8 +61,9 @@ export function positionRequest(url: string, init?: RequestInit, retryKey?: stri
 	// blocks leaving nor proves that an earlier failure was repaired.
 	if (!retryKey) return bounded;
 	return bounded.then(result => {
-		if (result === null) { timedOut.add(retryKey); return null; }
-		timedOut.delete(retryKey);
+		const graph = retryKey.slice(0, retryKey.lastIndexOf(':') + 1);
+		if (result === null) { timedOut.add(graph); return null; }
+		timedOut.delete(graph);
 		return trackWrite(Promise.resolve(result), retryKey);
 	}, error => trackWrite(Promise.reject(error), retryKey));
 }
