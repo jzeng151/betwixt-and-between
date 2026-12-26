@@ -55,7 +55,10 @@ test('note row menus send the clicked IDs to new and existing boards and open th
   await expect(board.getByRole('button', { name: `reference: ${clicked.name}`, exact: true })).toBeAttached();
 
   await app(page, 'Notes');
-  await notes.locator(`.content-entry-item[data-entity-id="${first.id}"]`).press('Shift+F10');
+  const name = notes.getByRole('button', { name: first.name, exact: true });
+  await name.focus();
+  await expect(name).toBeFocused();
+  await page.keyboard.press('Shift+F10');
   await page.getByRole('menuitem', { name: 'Send to whiteboard…', exact: true }).click();
   await send(page, '', id);
   const saved = await (await request.get(`/api/whiteboards/${id}`)).json();
@@ -144,4 +147,20 @@ test('note title, body, and folder rename retain native editing menus', async ({
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
   await expectNativeEditingMenu(notes.locator('.rename-input'));
   await expect(page.getByRole('menu')).not.toBeVisible();
+});
+
+test('Menu key on a note name targets the focused note', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Keyboard notes' } })).json();
+  for (const name of ['One', 'Two']) {
+    await request.post('/api/notes/entries', { data: { name, parentId: folder.id } });
+  }
+  await start(page);
+  const notes = await app(page, 'Notes');
+  await notes.getByText(folder.name, { exact: true }).click();
+  const button = notes.getByRole('button', { name: 'Two', exact: true });
+  await button.focus();
+  await expect(button).toBeFocused();
+  await page.keyboard.press('ContextMenu');
+  await page.getByRole('menuitem', { name: 'Send to whiteboard…', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Send to whiteboard' }).locator('.summary')).toHaveText('Two');
 });
