@@ -1,5 +1,4 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { RequestHandler } from '@sveltejs/kit';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { worldMaps } from '../../src/lib/server/db/schema.js';
 import * as maps from '../../src/lib/server/world-maps.js';
@@ -14,7 +13,7 @@ async function fixture() {
 	const body = { name: 'Island', startActId: act0, endActId: act1 };
 	const event = {
 		locals: { db, user }, request: { json: async () => body }
-	} as unknown as Parameters<RequestHandler>[0];
+	} as unknown as Parameters<typeof POST>[0];
 	return { db, event, body };
 }
 
