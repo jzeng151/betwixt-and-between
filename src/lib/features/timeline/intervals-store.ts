@@ -1,5 +1,5 @@
+import { rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
 import { storyFetch } from '$lib/story-fetch.js';
-import { writable } from 'svelte/store';
 import { errorMessage } from '$lib/util/api-error-message.js';
 
 /**
@@ -41,45 +41,57 @@ type UpdateIntervalInput = Partial<{
 
 
 function createIntervalStore() {
-	const { subscribe, set, update } = writable<Interval[]>([]);
-
-	async function load() {
-		const res = await storyFetch('/api/intervals');
-		if (!res.ok) throw new Error(`intervals.load failed: ${res.status} ${await errorMessage(res)}`);
-		const data: Interval[] = await res.json();
-		set(data);
+	const list = sharedList<Interval>(load, undefined, (row) => [row.entityId, row.startActId, row.endActId]);
+	const { subscribe, update } = list;
+	const deleting = new Set<string>();
+	const enqueue = rowWriteQueue();
+	function load(): Promise<void> {
+		return list.read(async () => {
+			const res = await storyFetch('/api/intervals');
+			if (!res.ok) throw new Error(`intervals.load failed: ${res.status} ${await errorMessage(res)}`);
+			return res.json();
+		});
 	}
 
 	async function createInterval(input: CreateIntervalInput): Promise<Interval> {
-		const res = await storyFetch('/api/intervals', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input)
-		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const created: Interval = await res.json();
-		update((all) => [...all, created]);
-		return created;
+		const finish = list.begin();
+		return list.observe(async (removed) => {
+			const res = await storyFetch('/api/intervals', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(input)
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+			const created: Interval = await res.json();
+			if (removed.has(created.id) || deleting.has(created.id)) return created;
+			if ([created.entityId, created.startActId, created.endActId].some((id) => removed.has(`entity:${id}`))) return created;
+			list.protect(created.id);
+			update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
+			return created;
+		}).finally(() => { void finish(); });
 	}
 
-	async function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+	function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+		const finish = list.begin(id);
+		return enqueue(id, () => patchInterval(id, patch)).then(
+			(row) => { void finish(); return row; },
+			(error) => { void finish(true); throw error; }
+		);
+	}
+
+	async function patchInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
 		const res = await storyFetch(`/api/intervals/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(patch)
 		});
-		if (!res.ok) {
-			await load();
-			throw new Error(await errorMessage(res));
-		}
-		// API returns `{ ...updatedRow, absorbed: string[] }` where `absorbed`
-		// is the list of sibling rows the server merged into this update.
-		// We need to drop those from the store so stale bars stop rendering.
+		if (!res.ok) throw new Error(await errorMessage(res));
 		const body: Interval & { absorbed?: string[] } = await res.json();
 		const absorbed = new Set(body.absorbed ?? []);
 		const updated: Interval = { ...body };
 		// strip the helper field so the store entries match the Interval type
 		delete (updated as Interval & { absorbed?: string[] }).absorbed;
+		for (const sibling of absorbed) list.remove(sibling);
 		update((all) =>
 			all
 				.filter((i) => !absorbed.has(i.id))
@@ -89,38 +101,42 @@ function createIntervalStore() {
 	}
 
 	async function splitIntervalAt(id: string, atPosition: number): Promise<void> {
-		const res = await storyFetch(`/api/intervals/${id}/split`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ atPosition })
-		});
-		if (!res.ok) {
-			await load();
-			throw new Error(await errorMessage(res));
+		const finish = list.begin(id);
+		try {
+			const res = await storyFetch(`/api/intervals/${id}/split`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ atPosition })
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+		} finally {
+			// Reload both halves. A failed read must not invite another split.
+			await finish(true);
 		}
-		// Server-side splitInterval mutates the original (left half) and inserts
-		// a new row (right half). Reload rather than tracking the diff client-side.
-		await load();
 	}
 
 	async function deleteInterval(id: string): Promise<void> {
-		update((all) => all.filter((i) => i.id !== id));
-		let res: Response;
+		const finish = list.begin(id);
+		deleting.add(id);
+		update((all) => all.filter((row) => row.id !== id));
 		try {
-			res = await storyFetch(`/api/intervals/${id}`, { method: 'DELETE' });
+			const res = await storyFetch(`/api/intervals/${id}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error(await errorMessage(res));
 		} catch (err) {
-			// Network error before any response — the optimistic remove would
-			// otherwise hide the row forever. Re-sync from the server and rethrow.
-			await load();
+			deleting.delete(id);
+			await finish(true);
 			throw err;
 		}
-		if (!res.ok) {
-			await load();
-			throw new Error(await errorMessage(res));
-		}
+		list.remove(id);
+		deleting.delete(id);
+		void finish();
 	}
 
-	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt };
+	function removeEntity(id: string) {
+		list.removeEntity(id);
+	}
+
+	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt, removeEntity };
 }
 
 export const intervals = createIntervalStore();
