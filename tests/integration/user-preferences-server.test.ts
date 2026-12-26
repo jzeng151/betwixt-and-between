@@ -8,6 +8,9 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { userPreferences } from '../../src/lib/server/db/schema.js';
+import { PREFERENCES_CODE_MAX_VERSION } from '../../src/lib/types/preferences.js';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { getActivePreferences, patchPreferences } from '../../src/lib/server/user-preferences.js';
 
@@ -47,6 +50,14 @@ describe('T2 getActivePreferences', () => {
 	it('keeps initialized true (marker not bumped) across later PATCHes', async () => {
 		const fresh = await getActivePreferences(db, storyId);
 		await patchPreferences(db, storyId, { set: { appearance: { theme: 'light' } } }, fresh.version);
+		const marker = async () => {
+			const [row] = await db.select().from(userPreferences).where(eq(userPreferences.storyId, storyId));
+			return row.initializedFromClientAt;
+		};
+		expect(await marker()).toBeInstanceOf(Date);
+		// Use a distinct timestamp so even writes in the same tick are distinguishable.
+		const earlier = new Date('2020-01-01T00:00:00Z');
+		await db.update(userPreferences).set({ initializedFromClientAt: earlier }).where(eq(userPreferences.storyId, storyId));
 		const r = await patchPreferences(
 			db,
 			storyId,
@@ -54,6 +65,7 @@ describe('T2 getActivePreferences', () => {
 			2
 		);
 		expect(r.initialized).toBe(true);
+		expect(await marker()).toEqual(earlier);
 	});
 
 	it('returns the same row on repeat access (no duplicate active rows)', async () => {
@@ -224,8 +236,10 @@ describe('T2 patchPreferences — validation', () => {
 	});
 
 	it('accepts the current schemaVersion stamp', async () => {
-		const r = await patchPreferences(db, storyId, { set: { schemaVersion: 4 } }, 1);
+		const set = { schemaVersion: PREFERENCES_CODE_MAX_VERSION };
+		const r = await patchPreferences(db, storyId, { set }, 1);
 		expect(r.version).toBe(2);
+		expect((await getActivePreferences(db, storyId)).data).toMatchObject(set);
 	});
 
 	it('rejects an oversized blob (400)', async () => {

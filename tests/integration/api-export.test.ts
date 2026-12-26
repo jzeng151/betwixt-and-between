@@ -1,5 +1,6 @@
 import { beforeEach, expect, it } from 'vitest';
-import { sql } from 'drizzle-orm';
+import { isTable, sql } from 'drizzle-orm';
+import { emptyDocument } from '../../src/lib/features/whiteboard/model.js';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import * as schema from '../../src/lib/server/db/schema.js';
 import { GET } from '../../src/routes/api/export/+server.js';
@@ -8,6 +9,12 @@ let db: Awaited<ReturnType<typeof createTestDb>>;
 beforeEach(async () => { db = await createTestDb(); });
 
 it('exports every saved data table for the authenticated account, including map history and infinity', async () => {
+	const drawing = emptyDocument();
+	drawing.viewport = { x: 12, y: -36, zoom: 2 };
+	drawing.elements.push({
+		id: crypto.randomUUID(), type: 'pen', color: '#abcdef', x: 5, y: 10, width: 30, height: 20,
+		points: [{ x: 0, y: 0 }, { x: 15, y: 20 }, { x: 30, y: 0 }]
+	});
 	const users = [];
 	for (const name of ['Own', 'Foreign']) {
 		const user = await seedTestUser(db, { name, email: `${name}@test.com` });
@@ -30,7 +37,7 @@ it('exports every saved data table for the authenticated account, including map 
 		await db.insert(schema.worldMapLayerPrefs).values({ storyId: user.id, worldMapId: map.id, layerKey: 'terrain', visible: 0 });
 		await db.insert(schema.userPreferences).values({ storyId: user.id, name: `${name} profile` });
 		await db.insert(schema.appearancePresets).values({ storyId: user.id, name: `${name} preset` });
-		await db.insert(schema.whiteboards).values({ storyId: user.id, name: `${name} board` });
+		await db.insert(schema.whiteboards).values({ storyId: user.id, name: `${name} board`, document: name === 'Own' ? drawing : emptyDocument() });
 		await db.insert(schema.session).values({ userId: user.id, token: `${name}-secret`, expiresAt: new Date(Date.now() + 60_000) });
 	}
 	const response = await GET({ locals: { db, user: users[0] } } as any);
@@ -39,7 +46,12 @@ it('exports every saved data table for the authenticated account, including map 
 	const text = await response.text();
 	const result = JSON.parse(text);
 	expect(result).toMatchObject({ format: 'betwixt-story', version: 2 });
-	expect(Object.keys(result.tables)).toHaveLength(16);
+	const authTables = new Set(['user', 'session', 'account', 'verification']);
+	const expected = Object.entries(schema)
+		.filter(([name, value]) => isTable(value) && !authTables.has(name))
+		.map(([name]) => name);
+	expect(Object.keys(result.tables).sort()).toEqual(expected.sort());
+	expect(result.tables.whiteboards[0].document).toEqual(drawing);
 	for (const [name, rows] of Object.entries(result.tables)) expect(rows, name).toHaveLength(name === 'entities' ? 3 : 1);
 	expect(result.tables.mapAnchors[0].tPosition).toBe('-Infinity');
 	expect(result.tables.mapEvents[0].undoneAt).toBeTruthy();

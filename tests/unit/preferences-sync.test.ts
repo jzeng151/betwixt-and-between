@@ -7,13 +7,17 @@
  * (no lost update), dirty-before-hydrate, and auth transitions.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { applyPreset } from '../../src/lib/os/preferences-presets-client.js';
+import { applyUnset, deepMerge } from '../../src/lib/preferences-merge.js';
 import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 import {
 	preferences,
 	versionError,
 	PreferencesVersionError,
+	MIGRATIONS,
+	setPreference,
 	__setStorageForTesting,
 	__reloadFromStorageForTesting
 } from '../../src/lib/os/preferences-store.js';
@@ -25,6 +29,7 @@ import {
 	createProfile,
 	onAuthChange,
 	preferencesUserId,
+	profileConflict,
 	preferencesProfileId,
 	preferencesOwnershipResolved,
 	__setFetchForTesting,
@@ -456,6 +461,11 @@ describe('T4 user-scoped cache (codex P1)', () => {
 });
 
 describe('T4 transient-failure retry (codex)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		return () => { vi.useRealTimers(); };
+	});
+
 	it('requeues and retries on a 5xx — the edit is not dropped', async () => {
 		mockFetch((c) => {
 			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, initialized: true });
@@ -465,7 +475,10 @@ describe('T4 transient-failure retry (codex)', () => {
 		await hydratePreferences();
 		applyPreferencePatch({ set: { appearance: { accentColor: '#ff0000' } } });
 		await __flushForTesting(); // PATCH#1 → 503 → requeue + scheduleRetry
-		await __flushForTesting(); // PATCH#2 → 200 v2 (the retry path's work)
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH']);
+		await vi.advanceTimersToNextTimerAsync();
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'PATCH']);
+		expect(calls[2].body).toEqual(calls[1].body);
 		expect(__getServerVersionForTesting()).toBe(2);
 		const last = calls.filter((c) => c.method === 'PATCH').at(-1);
 		expect(last?.body.set.appearance.accentColor).toBe('#ff0000');
@@ -526,10 +539,10 @@ describe('T4 transient-failure retry (codex)', () => {
 		applyPreferencePatch({ set: { appearance: { accentColor: '#abc123' } } });
 		await __flushForTesting();
 		expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
-		// The scheduled retry hydrate (invoked here directly) succeeds and the
-		// stranded edit finally reaches the server.
-		await hydratePreferences();
-		await __flushForTesting();
+		await vi.advanceTimersToNextTimerAsync(); // Retry the GET without a manual hydrate.
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'GET']);
+		await vi.advanceTimersToNextTimerAsync(); // Debounced PATCH.
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'GET', 'PATCH']);
 		expect(__getServerVersionForTesting()).toBe(2);
 		expect(calls.find((c) => c.method === 'PATCH')?.body.set.appearance.accentColor).toBe('#abc123');
 	});
@@ -619,15 +632,97 @@ describe('T4 reconcile schema-version stamp (codex)', () => {
 });
 
 describe('T4 downgrade-state recovery on hydrate (codex)', () => {
-	it('clears versionError after a clean server hydrate so localStorage writes resume', async () => {
-		// Boot tripped downgrade protection from a too-new localStorage payload.
-		versionError.set(new PreferencesVersionError(99, PREFERENCES_CODE_MAX_VERSION));
-		expect(get(versionError)).not.toBeNull();
-		mockFetch(() =>
-			fakeRes(200, { data: { schemaVersion: 4, appearance: { theme: 'dark' } }, version: 3, initialized: true })
-		);
+	it.each(['throw', 'invalid'])('keeps the local copy after a failed migration (%s) until a successful reload', async (failure) => {
+		const target = PREFERENCES_CODE_MAX_VERSION;
+		const original = MIGRATIONS[target];
+		const saved = JSON.stringify({ schemaVersion: target - 1, appearance: { accentColor: '#123456' } });
+		const storage = memStorage({ 'btw:preferences': saved });
+		__setStorageForTesting(storage);
+		try {
+			MIGRATIONS[target] = () => {
+				if (failure === 'throw') throw new Error('migration crashed');
+				return null;
+			};
+			__reloadFromStorageForTesting();
+			setPreference('editor', { linkPreviewEnabled: false });
+			expect(storage.getItem('btw:preferences')).toBe(saved);
+			mockFetch(() => fakeRes(200, { data: {}, version: 1, initialized: false }));
+			await hydratePreferences();
+			await __flushForTesting();
+			expect(calls.map((c) => c.method)).toEqual(['GET']);
+			expect(storage.getItem('btw:preferences')).toBe(saved);
+		} finally {
+			MIGRATIONS[target] = original;
+		}
+		__reloadFromStorageForTesting();
+		expect(get(preferences).appearance.accentColor).toBe('#123456');
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(JSON.parse(storage.getItem('btw:preferences')).editor.linkPreviewEnabled).toBe(false);
+	});
+
+	it('does not patch over a server copy whose migration failed', async () => {
+		const target = PREFERENCES_CODE_MAX_VERSION;
+		const original = MIGRATIONS[target];
+		mockFetch(() => fakeRes(200, { data: { schemaVersion: target - 1 }, version: 1, initialized: true }));
+		try {
+			MIGRATIONS[target] = () => { throw new Error('migration crashed'); };
+			await hydratePreferences();
+			applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+			await __flushForTesting();
+			expect(calls.map((c) => c.method)).toEqual(['GET']);
+		} finally {
+			MIGRATIONS[target] = original;
+		}
 		await hydratePreferences();
-		expect(get(versionError)).toBeNull();
+		await flushPendingPreferences();
+		expect(calls.at(-1)?.body.set.appearance.theme).toBe('light');
+	});
+
+	it('rechecks the cache and owner when another tab upgrades after startup', async () => {
+		const storage = memStorage({ 'btw:preferences': JSON.stringify({ schemaVersion: 5 }) });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		const saved = JSON.stringify({ schemaVersion: 6, future: true });
+		storage.setItem('btw:preferences', saved);
+		storage.setItem('btw:preferences:owner', 'other');
+		mockFetch(() => fakeRes(200, { data: {}, version: 1, userId: 'own', initialized: true }));
+		await hydratePreferences();
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe('other');
+		expect(get(versionError)).toBeInstanceOf(PreferencesVersionError);
+	});
+
+	it('retries my edit after a conflict even when a newer foreign cache stays protected', async () => {
+		const saved = JSON.stringify({ schemaVersion: 6, appearance: { accentColor: '#abcdef' } });
+		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': 'other' });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		mockFetch(({ method, index }) => method === 'GET'
+			? fakeRes(200, { data: {}, version: index ? 2 : 1, initialized: true, userId: 'own', profileId: 'A' })
+			: index === 1 ? fakeRes(409, { message: 'stale version' }) : fakeRes(200, { version: 3 }));
+		await hydratePreferences();
+		applyPreferencePatch({ set: { appearance: { accentColor: '#112233' } } });
+		await flushPendingPreferences();
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'GET', 'PATCH']);
+		expect(calls.at(-1)?.body).toMatchObject({ profileId: 'A', version: 2, set: { appearance: { accentColor: '#112233' } } });
+		expect(get(preferences).appearance.accentColor).toBe('#112233');
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe('other');
+	});
+
+	it.each(['own', 'foreign'])('protects a newer %s cache and its owner through server hydration and edits', async (owner) => {
+		const saved = JSON.stringify({ schemaVersion: 99, appearance: { accentColor: '#123456' } });
+		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': owner });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		expect(get(versionError)).toBeInstanceOf(PreferencesVersionError);
+		mockFetch(() => fakeRes(200, { data: { schemaVersion: 4, appearance: { theme: 'light' } }, version: 3, initialized: true, userId: 'own' }));
+		await hydratePreferences();
+		expect(get(preferences).appearance.theme).toBe('light');
+		applyPreferencePatch({ set: { appearance: { theme: 'dark' } } });
+		await __flushForTesting();
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe(owner);
 	});
 
 	it('still surfaces stale-app when the SERVER blob is newer than code (no false clear)', async () => {
@@ -671,6 +766,75 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 	// any PATCH we observe is the explicit drainBeforeSwitch flush, which is the
 	// behaviour under test (it was a no-op while `switching` was set first).
 	beforeEach(() => __setDebounceForTesting(100_000));
+
+	it.each(['stale version', 'active profile changed'])('holds a %s edit until the original profile returns', async (message) => {
+		let active = PROFILE_A;
+		let startRecovery!: () => void, finishRecovery!: () => void;
+		const started = new Promise<void>((resolve) => { startRecovery = resolve; });
+		const gate = new Promise<void>((resolve) => { finishRecovery = resolve; });
+		mockFetch(async ({ method, index }) => {
+			if (method === 'PATCH') return index === 1 ? fakeRes(409, { message }) : fakeRes(200, { version: 3 });
+			if (index === 2) {
+				startRecovery();
+				await gate;
+			}
+			return fakeRes(200, { data: {}, version: index ? 2 : 1, profileId: active, userId: 'own' });
+		});
+		await hydratePreferences();
+		applyPreset(get(preferences).appearance, { theme: 'light', accentColor: '#abcdef' });
+		applyPreferencePatch({ set: { appearance: { entityTypeColors: { Character: '#123456' } } } });
+		const saving = flushPendingPreferences();
+		await started;
+		active = PROFILE_B;
+		finishRecovery();
+		const result = await saving.catch((error) => error);
+		expect(calls.filter((c) => c.method === 'PATCH').map((c) => c.body.profileId)).toEqual([PROFILE_A]);
+		expect(result).toHaveProperty('message', expect.stringMatching(/profile.*kept.*tab/i));
+		expect(get(preferences).appearance.entityTypeColors?.Character).toBe('#123456');
+		active = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, version: 2, set: { appearance: {
+				theme: 'light', accentColor: '#abcdef', entityTypeColors: { Character: '#123456' }
+			} }
+		} });
+		expect(get(failedWrites)).toEqual([]);
+	});
+
+	it.each([
+		['GET', 'connection', /connection/i], ['GET', 'session', /sign in/i], ['GET', 'upgrade', /note.*lost.*reload/i],
+		['PATCH', 'connection', /connection/i], ['PATCH', 'session', /sign in/i],
+		['GET', 'unreadable', /read|connection/i], ['PATCH', 'unreadable', /read|connection/i],
+		['PATCH', 'refused', /rejected|refused|could not save/i]
+	] as const)('reports the %s retry failure (%s) instead of blaming the profile switch', async (stage, cause, reason) => {
+		let active = PROFILE_A;
+		let retry = false;
+		mockFetch(({ method }) => {
+			if (retry && method === stage) {
+				if (cause === 'connection') throw new Error('offline');
+				if (cause === 'session') return fakeRes(401, {});
+				if (cause === 'unreadable') return new Response('{');
+				if (cause === 'refused') return fakeRes(422, {});
+				return fakeRes(200, { data: { schemaVersion: 99 }, version: 3, profileId: active, userId: 'writer' });
+			}
+			if (method === 'PATCH') return fakeRes(active === PROFILE_A ? 200 : 409, { version: 3 });
+			return fakeRes(200, { data: {}, version: 2, profileId: active, userId: 'writer' });
+		});
+		await hydratePreferences();
+		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+		active = PROFILE_B;
+		await expect(flushPendingPreferences()).rejects.toThrow(/switched profiles/);
+		active = PROFILE_A;
+		retry = true;
+		await expect(flushPendingPreferences()).rejects.toThrow(reason);
+		expect(get(profileConflict)?.message).toMatch(reason);
+		expect(get(failedWrites).map((e) => e.message)).toEqual([expect.stringMatching(reason)]);
+		retry = false;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: { profileId: PROFILE_A, set: { appearance: { theme: 'light' } } } });
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 
 	it('switchProfile flushes the pending edit to the current profile before activating', async () => {
 		mockFetch((c) => {
@@ -736,64 +900,64 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		expect(patches.at(-1)?.body.set.appearance.theme).toBe('light');
 	});
 
-	// codex PR #69: a profile-change 409 (active profile changed under us) must
-	// DROP the old-profile patch, not requeue + replay it onto the new profile.
-	it('drops a pending patch on a profile-change 409 instead of replaying it', async () => {
+	it('holds a pending patch on a profile-change 409 instead of replaying it', async () => {
 		let activeProfile = PROFILE_A;
 		mockFetch((c) => {
-			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
-			if (c.method === 'PATCH')
+			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile, userId: 'writer' });
+			if (c.method === 'PATCH' && activeProfile !== PROFILE_A)
 				return fakeRes(409, { message: 'active profile changed; re-fetch and retry' });
-			return fakeRes(200, { ok: true });
+			return fakeRes(200, { version: 2 });
 		});
 		await hydratePreferences(); // active = PROFILE_A
 		activeProfile = PROFILE_B; // server reports a different active profile on re-hydrate
 
 		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
-		await __flushForTesting(); // PATCH → 409 profile-change → drop + re-hydrate
+		await __flushForTesting(); // PATCH → 409 profile-change → pause
 
 		const patchesBefore = calls.filter((c) => c.method === 'PATCH').length;
 		await __flushForTesting();
-		// Nothing pending to replay — the old-profile edit was dropped, not re-sent.
+		// A background flush must not replay the old edit.
 		expect(calls.filter((c) => c.method === 'PATCH').length).toBe(patchesBefore);
-		// Sign-out must report the rejected edit even though the queue is empty.
+		// Account must report the unsaved edit.
 		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
 		expect(get(failedWrites)[0].message).toContain('another tab switched profiles');
 		failedWrites.set([]);
 		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		activeProfile = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, set: { appearance: { theme: 'light' } }
+		} });
 	});
 
-	// codex PR #69: a profile-change 409 must drop the WHOLE pending queue, not just
-	// the drained patch — a second edit queued during the in-flight PATCH was also
-	// authored against the old profile and would otherwise replay onto the new one.
-	it('drops the whole pending queue on a profile-change 409', async () => {
+	it('holds the whole pending queue on a profile-change 409', async () => {
 		let releasePatch!: () => void;
 		const gate = new Promise<void>((r) => (releasePatch = r));
 		let activeProfile = PROFILE_A;
-		__setFetchForTesting((async (_url: unknown, init: { method?: string; body?: string } | undefined) => {
-			const method = init?.method ?? 'GET';
-			const body = init?.body ? JSON.parse(init.body) : undefined;
-			calls.push({ method, body });
-			if (method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
-			return gate.then(() => fakeRes(409, { message: 'active profile changed; re-fetch and retry' }));
-		}) as unknown as typeof fetch);
+		mockFetch(({ method, index }) => {
+			if (method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile, userId: 'writer' });
+			if (index === 1) return gate.then(() => fakeRes(409, { message: 'active profile changed; re-fetch and retry' }));
+			return fakeRes(200, { version: 2 });
+		});
 		await hydratePreferences();
-
-		__setDebounceForTesting(0);
-		applyPreferencePatch({ set: { appearance: { theme: 'light' } } }); // patch1 → flush (gated)
-		await new Promise((r) => setTimeout(r, 0));
-		await new Promise((r) => setTimeout(r, 0)); // flush now in flight
+		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+		const saving = __flushForTesting();
 		// A second edit queued while patch1 is in flight (authored against PROFILE_A).
 		applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
 		activeProfile = PROFILE_B; // the re-hydrate will report the new active profile
 
-		releasePatch(); // patch1 → 409 profile-change → clears the whole queue, re-hydrates
-		await new Promise((r) => setTimeout(r, 0));
+		releasePatch(); // patch1 → 409 profile-change → pauses the whole queue
+		await saving;
 		await __flushForTesting();
-		// The queued second edit was dropped — never replayed onto PROFILE_B.
+		// The queued second edit was not replayed onto PROFILE_B.
 		expect(
 			calls.filter((c) => c.method === 'PATCH' && c.body?.set?.appearance?.accentColor === '#abcdef')
 		).toHaveLength(0);
+		activeProfile = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, set: { appearance: { theme: 'light', accentColor: '#abcdef' } }
+		} });
 	});
 
 	// codex PR #69: after a profile-change 409 whose rehydrate fails transiently,
@@ -889,6 +1053,28 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		expect(calls.filter((c) => c.method === 'PATCH').length).toBe(patchesBefore);
 		expect(get(preferences).appearance.theme).toBe('dark');
 		expect(get(preferencesProfileId)).toBe(null);
+	});
+
+	it.each([false, true])('a reset followed by one color edit keeps its neighbors reset after reload (retry: %s)', async (retry) => {
+		let data = {
+			schemaVersion: PREFERENCES_CODE_MAX_VERSION,
+			appearance: { entityTypeColors: { Character: '#222222', Location: '#333333' } }
+		};
+		let writes = 0;
+		mockFetch((c) => {
+			if (c.method === 'GET') return fakeRes(200, { data, version: writes + 1, initialized: true });
+			if (++writes === 1 && retry) return fakeRes(409, { message: 'version changed' });
+			data = applyUnset(deepMerge(data, c.body.set), c.body.unset);
+			return fakeRes(200, { version: writes + 1 });
+		});
+		await hydratePreferences();
+		applyPreset(get(preferences).appearance, { theme: 'light', accentColor: '#123456' });
+		applyPreferencePatch({ set: { appearance: { entityTypeColors: { Character: '#abcdef' } } } });
+		expect(get(preferences).appearance.entityTypeColors).toEqual({ Character: '#abcdef' });
+		await flushPendingPreferences();
+		expect(writes).toBe(retry ? 2 : 1);
+		await hydratePreferences();
+		expect(get(preferences).appearance.entityTypeColors).toEqual({ Character: '#abcdef' });
 	});
 
 	// codex PR #69: an apply-preset whole-subtree unset queued beneath a later
@@ -1074,11 +1260,21 @@ it('keeps a second explicit drain waiting for the first save', async () => {
 });
 
 
+it('explains how to recover when a sign-out flush discovers a newer version', async () => {
+	mockFetch(({ method, index }) => method === 'PATCH'
+		? fakeRes(409, { message: 'version changed' })
+		: fakeRes(200, { data: index ? { schemaVersion: 99 } : {}, version: 1 }));
+	await hydratePreferences();
+	applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+	await expect(flushPendingPreferences()).rejects.toThrow(/update.*reload.*unsaved.*lost/i);
+	expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'GET']);
+});
+
 it.each([false, true])('stale-app sign-out requires a clean preference queue (pending: %s)', async (dirty) => {
 	mockFetch(() => fakeRes(200, { data: { schemaVersion: PREFERENCES_CODE_MAX_VERSION + 1 }, version: 1 }));
 	if (dirty) applyPreferencePatch({ set: { appearance: { accentColor: '#abc123' } } });
 	await hydratePreferences();
-	if (dirty) await expect(flushPendingPreferences()).rejects.toThrow(/still loading/);
+	if (dirty) await expect(flushPendingPreferences()).rejects.toThrow(/update.*reload.*unsaved.*lost/i);
 	else await expect(flushPendingPreferences()).resolves.toBeUndefined();
 	expect(calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
 });

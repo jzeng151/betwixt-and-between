@@ -5,9 +5,12 @@
   import AccountSettings from './AccountSettings.svelte';
   import Stories from './Stories.svelte';
   import StoryExport from './StoryExport.svelte';
-  import { preferences, setPreference, getPreference } from '$lib/os/preferences-store.js';
+  import { preferences, setPreference, getCacheError, versionError, storageWarning } from '$lib/os/preferences-store.js';
   import {
     applyPreferencePatch,
+    profileConflict,
+    discardProfileChange,
+    flushPendingPreferences,
     switchProfile,
     createProfile,
     preferencesProfileId,
@@ -25,7 +28,7 @@
     applyPreset
   } from '$lib/os/preferences-presets-client.js';
   import { accentForeground, applyPaletteVars } from '$lib/palette-vars.js';
-  import { PREFERENCES_DEFAULTS, type Editor, type ProfileSummary } from '$lib/types/preferences.js';
+  import { PREFERENCES_DEFAULTS, type ProfileSummary } from '$lib/types/preferences.js';
   import type { PresetSummary } from '$lib/appearance-presets.js';
   import {
     swatchesForGroup,
@@ -48,10 +51,7 @@
   const appearance = $derived($preferences.appearance);
 
   // Editor prefs are local-only (not part of the color customization feature).
-  let editor = $state<Editor>(getPreference('editor') as Editor);
-  $effect(() => {
-    setPreference('editor', { ...editor });
-  });
+  const editor = $derived($preferences.editor);
 
   function setTheme(theme: 'dark' | 'light') {
     applyPreferencePatch({ set: { appearance: { theme } } });
@@ -128,12 +128,35 @@
     profiles.find((p) => p.isActive)?.name ?? 'Default'
   );
 
+  let profileRequest = 0;
   async function loadProfiles() {
+    const request = ++profileRequest;
     try {
-      profiles = await fetchProfiles();
+      const result = await fetchProfiles();
+      if (request !== profileRequest) return;
+      profiles = result;
       profilesError = null;
     } catch (e) {
+      if (request !== profileRequest) return;
       profilesError = e instanceof Error ? e.message : 'failed to load profiles';
+    }
+  }
+
+  let panel: HTMLDivElement;
+  async function retryProfileSave(discard = false) {
+    busy = true;
+    try {
+      if (discard) await discardProfileChange();
+      else await flushPendingPreferences();
+      const heading = panel?.querySelector('h2');
+      if (!$profileConflict && heading) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
+    } catch {
+      // The waiting change stays visible until saved or discarded.
+    } finally {
+      busy = false;
     }
   }
 
@@ -302,27 +325,23 @@
   }
 
   onMount(() => {
-    void loadProfiles();
+    getCacheError();
     void loadPresets();
   });
 
-  // Cross-tab: another tab can switch the active profile, which reaches this tab
-  // via the prefs hydrate (preferencesProfileId updates) without touching our
-  // cached list. Refetch when the active id changes from what the list reflects,
-  // so the header + switcher don't keep showing the old profile as active while
-  // the store edits the new one (codex). Skip null (transient post-activate).
+  // A list response can reflect another tab before this tab hydrates. Only
+  // the local ID should trigger a refresh, never the response itself.
+  let requestedProfile: string | null | undefined;
   $effect(() => {
     const pid = $preferencesProfileId;
-    if (!pid) return;
-    const listActive = profiles.find((p) => p.isActive)?.profileId;
-    if (listActive !== undefined && listActive !== pid) {
-      void loadProfiles();
-    }
+    if (requestedProfile !== undefined && (!pid || pid === requestedProfile)) return;
+    requestedProfile = pid;
+    void loadProfiles();
   });
 </script>
 
 <div class="settings">
-  <nav class="sidebar">
+  <nav class="sidebar" hidden={$profileConflict?.otherAccount}>
     <button
       class="sidebar-item"
       class:active={activeSection === 'appearance'}
@@ -348,8 +367,23 @@
     <button class="sidebar-item" class:active={activeSection === 'stories'} disabled={busy} onclick={() => (activeSection = 'stories')}>Stories</button>
     <button class="sidebar-item" class:active={activeSection === 'export'} disabled={busy} onclick={() => (activeSection = 'export')}>Export</button>
   </nav>
-  <div class="panel">
-    {#if activeSection === 'account'}
+  <div class="panel" bind:this={panel}>
+    {#if $profileConflict}
+      <p class="inline-error" role="alert">
+        {#if !$profileConflict.otherAccount}Unsaved {$profileConflict.change} for {profiles.find((p) => p.profileId === $profileConflict?.profileId)?.name ?? 'the original profile'}. {/if}
+        {$profileConflict.message}
+      </p>
+      <button type="button" disabled={busy} onclick={() => retryProfileSave()}>Retry save</button>
+      <button type="button" disabled={busy} onclick={() => retryProfileSave(true)}>Discard my change</button>
+    {/if}
+    {#if $versionError && !$profileConflict?.message.includes($versionError.message)}
+      <p class="inline-error" role="alert">{$versionError.message}</p>
+    {:else if $storageWarning}
+      <p class="inline-error" role="alert">{$storageWarning}</p>
+    {/if}
+    {#if $profileConflict?.otherAccount}
+      <h2>Settings</h2>
+    {:else if activeSection === 'account'}
       <AccountSettings user={$page.data.user} />
     {:else if activeSection === 'stories'}
       <Stories />
@@ -359,6 +393,7 @@
       <h2>Appearance</h2>
       <p class="active-profile-line">Profile: {activeProfileName}</p>
 
+      <fieldset disabled={!!$profileConflict} style="display: contents">
       <div class="setting-group">
         <span class="setting-label">Theme</span>
         <div class="radio-group">
@@ -497,6 +532,7 @@
           <p class="inline-error">{presetsError}</p>
         {/if}
       </div>
+      </fieldset>
     {:else if activeSection === 'editor'}
       <h2>Editor</h2>
       <p class="active-profile-line">Profile: {activeProfileName}</p>
@@ -506,7 +542,7 @@
           <input
             type="checkbox"
             checked={editor.linkPreviewEnabled}
-            onchange={(e) => (editor = { ...editor, linkPreviewEnabled: (e.target as HTMLInputElement).checked })}
+            onchange={(e) => setPreference('editor', { ...editor, linkPreviewEnabled: e.currentTarget.checked })}
           />
           <span class="checkbox-label">Show link preview while editing</span>
         </label>
@@ -539,7 +575,7 @@
               {:else}
                 <button
                   class="profile-name-btn"
-                  disabled={p.isActive || busy}
+                  disabled={p.isActive || busy || !!$profileConflict}
                   title={p.isActive ? 'Active profile' : 'Switch to this profile'}
                   onclick={() => activateProfile(p)}
                 >

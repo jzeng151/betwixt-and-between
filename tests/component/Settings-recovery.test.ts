@@ -1,0 +1,213 @@
+import { Blob } from 'node:buffer';
+import { isHttpError } from '@sveltejs/kit';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { get } from 'svelte/store';
+import { afterEach, expect, it, vi } from 'vitest';
+import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import * as route from '../../src/routes/api/preferences/+server.js';
+import * as presets from '../../src/routes/api/preferences/presets/+server.js';
+import * as profile from '../../src/routes/api/preferences/profiles/[id]/+server.js';
+import * as profiles from '../../src/routes/api/preferences/profiles/+server.js';
+import * as activate from '../../src/routes/api/preferences/profiles/[id]/activate/+server.js';
+import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
+import Window from '$lib/os/Window.svelte';
+import Settings from '$lib/components/apps/Settings.svelte';
+import { windowStore } from '$lib/os/windows-store.js';
+import { applyPreset } from '$lib/os/preferences-presets-client.js';
+import { preferences } from '$lib/os/preferences-store.js';
+import * as sync from '$lib/os/preferences-sync.js';
+
+vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
+
+afterEach(() => {
+	cleanup();
+	for (const win of get(windowStore)) windowStore.close(win.id);
+	sync.__resetSyncForTesting();
+	vi.unstubAllGlobals();
+});
+
+it.each(['Retry save', 'Discard my change'])('%s covers graph, window and preset changes made outside Settings', async (choice) => {
+	vi.stubGlobal('Blob', Blob); // PGlite uses arrayBuffer(), missing from jsdom's Blob.
+	const db = await createTestDb();
+	const user = await seedTestUser(db);
+	const event = (body?: unknown, id?: string): any => ({
+		url: new URL('http://localhost/api/preferences'), params: { id },
+		request: { json: async () => body, headers: new Headers() }, locals: { db, user, session: { userId: user.id } }
+	});
+	const active = async () => (await route.GET(event())).json();
+	const a = await active();
+	await route.PATCH(event({ version: a.version, set: { schemaVersion: 5, appearance: { accentColor: '#aaaaaa' } } }));
+	vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url.endsWith('/profiles')) return profiles.GET(event());
+		if (url.endsWith('/presets')) return presets.GET(event());
+		return Response.json([]);
+	});
+	const destinations: string[] = [];
+	let release!: () => void;
+	let recovering = false;
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	let waiting = false;
+	sync.__setFetchForTesting(async (_, init) => {
+		if (recovering && (init?.method === 'PATCH') === (choice === 'Retry save')) {
+			waiting = true;
+			await gate;
+		}
+		if (init?.method !== 'PATCH') return route.GET(event());
+		const patch = JSON.parse(String(init.body));
+		destinations.push(patch.profileId);
+		try { return await route.PATCH(event(patch)); }
+		catch (e) {
+			if (!isHttpError(e)) throw e;
+			return Response.json(e.body, { status: e.status });
+		}
+	});
+	sync.__setDebounceForTesting(100_000);
+	await sync.hydratePreferences();
+	const button = (name: string) => screen.getByRole('button', { name });
+	render(StoryGraph);
+	const id = windowStore.open('wiki');
+	windowStore.resize(id, 650, 500);
+	render(Window, { props: { ...get(windowStore).find((w) => w.id === id)!, title: 'Wiki' } });
+	await profiles.POST(event({ name: 'Other' }));
+	const b = await active();
+	await fireEvent.click(button('Set default'));
+	await fireEvent.click(button('Toggle layout settings'));
+	await fireEvent.click(screen.getByLabelText('Ghost trails'));
+	await expect(sync.flushPendingPreferences()).rejects.toThrow(/switched profiles/);
+	await fireEvent.change(screen.getByLabelText(/Scrubbing/), { target: { value: 'soft' } });
+	windowStore.resize(id, 740, 500);
+	await fireEvent.click(button('Set default'));
+	applyPreset(get(preferences).appearance, { theme: 'light', accentColor: '#abcdef' });
+	const expected = {
+		graph: { showGhostTrails: true, hardFilter: false }, windows: { defaults: { wiki: { width: 740 } } },
+		appearance: { accentColor: '#abcdef', theme: 'light' }
+	};
+	expect(get(preferences)).toMatchObject(expected);
+	render(Settings);
+	const alert = screen.getByRole('alert');
+	for (const name of [/ghost trails/i, /dim edges/i, /wiki/i, /accent color/i]) expect(alert).toHaveTextContent(name);
+	expect(destinations).toEqual([a.profileId]);
+	if (choice === 'Retry save') await activate.POST(event(undefined, a.profileId));
+	recovering = true;
+	await fireEvent.click(button(choice));
+	await vi.waitFor(() => expect(waiting).toBe(true));
+	windowStore.resize(id, 760, 500);
+	await fireEvent.click(button('Set default'));
+	release();
+	if (choice === 'Discard my change') {
+		// Do not discard an edit made after the confirmation.
+		await vi.waitFor(() => expect(button(choice)).toBeEnabled());
+		expect(get(preferences).windows.defaults.wiki?.width).toBe(760);
+		await fireEvent.click(button(choice));
+	}
+	await vi.waitFor(() => expect(get(sync.profileConflict)).toBeNull());
+	if (choice === 'Retry save') {
+		expected.windows.defaults.wiki.width = 760;
+		expect((await active()).data).toMatchObject(expected);
+		await activate.POST(event(undefined, b.profileId));
+	} else {
+		expect(get(preferences).appearance.accentColor).toBe('#aaaaaa');
+		expect(get(preferences).windows.defaults.wiki).toBeUndefined();
+		expect(get(preferences).graph).toEqual({ showGhostTrails: false, hardFilter: true });
+	}
+	expect(destinations).not.toContain(b.profileId);
+	expect(await active()).toEqual(b);
+}, 20_000);
+
+const accountWarning = 'You are signed in with another account. Sign in again with the account that made this change, then retry.';
+
+it.each([
+	'retry', 'discard', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
+])('keeps the waiting writer separate in the default workspace: %s', async (scenario) => {
+	vi.stubGlobal('Blob', Blob);
+	const db = await createTestDb();
+	const a = await seedTestUser(db);
+	const b = await seedTestUser(db);
+	let user: typeof a | null = a;
+	const event = (who: typeof a | null, body?: unknown, headers?: HeadersInit): any => ({
+		url: new URL('http://localhost/api/preferences'), params: {}, request: { json: async () => body, headers: new Headers(headers) },
+		locals: { db, user: who, session: who && { userId: who.id } }
+	});
+	const active = async (who: typeof a) => (await route.GET(event(who))).json();
+	for (const who of [a, b]) {
+		const { profileId, version } = await (await profiles.POST(event(who, { name: who === a ? 'First draft' : 'Second draft' }))).json();
+		await route.PATCH(event(who, { version, profileId, set: { schemaVersion: 5, appearance: { theme: 'dark', accentColor: who === a ? '#111111' : '#222222' } } }));
+	}
+	const original = await active(a);
+	const untouched = await active(b);
+	const changedList = scenario === 'list changed writer' || scenario === 'stale list';
+	let switchOnList = false;
+	let omitWriter = false;
+	const request: typeof fetch = async (url, init) => {
+		try {
+			if (String(url).endsWith('/profiles')) {
+				if (switchOnList) user = b;
+				if (switchOnList && scenario === 'stale list') return await profiles.GET(event(b));
+				return await profiles.GET(event(user, undefined, init?.headers));
+			}
+			if (String(url).endsWith('/presets')) return await presets.GET(event(user));
+			if (init?.method === 'PATCH') return await route.PATCH(event(user, JSON.parse(String(init.body)), init.headers));
+			const res = await route.GET(event(user, undefined, init?.headers));
+			return omitWriter ? Response.json({ ...await res.json(), userId: undefined }) : res;
+		} catch (e) {
+			if (!isHttpError(e)) throw e;
+			return Response.json(e.body, { status: e.status });
+		}
+	};
+	vi.stubGlobal('fetch', request);
+	sync.__setFetchForTesting(request);
+	sync.__setDebounceForTesting(100_000);
+	await sync.hydratePreferences();
+	render(Settings);
+	await screen.findByText('Profile: First draft');
+	if (changedList || scenario === 'deleted then restored') {
+		await profiles.POST(event(a, { name: 'Other' }));
+	} else user = b;
+	await fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
+	await expect(sync.flushPendingPreferences()).rejects.toThrow(user === b ? accountWarning : /switched profiles/);
+	const click = async (name = 'Retry save') => {
+		await fireEvent.click(screen.getByRole('button', { name }));
+		await vi.waitFor(() => {
+			if (get(sync.profileConflict)) expect(screen.getByRole('button', { name: 'Discard my change' })).toBeEnabled();
+		});
+	};
+	if (scenario === 'deleted then restored') {
+		await profile.DELETE({ ...event(a), params: { id: original.profileId } });
+		await click();
+		expect(screen.getByRole('alert')).toHaveTextContent(/deleted/i);
+		await profiles.POST(event(a, { name: 'Restored', profileId: original.profileId }));
+	} else {
+		switchOnList = changedList;
+		if (scenario === 'missing writer') { user = a; omitWriter = true; }
+		await click();
+		if (changedList) expect(user).toBe(b);
+		expect(screen.getByRole('alert').textContent?.trim()).toBe(accountWarning);
+		expect(screen.queryByText(/First draft|Second draft/)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Retry save' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Discard my change' })).toBeEnabled();
+		switchOnList = omitWriter = false;
+		if (scenario === 'signed out') {
+			user = null;
+			await click();
+			expect(screen.getByRole('alert')).toHaveTextContent(/sign in again/i);
+		}
+		if (changedList) await activate.POST({ ...event(a), params: { id: original.profileId } });
+	}
+	sync.applyPreferencePatch({ set: { graph: { showGhostTrails: true } } });
+	if (scenario === 'discard') {
+		await click('Discard my change');
+		expect(await active(a)).toEqual(original);
+		await screen.findByText('Profile: Second draft');
+		expect(screen.getByLabelText('Accent Color')).toHaveValue('#222222');
+		expect(screen.getByRole('radio', { name: 'Dark' })).toBeChecked();
+		expect(get(preferences).graph.showGhostTrails).toBe(false);
+	} else {
+		user = a;
+		await click();
+		expect(await active(a)).toMatchObject({ profileId: original.profileId, data: { appearance: { theme: 'light' }, graph: { showGhostTrails: true } } });
+	}
+	expect(get(sync.profileConflict)).toBeNull();
+	expect(screen.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
+	expect(await active(b)).toEqual(untouched);
+}, 20_000);

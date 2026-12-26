@@ -105,7 +105,7 @@ export class PreferencesVersionError extends Error {
 	readonly codeMaxVersion: number;
 	constructor(storedVersion: number, codeMaxVersion: number) {
 		super(
-			`Stored preferences are version ${storedVersion}, but this build only reads up to version ${codeMaxVersion}. Update the app to read your saved preferences.`
+			`Stored preferences are version ${storedVersion}, but this build only reads up to version ${codeMaxVersion}. Update the app and reload to read your saved preferences.`
 		);
 		this.name = 'PreferencesVersionError';
 		this.storedVersion = storedVersion;
@@ -113,10 +113,20 @@ export class PreferencesVersionError extends Error {
 	}
 }
 
+export class PreferencesMigrationError extends Error {
+	constructor() {
+		super('This version could not update your saved settings. Update the app and reload to try again.');
+	}
+}
+
 /** Returns the ambient localStorage if present, else null (SSR / private browsing). */
 function detectBrowserStorage(): StorageLike | null {
 	if (typeof window === 'undefined') return null;
-	return window.localStorage ?? null;
+	try {
+		return window.localStorage ?? null;
+	} catch {
+		return null;
+	}
 }
 
 let _storage: StorageLike | null = detectBrowserStorage();
@@ -141,11 +151,11 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 
 /** Claim the cached prefs for `userId`. Silently no-ops without storage. */
 export function setStoredOwner(userId: string, storage: StorageLike | null = _storage): void {
-	if (!storage) return;
+	if (!storage || get(storageWarning)) return;
 	try {
-		storage.setItem(OWNER_KEY, userId);
+		if (!getCacheError(storage)) storage.setItem(OWNER_KEY, userId);
 	} catch {
-		// Storage full / disabled — degrade silently; ownership re-stamps next hydrate.
+		storageWarning.set(saveWarning);
 	}
 }
 
@@ -169,11 +179,10 @@ function safeParse(raw: string | null): unknown {
  * Returns defaults for a null/non-object payload. Throws
  * PreferencesVersionError when schemaVersion exceeds the running build's code
  * max (downgrade protection — an older client must not write a newer blob's
- * shape back over the server's data). Migration throws / non-object returns
- * fall back to defaults rather than bricking.
+ * shape back over the server's data). A failed step must also stop writes.
  */
 export function migrateAndMerge(parsed: unknown): Preferences {
-	if (!isPlainObject(parsed)) return { ...PREFERENCES_DEFAULTS };
+	if (!isPlainObject(parsed)) return structuredClone(PREFERENCES_DEFAULTS);
 
 	const storedVersion =
 		typeof parsed.schemaVersion === 'number' ? (parsed.schemaVersion as number) : 0;
@@ -183,37 +192,26 @@ export function migrateAndMerge(parsed: unknown): Preferences {
 	}
 
 	let current: unknown = parsed;
-	let migrationsCompleted = true;
+	let reachedVersion = storedVersion;
 	for (let v = storedVersion; v < PREFERENCES_CODE_MAX_VERSION; v++) {
 		const migrate = MIGRATIONS[v + 1];
 		if (!migrate) {
 			// No migration registered for this step — gap in the chain. Don't
 			// claim we reached code-max when we didn't.
-			migrationsCompleted = false;
 			break;
 		}
 		let next: unknown;
 		try {
 			next = migrate(current);
 		} catch {
-			// A buggy migration cannot brick the app. Fall back to defaults.
-			return { ...PREFERENCES_DEFAULTS };
+			throw new PreferencesMigrationError();
 		}
-		if (!isPlainObject(next)) {
-			// Migration returned a non-object — also broken; fall back rather
-			// than silently corrupt downstream merge.
-			return { ...PREFERENCES_DEFAULTS };
-		}
+		if (!isPlainObject(next)) throw new PreferencesMigrationError();
 		current = next;
+		reachedVersion = v + 1;
 	}
 
-	const merged = deepMerge(PREFERENCES_DEFAULTS as Preferences, current);
-	// Only claim code-max version if every migration step actually ran. A
-	// missing migration entry means the persisted shape is at the version
-	// where the chain stopped — recording it accurately is what lets the
-	// next code release (which adds the missing migration) pick up the
-	// chain from the right step.
-	const reachedVersion = migrationsCompleted ? PREFERENCES_CODE_MAX_VERSION : storedVersion;
+	const merged = deepMerge(structuredClone(PREFERENCES_DEFAULTS), current);
 	return { ...merged, schemaVersion: reachedVersion };
 }
 
@@ -223,53 +221,62 @@ export function migrateAndMerge(parsed: unknown): Preferences {
  * Propagates PreferencesVersionError from migrateAndMerge (downgrade protection).
  */
 export function loadFromStorage(storage: StorageLike | null = _storage): Preferences {
-	if (!storage) return { ...PREFERENCES_DEFAULTS };
-	const raw = (() => {
-		try {
-			return storage.getItem(STORAGE_KEY);
-		} catch {
-			return null;
-		}
-	})();
-	return migrateAndMerge(safeParse(raw));
+	const { prefs, error } = initialLoad(storage);
+	if (error instanceof PreferencesVersionError) throw error;
+	return prefs;
 }
 
-/** Persist `prefs` to `storage`. Silently no-ops when storage is null or write fails. */
+const saveWarning = 'Could not save settings in this browser. Allow site storage or free up space, then try again.';
+export const storageWarning = writable<string | null>(null);
+
+/** Preserve the first damaged copy before replacing it, never just on opening Settings. */
 export function saveToStorage(
 	prefs: Preferences,
 	storage: StorageLike | null = _storage
 ): void {
-	if (!storage) return;
+	if (!storage) {
+		if (typeof window !== 'undefined') storageWarning.set(saveWarning);
+		return;
+	}
 	try {
+		const raw = storage.getItem(STORAGE_KEY);
+		const parsed = safeParse(raw);
+		if (raw !== null && !isPlainObject(parsed)) {
+			const backup = `${STORAGE_KEY}:unreadable`;
+			if (storage.getItem(backup) === null) storage.setItem(backup, raw);
+		}
+		if (getCacheError(storage)) return;
 		storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		storageWarning.set(null);
 	} catch {
-		// Storage full / disabled mid-session — silently degrade. The next
-		// successful save replaces the stale entry; we never block the user
-		// for a write failure on a UI preference.
+		storageWarning.set(saveWarning);
 	}
 }
 
-/**
- * Initial load. Wrapped so a load-time PreferencesVersionError doesn't crash
- * the module import — it surfaces via `versionError` instead, which the UI
- * can surface as an "Update the app" banner. Defaults are used in the
- * meantime so the app boots.
- */
-function initialLoad(): { prefs: Preferences; error: PreferencesVersionError | null } {
+// Keep the local read failure separate: a successful server read says nothing
+// about whether this build understands the browser's copy.
+function initialLoad(storage: StorageLike | null = _storage) {
 	try {
-		return { prefs: loadFromStorage(), error: null };
+		const raw = storage?.getItem(STORAGE_KEY) ?? null;
+		return { prefs: migrateAndMerge(safeParse(raw)), error: null };
 	} catch (e) {
-		if (e instanceof PreferencesVersionError) {
-			return { prefs: { ...PREFERENCES_DEFAULTS }, error: e };
-		}
-		// Any other unexpected error: degrade to defaults. We must not crash
-		// the module import on a load-time error — that would brick every
-		// subscriber across the app on a single corrupt stored payload.
-		return { prefs: { ...PREFERENCES_DEFAULTS }, error: null };
+		const error = e instanceof PreferencesVersionError || e instanceof PreferencesMigrationError
+			? e : new Error('Could not read settings in this browser. Allow site storage and reload.');
+		return { prefs: structuredClone(PREFERENCES_DEFAULTS), error };
 	}
 }
 
 const _initial = initialLoad();
+let cacheError = _initial.error;
+// Another tab can upgrade the cache between this tab's startup and any save.
+export function getCacheError(storage: StorageLike | null = _storage) {
+	const { error } = initialLoad(storage);
+	if (error && storage === _storage) {
+		cacheError = error;
+		versionError.set(error);
+	}
+	return storage === _storage ? cacheError : error;
+}
 
 /**
  * The reactive preferences store. Subscribers re-render on every update. See
@@ -277,14 +284,8 @@ const _initial = initialLoad();
  */
 export const preferences = writable<Preferences>(_initial.prefs);
 
-/**
- * If the persisted shape was ahead of this build's known schema, holds the
- * thrown error so the UI can show an "Update the app" message. Null on the
- * happy path. While non-null, write-through to storage is suppressed: the
- * user's preserved data must NOT be overwritten with the defaults the store
- * booted with.
- */
-export const versionError = writable<PreferencesVersionError | null>(_initial.error);
+/** A failed local or server upgrade blocks write-through of fallback defaults. */
+export const versionError = writable<Error | null>(cacheError);
 
 /**
  * Subscribe-to-self pattern: every set/update writes through. Two guards:
@@ -323,6 +324,8 @@ export function getPreference<K extends keyof Preferences>(key: K): Preferences[
  */
 export function __reloadFromStorageForTesting(): void {
 	const { prefs, error } = initialLoad();
+	cacheError = error;
+	storageWarning.set(null);
 	_initialSaveSkipped = false;
 	preferences.set(prefs);
 	versionError.set(error);

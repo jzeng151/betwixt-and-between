@@ -26,6 +26,8 @@ import {
 	preferences,
 	migrateAndMerge,
 	PreferencesVersionError,
+	PreferencesMigrationError,
+	getCacheError,
 	versionError,
 	getStoredOwner,
 	setStoredOwner
@@ -56,11 +58,27 @@ let serverVersion = 0; // 0 = not hydrated / anonymous (no server writes)
 // another after a switch (server returns 409 on mismatch). null = anonymous /
 // not hydrated.
 let serverProfileId: string | null = null;
+const profileWarning = 'Settings paused because another tab switched profiles. Your changes are kept in this tab. Switch back in the other tab, then retry here.';
+export const profileConflict = writable<{ profileId: string | null; change: string; message: string; otherAccount: boolean } | null>(null);
+const retryKey = Symbol('profile change');
+const connectionWarning = 'Could not reach your settings. Check your connection and try again.';
+const signInWarning = 'Your session ended. Sign in again in another tab, then retry here.';
+const accountWarning = 'You are signed in with another account. Sign in again with the account that made this change, then retry.';
+function showConflict(message = '', otherAccount = get(profileConflict)?.otherAccount ?? false) {
+	const paths = [...leafPaths(pending.set), ...pending.unset].filter((p) => p !== 'schemaVersion');
+	const fields = paths.map((p) => {
+		if (p === 'graph.hardFilter') return get(preferences).graph.hardFilter ? 'Hide edges' : 'Dim edges';
+		if (p.startsWith('windows.defaults.')) return `${p.split('.')[2]} window size`;
+		return p.replace(/^(appearance|graph)\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase();
+	});
+	const change = [...new Set(fields)].join(', ');
+	profileConflict.set(message ? { profileId: serverProfileId, change: change || 'settings', message, otherAccount } : null);
+	failedWrites.update((errors) => [...errors.filter((e) => e.retryKey !== retryKey), ...(message ? [{ message, retryKey }] : [])]);
+}
 let pending: PendingPatch = { set: {}, unset: [] };
 // The currently-running flush() promise (null when idle). flushPendingPreferences
 // awaits it so a profile switch can't proceed while a save is still in the air —
-// otherwise that in-flight PATCH lands after the activate and is dropped by the
-// profile-change guard, losing an edit meant for the old profile (codex).
+// otherwise that PATCH could arrive after the activate and conflict.
 let activeFlush: Promise<'retry' | void> | null = null;
 let hydrating = false;
 const hydrations = new Set<Promise<void>>();
@@ -132,6 +150,7 @@ export function __resetSyncForTesting(): void {
 	hydrateBackoffMs = RETRY_BASE_MS;
 	serverVersion = 0;
 	serverProfileId = null;
+	profileConflict.set(null);
 	pending = { set: {}, unset: [] };
 	activeFlush = null;
 	hydrations.clear();
@@ -228,13 +247,41 @@ function reapplyOntoBase(base: Preferences): Preferences {
  * (writes suppressed, "update the app").
  */
 export function hydratePreferences(): Promise<void> {
-	const task = hydratePreferencesNow();
+	return startHydration(false);
+}
+
+export async function discardProfileChange(): Promise<void> {
+	while (hydrations.size) await Promise.all(hydrations);
+	if (activeFlush) await activeFlush;
+	if (get(profileConflict)) await startHydration(true);
+}
+
+function startHydration(discard: boolean): Promise<void> {
+	const task = hydratePreferencesNow(discard);
 	hydrations.add(task);
 	void task.then(() => hydrations.delete(task), () => hydrations.delete(task));
 	return task;
 }
 
-async function hydratePreferencesNow(): Promise<void> {
+// Bound both the request and the response body, including a stalled stream.
+async function requestSettings(url: string, init?: RequestInit) {
+	const controller = new AbortController();
+	const request = fetchImpl(url, { ...init, signal: controller.signal }).then(async (res) => {
+		const body = res.ok ? await res.json() : null;
+		if (res.ok && url === '/api/preferences' && (!Number.isInteger(body?.version) || (!init && !isPlainObject(body.data)))) {
+			throw new Error(connectionWarning);
+		}
+		return { res, body };
+	});
+	let timer: ReturnType<typeof setTimeout>;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => { reject(new DOMException(connectionWarning, 'TimeoutError')); controller.abort(); }, 30_000);
+	});
+	return Promise.race([request, deadline]).finally(() => clearTimeout(timer));
+}
+
+async function hydratePreferencesNow(discard: boolean): Promise<void> {
+	const waiting = get(profileConflict);
 	hydrating = true;
 	_status.set('syncing');
 	// We are hydrating now — cancel any scheduled hydrate retry so it can't pile up.
@@ -242,16 +289,30 @@ async function hydratePreferencesNow(): Promise<void> {
 		clearTimeout(hydrateRetryTimer);
 		hydrateRetryTimer = null;
 	}
-	let res: Response;
+	let res: Response | undefined;
+	let body: {
+		data: unknown;
+		version: number;
+		initialized?: boolean;
+		userId?: string;
+		storyId?: string;
+		profileId?: string;
+	};
 	try {
-		res = await fetchImpl('/api/preferences');
+		({ res, body } = await requestSettings('/api/preferences'));
+		if (!res.ok && res.status !== 401) throw new Error(connectionWarning);
 	} catch {
 		// Transient network failure — retry with backoff so offline edits aren't
 		// stranded at serverVersion 0 until a manual reload (codex).
 		hydrating = false;
-		_status.set('offline');
+		_status.set(res ? 'error' : 'offline');
 		scheduleHydrateRetry();
 		return;
+	}
+	if (res.status === 401 && get(profileConflict)) {
+		hydrating = false;
+		_status.set('offline');
+		return showConflict(signInWarning);
 	}
 	if (res.status === 401) {
 		// Unauthenticated: localStorage-only contract. No server writes. This is a
@@ -269,45 +330,60 @@ async function hydratePreferencesNow(): Promise<void> {
 		_status.set('offline');
 		return;
 	}
-	if (!res.ok) {
-		// Transient server error (5xx etc.) — same stranding risk as a network
-		// failure; retry the hydrate with backoff (codex).
+	const currentUserId = typeof body.userId === 'string' ? body.userId : null;
+	// After hydration the in-memory edits belong to the signed-in writer,
+	// even if a newer browser copy still belongs to somebody else.
+	const sameWriter = !!currentUserId && get(_userId) === currentUserId;
+	// Even a version-only conflict can cross a profile switch before this GET.
+	// Keep the original ID and optimistic values until that profile is active again.
+	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
+	if (!discard && serverProfileId && (!sameWriter || nextId !== serverProfileId) && (hasPending() || activeFlush)) {
+		serverVersion = 0;
+		_profileId.set(null);
+		// Pin the second read to the verified story. An account switch now returns 404, not someone else's list.
+		const list = waiting && sameWriter && body.storyId ? await requestSettings('/api/preferences/profiles', {
+			headers: { 'x-story-id': body.storyId }
+		}).catch(() => null) : null;
 		hydrating = false;
 		_status.set('error');
-		scheduleHydrateRetry();
+		if (!sameWriter || (waiting && !body.storyId) || list?.res.status === 404) return showConflict(accountWarning, true);
+		if (waiting && !Array.isArray(list?.body?.profiles)) return showConflict(list?.res.status === 401 ? signInWarning : connectionWarning);
+		const ids = list?.body.profiles.map((p: ProfileSummary) => p.profileId);
+		if (ids && !ids.includes(nextId)) return showConflict(accountWarning, true);
+		const deleted = ids && !ids.includes(serverProfileId);
+		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, false);
 		return;
 	}
-	const body = (await res.json()) as {
-		data: unknown;
-		version: number;
-		initialized?: boolean;
-		userId?: string;
-		profileId?: string;
-	};
 	let merged: Preferences;
 	try {
 		merged = migrateAndMerge(body.data);
 	} catch (e) {
-		if (e instanceof PreferencesVersionError) {
-			// Server holds a newer-shape blob (another device on a newer build).
-			// Suppress writes; surface "update the app". Do NOT PATCH a downgrade.
+		if (e instanceof PreferencesVersionError || e instanceof PreferencesMigrationError) {
+			// Never PATCH over a server copy we could not read.
 			versionError.set(e);
 			serverVersion = 0;
 			hydrating = false;
 			_status.set('stale-app');
+			if (get(profileConflict)) showConflict(`Note your changes first. They will be lost on reload. ${e.message}`);
 			return;
 		}
 		throw e;
 	}
+	if (discard) {
+		if (waiting !== get(profileConflict)) {
+			hydrating = false;
+			_status.set('error');
+			return showConflict('Another change arrived. Review the changes before discarding them.');
+		}
+		drainPending();
+		showConflict();
+	}
 	serverVersion = body.version;
-	serverProfileId = typeof body.profileId === 'string' ? body.profileId : null;
+	serverProfileId = nextId;
 	_profileId.set(serverProfileId);
 	hasHydratedOnce = true; // a real server blob has now reconciled — switch/create are safe
-	// A current server blob hydrated cleanly — if a too-new localStorage payload
-	// had tripped downgrade protection at boot, clear it now so localStorage
-	// write-through resumes and the stale payload stops re-firing every reload
-	// (codex). No-op on the happy path (already null).
-	versionError.set(null);
+	const cacheError = getCacheError();
+	versionError.set(cacheError);
 	// User-scoped cache (codex P1): the store boots from the single global
 	// localStorage key BEFORE the request identifies who is signed in, so on a
 	// shared browser the *previous* user's prefs are sitting in the store. Compare
@@ -316,7 +392,6 @@ async function hydratePreferencesNow(): Promise<void> {
 	// someone else's — we must neither reconcile it into this account nor display
 	// it. Unknown ids (no userId in the response, e.g. deploy skew) fall back to
 	// the prior, un-scoped behavior rather than wrongly discarding.
-	const currentUserId = typeof body.userId === 'string' ? body.userId : null;
 	_userId.set(currentUserId);
 	const storedOwner = getStoredOwner();
 	const foreignCache = currentUserId != null && storedOwner != null && storedOwner !== currentUserId;
@@ -330,7 +405,14 @@ async function hydratePreferencesNow(): Promise<void> {
 	// (a) win in reapplyOntoBase below and (b) flush up to the now-claimed row.
 	// Only deltas, so keys the user never touched keep tracking future defaults.
 	// NOT for a foreign cache — that would import another user's prefs.
-	if (body.initialized === false && !foreignCache) {
+	if (body.initialized === false && !foreignCache && cacheError) {
+		// Initializing from fallback defaults would skip the real import on upgrade.
+		serverVersion = 0;
+		hydrating = false;
+		_status.set('stale-app');
+		return;
+	}
+	if (!discard && body.initialized === false && !foreignCache) {
 		const delta = diffFromBase(PREFERENCES_DEFAULTS, get(preferences));
 		// Always queue at least the schemaVersion stamp — even with an empty delta —
 		// so the server marks the row initialized (its COALESCE sets
@@ -343,7 +425,7 @@ async function hydratePreferencesNow(): Promise<void> {
 		accumulate({ set: { ...delta, schemaVersion: PREFERENCES_CODE_MAX_VERSION }, unset: [] });
 	}
 
-	if (foreignCache) {
+	if ((foreignCache || discard) && !sameWriter) {
 		// Discard the other user's local store entirely, INCLUDING any pending edits
 		// the new user made before the GET resolved (Settings can render during that
 		// window, and a reset/swatch click there was computed against the foreign
@@ -364,7 +446,7 @@ async function hydratePreferencesNow(): Promise<void> {
 
 	// Claim the cache for the signed-in user so subsequent loads on this browser
 	// are scoped (a later different user trips `foreignCache` above).
-	if (currentUserId != null) setStoredOwner(currentUserId);
+	if (currentUserId != null && !cacheError) setStoredOwner(currentUserId);
 
 	hydrating = false;
 	hydrateBackoffMs = RETRY_BASE_MS; // recovered — reset hydrate backoff
@@ -395,7 +477,8 @@ export function applyPreferencePatch(patch: { set?: Record<string, unknown>; uns
 	// Either way the edit would break a preset's exact-replacement guarantee on the
 	// new profile. Anonymous / pre-first-hydrate (hasHydratedOnce false, not
 	// switching) is unaffected and keeps its local-only optimistic edits (codex).
-	if (switching || (hasHydratedOnce && serverVersion === 0)) return;
+	const waiting = get(profileConflict);
+	if (switching || (!waiting && hasHydratedOnce && serverVersion === 0)) return;
 	// Stamp schemaVersion so the server `data` blob stays version-stamped. Without
 	// this, a server blob that only ever received partial sets would lack
 	// schemaVersion, and a later hydrate's migrateAndMerge would run migrations
@@ -404,11 +487,18 @@ export function applyPreferencePatch(patch: { set?: Record<string, unknown>; uns
 		set: { schemaVersion: PREFERENCES_CODE_MAX_VERSION, ...(patch.set ?? {}) },
 		unset: patch.unset ?? []
 	};
-	// Optimistic local apply (drives UI + CSS vars + localStorage via the store).
-	const next = applyUnset(deepMerge(get(preferences), norm.set), norm.unset);
+	const current = get(preferences);
+	// Keep individual resets too. A quick swatch edit cancels its parent reset
+	// in accumulate(), but must not bring back the other colors on the server.
+	if (norm.unset.length) {
+		const colors = leafPaths({ appearance: current.appearance });
+		norm.unset = norm.unset.flatMap((path) => [path, ...colors.filter((p) => p.startsWith(`${path}.`))]);
+	}
+	const next = applyUnset(deepMerge(current, norm.set), norm.unset);
 	preferences.set(next);
 	// Queue for the server.
 	accumulate(norm);
+	if (waiting) return showConflict(waiting.message);
 	if (serverVersion !== 0 && !hydrating && !switching) scheduleFlush();
 }
 
@@ -431,6 +521,7 @@ export async function onAuthChange(kind: 'logout' | 'switch'): Promise<void> {
 	pending = { set: {}, unset: [] };
 	serverVersion = 0;
 	serverProfileId = null;
+	profileConflict.set(null);
 	hasHydratedOnce = false; // new account must re-hydrate before switch/create
 	switching = false;
 	// A new account must not await the previous account's abandoned request.
@@ -453,23 +544,17 @@ export async function onAuthChange(kind: 'logout' | 'switch'): Promise<void> {
 	// against defaults and PATCH them into the new account's freshly-created row
 	// (cross-user write, codex). Resetting to defaults makes that diff empty; the
 	// new user's own row (if initialized) overwrites this on hydrate.
-	preferences.set({ ...PREFERENCES_DEFAULTS });
+	preferences.set(structuredClone(PREFERENCES_DEFAULTS));
 	await hydratePreferences();
 }
 
 // ── workspace profiles (Phase 3, T9) ─────────────────────────────────────────
 
-/**
- * Flush any pending edits to the CURRENT profile, then drop whatever didn't
- * make it. Called before a profile switch/create so (a) the current profile
- * keeps the user's edits and (b) nothing pending leaks onto the next profile
- * via reapplyOntoBase after the re-hydrate (F2 mitigation 2). A transient flush
- * failure mid-switch is the only case anything is dropped; the optimistic local
- * copy is replaced by the hydrate either way.
- */
 /** Refuse a profile switch/create before the initial hydrate has reconciled
  *  localStorage into the server row (codex). */
 function requireHydrated(): void {
+	const conflict = get(profileConflict);
+	if (conflict) throw new Error(conflict.message);
 	// serverVersion 0 means there is NO resolved current server profile right now —
 	// covers pre-initial-hydrate (956) AND post-switch limbo (a failed post-activate
 	// hydrate leaves hasHydratedOnce true but serverVersion 0). In either case a
@@ -484,7 +569,11 @@ function requireHydrated(): void {
 export async function flushPendingPreferences(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
-	if (!get(_resolved) && !(get(_status) === 'stale-app' && !hasPending())) {
+	if (get(profileConflict)) {
+		serverVersion = 0;
+		await hydratePreferences();
+	}
+	if (!get(_resolved) && get(_status) !== 'stale-app') {
 		throw new Error('Preferences are still loading; try again.');
 	}
 	if (timer) {
@@ -507,6 +596,11 @@ export async function flushPendingPreferences(): Promise<void> {
 	// the CURRENT profile, and the scheduled retry delivers it once the server
 	// recovers (codex). On a clean flush `pending` is already empty — no-op.
 	if (hasPending()) {
+		const warning = get(profileConflict);
+		if (warning) throw new Error(warning.message);
+		if (get(_status) === 'stale-app') {
+			throw new Error('This tab cannot save your settings. Note your changes, then update the app and reload this tab. Unsaved settings will be lost.');
+		}
 		throw new Error('could not save pending preference changes; try again');
 	}
 }
@@ -548,7 +642,7 @@ export async function switchProfile(profileId: string): Promise<void> {
  * After an activate commits server-side, mark the client un-hydrated until the
  * new profile's blob arrives: serverVersion 0 suppresses flushes, so an edit
  * made during a slow or transiently-failed post-activate hydrate is NOT stamped
- * with the OLD profile id and dropped by the profile-change guard. A failed
+ * with the OLD profile id. A failed
  * hydrate schedules its own retry, which restores version + profileId (codex).
  */
 function markUnhydratedUntilSwitchHydrates(): void {
@@ -625,6 +719,7 @@ function scheduleFlush(): void {
  * another edit (codex).
  */
 function scheduleRetry(): void {
+	if (get(profileConflict)) return showConflict(connectionWarning);
 	if (retryTimer) return;
 	retryTimer = setTimeout(() => {
 		retryTimer = null;
@@ -645,6 +740,7 @@ function isClientPatchError(status: number): boolean {
  * never reach the server until a manual reload (codex).
  */
 function scheduleHydrateRetry(): void {
+	if (get(profileConflict)) return showConflict(connectionWarning);
 	if (hydrateRetryTimer) return;
 	hydrateRetryTimer = setTimeout(() => {
 		hydrateRetryTimer = null;
@@ -672,9 +768,9 @@ async function flushNow(): Promise<'retry' | void> {
 	const patch = drainPending();
 	_status.set('syncing');
 
-	let res: Response;
+	let res: Response, body: { version: number };
 	try {
-		res = await fetchImpl('/api/preferences', {
+		({ res, body } = await requestSettings('/api/preferences', {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
@@ -686,54 +782,29 @@ async function flushNow(): Promise<'retry' | void> {
 				// the new profile. null (anonymous) is omitted by JSON.stringify.
 				profileId: serverProfileId ?? undefined
 			})
-		});
-	} catch {
+		}));
+	} catch (e) {
 		// Network failure — requeue and retry with backoff so the edit isn't
 		// stranded in localStorage until the user happens to edit again (codex).
 		requeue(patch);
 		_status.set('offline');
+		if (get(profileConflict) && e instanceof DOMException && e.name === 'TimeoutError') {
+			return showConflict(`${connectionWarning} The last save may already have been stored.`);
+		}
 		scheduleRetry();
 		return;
 	}
 
 	if (res.status === 409) {
-		// Two distinct 409s share this status (both are SvelteKit error() bodies):
-		//   • profile-change — the active profile changed under us (another tab or
-		//     an in-flight switch). This patch was authored against the OLD profile;
-		//     requeuing + re-stamping it would land the edit on the NEW profile,
-		//     defeating the F2 guard. DROP it and re-hydrate the new base (codex).
-		//   • version-stale — another writer bumped the version on the SAME profile.
-		//     Requeue + re-hydrate so the retry re-applies onto the fresh base.
-		let profileChanged = false;
-		try {
-			const b = (await res.json()) as { message?: unknown };
-			profileChanged =
-				typeof b?.message === 'string' && b.message.includes('active profile changed');
-		} catch {
-			// Non-JSON 409 body — treat as version-stale (the safe, requeue path).
-		}
-		// Do NOT schedule a flush here either way: re-flushing while serverVersion is
-		// the SAME stale value that just 409'd would loop. hydratePreferences' tail
-		// schedules the flush against the fresh version (or a hydrate retry).
-		if (profileChanged) {
-			failedWrites.update((errors) => [...errors, { message: 'Some appearance changes could not be saved because another tab switched profiles.' }]);
-			// Everything still queued in `pending` was also authored against the OLD
-			// profile (this tab hasn't switched), so re-applying it onto the new
-			// active profile after hydrate would leak old-profile edits across. Drop
-			// the whole queue, not just the drained patch (codex).
-			pending = { set: {}, unset: [] };
-			// Mark unhydrated before the rehydrate below: if it fails transiently,
-			// serverVersion stays 0 so the limbo guard refuses edits, rather than
-			// letting them stamp the stale profile id and get dropped (codex). The
-			// switch/create paths do the same; this makes all three rehydrates uniform.
-			markUnhydratedUntilSwitchHydrates();
-		} else {
-			requeue(patch);
-		}
-
+		requeue(patch);
 		await hydratePreferences();
-		if (!profileChanged) return 'retry';
-		return;
+		if (get(_status) === 'offline' || get(_status) === 'error') {
+			// A failed GET leaves the active profile unknown. Keep the ID for retry.
+			serverVersion = 0;
+			_profileId.set(null);
+			return;
+		}
+		return 'retry';
 	}
 	if (!res.ok) {
 		if (isClientPatchError(res.status)) {
@@ -741,6 +812,7 @@ async function flushNow(): Promise<'retry' | void> {
 			// retry automatically. Sign-out/profile changes must see the unsaved patch.
 			requeue(patch);
 			_status.set('error');
+			if (get(profileConflict)) showConflict('The server rejected these settings. Check your changes and try again.');
 			return;
 		}
 		// Transient: 5xx server error, 408/429 throttling, or 401 session-expired.
@@ -748,12 +820,14 @@ async function flushNow(): Promise<'retry' | void> {
 		// the server once the server recovers / the session is refreshed (codex).
 		requeue(patch);
 		_status.set('offline');
+		if (res.status === 401 && get(profileConflict)) return showConflict(signInWarning);
 		scheduleRetry();
 		return;
 	}
 
-	const body = (await res.json()) as { version: number };
 	serverVersion = body.version;
+	if (get(profileConflict) && hasPending()) return 'retry';
+	if (get(profileConflict)) showConflict();
 	retryBackoffMs = RETRY_BASE_MS; // recovered — reset backoff
 	if (hasPending()) {
 		scheduleFlush();

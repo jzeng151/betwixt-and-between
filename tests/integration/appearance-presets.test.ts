@@ -69,13 +69,17 @@ describe('Phase 3 presets', () => {
 	});
 
 	it('rejects an invalid appearance (bad hex / unknown key / non-object)', async () => {
-		await expectStatus(createPreset(db, storyId, 'bad', { accentColor: 'not-a-hex' }), 400);
+		const valid = { theme: 'dark', accentColor: '#abcdef' };
+		await expectStatus(createPreset(db, storyId, 'bad', { ...valid, accentColor: 'not-a-hex' }), 400);
 		await expectStatus(
-			createPreset(db, storyId, 'bad', { entityTypeColors: { Nope: '#ffffff' } }),
+			createPreset(db, storyId, 'bad', { ...valid, entityTypeColors: { Nope: '#ffffff' } }),
 			400
 		);
-		await expectStatus(createPreset(db, storyId, 'bad', 42 as unknown), 400);
-		await expectStatus(createPreset(db, storyId, '   ', { theme: 'dark' }), 400);
+		await expectStatus(createPreset(db, storyId, 'bad', 42), 400);
+		await expectStatus(createPreset(db, storyId, '   ', valid), 400);
+		expect((await listPresets(db, storyId)).user).toEqual([]);
+		await createPreset(db, storyId, 'Good', valid);
+		expect((await listPresets(db, storyId)).user[0].appearance).toEqual(valid);
 	});
 
 	it('requires theme and accentColor (preset is applied as an exact replacement) (codex PR #69)', async () => {
