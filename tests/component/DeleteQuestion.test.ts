@@ -82,7 +82,7 @@ it('asks again after a scene arrives elsewhere, without deleting on the stale an
 	const { onClose } = await edit(act.id, /Delete act/);
 	expect(question()).toHaveTextContent('0 scenes');
 	rows.push(scene('Mirage'));
-	await entities.load();
+	expect(get(entities)).toEqual([act, next]);
 	expect(question()).toHaveTextContent('0 scenes');
 	vi.useFakeTimers();
 	await confirm();
@@ -126,7 +126,7 @@ it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', as
 	expect(get(entities)).toEqual([act]);
 });
 
-it.each([204, 404])('removes the act and scenes on %i even when refresh fails', async status => {
+it.each([204, 404])('removes only what the %i confirms when refresh fails', async status => {
 	let attempts = 0;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method === 'DELETE') {
@@ -143,7 +143,7 @@ it.each([204, 404])('removes the act and scenes on %i even when refresh fails', 
 		expect(get(entities)).toHaveLength(2);
 		await fireEvent.click(within(question()).getByRole('button', { name: /Delete|Try again/ }));
 	}
-	expect(get(entities)).toEqual([]);
+	expect(get(entities)).toEqual(status === 404 ? [scene('River')] : []);
 	expect(onClose).toHaveBeenCalledOnce();
 	expect(screen.queryByRole('dialog')).toBeNull();
 });

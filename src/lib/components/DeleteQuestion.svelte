@@ -63,7 +63,7 @@
 				return 'changed';
 			}
 			if (!res.ok && res.status !== 404) return 'present';
-			void entities.confirmRemoval(id, type, { scenes: ids, moveTo: target });
+			void entities.confirmRemoval(id, type, res.ok ? { scenes: ids, moveTo: target } : {});
 		}
 		if (cancel?.isConnected) onDeleted();
 		return 'deleted';
