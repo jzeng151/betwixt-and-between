@@ -221,28 +221,40 @@ it('keeps the scene draft after batch rejection, then saves every name once desp
 		.toEqual(['Clue', 'Reveal']);
 });
 
-it.each([['Setup', 'a', 's1,s2'], ['Return', 'b', '']])(
-	'guards deletion of %s with the original scene list and requires fresh confirmation after a conflict',
-	async (name, id, expected) => {
-		const view = await openTimeline();
+it.each([
+	['Setup', 'a', 's1,s2', 'added', 'b'],
+	['Setup', 'a', 's1,s2', 'added', null],
+	['Setup', 'a', 's1,s2', 'moved', null],
+	['Return', 'b', '', 'added', null],
+	['Return', 'b', '', 'moved', null]
+] as const)(
+	'guards deletion of %s (%s) with scenes [%s] when a scene is %s in another tab (move target: %s)',
+	async (name, id, expected, change, target) => {
+		const incoming = { id: 'new', type: 'Scene', name: 'New', parentId: id };
+		const other = id === 'a' ? 'b' : 'a';
+		let list = change === 'moved' ? [...entries, { ...incoming, parentId: other }] : entries;
 		const message = 'The scenes in this act have changed. Nothing was deleted. Review the act and try again.';
 		const deletes: URLSearchParams[] = [];
-		const fresh = [...entries, { id: 'new', type: 'Scene', name: 'New', parentId: id }];
 		vi.stubGlobal('fetch', vi.fn(async (url, options) => {
 			if (options?.method === 'DELETE') {
 				deletes.push(new URL(url, 'http://localhost').searchParams);
 				return Response.json({ message }, { status: 409 });
 			}
-			return Response.json(url === '/api/entities' ? fresh : ranges);
+			return Response.json(url === '/api/entities' ? list : ranges);
 		}));
+		const view = await openTimeline();
+		const row = (act: string) => view.container.querySelector(`[data-act-id="${act}"]`);
+		if (change === 'moved') expect(row(other)).toHaveTextContent('New');
 		await fireEvent.click(view.getByRole('button', { name: `Delete ${name}` }));
+		if (expected && !target) await fireEvent.click(view.getByText('Delete scenes too'));
 		// A background entity refresh must not silently authorize deleting the new scene.
+		list = [...entries, incoming];
 		await entities.load({ fresh: true });
-		await view.findByText('New');
+		await waitFor(() => expect(row(id)).toHaveTextContent('New'));
 		const confirm = () => view.getByRole('button', { name: 'Delete' });
 		await fireEvent.click(confirm());
 		expect(deletes[0].get('expectedSceneIds')).toBe(expected);
-		expect(deletes[0].get('moveScenesTo')).toBe(id === 'a' ? 'b' : null);
+		expect(deletes[0].get('moveScenesTo')).toBe(target);
 		expect(await view.findByRole('alert')).toHaveTextContent(message);
 		await waitFor(() => expect(confirm()).toBeEnabled());
 		expect(view.container.querySelector('.reparent-label')).toHaveTextContent(id === 'a' ? 'Move 3 scenes' : 'Move 1 scene');

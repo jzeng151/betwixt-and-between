@@ -791,7 +791,7 @@
 			onclick={(e) => {
 				/* Don't hijack clicks on inner buttons, inputs, textareas, the drag grip, or width-resize handle. */
 				const t = e.target as HTMLElement;
-				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle')) return;
+				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle, .delete-confirm')) return;
 				onSelectAct?.(act.id);
 			}}
 		>

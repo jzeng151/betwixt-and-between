@@ -42,6 +42,26 @@ describe('ActsHeader keyboard controls', () => {
 		expect(slider).toHaveAttribute('aria-valuemax', '90');
 	});
 
+	it('selects Delete scenes too by its label without opening the act behind the prompt', async () => {
+		const acts = [
+			{ id: 'a', type: 'Act', name: 'Setup' },
+			{ id: 'b', type: 'Act', name: 'Return' }
+		] as Entity[];
+		const scene = { id: 's', type: 'Scene', name: 'Opening', parentId: 'a' } as Entity;
+		const onSelectAct = vi.fn();
+		const view = render(ActsHeader, {
+			props: { acts, scenesByActId: new Map([['a', [scene]]]), onSelectAct }
+		});
+
+		await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+		await fireEvent.click(view.getByText('Delete scenes too'));
+		expect(view.getByRole('radio', { name: 'Delete scenes too' })).toBeChecked();
+		expect(onSelectAct).not.toHaveBeenCalled();
+		await fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(view.getByRole('button', { name: 'Setup' }));
+		expect(onSelectAct).toHaveBeenCalledWith('a');
+	});
+
 	it('serializes repeated act and scene moves from their requested positions', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
