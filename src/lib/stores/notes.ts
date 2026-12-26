@@ -35,12 +35,15 @@ function createNotesStore() {
 	const entryVersions = new Map<string, number>();
 	let version = 0;
 	let entryLoadRequest = 0;
+	let fullLoad = 0;
+	const folderLoads = new Map<string, number>();
+	const loadedFolders = new Map<string, number>();
 	const entriesLoaded = writable(false);
 	const entryRevision = writable(0);
 
 	function invalidateEntries() {
 		entriesLoaded.set(false);
-		++entryLoadRequest;
+		fullLoad = ++entryLoadRequest;
 		entryRevision.update((n) => n + 1);
 	}
 
@@ -224,14 +227,17 @@ function createNotesStore() {
 
 	async function loadEntries(folderId?: string): Promise<void> {
 		const request = ++entryLoadRequest;
+		if (folderId) folderLoads.set(folderId, request);
+		else fullLoad = request;
+		const outdated = () => request < fullLoad || (folderId && folderLoads.get(folderId) !== request);
 		await Promise.all(saving.values());
-		if (request !== entryLoadRequest) return;
+		if (outdated()) return;
 		const startedVersion = version;
 		const url = folderId ? `/api/notes/entries?folderId=${folderId}` : '/api/notes/entries';
 		const res = await storyFetch(url);
 		if (!res.ok) throw new Error('Failed to load entries');
 		const data = await res.json();
-		if (request !== entryLoadRequest) return;
+		if (outdated()) return;
 		let mapped: NoteEntry[] = data.map((r: Record<string, unknown>) => ({
 			id: r.id as string,
 			name: r.name as string,
@@ -242,6 +248,14 @@ function createNotesStore() {
 		// The editor overlays only dirty fields. Keep an older row only if its draft
 		// would disappear entirely, or if a write finished during this read.
 		mapped = mapped.filter((entry) => (entryVersions.get(entry.id) ?? 0) <= startedVersion);
+		// A newer folder read replaces only its slice, not the rest of a full list.
+		if (folderId) loadedFolders.set(folderId, request);
+		else {
+			const newer = (entry: NoteEntry) => (loadedFolders.get(entry.folderId ?? '') ?? 0) > request;
+			const keep = get(entries).filter(newer);
+			const ids = new Set(keep.map((entry) => entry.id));
+			mapped = [...mapped.filter((entry) => !newer(entry) && !ids.has(entry.id)), ...keep];
+		}
 		const loaded = new Set(mapped.map((entry) => entry.id));
 		if (!folderId) {
 			for (const id of drafts.keys()) {

@@ -684,3 +684,20 @@ it('keeps the draft if the saved choice cannot be verified or has changed again'
   await fireEvent.click(ui.getByText('Use saved text'));
   await waitFor(() => expect(editor).toHaveValue('Yet another version'));
 });
+
+it('keeps Drafts when the first full read finishes after selecting empty Research', async () => {
+  const loads = vi.spyOn(notesStore, 'loadEntries');
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  let release!: (r: Response) => void;
+  vi.mocked(fetch).mockImplementation((url, init) => String(url) === '/api/notes/entries'
+    ? new Promise<Response>(resolve => { release = resolve; }) : normal(url, init));
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Research'));
+  await loads.mock.results[1].value;
+  release(Response.json([saved]));
+  await loads.mock.results[0].value;
+  expect.soft(get(notesStore.entries).map(row => row.id)).toEqual(['note']);
+  await fireEvent.contextMenu(ui.getByText('Drafts'));
+  await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
+  expect(await ui.findByText('Delete "Drafts" and the 1 note inside?')).toBeVisible();
+});
