@@ -30,6 +30,8 @@ import {
 	getCacheError,
 	versionError,
 	getStoredOwner,
+	startingOwner,
+	acceptPreferences,
 	preferenceWriter as _userId
 } from './preferences-store.js';
 import { deepMerge, applyUnset, isPlainObject, diffFromBase } from '../preferences-merge.js';
@@ -385,16 +387,10 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	hasHydratedOnce = true; // a real server blob has now reconciled — switch/create are safe
 	const cacheError = getCacheError();
 	versionError.set(cacheError);
-	// User-scoped cache (codex P1): the store boots from the single global
-	// localStorage key BEFORE the request identifies who is signed in, so on a
-	// shared browser the *previous* user's prefs are sitting in the store. Compare
-	// the cache's recorded owner (set on a prior hydrate) to the signed-in user
-	// the server just told us. A positively-different owner means this cache is
-	// someone else's — we must neither reconcile it into this account nor display
-	// it. Unknown ids (no userId in the response, e.g. deploy skew) fall back to
-	// the prior, un-scoped behavior rather than wrongly discarding.
+	// Identify the in-memory copy before changing writers. Another tab can
+	// already have handed the browser copy to the incoming account.
+	const storedOwner = get(_userId) ?? startingOwner ?? getStoredOwner();
 	_userId.set(currentUserId);
-	const storedOwner = getStoredOwner();
 	const foreignCache = currentUserId != null && storedOwner != null && storedOwner !== currentUserId;
 
 	// First-login reconcile (codex): a freshly lazy-created server row
@@ -426,14 +422,14 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		accumulate({ set: { ...delta, schemaVersion: PREFERENCES_CODE_MAX_VERSION }, unset: [] });
 	}
 
-	if (foreignCache && !sameWriter) {
+	if (foreignCache) {
 		// Discard the other user's local store entirely, INCLUDING any pending edits
 		// the new user made before the GET resolved (Settings can render during that
 		// window, and a reset/swatch click there was computed against the foreign
 		// values). Keeping them would write the previous user's prefs into this
 		// account. Drop pending and take the migrated server base only (codex).
 		pending = { set: {}, unset: [] };
-		preferences.set(merged);
+		acceptPreferences({ ...merged, editor: { ...PREFERENCES_DEFAULTS.editor } });
 	} else {
 		// Re-apply un-synced local edits onto the fresh server base. `editor` prefs
 		// are local-only by design (Settings writes them via setPreference, never
@@ -442,7 +438,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		// reset back to localStorage via the store subscription. Preserve the local
 		// editor branch across hydrate (codex).
 		const localEditor = get(preferences).editor;
-		preferences.set({ ...reapplyOntoBase(merged), editor: localEditor });
+		acceptPreferences({ ...reapplyOntoBase(merged), editor: localEditor });
 	}
 
 	hydrating = false;

@@ -162,14 +162,14 @@ async function writers(scenario = '') {
 	};
 	vi.stubGlobal('fetch', request);
 	return { a, b, request, active, original, untouched, reads, changedList, event,
-		get user() { return user; }, set user(value) { user = value; },
+		get user() { return user; }, set user(value: typeof a | null) { user = value; },
 		set switchOnList(value: boolean) { switchOnList = value; },
 		set omitWriter(value: boolean) { omitWriter = value; }
 	};
 }
 
 // Recreate the document's module singletons, but keep the browser storage and database.
-async function freshTab(request: typeof fetch) {
+async function freshTab(request: typeof fetch, hydrate = false) {
 	vi.resetModules();
 	const tab = await import('$lib/os/preferences-sync.js');
 	const store = await import('$lib/os/preferences-store.js');
@@ -177,12 +177,19 @@ async function freshTab(request: typeof fetch) {
 	const { mount, flushSync, unmount } = await import('svelte');
 	tab.__setFetchForTesting(request);
 	tab.__setDebounceForTesting(100_000);
+	if (hydrate) await tab.hydratePreferences();
 	const target = document.body.appendChild(document.createElement('div'));
 	const app = mount(App, { target });
 	flushSync();
 	const ui = within(target);
-	const close = () => { if (target.isConnected) { unmount(app); target.remove(); tab.__resetSyncForTesting(); } };
+	const close = () => {
+		if (!target.isConnected) return;
+		void unmount(app);
+		target.remove();
+		tab.__resetSyncForTesting();
+	};
 	onTestFinished(close);
+	// Finish both mount requests before another tab can switch accounts or close the database.
 	await ui.findByText(/Orchid notes|Sea notes/);
 	await ui.findByText(/Profile: (First|Second) draft/);
 	return { tab, store, ui, fireEvent, close };
@@ -190,8 +197,7 @@ async function freshTab(request: typeof fetch) {
 
 it.each(['slow', 'offline'])('%s first read keeps both changes for the starting owner on reload', async (failure) => {
 	const { request, original, active, a } = await writers();
-	const online = await freshTab(request);
-	await online.tab.hydratePreferences();
+	await freshTab(request, true);
 	expect(localStorage.getItem('btw:preferences:owner')).toBe(a.id);
 	let release!: () => void;
 	const delay = new Promise<void>((resolve) => { release = resolve; });
@@ -215,6 +221,58 @@ it.each(['slow', 'offline'])('%s first read keeps both changes for the starting 
 	expect(await active(a)).toEqual(original);
 }, 20_000);
 
+it.each(['before sign-in', 'after handover'])('an offline tab cannot import its pending changes into another account: %s', async (when) => {
+	const session = await writers();
+	const { request, a, b, active, original, untouched } = session;
+	const key = 'btw:preferences';
+	const first = await freshTab(request, true);
+	first.close();
+	const offline = await freshTab(async () => { throw new Error('offline'); });
+	await offline.tab.hydratePreferences();
+	await offline.fireEvent.change(offline.ui.getByLabelText('Accent Color'), { target: { value: '#ab45cd' } });
+	await offline.fireEvent.click(offline.ui.getByRole('button', { name: 'Editor' }));
+	await offline.fireEvent.click(offline.ui.getByRole('checkbox', { name: /link preview/i }));
+	expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ appearance: { accentColor: '#ab45cd' }, editor: { linkPreviewEnabled: false } });
+	session.user = b;
+	if (when === 'after handover') {
+		const second = await freshTab(request, true);
+		expect(second.ui.getByLabelText('Accent Color')).toHaveValue('#222222');
+		await second.fireEvent.click(second.ui.getByRole('button', { name: 'Editor' }));
+		expect(second.ui.getByRole('checkbox', { name: /link preview/i })).toBeChecked();
+		const copy = localStorage.getItem(key);
+		offline.tab.applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+		expect.soft(localStorage.getItem(key)).toBe(copy);
+		second.close();
+	}
+	offline.tab.__setFetchForTesting(request);
+	await offline.tab.hydratePreferences();
+	await offline.tab.flushPendingPreferences();
+	expect(await active(b)).toEqual(untouched);
+	expect(await active(a)).toEqual(original);
+	expect(localStorage.getItem(`${key}:owner`)).toBe(b.id);
+	expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ appearance: { accentColor: '#222222', theme: 'dark' }, editor: { linkPreviewEnabled: true } });
+}, 20_000);
+
+it.each(['owner', 'payload'])('a refused %s write during handover does not relabel the previous settings', async (failure) => {
+	const session = await writers();
+	const first = await freshTab(session.request, true);
+	first.close();
+	const copy = localStorage.getItem('btw:preferences');
+	const set = Storage.prototype.setItem;
+	const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+		if (key === (failure === 'owner' ? 'btw:preferences:owner' : 'btw:preferences')) throw new Error('quota');
+		set.call(this, key, value);
+	});
+	try {
+		session.user = session.b;
+		const second = await freshTab(session.request, true);
+		expect(second.ui.getByLabelText('Accent Color')).toHaveValue('#222222');
+		expect(localStorage.getItem('btw:preferences:owner')).toBe(session.a.id);
+		expect(localStorage.getItem('btw:preferences')).toBe(copy);
+		expect(second.ui.getByRole('alert')).toHaveTextContent(/could not save/i);
+	} finally { spy.mockRestore(); }
+}, 20_000);
+
 it.each([
 	'retry', 'discard', 'switch on discard', 'reopen', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
 ])('keeps the waiting writer separate in the default workspace: %s', async (scenario) => {
@@ -225,24 +283,6 @@ it.each([
 	const key = 'btw:preferences';
 	const owner = `${key}:owner`;
 	let otherCopy: string | null = null;
-	if (scenario === 'discard' || scenario === 'retry') {
-		// Capture the second tab's real local-only edit for replay after A has loaded.
-		session.user = b;
-		await sync.hydratePreferences();
-		render(Settings);
-		await screen.findByText('Sea notes');
-		await fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
-		await fireEvent.click(screen.getByRole('checkbox', { name: /link preview/i }));
-		otherCopy = localStorage.getItem(key);
-		expect(localStorage.getItem(owner)).toBe(b.id);
-		expect(JSON.parse(otherCopy!)).toMatchObject({ editor: { linkPreviewEnabled: false }, appearance: { accentColor: '#222222' } });
-		cleanup();
-		sync.__resetSyncForTesting();
-		localStorage.removeItem(key);
-		localStorage.removeItem(owner);
-		__reloadFromStorageForTesting();
-		session.user = a;
-	}
 	await sync.hydratePreferences();
 	render(Settings);
 	await screen.findByText('Profile: First draft');
@@ -251,9 +291,16 @@ it.each([
 	if (changedList || scenario === 'deleted then restored' || scenario === 'switch on discard') {
 		await profiles.POST(event(a, { name: 'Other' }));
 	} else session.user = b;
-	if (otherCopy) {
-		localStorage.setItem(key, otherCopy);
-		localStorage.setItem(owner, b.id);
+	if (scenario === 'discard' || scenario === 'retry') {
+		expect(localStorage.getItem(owner)).toBe(a.id);
+		const second = await freshTab(request, true);
+		await second.fireEvent.click(second.ui.getByRole('button', { name: 'Editor' }));
+		await second.fireEvent.click(second.ui.getByRole('checkbox', { name: /link preview/i }));
+		otherCopy = localStorage.getItem(key);
+		expect.soft(localStorage.getItem(owner)).toBe(b.id);
+		expect.soft(JSON.parse(otherCopy!)).toMatchObject({ editor: { linkPreviewEnabled: false }, appearance: { accentColor: '#222222' } });
+		second.close();
+		reads.length = 0;
 	}
 	await fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
 	if (otherCopy) expect.soft(localStorage.getItem(key)).toBe(otherCopy);
@@ -291,7 +338,7 @@ it.each([
 	if (scenario === 'discard') {
 		// A cancelled navigation leaves the same document alive, still locked to A.
 		const reload = vi.fn();
-		vi.stubGlobal('location', { href: location.href, reload });
+		vi.stubGlobal('location', { ...location, reload });
 		await click('Discard my change');
 		expect(screen.queryByText('Orchid notes')).toBeNull();
 		expect(reload).toHaveBeenCalledOnce();
@@ -302,16 +349,14 @@ it.each([
 		await click('Discard my change');
 		expect(reload).toHaveBeenCalledTimes(2);
 		cleanup();
-		sync.__resetSyncForTesting();
-		__reloadFromStorageForTesting();
-		await sync.hydratePreferences();
-		render(Settings);
+		const reloaded = await freshTab(request, true);
+		expect(get(reloaded.tab.profileConflict)).toBeNull();
 		await screen.findByText('Sea notes');
 		expect(screen.queryByText('Orchid notes')).toBeNull();
 		await screen.findByText('Profile: Second draft');
 		expect(screen.getByLabelText('Accent Color')).toHaveValue('#222222');
 		expect(screen.getByRole('radio', { name: 'Dark' })).toBeChecked();
-		expect(get(preferences).graph.showGhostTrails).toBe(false);
+		expect(get(reloaded.store.preferences).graph.showGhostTrails).toBe(false);
 		await fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
 		expect(screen.getByRole('checkbox', { name: /link preview/i })).not.toBeChecked();
 	} else {
@@ -331,10 +376,11 @@ it.each([
 		}
 		expect(await active(a)).toMatchObject({ profileId: original.profileId, data: { appearance: { theme: 'light' }, graph: { showGhostTrails: true } } });
 	}
-	expect(get(sync.profileConflict)).toBeNull();
+	if (scenario !== 'discard') expect(get(sync.profileConflict)).toBeNull();
 	if (otherCopy) {
-		expect.soft(localStorage.getItem(owner)).toBe(b.id);
-		expect(localStorage.getItem(key)).toBe(otherCopy);
+		expect(localStorage.getItem(owner)).toBe(scenario === 'discard' ? b.id : a.id);
+		if (scenario === 'discard') expect(localStorage.getItem(key)).toBe(otherCopy);
+		else expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ appearance: { theme: 'light', accentColor: '#111111' } });
 	}
 	if (scenario !== 'discard') expect(screen.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
 	expect(await active(b)).toEqual(untouched);

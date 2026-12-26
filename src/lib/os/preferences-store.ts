@@ -153,6 +153,13 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 export const startingOwner = getStoredOwner();
 export const preferenceWriter = writable<string | null>(null);
 
+// Only the accepted server snapshot can take over another tab's copy.
+let accepted: Preferences | null = null;
+export function acceptPreferences(value: Preferences) {
+	accepted = get(preferenceWriter) ? value : null;
+	try { preferences.set(value); } finally { accepted = null; }
+}
+
 /** Parse JSON without throwing. Returns null on any failure. */
 function safeParse(raw: string | null): unknown {
 	if (raw == null) return null;
@@ -236,15 +243,22 @@ export function saveToStorage(
 		if (getCacheError(storage)) return;
 		const writer = get(preferenceWriter) ?? startingOwner;
 		const owner = storage.getItem(OWNER_KEY);
-		if (owner !== null && owner !== writer) return;
+		if (owner !== null && owner !== writer && prefs !== accepted) return;
 		const raw = storage.getItem(STORAGE_KEY);
 		const parsed = safeParse(raw);
 		if (raw !== null && !isPlainObject(parsed)) {
 			const backup = `${STORAGE_KEY}:unreadable`;
 			if (storage.getItem(backup) === null) storage.setItem(backup, raw);
 		}
-		storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-		if (writer && owner === null) storage.setItem(OWNER_KEY, writer);
+		if (writer && owner !== writer) storage.setItem(OWNER_KEY, writer);
+		try { storage.setItem(STORAGE_KEY, JSON.stringify(prefs)); }
+		catch (error) {
+			if (writer && owner !== writer) {
+				if (owner === null) storage.removeItem?.(OWNER_KEY);
+				else storage.setItem(OWNER_KEY, owner);
+			}
+			throw error;
+		}
 		storageWarning.set(null);
 	} catch {
 		storageWarning.set(saveWarning);
