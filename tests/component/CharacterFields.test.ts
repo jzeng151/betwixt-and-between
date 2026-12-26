@@ -82,7 +82,7 @@ it.each([true, false])('moving focus to Cancel leaves Motivation unsaved until l
 	expect(button).toHaveFocus();
 	if (cancel) {
 		await fireEvent.click(button);
-		await fireEvent.click(ui.getByRole('button', { name: 'Edit' }));
+		await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 		expect(ui.getByLabelText('Motivation')).toHaveValue('');
 		expect(patches).toEqual([]);
 	} else {
@@ -100,7 +100,7 @@ it('Escape in Motivation cancels editing without submitting the focused value', 
 	motivation.focus();
 	await fireEvent.input(motivation, { target: { value: 'Do not save' } });
 	await fireEvent.keyDown(motivation, { key: 'Escape' });
-	await fireEvent.click(ui.getByRole('button', { name: 'Edit' }));
+	await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 	expect(ui.getByLabelText('Motivation')).toHaveValue('');
 	expect(patches).toEqual([]);
 });
@@ -145,7 +145,7 @@ it.each(['pending', 'saved', 'retry'])('Cancel restores the starting values afte
 	expect(saved.motivation).toBe('Find home');
 	expect(get(entities)[0].data.motivation).toBe('Find home');
 	expect(ui.queryByRole('alert')).toBeNull();
-	await fireEvent.click(ui.getByRole('button', { name: 'Edit' }));
+	await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 	expect(ui.getByLabelText('Motivation')).toHaveValue('Find home');
 });
 
@@ -176,7 +176,7 @@ it('Done establishes the next Cancel baseline without undoing an unrelated field
 	respond(true);
 	await flushPendingWrites();
 	await fireEvent.click(ui.getByRole('button', { name: 'Done editing' }));
-	await fireEvent.click(ui.getByRole('button', { name: 'Edit' }));
+	await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 	const next = ui.getByPlaceholderText('Affiliation');
 	next.focus();
 	await fireEvent.input(next, { target: { value: 'Legion' } });

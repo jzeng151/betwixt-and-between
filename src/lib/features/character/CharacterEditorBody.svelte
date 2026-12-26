@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { characterSession } from './character-session.js';
 	import { untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { entityForm } from '$lib/util/pending-commit.js';
@@ -14,8 +15,9 @@
 	interface Props {
 		entityId: string;
 		readOnly?: boolean;
+		session: ReturnType<typeof characterSession>;
 	}
-	const { entityId, readOnly = false }: Props = $props();
+	const { entityId, readOnly = false, session }: Props = $props();
 	const motivationId = $props.id();
 
 	const entity = $derived($entities.find(e => e.id === entityId));
@@ -34,59 +36,53 @@
 		});
 	});
 	const failed = $derived(keys.some(key => form.field(key).failed));
-	let panel = $state<HTMLDivElement>();
 	let iconPickerOpen = $state(false);
 	let saveError = $state('');
 	let notice = $state('');
 	let undoFailed = $state(false);
-	let cancelling = false;
-	let cancelButton: HTMLButtonElement | null;
+	let cancelling: Promise<void | string> | undefined;
 
-	// The two hosts own Done and Cancel. Delay their switch to view mode for
-	// Cancel only, so typing can continue while the saved version is checked.
 	$effect(() => {
-		if (!editing || !panel) return;
+		if (!editing) return;
 		const current = form;
-		const cancel = draft ? null : panel.closest('[data-entity-id]')?.querySelector<HTMLButtonElement>('.mode-cancel');
-		cancelButton = cancel ?? null;
 		notice = saveError = '';
-		undoFailed = cancelling = iconPickerOpen = false;
-		let finished = false;
-		async function undo(event: Event) {
-			if (finished) return;
-			event.stopImmediatePropagation();
-			if (cancelling) return;
-			cancelling = true;
-			undoFailed = false;
-			try {
-				const message = await current.cancel();
-				if (current !== form) return;
-				notice = message ?? '';
-				if (keys.some(key => current.field(key).owned)) return;
-				finished = true;
-				cancel?.click();
-			} catch {
-				if (current === form) undoFailed = true;
-			} finally {
-				if (current === form) cancelling = false;
+		undoFailed = iconPickerOpen = false;
+		cancelling = undefined;
+		session.finish = async cancel => {
+			if (cancel && !cancelling) {
+				undoFailed = false;
+				cancelling = current.cancel();
 			}
-		}
-		cancel?.addEventListener('click', undo);
+			if (cancelling) {
+				try {
+					const message = await cancelling;
+					if (current !== form) return false;
+					notice = message ?? '';
+				} catch {
+					if (current === form) undoFailed = true;
+					return false;
+				} finally {
+					if (current === form) cancelling = undefined;
+				}
+			}
+			return !undoFailed && (!cancel || !keys.some(key => current.field(key).owned));
+		};
 		return () => {
-			cancel?.removeEventListener('click', undo);
-			if (!finished && !cancelling) current.save();
+			session.finish = undefined;
+			if (!cancelling) current.save();
 		};
 	});
 
 	function onTextKeydown(event: KeyboardEvent) {
-		if (event.key !== 'Escape' || event.isComposing || !cancelButton) return;
+		if (event.key !== 'Escape' || event.isComposing || draft) return;
 		event.preventDefault();
 		event.stopPropagation();
-		cancelButton.click();
+		session.cancel();
 	}
 
 	async function saveAll(event?: Event) {
 		if (readOnly || cancelling) return;
+		const cancelButton = session.button;
 		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
 			const current = form;
 			cancelButton.addEventListener('blur', () => {
@@ -119,7 +115,7 @@
 </script>
 
 {#if entity}
-	<div bind:this={panel} class="char-detail" class:view-mode={readOnly}>
+	<div class="char-detail" class:view-mode={readOnly}>
 		<CharacterHeader
 			entityName={entity.name}
 			avatar={String(data.avatar ?? '')}
@@ -144,7 +140,7 @@
 
 		{#if undoFailed}
 			<p class="save-error" role="alert">Couldn't restore your original character details.
-				<button type="button" onclick={() => cancelButton?.click()}>Retry restore</button>
+				<button type="button" onclick={session.cancel}>Retry restore</button>
 			</p>
 		{:else if notice}<p role="status">{notice}</p>{/if}
 		{#each appearance.values() as attempt}

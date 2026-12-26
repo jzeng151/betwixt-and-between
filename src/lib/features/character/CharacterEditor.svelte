@@ -10,6 +10,7 @@
   import { windowStore } from '$lib/os/windows-store.js';
   import { entityField } from '$lib/util/pending-commit.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
+  import { characterSession } from './character-session.js';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
   // Characters now route to the unified 'entity-detail' window (Issue 19A,
@@ -155,25 +156,11 @@
     }
   });
 
-  // Prevent focus moving on press; the body handles undo on activation.
-  function cancelEdit() {
+  const session = characterSession(() => {
     confirmingDelete = false;
     deleteError = '';
     mode = 'view';
-  }
-
-  function toggleMode() {
-    if (mode === 'view') {
-      mode = 'edit';
-    } else {
-      // Going edit → view also clears any local confirmation state. The
-      // body resets its own transient pickers via its readOnly-transition
-      // $effect.
-      confirmingDelete = false;
-      deleteError = '';
-      mode = 'view';
-    }
-  }
+  });
 
   let confirmingDelete = $state(false);
   let deleting = $state(false);
@@ -309,20 +296,21 @@
 
 {:else}
   <!-- ── Detail mode ── -->
-  <div class="char-detail" data-entity-id={entity.id} class:view-mode={mode === 'view'}>
+  <div class="char-detail" oninputcapture={session.typed} data-entity-id={entity.id} class:view-mode={mode === 'view'}>
     <div class="mode-row">
       {#if mode === 'edit'}
         <button
           type="button"
           class="mode-cancel"
           onmousedown={(event) => event.preventDefault()}
-          onclick={cancelEdit}
+          use:session.mount
+          onclick={session.cancel}
         >Cancel</button>
       {/if}
       <button
         type="button"
         class="mode-toggle"
-        onclick={toggleMode}
+        onclick={() => mode === 'view' ? mode = 'edit' : session.done()}
       >{mode === 'view' ? 'Edit' : 'Done'}</button>
     </div>
 
@@ -345,7 +333,7 @@
       </p>
     {/if}
 
-    <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
+    <CharacterEditorBody {session} {entityId} readOnly={mode === 'view'} />
 
     <div class="detail-footer">
       {#if confirmingDelete}

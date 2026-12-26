@@ -62,8 +62,8 @@ afterEach(async () => {
 	vi.unstubAllGlobals();
 });
 
-function open() {
-	const view = render(EntryWindow, { entityId: id });
+function open(entityId = id) {
+	const view = render(EntryWindow, { entityId });
 	return { ...view, ...within(view.container) };
 }
 
@@ -363,6 +363,99 @@ it('rejects malformed field lists and validates the merged data before committin
 		await expect(PATCH(event(body))).rejects.toMatchObject({ status: 400 });
 		expect(await saved()).toEqual(before);
 	}
+});
+
+async function holdCancel(view: ReturnType<typeof open>) {
+	await type(view.getByLabelText('Motivation'), 'Before Cancel');
+	await flushPendingWrites();
+	const written = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, body) => {
+		const result = await PATCH(event(body, key));
+		written.resolve();
+		await reply.promise;
+		return result;
+	});
+	await fireEvent.click(view.getByText('Cancel'));
+	await written.promise;
+	return reply.resolve;
+}
+
+it.each(['Motivation', 'name'])('a delayed Cancel in Cass does not send Escape to Dave’s %s', async field => {
+	const dave = await (await POST(event({ type: 'Character', name: 'Dave', data: {} }))).json();
+	await entities.load();
+	const a = open(), b = open(dave.id);
+	const release = await holdCancel(a);
+	const input = field === 'name' ? b.container.querySelector<HTMLInputElement>('.inline-edit-input')! : b.getByLabelText(field);
+	const keydown = vi.fn();
+	input.addEventListener('keydown', keydown);
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Keep in Dave' } });
+	release();
+	await flushPendingWrites();
+	await a.findByText('Edit');
+	expect.soft(input).toHaveValue('Keep in Dave');
+	expect(keydown).not.toHaveBeenCalled();
+	input.blur();
+	await flushPendingWrites();
+	const row = await (await GET(event(undefined, dave.id))).json();
+	expect(field === 'name' ? row.name : row.data.motivation).toBe('Keep in Dave');
+});
+
+it('Cancel keeps this window editing when the name changes during the restore', async () => {
+	const view = open();
+	const release = await holdCancel(view);
+	const input = view.container.querySelector<HTMLInputElement>('.inline-edit-input')!;
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'New Cass' } });
+	release();
+	await flushPendingWrites();
+	expect(input).toHaveFocus();
+	expect(input).toHaveValue('New Cass');
+	await fireEvent.click(view.getByText('Done'));
+	await flushPendingWrites();
+	expect((await saved()).name).toBe('New Cass');
+});
+
+it.each([false, true])('Done waits for a Motivation restore before saving a new snippet (refused: %s)', async refused => {
+	const view = open();
+	const release = await holdCancel(view);
+	const input = view.getByLabelText('Timeline snippet');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'New snippet' } });
+	if (refused) offline();
+	await fireEvent.click(view.getByText('Done'));
+	expect.soft(input).toBeInTheDocument();
+	release();
+	await view.findByText('Edit');
+	if (refused) {
+		await expect(flushPendingWrites()).rejects.toThrow();
+		await fireEvent.click(await view.findByText('Retry'));
+	}
+	await flushPendingWrites();
+	expect((await saved()).data).toMatchObject({ motivation: 'Home', notes: 'New snippet' });
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+it('keeps the newer Motivation available for comparison if Done meets a conflict after Cancel', async () => {
+	const view = open();
+	const release = await holdCancel(view);
+	const input = view.getByLabelText('Motivation');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'After Cancel' } });
+	await fireEvent.click(view.getByText('Done'));
+	expect.soft(input).toBeInTheDocument();
+	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Other tab' } }));
+	release();
+	await view.findByText('Edit');
+	await expect(flushPendingWrites()).rejects.toThrow();
+	await entities.load();
+	expect(view.getByText('After Cancel')).toBeVisible();
+	expect(view.getByLabelText('Saved text')).toHaveValue('Other tab');
+	expect((await saved()).data.motivation).toBe('Other tab');
+	await fireEvent.click(view.getByText('Save my draft'));
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('After Cancel');
+	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
 it('opens the saved Mira and note beside the revised draft after a lost Done response', async () => {

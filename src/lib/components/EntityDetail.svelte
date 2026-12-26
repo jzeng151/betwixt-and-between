@@ -43,6 +43,7 @@
 	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { openEntity } from '$lib/navigation.js';
 	import { relationships } from '$lib/stores/relationships.js';
+	import { characterSession } from '$lib/features/character/character-session.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
@@ -136,18 +137,17 @@
 		}
 	}
 
+	let host = $state<HTMLDivElement>();
+	const session = characterSession(() => mode = 'view');
 	function cancelEdit() {
-		// Dispatch Escape to the currently focused EditableField so its keydown
-		// handler resets draft → currentValue and blurs cleanly (no commit).
-		// Must run on mousedown — before the browser's natural focus-shift fires
-		// blur on the field, which would otherwise commit the draft.
+		// Cancel the focused inline field now, never when an async restore returns.
 		const el = document.activeElement;
-		if (el instanceof HTMLElement) {
+		if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && host?.contains(el) && !el.closest('.char-detail')) {
 			el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
 		}
+		if (entity?.type === 'Character') return session.cancel();
 		mode = 'view';
 	}
-
 
 	// Body textarea row count: shrink on small viewports so NotesSection
 	// stays in reach on phones (Pass 6 design decision). resize:vertical
@@ -218,6 +218,7 @@
 	let savedCharacterId = $state<string>();
 	async function finishEdit() {
 		if (!draft) {
+			if (mode === 'edit' && entity?.type === 'Character') return session.done();
 			mode = mode === 'view' ? 'edit' : 'view';
 			return;
 		}
@@ -297,7 +298,7 @@
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+	<div bind:this={host} oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
@@ -312,7 +313,7 @@
 					{#if mode === 'edit'}
 						<button
 							type="button"
-							class="mode-cancel"
+							class="mode-cancel" use:session.mount
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => draft ? onClose?.() : cancelEdit()}
 							disabled={deleting}
@@ -381,7 +382,7 @@
 		{:else if entity.type === 'Location'}
 			<LocationEditor entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Character'}
-			<CharacterWikiEditor entityId={entity.id} readOnly={mode === 'view'} />
+			<CharacterWikiEditor {session} entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Note'}
 			<!-- Note has no structured-fields editor branch — the universal
 			     Body section below covers Note's editing surface entirely
