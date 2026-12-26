@@ -6,7 +6,12 @@ import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { flushPendingWrites } from '$lib/stores/pending-writes.js';
-import { drainPendingCommit } from '$lib/util/pending-commit.js';
+import { notesStore } from '$lib/stores/notes.js';
+import { closeWorkspaces, startWorkspaceSession } from '$lib/workspace-session.js';
+import { registerDirtyField, unregisterDirtyField, drainPendingCommit } from '$lib/util/pending-commit.js';
+
+vi.mock(import('$lib/os/preferences-sync.js'), async original => ({ ...await original(), flushPendingPreferences: vi.fn() }));
+vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
 
 const writes: string[] = [];
 
@@ -26,9 +31,10 @@ beforeEach(async () => {
 	await Promise.all([entities.load(), relationships.load()]);
 });
 
-afterEach(() => {
+afterEach(async () => {
 	cleanup();
 	for (const win of get(windowStore)) windowStore.close(win.id);
+	await flushPendingWrites();
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
 });
@@ -49,18 +55,51 @@ it('does not recreate positions after closing a moved graph before the debounce 
 	expect(writes).toEqual(['PUT', 'DELETE']);
 });
 
-it('saves a moved card before sign-out if the window still exists at unmount', async () => {
+function workspace() {
+	vi.stubGlobal('navigator', { locks: {
+		request: (_name: string, ...args: any[]) => args.at(-1)({}),
+		query: async () => ({ held: [] })
+	} });
+	vi.stubGlobal('BroadcastChannel', class { close() {} postMessage() {} });
+	const stop = startWorkspaceSession();
+	const revoke = vi.fn(async () => {});
+	return { stop, revoke };
+}
+
+it.each(['text', 'notes', 'graph'])('sends a mounted graph move before sign-out and still waits for %s', async last => {
 	const windowId = windowStore.openFocusedGraph(['A']);
-	const view = render(FocusedGraph, { windowId });
+	const { release, sent } = holdFirstMove(windowId);
+	render(FocusedGraph, { windowId });
 	const card = await screen.findByRole('button', { name: /Open A/ });
 	vi.useFakeTimers();
 	await fireEvent.keyDown(card, { key: 'ArrowRight' });
-	view.unmount();
-	await drainPendingCommit(true);
-	await flushPendingWrites();
-	expect(writes).toEqual(['PUT']);
-	await vi.runAllTimersAsync();
-	expect(writes).toEqual(['PUT']);
+	const { stop, revoke } = workspace();
+	let finishText!: () => void, finishNotes!: () => void;
+	const field = { commitNow: () => new Promise<void>(resolve => { finishText = resolve; }) };
+	registerDirtyField(field);
+	const notes = vi.spyOn(notesStore, 'flushDrafts').mockImplementationOnce(() =>
+		new Promise<boolean>(resolve => { finishNotes = () => resolve(true); }));
+	const leaving = closeWorkspaces(revoke);
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sent).toEqual([328]);
+		expect(revoke).not.toHaveBeenCalled();
+		const saves = { graph: release, notes: finishNotes, text: finishText };
+		for (const [key, finish] of Object.entries(saves)) if (key !== last) finish();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(revoke).not.toHaveBeenCalled();
+		saves[last]();
+		await leaving;
+		expect(revoke).toHaveBeenCalledTimes(1);
+	} finally {
+		release();
+		finishText?.();
+		finishNotes?.();
+		unregisterDirtyField(field);
+		await leaving;
+		notes.mockRestore();
+		stop();
+	}
 });
 
 it('names the two-hop view and stops before a third connection', async () => {
