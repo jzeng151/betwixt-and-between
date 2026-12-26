@@ -118,6 +118,11 @@ test('keyboard deletion shows the focused button and asks before removing the no
     await remove.focus();
     await expect.soft(remove).toHaveCSS('opacity', '1');
     await remove.press('Enter');
+    await expect(remove).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press('Escape');
+    await expect(remove).toHaveAttribute('aria-expanded', 'false');
+    await expect(remove).toBeFocused();
+    await remove.press('Enter');
     await expect(notes.getByPlaceholder('Start writing...')).toHaveCount(0);
     const cancel = notes.getByRole('button', { name: 'Cancel' });
     await expect(cancel).toBeVisible();

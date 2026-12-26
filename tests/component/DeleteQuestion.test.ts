@@ -171,6 +171,29 @@ it.each([act, folder])('returns focus after Escape in the $name question', async
 	expect(deletes).toEqual([]);
 });
 
+it('asks before discarding a local draft note without sending a delete', async () => {
+	const deletes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') deletes.push(url);
+		return Response.json([]);
+	});
+	render(EntityDetail, { entityId: null, characterDraft: true });
+	await fireEvent.click(screen.getByText('+ Add note'));
+	const body = screen.getByPlaceholderText('Write the note…');
+	await fireEvent.input(body, { target: { value: 'A clue' } });
+	await fireEvent.blur(body);
+	const remove = screen.getByRole('button', { name: 'Remove note' });
+	await fireEvent.click(remove);
+	expect(question()).toHaveTextContent('draft');
+	expect(question()).not.toHaveTextContent('notebook');
+	await fireEvent.click(within(question()).getByText('Cancel'));
+	expect(body).toHaveValue('A clue');
+	await fireEvent.click(remove);
+	await confirm();
+	expect(screen.getByText('No notes yet.')).toBeVisible();
+	expect(deletes).toEqual([]);
+});
+
 it.each(['node', 'menu'])('checks which scenes the Story Graph %s will delete', async path => {
 	const deletes: string[] = [];
 	const rows = [act, scene('River')];

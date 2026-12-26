@@ -397,7 +397,7 @@
 		{#if mode !== 'view' && !draft}
 		<div class="entity-detail-footer">
 			{#if entity.type === 'Act' || (entity.type === 'Note' && entity.data.isFolder)}
-							<button type="button" class="btn-delete" onclick={() => questionFor = entity.id}>Delete {entity.type === 'Act' ? 'act' : 'folder'}</button>
+				<button type="button" class="btn-delete" onclick={() => questionFor = entity.id}>Delete {entity.type === 'Act' ? 'act' : 'folder'}</button>
 				{#if questionFor === entity.id}
 					<DeleteQuestion {entity} onCancel={() => questionFor = undefined} onDeleted={() => onClose?.()} />
 				{/if}
