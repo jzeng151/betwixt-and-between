@@ -17,6 +17,7 @@ import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js'
 import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import CharacterEditor from '$lib/features/character/CharacterEditor.svelte';
 import AccountSettings from '$lib/components/apps/AccountSettings.svelte';
+import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
 import EntryStoryPicker from './EntryStoryPicker.svelte';
 
@@ -564,6 +565,100 @@ function failUndo(reason: string) {
 	});
 	return { started: started.promise, release: reply.resolve };
 }
+
+it.each(['waiting', 'Retry', 'multiple fields'])('Cancel checks a lost submission: %s', async when => {
+	const view = open();
+	const gate = failUndo('lost after storing');
+	try {
+		if (when === 'multiple fields') await fireEvent.input(view.getByPlaceholderText('Affiliation'), { target: { value: 'Rebels' } });
+		await type(view.getByLabelText('Motivation'), 'First');
+		await gate.started;
+		expect((await saved()).data).toEqual({ motivation: 'First', affiliation: when === 'multiple fields' ? 'Rebels' : 'Guild' });
+		if (when !== 'waiting') {
+			gate.release();
+			await view.findByText('Retry');
+			await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('First'));
+		}
+		await fireEvent.click(view.getByText('Cancel'));
+	} finally { gate.release(); }
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data).toEqual({ motivation: 'Home', affiliation: 'Guild' });
+	expect(patch).toHaveBeenCalledTimes(2);
+});
+
+it.each(['lost before storing', 'lost after storing'])('Cancel joins a lost submission to the first save: %s', async reason => {
+	const view = await firstEdit();
+	failUndo(reason).release();
+	await type(view.getByLabelText('Motivation'), 'Second');
+	await view.findByText('Retry');
+	expect((await saved()).data.motivation).toBe(reason === 'lost before storing' ? 'First' : 'Second');
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect((await saved()).data.motivation).toBe('Home');
+	expect(view.queryByText(/changed elsewhere/i)).toBeNull();
+});
+
+it('Cancel warns when another tab has replaced a lost submission', async () => {
+	const view = open();
+	failUndo('lost after storing').release();
+	await type(view.getByLabelText('Motivation'), 'First');
+	await view.findByText('Retry');
+	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Theirs' } }));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.queryByText(/kept the newer text/i)).toBeVisible();
+	expect((await saved()).data.motivation).toBe('Theirs');
+	expect(patch).toHaveBeenCalledOnce();
+});
+
+it.each(['Cancel', 'Done'])('a failed check remembers the lost submission for %s', async action => {
+	const view = open();
+	failUndo(action === 'Done' ? 'lost before storing' : 'lost after storing').release();
+	await type(view.getByLabelText('Motivation'), 'First');
+	await view.findByText('Retry');
+	const check = vi.spyOn(entities, 'refreshAfterMutation').mockRejectedValueOnce(new TypeError('Offline'));
+	try {
+		await fireEvent.click(view.getByText('Cancel'));
+		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+		expect(view.getByText(undoWarning)).toBeVisible();
+		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('undo your changes to Cass')]);
+	} finally { check.mockRestore(); }
+	await fireEvent.click(view.getByText(action));
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data.motivation).toBe(action === 'Done' ? 'First' : 'Home');
+});
+
+it.each(['Wiki first', 'popout first'].flatMap(order => ['Retry', 'Cancel', 'closed'].map(action => ({ order, action }))))(
+	'Wiki Cancel respects the popout draft: $order, $action', async ({ order, action }) => {
+		async function editWiki() {
+			const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+			await fireEvent.click(wiki.getByText('Edit'));
+			return wiki;
+		}
+		const earlier = order === 'Wiki first' && await editWiki();
+		const popout = open();
+		offline();
+		await type(popout.getByLabelText('Motivation'), 'Island draft');
+		await popout.findByText('Retry');
+		await entities.refreshAfterMutation();
+		const wiki = earlier || await editWiki();
+		if (action === 'closed') popout.unmount();
+		const affiliation = wiki.getByPlaceholderText('Affiliation');
+		await fireEvent.input(affiliation, { target: { value: 'Rebels' } });
+		await fireEvent.keyDown(affiliation, { key: 'Escape' });
+		await wiki.findByText('Edit');
+		if (action !== 'closed') {
+			expect((popout.getByLabelText('Motivation') as HTMLTextAreaElement).value).toBe('Island draft');
+			expect(popout.getByText('Retry')).toBeVisible();
+			expect(requireSavedEntryDrafts).toThrow(/Cass.*motivation/);
+			await fireEvent.click(popout.getByText(action));
+		}
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: action === 'Retry' ? 'Island draft' : 'Home' });
+	}
+);
 
 async function failedCancel(reason: string) {
 	const view = await firstEdit();
