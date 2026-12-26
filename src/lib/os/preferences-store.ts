@@ -149,7 +149,8 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 	}
 }
 
-// Assigned by sync after a verified read. Never infer this tab's writer from another tab's cache.
+// Until sync verifies this tab's writer, only trust the owner at startup.
+export const startingOwner = getStoredOwner();
 export const preferenceWriter = writable<string | null>(null);
 
 /** Parse JSON without throwing. Returns null on any failure. */
@@ -233,7 +234,7 @@ export function saveToStorage(
 	}
 	try {
 		if (getCacheError(storage)) return;
-		const writer = get(preferenceWriter);
+		const writer = get(preferenceWriter) ?? startingOwner;
 		const owner = storage.getItem(OWNER_KEY);
 		if (owner !== null && owner !== writer) return;
 		const raw = storage.getItem(STORAGE_KEY);

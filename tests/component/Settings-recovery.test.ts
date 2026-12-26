@@ -1,8 +1,8 @@
 import { Blob } from 'node:buffer';
 import { isHttpError } from '@sveltejs/kit';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { get } from 'svelte/store';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import * as route from '../../src/routes/api/preferences/+server.js';
 import * as presets from '../../src/routes/api/preferences/presets/+server.js';
@@ -120,9 +120,7 @@ it.each(['Retry save', 'Discard my change'])('%s covers graph, window and preset
 
 const accountWarning = 'You are signed in with another account. Sign in again with the account that made this change, then retry.';
 
-it.each([
-	'retry', 'discard', 'switch on discard', 'reopen', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
-])('keeps the waiting writer separate in the default workspace: %s', async (scenario) => {
+async function writers(scenario = '') {
 	vi.stubGlobal('Blob', Blob);
 	const db = await createTestDb();
 	const a = await seedTestUser(db);
@@ -163,6 +161,65 @@ it.each([
 		}
 	};
 	vi.stubGlobal('fetch', request);
+	return { a, b, request, active, original, untouched, reads, changedList, event,
+		get user() { return user; }, set user(value) { user = value; },
+		set switchOnList(value: boolean) { switchOnList = value; },
+		set omitWriter(value: boolean) { omitWriter = value; }
+	};
+}
+
+// Recreate the document's module singletons, but keep the browser storage and database.
+async function freshTab(request: typeof fetch) {
+	vi.resetModules();
+	const tab = await import('$lib/os/preferences-sync.js');
+	const store = await import('$lib/os/preferences-store.js');
+	const { default: App } = await import('$lib/components/apps/Settings.svelte');
+	const { mount, flushSync, unmount } = await import('svelte');
+	tab.__setFetchForTesting(request);
+	tab.__setDebounceForTesting(100_000);
+	const target = document.body.appendChild(document.createElement('div'));
+	const app = mount(App, { target });
+	flushSync();
+	const ui = within(target);
+	const close = () => { if (target.isConnected) { unmount(app); target.remove(); tab.__resetSyncForTesting(); } };
+	onTestFinished(close);
+	await ui.findByText(/Orchid notes|Sea notes/);
+	await ui.findByText(/Profile: (First|Second) draft/);
+	return { tab, store, ui, fireEvent, close };
+}
+
+it.each(['slow', 'offline'])('%s first read keeps both changes for the starting owner on reload', async (failure) => {
+	const { request, original, active, a } = await writers();
+	const online = await freshTab(request);
+	await online.tab.hydratePreferences();
+	expect(localStorage.getItem('btw:preferences:owner')).toBe(a.id);
+	let release!: () => void;
+	const delay = new Promise<void>((resolve) => { release = resolve; });
+	const offline = await freshTab(async () => {
+		if (failure === 'slow') await delay;
+		throw new Error('offline');
+	});
+	const read = offline.tab.hydratePreferences();
+	if (failure === 'offline') await read;
+	await offline.fireEvent.change(offline.ui.getByLabelText('Accent Color'), { target: { value: '#ab45cd' } });
+	await offline.fireEvent.click(offline.ui.getByRole('button', { name: 'Editor' }));
+	await offline.fireEvent.click(offline.ui.getByRole('checkbox', { name: /link preview/i }));
+	release();
+	await read;
+	offline.close();
+	const next = await freshTab(request);
+	expect(next.store.preferences).not.toBe(offline.store.preferences);
+	expect.soft(next.ui.getByLabelText('Accent Color')).toHaveValue('#ab45cd');
+	await next.fireEvent.click(next.ui.getByRole('button', { name: 'Editor' }));
+	expect(next.ui.getByRole('checkbox', { name: /link preview/i })).not.toBeChecked();
+	expect(await active(a)).toEqual(original);
+}, 20_000);
+
+it.each([
+	'retry', 'discard', 'switch on discard', 'reopen', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
+])('keeps the waiting writer separate in the default workspace: %s', async (scenario) => {
+	const session = await writers(scenario);
+	const { a, b, request, active, original, untouched, reads, changedList, event } = session;
 	sync.__setFetchForTesting(request);
 	sync.__setDebounceForTesting(100_000);
 	const key = 'btw:preferences';
@@ -170,7 +227,7 @@ it.each([
 	let otherCopy: string | null = null;
 	if (scenario === 'discard' || scenario === 'retry') {
 		// Capture the second tab's real local-only edit for replay after A has loaded.
-		user = b;
+		session.user = b;
 		await sync.hydratePreferences();
 		render(Settings);
 		await screen.findByText('Sea notes');
@@ -184,7 +241,7 @@ it.each([
 		localStorage.removeItem(key);
 		localStorage.removeItem(owner);
 		__reloadFromStorageForTesting();
-		user = a;
+		session.user = a;
 	}
 	await sync.hydratePreferences();
 	render(Settings);
@@ -193,14 +250,14 @@ it.each([
 	reads.length = 0;
 	if (changedList || scenario === 'deleted then restored' || scenario === 'switch on discard') {
 		await profiles.POST(event(a, { name: 'Other' }));
-	} else user = b;
+	} else session.user = b;
 	if (otherCopy) {
 		localStorage.setItem(key, otherCopy);
 		localStorage.setItem(owner, b.id);
 	}
 	await fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
 	if (otherCopy) expect.soft(localStorage.getItem(key)).toBe(otherCopy);
-	await expect(sync.flushPendingPreferences()).rejects.toThrow(user === b ? accountWarning : /switched profiles/);
+	await expect(sync.flushPendingPreferences()).rejects.toThrow(session.user === b ? accountWarning : /switched profiles/);
 	const click = async (name = 'Retry save') => {
 		await fireEvent.click(screen.getByRole('button', { name }));
 		await vi.waitFor(() => {
@@ -213,18 +270,18 @@ it.each([
 		expect(screen.getByRole('alert')).toHaveTextContent(/deleted/i);
 		await profiles.POST(event(a, { name: 'Restored', profileId: original.profileId }));
 	} else {
-		switchOnList = changedList;
-		if (scenario === 'missing writer') { user = a; omitWriter = true; }
-		if (scenario === 'switch on discard') user = b;
+		session.switchOnList = changedList;
+		if (scenario === 'missing writer') { session.user = a; session.omitWriter = true; }
+		if (scenario === 'switch on discard') session.user = b;
 		await click(scenario === 'switch on discard' ? 'Discard my change' : 'Retry save');
-		if (changedList) expect(user).toBe(b);
+		if (changedList) expect(session.user).toBe(b);
 		expect(screen.getByRole('alert').textContent?.trim()).toBe(accountWarning);
 		expect(screen.queryByText(/First draft|Second draft/)).toBeNull();
 		expect(screen.getByRole('button', { name: 'Retry save' })).toBeEnabled();
 		expect(screen.getByRole('button', { name: 'Discard my change' })).toBeEnabled();
-		switchOnList = omitWriter = false;
+		session.switchOnList = session.omitWriter = false;
 		if (scenario === 'signed out') {
-			user = null;
+			session.user = null;
 			await click();
 			expect(screen.getByRole('alert')).toHaveTextContent(/sign in again/i);
 		}
@@ -264,7 +321,7 @@ it.each([
 			expect(screen.getByRole('alert')).toHaveTextContent(accountWarning);
 			expect.soft(reads).toEqual([]);
 		}
-		user = a;
+		session.user = a;
 		await click();
 		if (scenario === 'retry' || scenario === 'reopen') {
 			expect(screen.queryByText('Sea notes')).toBeNull();
