@@ -8,20 +8,26 @@
   import StoryPicker from './StoryPicker.svelte';
   import { whiteboardCommands, type WhiteboardCommand } from './commands.js';
   import { windowStore } from '$lib/os/windows-store.js';
-  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage } from './store.js';
-  import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
+  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage, uploadingImage, reloadingBoard } from './store.js';
+  import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type Board, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
 
   const tools = [{ id: 'select', label: 'Select', icon: MousePointer2 }, { id: 'pan', label: 'Pan', icon: Hand }, { id: 'sticky', label: 'Sticky note', icon: StickyNote }, { id: 'text', label: 'Text', icon: Type }, { id: 'rectangle', label: 'Rectangle', icon: Square }, { id: 'ellipse', label: 'Ellipse', icon: Circle }, { id: 'arrow', label: 'Arrow', icon: ArrowUpRight }, { id: 'pen', label: 'Pen', icon: Pencil }, { id: 'frame', label: 'Frame', icon: Frame }];
   let tool = $state('select'), selected = $state<string[]>([]), error = $state('');
   let connectFrom = $state<string | null>(null);
   let marquee = $state<{ x: number; y: number; width: number; height: number } | null>(null);
-  let loading = $state(true), busy = $state(false), newName = $state(''), showCreate = $state(false), showReferences = $state(false);
+  let loading = $state(true), managing = $state(false), newName = $state(''), showCreate = $state(false), showReferences = $state(false);
   let referencePosition: Point | null = null;
   let contextMenu = $state<{ x: number; y: number; position: Point } | null>(null);
   let textInput: HTMLTextAreaElement | undefined = $state();
   let nameInput: HTMLInputElement | undefined = $state();
   let picker: { focus: () => void } | undefined = $state();
-  let confirmAction = $state<'delete' | 'reload' | null>(null);
+  let confirmation = $state.raw<{
+    action: 'delete' | 'reload'; id: string; name: string; count: number; revision: number; opener: HTMLButtonElement;
+    source: Board; message?: string; retry?: 'unknown' | 'unavailable'; reviewing?: boolean;
+  } | null>(null);
+  let cancelButton: HTMLButtonElement | undefined = $state();
+  let boardSelect: HTMLSelectElement;
+  let announcement = $state('');
   let canvas = $state<SVGSVGElement>(null!), fileInput = $state<HTMLInputElement>(null!);
   let width = $state(800), height = $state(500), preview = $state<BoardDocument | null>(null);
   let gesture: { id: number; start: Point; client: Point; original: BoardDocument; source: BoardDocument; boardId: string; selection: string[]; element?: string; resize?: boolean; additive?: boolean; mode: string } | null = null;
@@ -36,6 +42,9 @@
   const lockOwners = $derived([...new Set(selection.flatMap(e => [e.locked ? e.id : '', e.frameId && document.elements.find(f => f.id === e.frameId)?.locked ? e.frameId : '']).filter(Boolean))]);
   const alignments = ['left', 'center', 'right', 'top', 'middle', 'bottom'] as const;
   const ordered = $derived([...document.elements.filter(e => e.type === 'frame'), ...document.elements.filter(e => e.type === 'connector'), ...document.elements.filter(e => e.type !== 'frame' && e.type !== 'connector')]);
+  const uploading = $derived(!!board && uploadingImage(board.id));
+  const reloading = $derived(!!board && reloadingBoard(board.id));
+  const busy = $derived(managing || reloading);
   const ready = $derived(!!board && !loading && !busy);
   const actions: WhiteboardCommand[] = $derived([
     { id: 'new-board', name: 'New board', disabled: loading || busy, run: () => { showCreate = true; void tick().then(() => nameInput?.focus()); } },
@@ -44,7 +53,7 @@
       run: () => { add(type, contextMenu?.position ?? center()); canvas.focus(); }
     })),
     { id: 'add-from-story', name: 'Add from story', disabled: !ready, run: () => { referencePosition = contextMenu?.position ?? center(); showReferences = true; void tick().then(() => picker?.focus()); } },
-    { id: 'upload-image', name: 'Upload image', disabled: !ready, run: () => fileInput.click() },
+    { id: 'upload-image', name: 'Upload image', disabled: !ready || uploading, run: () => fileInput.click() },
     { id: 'select', name: 'Select elements', disabled: !ready, run: () => { tool = 'select'; connectFrom = null; canvas.focus(); } },
     { id: 'select-all', name: 'Select all elements', disabled: !ready || !document.elements.length, run: () => { selected = document.elements.map(e => e.id); tool = 'select'; canvas.focus(); } },
     { id: 'pan', name: 'Pan canvas', disabled: !ready, run: () => { tool = 'pan'; canvas.focus(); } },
@@ -78,22 +87,45 @@
 
 
   function fail(cause: unknown) { error = cause instanceof Error ? cause.message : 'Something went wrong. Try again.'; }
-  async function load() {
-    loading = true; error = ''; confirmAction = null; contextMenu = null; showReferences = false; selected = []; connectFrom = null;
-    try { await Promise.all([loadBoards(), worldMapStore.loadMaps()]); const id = $activeBoardId ?? $boardList[0]?.id; if (id) { await loadBoard(id); activeBoardId.set(id); } }
-    catch (cause) { fail(cause); } finally { loading = false; }
+  function clearSelection() {
+    confirmation = null; contextMenu = null; showReferences = false; referencePosition = null;
+    selected = []; connectFrom = null; tool = 'select'; marquee = null; preview = null; gesture = null;
   }
-  onMount(() => { void load(); });
+  async function load() {
+    loading = true; error = ''; clearSelection();
+    try {
+      // Let list selection settle before showing either error, so Retry stays available.
+      const results = await Promise.allSettled([loadBoards(), worldMapStore.loadMaps()]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      if ($activeBoardId) await switchBoard($activeBoardId);
+    } catch (cause) { fail(cause); } finally { loading = false; }
+  }
+  onMount(() => {
+    const unsubscribe = activeBoardId.subscribe(id => {
+      clearSelection(); error = ''; announcement = '';
+      if (id && $boardDrafts[id]) loading = false;
+    });
+    void load();
+    return unsubscribe;
+  });
   onDestroy(() => { whiteboardCommands.set([]); void flushBoards().catch(() => {}); });
   async function switchBoard(id: string) {
-    if (loading || busy) return;
-    loading = true; confirmAction = null; contextMenu = null; showReferences = false; selected = []; connectFrom = null; marquee = null; preview = null; gesture = null; error = '';
-    try { await loadBoard(id); activeBoardId.set(id); } catch (cause) { fail(cause); } finally { loading = false; }
+    // Select at request time. Send to whiteboard can choose another board before the GET returns.
+    activeBoardId.set(id);
+    if ($boardDrafts[id]) {
+      loading = false;
+      if ($boardDrafts[id].discarded) void apply('reload', id);
+      return;
+    }
+    loading = true;
+    try { await loadBoard(id); }
+    catch (cause) { if ($activeBoardId === id) fail(cause); }
+    finally { if ($activeBoardId === id) loading = false; }
   }
   async function create() {
     if (!newName.trim() || busy) return;
-    busy = true; error = '';
-    try { await createBoard(newName.trim()); newName = ''; showCreate = false; showReferences = false; contextMenu = null; selected = []; connectFrom = null; confirmAction = null; } catch (cause) { fail(cause); } finally { busy = false; }
+    managing = true; error = '';
+    try { await createBoard(newName.trim()); newName = ''; showCreate = false; } catch (cause) { fail(cause); } finally { managing = false; }
   }
   function commit(next: BoardDocument, history = true) {
     if (!board || loading || busy) return false;
@@ -237,7 +269,20 @@
     if (canvas.hasPointerCapture(g.id)) canvas.releasePointerCapture(g.id);
     if (cancel) { selected = g.selection; return; }
     if (!next || g.mode === 'marquee') return;
-    if (board?.id !== g.boardId || board.document !== g.source) { error = 'The board changed during this gesture. Your other changes are kept; try the gesture again.'; return; }
+    if (board?.id !== g.boardId) return;
+    // Selecting with a pen or an unsteady mouse can end in a move of zero.
+    if (g.mode === 'move' && next.elements.every((e, i) => {
+      const from = g.original.elements[i];
+      return e.x === from.x && e.y === from.y && e.width === from.width && e.height === from.height;
+    })) return;
+    if (board.document !== g.source) {
+      // An upload can append an image without changing anything under the pointer.
+      const current = board.document;
+      if (current.viewport !== g.source.viewport || !g.source.elements.every((e, i) => e === current.elements[i])) {
+        error = 'The board changed during this gesture. Your other changes are kept; try the gesture again.'; return;
+      }
+      next = { ...next, elements: [...next.elements, ...current.elements.slice(g.source.elements.length)] };
+    }
     if (g.mode === 'pen') next = { ...next, elements: next.elements.map(e => {
       if (e.id !== g.element) return e;
       const points = e.points!, x = Math.min(...points.map(p => p.x)), y = Math.min(...points.map(p => p.y));
@@ -267,12 +312,13 @@
     commit({ ...document, viewport: { x: minX, y: minY, zoom: Math.max(0.1, Math.min(2, width / (maxX - minX), height / (maxY - minY))) } }, false);
   }
   function keydown(event: KeyboardEvent) {
+    if (!busy && confirmation && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelConfirmation(); return; }
     if (gesture) { finish(event.key === 'Escape'); if (event.key === 'Escape') { event.preventDefault(); return; } }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') contextMenu = null;
     if (busy || loading || (event.target as Element).closest('[role=menu]')) return;
     if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return;
     if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && ready) { event.preventDefault(); event.stopPropagation(); keyboardMenu(event.target as Element); return; }
-    if (event.key === 'Escape') { contextMenu = null; if (gesture) { finish(true); return; } selected = []; connectFrom = null; tool = 'select'; showReferences = false; confirmAction = null; return; }
+    if (event.key === 'Escape') { contextMenu = null; if (gesture) { finish(true); return; } selected = []; connectFrom = null; tool = 'select'; showReferences = false; return; }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && board) { event.preventDefault(); undoBoard(board.id, event.shiftKey); return; }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && event.target === canvas) { event.preventDefault(); selected = document.elements.map(e => e.id); return; }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'd' && selection.length) { event.preventDefault(); duplicate(); return; }
@@ -296,22 +342,68 @@
     else if (target.kind === 'graph') { if ($entities.some(n => n.id === target.id)) windowStore.openFocusedGraph([target.id]); }
     else { const entity = $entities.find(n => n.id === target.id); if (entity) windowStore.openForEntity(entity.id, entity.type); }
   }
-  async function upload(file?: File) {
-    if (!file || !board || busy) return;
-    const id = board.id, position = center(); busy = true; error = '';
-    try {
-      await uploadBoardImage(id, file, position);
-    } catch (cause) { fail(cause); } finally { busy = false; if (fileInput) fileInput.value = ''; }
+  async function upload(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    if (!file || !board || input !== fileInput || busy || uploading) return;
+    const { id } = board;
+    input.value = ''; error = '';
+    try { await uploadBoardImage(id, file, center()); }
+    catch (cause) { if ($activeBoardId === id) fail(cause); }
   }
   function download() {
     if (!board) return;
     const url = URL.createObjectURL(new Blob([JSON.stringify({ name: board.name, document: board.document }, null, 2)], { type: 'application/json' }));
     const link = window.document.createElement('a'); link.href = url; link.download = `${board.name.replace(/[^a-z0-9-]/gi, '_')}.json`; link.click(); URL.revokeObjectURL(url);
   }
-  async function confirm() {
-    if (!board || busy) return; const id = board.id; busy = true;
-    try { if (confirmAction === 'delete') { await deleteBoard(id); } else { await loadBoard(id, true); } selected = []; connectFrom = null; confirmAction = null; }
-    catch (cause) { fail(cause); } finally { busy = false; }
+  async function ask(action: 'delete' | 'reload', opener: HTMLButtonElement) {
+    if (!board || busy) return;
+    announcement = '';
+    confirmation = { action, id: board.id, name: board.name, count: board.document.elements.length, revision: board.revision, source: board, opener };
+    await tick(); cancelButton?.focus();
+  }
+  $effect(() => {
+    if (confirmation?.action === 'reload' && !board?.dirty) confirmation = null;
+    if (confirmation?.action === 'delete' && (board?.document !== confirmation.source.document || board?.name !== confirmation.source.name)) confirmation = null;
+  });
+  function cancelConfirmation() {
+    confirmation?.opener.focus(); confirmation = null;
+  }
+  async function apply(action: 'delete' | 'reload', id: string) {
+    if (id !== board?.id || busy || uploading) return;
+    const question = confirmation;
+    const name = question?.name ?? board.name;
+    finish(true);
+    error = '';
+    try {
+      if (action === 'delete') {
+        if (!question || question.reviewing) return;
+        managing = true;
+        const result = await deleteBoard(id, question.revision, !!question.retry);
+        if (result && confirmation !== question) return;
+        if (typeof result === 'string') {
+          confirmation = { ...question, retry: question.retry === 'unknown' ? 'unknown' : result };
+          return;
+        }
+        if (result) {
+          const updated = { ...question, name: result.name, count: result.document.elements.length,
+            revision: result.revision, retry: undefined, reviewing: true,
+            message: result.revision !== question.revision ? 'The board changed elsewhere. Nothing was deleted.' : 'The board is still here.' };
+          confirmation = updated;
+          setTimeout(() => { if (confirmation === updated) confirmation = { ...updated, reviewing: false }; }, 1_000);
+          return;
+        }
+      } else { confirmation = null; await loadBoard(id, true); }
+      if ($activeBoardId === id || !$activeBoardId) {
+        clearSelection();
+        announcement = action === 'delete' ? `Deleted “${name}”.` : `Reloaded “${board?.name}”.`;
+      }
+    } catch (cause) { if ($activeBoardId === id) fail(cause); }
+    finally {
+      if (action === 'delete') managing = false;
+      await tick();
+      if (confirmation && $activeBoardId === id) cancelButton?.focus();
+      if (announcement && ($activeBoardId === id || !$activeBoardId)) boardSelect?.focus();
+    }
   }
 </script>
 
@@ -319,26 +411,47 @@
 <!-- Whiteboard extends the desktop's existing Operate surface: compact tools around a pan/zoom workspace, story-owned material as the focus. Live references open existing editors; frames group without imposing narrative structure. -->
 <div class="whiteboard" onkeydown={keydown} role="region" aria-label="Whiteboard workspace">
   <div class="board-bar">
-    <label>Board <select aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || busy} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
+    <label>Board <select bind:this={boardSelect} aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || managing} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
     <button onclick={() => { showCreate = !showCreate; }} disabled={busy}>New board</button>
-    {#if board}<span class="save-state" role="status">{board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
+    {#if board?.dirty}<button onclick={download}>Download draft</button>{/if}
+    {#if board}<span class="save-state" role="status">{reloading ? 'Reloading…' : board.discarded ? 'Not saved' : uploading ? 'Uploading image…' : board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
   </div>
   {#if showCreate || (!loading && !$boardList.length)}<form class="create" onsubmit={e => { e.preventDefault(); void create(); }}><label>Name <input aria-label="New board name" bind:this={nameInput} bind:value={newName} maxlength="100" placeholder="Ideas for Act II" required disabled={busy} /></label><button disabled={busy || !newName.trim()}>Create board</button></form>{/if}
-  {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}
-  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.<button onclick={() => board && saveBoard(board.id)}>Retry save</button><button onclick={download}>Download draft</button><button onclick={() => { confirmAction = 'reload'; }}>Reload saved board</button></div>{/if}
-  {#if confirmAction}<div class="message" role="alert">{confirmAction === 'delete' ? 'Delete this board and all its elements?' : 'Discard this draft and reload the saved board?'}<button onclick={confirm} disabled={busy}>Confirm {confirmAction}</button><button onclick={() => { confirmAction = null; }}>Cancel</button></div>{/if}
+  {#if board?.discarded && !reloading}
+    <div class="message" role="alert">
+      Couldn't reload the saved board. {error} This draft won't be saved unless you edit it or retry saving.
+      <button disabled={busy || uploading} onclick={() => board?.discarded && apply('reload', board.id)}>Reload again</button>
+      <button disabled={busy} onclick={() => { error = ''; if (board) void saveBoard(board.id, true); }}>Retry save</button>
+    </div>
+  {:else}
+    {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}
+    {#if board?.error && !reloading}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button disabled={busy} onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button disabled={busy || uploading} onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
+  {/if}
+  <span class="announcement" role="status">{announcement}</span>
+  {#if confirmation && confirmation.id === board?.id}
+    <div class="message" role="alert">
+      {#if confirmation.retry}
+        {confirmation.retry === 'unknown' ? "Couldn't confirm the deletion." : "Couldn't check the saved board. Nothing was deleted."}
+      {:else if confirmation.action === 'delete'}
+        {confirmation.message ?? ''} Delete “{confirmation.name}” and its {confirmation.count} element{confirmation.count === 1 ? '' : 's'}?
+      {:else}Discard your draft of “{confirmation.name}” and reload the saved board?{/if}
+      <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>{confirmation.retry === 'unknown' ? 'Close' : 'Cancel'}</button>
+      <button onclick={() => confirmation && apply(confirmation.action, confirmation.id)} disabled={busy || uploading || confirmation.reviewing}>{confirmation.retry ? 'Check again' : `Confirm ${confirmation.action}`}</button>
+    </div>
+  {/if}
   {#if loading}<p role="status">Loading boards…</p>{:else if board}
+    {#key board.id}
     <div class="tools" role="toolbar" aria-label="Drawing tools">
       {#each tools as item}<button title={item.label} aria-label={item.label} aria-pressed={tool === item.id} disabled={busy} onclick={() => { tool = item.id; selected = []; connectFrom = null; }}><item.icon size={17} /><span>{item.label}</span></button>{/each}
       <button title="Connect two elements" aria-label="Connector" aria-pressed={tool === 'connector'} disabled={busy} onclick={() => { tool = 'connector'; connectFrom = null; }}><Spline size={17} /><span>Connector</span></button>
-      <button title="Upload image" aria-label="Upload image" disabled={busy} onclick={() => fileInput.click()}><ImagePlus size={17} /></button><input class="file" bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/webp" onchange={e => upload(e.currentTarget.files?.[0])} />
+      <button title="Upload image" aria-label="Upload image" disabled={busy || uploading} onclick={() => fileInput.click()}><ImagePlus size={17} /></button><input class="file" bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/webp" onchange={e => upload(e.currentTarget)} />
       <button title="Add from story" aria-label="Add from story" aria-pressed={showReferences} disabled={busy} onclick={() => { if (showReferences) closeReferences(); else { referencePosition = center(); showReferences = true; } }}><Link size={17} /><span>Add from story</span></button>
       <button aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled={!board.undo.length || busy} onclick={() => board && undoBoard(board.id)}><Undo2 size={17} /></button><button aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!board.redo.length || busy} onclick={() => board && undoBoard(board.id, true)}><Redo2 size={17} /></button>
       <button aria-label="Canvas actions" title="Canvas actions (Shift+F10)" disabled={busy} onclick={e => keyboardMenu(e.currentTarget)}><MoreHorizontal size={17} /></button>
     </div>
     {#if tool === 'connector'}<p class="tool-instruction" role="status">{connectFrom ? 'Choose the second element to connect. Escape cancels.' : 'Choose the first element, then the second. Tab and Enter work too.'}</p>{/if}
     {#if showReferences}<StoryPicker bind:this={picker} disabled={!ready} onAdd={addReferences} onClose={closeReferences} />{/if}
-    <div class="stage" bind:clientWidth={width} bind:clientHeight={height}>
+    <div class="stage" inert={busy} bind:clientWidth={width} bind:clientHeight={height}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (The application canvas supports keyboard drawing, selection, and movement.) -->
       <svg bind:this={canvas} role="application" aria-label="Whiteboard canvas" tabindex="0" viewBox={`${document.viewport.x} ${document.viewport.y} ${width / document.viewport.zoom} ${height / document.viewport.zoom}`} oncontextmenu={openMenu} onpointerdown={down} onpointermove={move} onpointerup={() => finish()} onpointercancel={() => finish(true)} onwheel={wheel}>
         <defs><pattern id="whiteboard-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="var(--color-border)" /></pattern><marker id="whiteboard-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M 0 0 L 8 4 L 0 8 z" fill="context-stroke" /></marker></defs>
@@ -388,7 +501,7 @@
         {#if selection.length !== editable.length}<small>{selection.length - editable.length} locked. Unlock to edit or move.</small>{/if}
         {#if editable.length}<button onclick={() => setLocked(true)}>Lock selection</button>{/if}
         {#if lockOwners.length}<button onclick={() => setLocked(false)}>Unlock selection</button>{/if}
-        {#if chosen}<fieldset disabled={locked}>
+        {#if chosen}<fieldset disabled={locked || busy}>
           {#if !['image', 'pen', 'arrow', 'reference'].includes(chosen.type)}<label>{chosen.type === 'connector' ? 'Label' : 'Text'}<textarea bind:this={textInput} aria-label="Element text" value={chosen.text ?? ''} maxlength="10000" oninput={e => updateElement({ text: e.currentTarget.value })}></textarea></label>{/if}
           <label>Color<input type="color" value={chosen.color} onchange={e => updateElement({ color: e.currentTarget.value })} /></label>
           {#if chosen.type === 'connector'}
@@ -405,12 +518,14 @@
         <div><button aria-label={chosen ? 'Duplicate element' : 'Duplicate selection'} title="Duplicate (Ctrl/Cmd+D)" onclick={duplicate}><Copy size={16} /></button><button aria-label={chosen ? chosen.type === 'reference' ? 'Remove from board' : 'Delete element' : 'Delete selection'} title={chosen?.type === 'reference' ? 'Remove from board' : 'Delete'} disabled={!editable.length} onclick={remove}><Trash2 size={16} /></button></div>
       </aside>{/if}
     </div>
-    <footer><label>Name <input aria-label="Board name" value={board.name} maxlength="100" onchange={e => { if (board && e.currentTarget.value.trim()) editBoard(board.id, board.document, e.currentTarget.value.trim()); }} /></label><button aria-label="Delete board" title="Delete board" onclick={() => { confirmAction = 'delete'; }}><Trash2 size={15} /></button><span class="hint">Shift-click or drag to select · Scroll to pan · Ctrl/⌘ scroll to zoom</span><button aria-label="Zoom out" onclick={() => zoom(0.8)}><Minus size={16} /></button><output aria-label="Zoom">{Math.round(document.viewport.zoom * 100)}%</output><button aria-label="Zoom in" onclick={() => zoom(1.25)}><Plus size={16} /></button><button aria-label="Fit board" title="Fit board" onclick={fit}><Maximize size={16} /></button></footer>
+    <footer inert={busy}><label>Name <input aria-label="Board name" disabled={busy} value={board.name} maxlength="100" onchange={e => { if (board && e.currentTarget.isConnected && e.currentTarget.value.trim()) editBoard(board.id, board.document, e.currentTarget.value.trim()); }} /></label><button disabled={busy || uploading} aria-label="Delete board" title="Delete board" onclick={e => ask('delete', e.currentTarget)}><Trash2 size={15} /></button><span class="hint">Shift-click or drag to select · Scroll to pan · Ctrl/⌘ scroll to zoom</span><button aria-label="Zoom out" onclick={() => zoom(0.8)}><Minus size={16} /></button><output aria-label="Zoom">{Math.round(document.viewport.zoom * 100)}%</output><button aria-label="Zoom in" onclick={() => zoom(1.25)}><Plus size={16} /></button><button aria-label="Fit board" title="Fit board" onclick={fit}><Maximize size={16} /></button></footer>
+    {/key}
   {:else if !showCreate && $boardList.length}<p>Select a board to keep working.</p>{/if}
   {#if contextMenu}<ContextMenu items={contextItems} x={contextMenu.x} y={contextMenu.y} onClose={() => { contextMenu = null; }} />{/if}
 </div>
 
 <style>
+  .announcement { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   .whiteboard { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--color-text); background: var(--color-surface); font: 12px var(--font-ui); overflow: auto; }
   button, input, select, textarea { font: inherit; color: var(--color-text); border: 1px solid var(--color-border); border-radius: 4px; background: var(--color-surface-2); }
   button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 5px 8px; cursor: pointer; }
