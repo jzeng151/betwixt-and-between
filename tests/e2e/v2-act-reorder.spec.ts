@@ -130,10 +130,13 @@ test.describe('V2 Act drag-reorder (D18 / 12A)', () => {
 
 		const win = await openTimeline(page);
 
+		let rejectMove!: () => void;
+		const pending = new Promise<void>((resolve) => { rejectMove = resolve; });
 		await page.route(`**/api/entities/${c.id}`, async (route) => {
 			if (route.request().method() === 'PATCH') {
 				const body = route.request().postDataJSON();
-				if (body && body.position !== undefined) {
+				if (body?.position === 0) {
+					await pending;
 					await route.fulfill({ status: 500, body: 'reorder-failed' });
 					return;
 				}
@@ -152,7 +155,25 @@ test.describe('V2 Act drag-reorder (D18 / 12A)', () => {
 			y: aBox.y + aBox.height / 2
 		});
 
-		// Server still has [a, b, c]; the failed PATCH triggered store load() to roll back.
+		const grip = headerC.locator('.act-grip');
+		try {
+			await expect(grip).toHaveAttribute('aria-valuenow', '1');
+		} finally {
+			rejectMove();
+		}
+		const alert = win.getByRole('alert');
+		await expect(alert).toBeInViewport({ ratio: 1 });
+		expect(await alert.evaluate((element) => {
+			const box = element.getBoundingClientRect();
+			const timeline = element.closest('.timeline')!.getBoundingClientRect();
+			return box.top >= timeline.top && box.bottom <= timeline.bottom &&
+				box.left >= timeline.left && box.right <= timeline.right;
+		})).toBe(true);
+		await expect(alert).toHaveText('Could not move the act. Check the order and try again.');
+		await win.getByRole('button', { name: 'Dismiss', exact: true }).click();
+		await expect(alert).toHaveCount(0);
+		await expect(grip).toHaveAttribute('aria-valuenow', '3');
+		await expect(win.locator('.act-name')).toHaveText(['A', 'B', 'C']);
 		await expect(async () => {
 			const ents = await (await request.get('/api/entities')).json();
 			const acts = ents

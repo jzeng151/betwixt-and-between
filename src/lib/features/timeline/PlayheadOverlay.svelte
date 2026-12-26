@@ -5,14 +5,18 @@
 <script lang="ts">
 	import { playhead } from '$lib/features/timeline/playhead-store.js';
 
+	import { stepBackScene, stepForwardScene } from '$lib/story-structure.js';
+
 	interface Props {
 		trackWidthPx: number;
 		actCount: number;
+		sceneBoundaries: number[];
 		posToFrac?: (pos: number) => number;
 	}
 	let {
 		trackWidthPx,
 		actCount,
+		sceneBoundaries,
 		posToFrac = (p: number) => (actCount === 0 ? 0 : p / actCount)
 	}: Props = $props();
 
@@ -22,6 +26,27 @@
 			: posToFrac($playhead) * trackWidthPx
 	);
 
+	function handleKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+		switch (e.key) {
+			case 'ArrowLeft':
+			case 'ArrowDown':
+				stepBackScene(sceneBoundaries);
+				break;
+			case 'ArrowRight':
+			case 'ArrowUp':
+				stepForwardScene(sceneBoundaries, actCount);
+				break;
+			case 'Home':
+			case 'End':
+				playhead.pause();
+				playhead.scrubTo(e.key === 'Home' ? 0 : actCount);
+				break;
+			default: return;
+		}
+		e.preventDefault();
+	}
+
 	function startDrag(e: PointerEvent) {
 		e.preventDefault();
 		e.stopPropagation();
@@ -29,6 +54,7 @@
 		// Walk up to find the parent track (the .rows div).
 		const trackEl = handleEl.closest('.rows') as HTMLElement | null;
 		if (!trackEl) return;
+		playhead.pause();
 		const trackLeft = trackEl.getBoundingClientRect().left;
 
 		// rAF coalescing (2026-06 perf audit): pointermove fires at the mouse's
@@ -94,6 +120,7 @@
 		aria-valuenow={$playhead ?? 0}
 		tabindex="0"
 		style="left: {leftPx}px;"
+		onkeydown={handleKeydown}
 		onpointerdown={startDrag}
 	>
 		<div class="playhead-handle" aria-hidden="true"></div>

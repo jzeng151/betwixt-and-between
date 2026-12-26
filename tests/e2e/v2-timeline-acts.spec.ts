@@ -83,9 +83,10 @@ test.describe('Timeline — delete act', () => {
 		// Inline confirmation appears showing the cascade count
 		const confirm = win.locator('.delete-confirm');
 		await expect(confirm).toBeVisible();
-		await expect(confirm).toContainText(/1 interval/);
+		await expect(confirm).toContainText('1 time range is affected.');
 
-		await confirm.locator('button.btn-danger').click();
+		await confirm.locator('button.btn-danger').press('Enter');
+		await expect(win.getByRole('button', { name: 'Act B', exact: true })).toBeFocused();
 
 		// Server: act gone, interval cascaded
 		await expect(async () => {
@@ -260,4 +261,32 @@ test.describe('Timeline — same entity twice creates a gap', () => {
 		const ellieRow = win.locator(`.row[data-entity-id="${ellie.id}"]`);
 		await expect(ellieRow.locator('.bar-wrapper')).toHaveCount(2);
 	});
+});
+
+test('the light palette outlines event colors without tinting the dot', async ({ page, request }) => {
+	await clearAll(request);
+	const event = await (await request.post('/api/entities', {
+		data: { type: 'Event', name: 'Storm', data: { color: '#2dd4bf' } }
+	})).json();
+	const win = await openTimeline(page);
+	const dot = win.locator(`[data-entity-id="${event.id}"] .palette-dot`);
+	await expect(dot).toBeVisible();
+	await expect(dot).toHaveCSS('background-color', 'rgb(45, 212, 191)');
+	await expect(dot).toHaveCSS('outline-style', 'solid');
+	await expect(dot).toHaveCSS('outline-width', '1px');
+	const contrast = await dot.evaluate((node) => {
+		document.documentElement.setAttribute('data-theme', 'light');
+		function luminance(rgb: string) {
+			const [r, g, b] = rgb.match(/\d+/g)!.map((part) => {
+				const c = Number(part) / 255;
+				return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+			});
+			return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		}
+		const style = getComputedStyle(node);
+		const a = luminance(style.outlineColor);
+		const b = luminance(getComputedStyle(node.closest('.palette')!).backgroundColor);
+		return (b + 0.05) / (a + 0.05);
+	});
+	expect(contrast).toBeGreaterThanOrEqual(3);
 });

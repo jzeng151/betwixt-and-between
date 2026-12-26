@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 import IntervalRow from '$lib/features/timeline/IntervalRow.svelte';
 import type { Interval } from '$lib/features/timeline/intervals-store.js';
 import type { Entity } from '$lib/stores/entities.js';
@@ -30,7 +31,7 @@ describe('IntervalRow resize handles', () => {
 				scenesByActId: new Map(),
 				colorFor: () => '#c8942a',
 				dataNoteSnippet: () => null,
-				tooltipFor: () => 'Mara interval',
+				tooltipFor: () => 'Mara · 20–40% of Act One\nA note',
 				posToFrac: (position: number) => position,
 				fracToPos: (fraction: number) => fraction,
 				pxForRange: () => 10,
@@ -41,12 +42,41 @@ describe('IntervalRow resize handles', () => {
 		});
 		const [start, end] = getAllByRole('slider');
 
+		expect(start).toHaveAccessibleName(/Interval start.*Mara · 20–40% of Act One/);
+		expect(end).toHaveAccessibleName(/Interval end.*Mara · 20–40% of Act One/);
 		expect(start).toHaveAttribute('aria-valuenow', '0.2');
 		expect(start).toHaveAttribute('aria-valuemax', '0.3');
 		expect(end).toHaveAttribute('aria-valuenow', '0.4');
 		expect(end).toHaveAttribute('aria-valuemin', '0.3');
 		expect(start).toHaveStyle({ clipPath: 'inset(0 7px 0 0)' });
 		expect(end).toHaveStyle({ clipPath: 'inset(0 0 0 7px)' });
+	});
+
+	it('stacks only overlapping ranges and names equal dates separately in the keyboard menu', async () => {
+		const act = { id: 'act', name: 'Arrival', type: 'Act' } as Entity;
+		const first = { id: 'first', entityId: 'm', startActId: act.id, endActId: act.id,
+			startPosition: 0, endPosition: 0.5 } as Interval;
+		const view = render(IntervalRow, {
+			props: {
+				entity: { id: 'm', type: 'Character', name: 'Mara' } as Entity,
+				intervals: [first, { ...first, id: 'second' }, { ...first, id: 'next', startPosition: 0.5, endPosition: 1 }],
+				idx: 0, trackWidthPx: 200, actCount: 1, acts: [act], scenesByActId: new Map(),
+				colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+				tooltipFor: (_, iv) => `Mara · ${iv.startPosition ? 'last' : 'first'} 50% of Arrival`,
+				posToFrac: value => value, fracToPos: value => value, pxForRange: () => 12,
+				onLockAcquire: vi.fn(), onLockRelease: vi.fn(), onError: vi.fn()
+			}
+		});
+		const [a, b, next] = view.container.querySelectorAll<HTMLElement>('.bar-wrapper');
+		expect(a.style.top).not.toEqual(b.style.top);
+		// Leave the middle third of a very short bar free for selection.
+		expect(a.querySelector('.resize-handle--left')).toHaveStyle({ clipPath: 'inset(0 8px 0 0)' });
+		expect(next.querySelector('svg')).toHaveAttribute('height', '56');
+		expect(next.querySelector('.bar-activate')).toHaveAccessibleName('Mara · last 50% of Arrival');
+		const second = view.getByRole('button', { name: /Mara · first 50% of Arrival.*2 of 2/ });
+		await fireEvent.keyDown(second, { key: 'F10', shiftKey: true });
+		expect(view.getByRole('menuitem', { name: /Send to whiteboard/ })).toBeVisible();
+		expect(view.getByRole('menuitem', { name: /Delete range.*2 of 2/ })).toBeVisible();
 	});
 
 	it('shrinks a whole-act interval from the keyboard', async () => {
@@ -112,6 +142,43 @@ describe('IntervalRow resize handles', () => {
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
+	it.each(['pointercancel', 'blur', 'Escape'])('discards a resize on %s, releases the lock and accepts the next keyboard edit', async (reason) => {
+		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
+		const interval = {
+			id: 'interval-1', entityId: 'character-1', startActId: act.id, endActId: act.id,
+			startSceneId: null, endSceneId: null, startPosition: 0, endPosition: 1
+		} as Interval;
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ ...interval, startPosition: 0.1 }));
+		globalThis.fetch = fetchMock;
+		const onLockAcquire = vi.fn();
+		const onLockRelease = vi.fn();
+		const { getAllByRole, container } = render(IntervalRow, {
+			props: {
+				entity: { id: 'character-1', type: 'Character', name: 'Mara' } as Entity,
+				intervals: [interval], idx: 0, trackWidthPx: 100, actCount: 1, acts: [act],
+				scenesByActId: new Map(), colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+				tooltipFor: () => 'Mara interval', posToFrac: (value: number) => value,
+				fracToPos: (value: number) => value, pxForRange: () => 100,
+				onLockAcquire, onLockRelease, onError: vi.fn()
+			}
+		});
+		const start = getAllByRole('slider')[0];
+		const bar = container.querySelector('.bar-wrapper');
+		await fireEvent.pointerDown(start, { pointerId: 1, clientX: 0 });
+		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 25 });
+		expect(bar).toHaveStyle({ left: '25%' });
+		if (reason === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
+		else if (reason === 'blur') await fireEvent.blur(window);
+		else await fireEvent.pointerCancel(window, { pointerId: 1 });
+		expect(onLockRelease).toHaveBeenCalledOnce();
+		expect(bar).toHaveStyle({ left: '0%' });
+		await fireEvent.pointerUp(window, { pointerId: 1 });
+		expect(fetchMock).not.toHaveBeenCalled();
+		await fireEvent.keyDown(start, { key: 'ArrowRight' });
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+		expect(fetchMock.mock.calls[0][1].body).toContain('"startPosition":0.1');
+	});
+
 	it('serializes repeated resize keys from the requested position', async () => {
 		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
 		const interval = {
@@ -153,6 +220,39 @@ describe('IntervalRow resize handles', () => {
 		expect(fetchMock.mock.calls[1][1].body).toContain('"startPosition":0.2');
 		expect(fetchMock.mock.calls[1][1].body).toContain('"endPosition":0.9');
 		await waitFor(() => expect(onLockRelease).toHaveBeenCalledOnce());
+	});
+
+	it('finishes and tracks the last keyboard resize after the timeline unmounts', async () => {
+		const acts = [{ id: 'a', name: 'Setup' }, { id: 'b', name: 'Return' }] as Entity[];
+		const interval = {
+			id: 'in-return', entityId: 'storm', startActId: 'b', endActId: 'b', startPosition: 1, endPosition: 2
+		} as Interval;
+		let release!: () => void;
+		const first = new Promise<void>(resolve => { release = resolve; });
+		const sent: number[] = [];
+		globalThis.fetch = vi.fn(async (_url, options) => {
+			const { endPosition } = JSON.parse(options.body);
+			sent.push(endPosition);
+			if (sent.length === 1) await first;
+			return Response.json({ ...interval, endPosition });
+		});
+		const view = render(IntervalRow, { props: {
+			entity: { id: 'storm', type: 'Event', name: 'Storm' } as Entity,
+			intervals: [interval], idx: 0, trackWidthPx: 200, actCount: 2, acts,
+			scenesByActId: new Map(), colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+			tooltipFor: () => 'Storm · Return', posToFrac: value => value / 2,
+			fracToPos: value => value * 2, pxForRange: () => 100,
+			onLockAcquire: vi.fn(), onLockRelease: vi.fn(), onError: vi.fn()
+		} });
+		const end = view.getByRole('slider', { name: /Interval end/ });
+		for (let i = 0; i < 4; i++) await fireEvent.keyDown(end, { key: 'ArrowLeft' });
+		expect(end).toHaveAttribute('aria-valuenow', '1.6');
+		expect(sent).toEqual([1.9]);
+		view.unmount();
+		const leaving = flushPendingWrites();
+		release();
+		await leaving;
+		expect(sent).toEqual([1.9, 1.6]);
 	});
 
 	it('rebases a queued resize on an overlap-merged response', async () => {
@@ -239,7 +339,7 @@ describe('IntervalRow resize handles', () => {
 		await waitFor(() => expect(splitFetch).toHaveBeenCalledTimes(2));
 	});
 
-	it('keeps resize and translation pointer writes mutually exclusive', async () => {
+	it('blocks concurrent gestures but queues a later translation behind a pending resize', async () => {
 		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
 		const scenes = [
 			{ id: 'scene-1', type: 'Scene', name: 'Opening', parentId: act.id },
@@ -274,29 +374,30 @@ describe('IntervalRow resize handles', () => {
 		await fireEvent.keyDown(start, { key: 'ArrowRight' });
 		expect(fetchMock).not.toHaveBeenCalled();
 		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 10 });
-		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 10 });
-		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
 		await fireEvent.pointerDown(start, { pointerId: 2, clientX: 10 });
 		await fireEvent.pointerDown(bar, { pointerId: 2, button: 0, clientX: 10 });
 		await fireEvent.click(split);
 		expect(onLockAcquire).toHaveBeenCalledOnce();
-		expect(fetchMock).toHaveBeenCalledOnce();
-		resolvers[0]({ ok: true, json: async () => ({ ...interval, startPosition: 0.1 }) } as Response);
-		await waitFor(() => expect(bar).not.toHaveClass('resizing'));
+		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 10 });
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
 
 		await fireEvent.pointerDown(bar, { pointerId: 3, button: 0, clientX: 10 });
 		expect(onLockAcquire).toHaveBeenCalledTimes(2);
-		await fireEvent.pointerMove(bar, { pointerId: 3, button: 0, clientX: 20 });
-		await fireEvent.pointerUp(bar, { pointerId: 3, button: 0, clientX: 20 });
-		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await fireEvent.pointerMove(bar, { pointerId: 3, button: 0, clientX: 0 });
 		await fireEvent.pointerDown(start, { pointerId: 4, clientX: 20 });
 		await fireEvent.keyDown(start, { key: 'ArrowRight' });
 		await fireEvent.pointerDown(bar, { pointerId: 5, button: 0, clientX: 20 });
 		await fireEvent.click(split);
 		expect(onLockAcquire).toHaveBeenCalledTimes(2);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await fireEvent.pointerUp(bar, { pointerId: 3, button: 0, clientX: 0 });
+		expect(fetchMock).toHaveBeenCalledOnce();
+		resolvers[0]({ ok: true, json: async () => ({ ...interval, startPosition: 0.1 }) } as Response);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		expect(fetchMock).toHaveBeenLastCalledWith('/api/intervals/interval-1',
+			expect.objectContaining({ body: expect.stringContaining('"endPosition":0.9') }));
 		resolvers[1]({ ok: true, json: async () => interval } as Response);
-		await waitFor(() => expect(onLockRelease).toHaveBeenCalledTimes(2));
+		await flushPendingWrites();
+		expect(onLockRelease).toHaveBeenCalledTimes(2);
 	});
 
 	it('returns focus to the interval after a keyboard split', async () => {

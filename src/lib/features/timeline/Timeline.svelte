@@ -14,9 +14,10 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { get } from 'svelte/store';
+	import { rangeWarning, rulerKey } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
-	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
 	import Palette from '$lib/os/Palette.svelte';
 	import ActsHeader from '$lib/features/timeline/ActsHeader.svelte';
@@ -27,9 +28,9 @@
 	import { pendingEditMode } from '$lib/components/EntityDetail.svelte';
 	import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 	import { presenceLabel, colorFor, dataNoteSnippet } from '$lib/features/timeline/timeline-helpers.js';
+	import { withRefreshLimit } from './loaders.js';
+	import { timelineStructure } from './structure-store.js';
 	import {
-		getActs,
-		getScenesByActId,
 		getSceneBoundaries,
 		getSpotlightLabel,
 		stepForwardScene,
@@ -39,18 +40,21 @@
 
 	// ── Data load ────────────────────────────────────────────────────────────
 	let loaded = $state(false);
-	onMount(async () => {
+	let loadFailed = $state(false);
+	async function loadStructure() {
+		loadFailed = false;
 		try {
-			await refreshTimelineStores();
-		} catch (err) {
-			console.error('[Timeline] failed to load:', err);
-		} finally {
+			await withRefreshLimit(entities.refreshAfterMutation());
 			loaded = true;
+		} catch {
+			loadFailed = true;
 		}
-	});
+	}
+	onMount(loadStructure);
 
 	onDestroy(() => {
 		playhead.pause();
+		timelineFilter.clear();
 	});
 
 	// ── Interaction lock — blocks palette drops while edge-resize is active ──
@@ -64,10 +68,57 @@
 	onDestroy(() => errorToast.cancel());
 	const showError = (msg: string) => errorToast.show(msg);
 
+	$effect(() => {
+		if ($rangeWarning) { showError($rangeWarning); rangeWarning.set(''); }
+	});
+
 	// ── Derived data ─────────────────────────────────────────────────────────
 
-	const acts = $derived(getActs($entities));
-	const scenesByActId = $derived(getScenesByActId($entities));
+	const acts = $derived($timelineStructure.acts);
+	const scenesByActId = $derived($timelineStructure.scenesByActId);
+
+	// Any window can replace the ruler. Lock the old bars immediately
+	// and serialize reads so an earlier response cannot reopen them.
+	const ruler = $derived(rulerKey($timelineStructure));
+	let hasRanges = $state(false);
+	let rangeRead = $state.raw<{ ruler: string; pending?: Promise<void>; failed?: boolean }>();
+	const rangesReady = $derived(loaded && rangeRead?.ruler === ruler && !rangeRead.pending && !rangeRead.failed);
+
+	let trackEl: HTMLDivElement | null = $state(null);
+	let restoreTarget: string | undefined;
+	$effect.pre(() => {
+		const active = document.activeElement;
+		if (rangesReady || !active || !trackEl?.contains(active)) return;
+		const id = active.closest<HTMLElement>('[data-interval-id]')?.dataset.intervalId;
+		const part = ['bar-activate', 'resize-handle--left', 'resize-handle--right'].find(c => active.classList.contains(c));
+		if (id && part) restoreTarget = `[data-interval-id="${id}"] .${part}`;
+	});
+	$effect(() => {
+		if (!rangesReady || !restoreTarget) return;
+		if (document.activeElement === document.body) trackEl?.querySelector<HTMLElement>(restoreTarget)?.focus();
+		restoreTarget = undefined;
+	});
+
+	function loadRanges(): Promise<void> {
+		const key = ruler;
+		const previous = rangeRead?.pending;
+		if (previous && rangeRead?.ruler === key) return previous;
+		const read = () => withRefreshLimit(intervalsStore.load());
+		const request = previous ? previous.catch(() => {}).then(read) : read();
+		rangeRead = { ruler: key, pending: request };
+		request.then(() => {
+			if (rangeRead?.pending !== request) return;
+			hasRanges = true;
+			rangeRead = { ruler: key };
+		}, () => {
+			if (rangeRead?.pending === request) rangeRead = { ruler: key, failed: true };
+		});
+		return request;
+	}
+
+	$effect(() => {
+		if (loaded && rangeRead?.ruler !== ruler) void loadRanges();
+	});
 
 	const characters = $derived($entities.filter((e) => e.type === 'Character'));
 	const events = $derived($entities.filter((e) => e.type === 'Event'));
@@ -106,7 +157,6 @@
 	);
 
 	// ── Track measurement ────────────────────────────────────────────────────
-	let trackEl: HTMLDivElement | null = $state(null);
 	let trackWidthPx = $state(0);
 	// Scrollbar gutter reserved by .rows when its content overflows
 	// vertically. .acts-header and .scenes-row don't have overflow, so they
@@ -215,11 +265,33 @@
 	});
 
 	// ── Per-bar render state ─────────────────────────────────────────────────
-	function tooltipFor(entity: Entity, interval: Interval): string {
-		const range = presenceLabel(interval.startPosition, interval.endPosition, {
-			actNames: acts.map((act) => act.name),
-			sceneCounts: Object.fromEntries(acts.map((act, index) => [index, (scenesByActId.get(act.id) ?? []).length]))
+	const names = $derived.by(() => {
+		const labels = new Map($entities.map(row => [row.id, row.name]));
+		const counts = new Map<string, number>();
+		for (const { name } of acts) counts.set(name, (counts.get(name) ?? 0) + 1);
+		acts.forEach(({ id, name }, index) => {
+			if (counts.get(name)! > 1) labels.set(id, `${name} (Act ${index + 1})`);
 		});
+		return labels;
+	});
+	function rangeName(iv: Interval) {
+		// Positions supply fractions only. The anchors identify what a delete removes.
+		const start = names.get(iv.startActId) ?? 'Unknown act';
+		const end = names.get(iv.endActId) ?? 'Unknown act';
+		const from = iv.startPosition - Math.floor(iv.startPosition);
+		const to = iv.endPosition - Math.ceil(iv.endPosition) + 1;
+		if (!iv.startSceneId && !iv.endSceneId) {
+			return presenceLabel(from, iv.startActId === iv.endActId ? to : 1 + to, { actNames: [start, end] });
+		}
+		const first = iv.startSceneId ? `${start}, ${names.get(iv.startSceneId) ?? 'Unknown scene'}`
+			: from === 0 ? `start of ${start}` : `${Math.round(from * 100)}% into ${start}`;
+		const last = iv.endSceneId ? `${end}, ${names.get(iv.endSceneId) ?? 'Unknown scene'}`
+			: to === 1 ? `end of ${end}` : `${Math.round(to * 100)}% into ${end}`;
+		return iv.startSceneId && iv.startSceneId === iv.endSceneId ? first : `${first} → ${last}`;
+	}
+
+	function tooltipFor(entity: Entity, interval: Interval): string {
+		const range = rangeName(interval);
 		const note = dataNoteSnippet(entity);
 		return note ? `${entity.name} · ${range}\n${note}` : `${entity.name} · ${range}`;
 	}
@@ -234,7 +306,7 @@
 	const V2_MIME = 'application/x-betwixt-v2-entity';
 
 	function handleDragover(e: DragEvent) {
-		if (interactionLockCount > 0 || N === 0) return;
+		if (!rangesReady || interactionLockCount > 0 || N === 0) return;
 		// Only react to drags that carry our marker. dataTransfer.types is
 		// the only field readable during dragover (the actual data is hidden
 		// until drop). Match case-insensitively per the spec.
@@ -250,7 +322,7 @@
 	async function handleDrop(e: DragEvent) {
 		e.preventDefault();
 		dragOver = false;
-		if (interactionLockCount > 0 || N === 0 || !trackEl) return;
+		if (!rangesReady || interactionLockCount > 0 || N === 0 || !trackEl) return;
 
 		// Read from the V2-specific MIME first; fall back to text/plain only
 		// if the custom type is present (defensive — should always be set).
@@ -477,7 +549,11 @@
 	<!-- ── Main timeline ──────────────────────────────────────────────── -->
 	<div class="timeline" style="--tl-gutter: {gutterPx}px">
 		<div class="timeline-controls">
-			<span class="ctrl-spacer"></span>
+			<div class="ctrl-spacer">
+				{#if $timelineFilter.entityId !== null}
+					<button type="button" class="show-all" onclick={timelineFilter.clear}>Show all rows</button>
+				{/if}
+			</div>
 			<div class="ctrl-center">
 				<button
 					class="scrub-toggle"
@@ -517,7 +593,7 @@
 						>
 							<p class="spotlight-help-title">Spotlight a moment in story-time.</p>
 							<p>Story Graph dims characters and events not present at this moment.</p>
-							<p>World Map dims locations no one is at.</p>
+							<p>World Map dims locations unless you give them a timeline range that covers this moment.</p>
 							<p>Drag the amber line on the timeline to move.</p>
 						</div>
 					{/if}
@@ -534,6 +610,7 @@
 		</div>
 
 		<ActsHeader
+			{loadRanges}
 			{acts}
 			{scenesByActId}
 			selectedEntityId={null}
@@ -568,8 +645,17 @@
 			onclick={clickTrackToScrub}
 		>
 			<div class="rows-inner">
-				{#if !loaded}
-					<div class="row-empty">Loading…</div>
+				{#if loadFailed || rangeRead?.failed}
+					<div class="row-empty" role="status">
+						Could not refresh the timeline ranges.
+						<button onclick={(event) => {
+							event.stopPropagation();
+							if (loadFailed) void loadStructure();
+							else void loadRanges();
+						}}>Retry ranges</button>
+					</div>
+				{:else if !rangesReady}
+					<div class="row-empty" style:position={hasRanges && rowEntities.length ? 'absolute' : null}>Loading…</div>
 				{:else if rowEntities.length === 0 && acts.length > 0}
 					<div class="row-empty drop-hint">
 						{#if N > 0}
@@ -580,13 +666,17 @@
 					</div>
 				{/if}
 
-				{#each rowEntities as entity, idx (entity.id)}
+				<!-- Replace interactive rows to cancel unfinished drags and menus, but keep their bars visible. -->
+				{#each hasRanges && !rangeRead?.failed ? rowEntities : [] as entity, idx (rangesReady ? entity.id : `locked:${entity.id}`)}
 					<div
 						class="row-wrap"
-						class:row-dimmed={$timelineFilter.entityId !== null
-							&& $timelineFilter.entityId !== entity.id}
+						inert={!rangesReady}
+						aria-hidden={!rangesReady}
+						class:row-dimmed={!rangesReady || ($timelineFilter.entityId !== null
+							&& $timelineFilter.entityId !== entity.id)}
 					>
 						<IntervalRow
+							snapshot={() => ({ ...get(timelineStructure), intervals: get(intervalsStore) })}
 							{entity}
 							intervals={intervalsByEntityId.get(entity.id) ?? []}
 							{idx}
@@ -608,7 +698,7 @@
 					</div>
 				{/each}
 
-				<PlayheadOverlay {trackWidthPx} actCount={N} {posToFrac} />
+				<PlayheadOverlay {trackWidthPx} actCount={N} {sceneBoundaries} {posToFrac} />
 			</div>
 		</div>
 
@@ -629,6 +719,10 @@
 		color: var(--color-text, #e8e0d0);
 		font-family: var(--font-ui, 'Inter', sans-serif);
 		overflow: hidden;
+	}
+
+	.tl2 :global(.palette-dot) {
+		outline: 1px solid var(--color-text);
 	}
 
 	.palette-toggle {
@@ -670,8 +764,12 @@
 		background: var(--color-surface-2, #1c1f28);
 		gap: 8px;
 	}
-	.ctrl-spacer {
-		display: block;
+	.show-all {
+		color: var(--color-text);
+		background: transparent;
+		border: 1px solid var(--color-border);
+		border-radius: 4px;
+		cursor: pointer;
 	}
 	.ctrl-center {
 		display: inline-flex;

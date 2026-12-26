@@ -29,6 +29,20 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		await clearAll(request);
 	});
 
+	test('deleting the final act brings Spotlight back to the new story end', async ({ page, request }) => {
+		await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } });
+		await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } });
+		const win = await openTimeline(page);
+		await win.locator('button.scrub-toggle').click();
+		const line = win.getByRole('slider', { name: 'Spotlight position' });
+		await line.press('End');
+		await expect(line).toHaveAttribute('aria-valuenow', '2');
+		await clickDelete(win, 'B');
+		await win.locator('.delete-confirm button.btn-danger').click();
+		await expect(line).toHaveAttribute('aria-valuemax', '1');
+		await expect(line).toHaveAttribute('aria-valuenow', '1');
+	});
+
 	test('confirm dialog grows a "Move scenes to" picker when the act has scenes', async ({
 		page,
 		request
@@ -60,8 +74,9 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		const aA = await (
 			await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } })
 		).json();
+		await request.post('/api/entities', { data: { type: 'Act', name: 'Default', position: 1 } });
 		const aB = await (
-			await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } })
+			await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 2 } })
 		).json();
 		await request.post('/api/entities', {
 			data: { type: 'Scene', name: 'S1', parentId: aA.id, position: 0 }
@@ -76,7 +91,8 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		const win = await openTimeline(page);
 		await clickDelete(win, 'A');
 		const confirm = win.locator('.delete-confirm');
-		await confirm.locator(`.reparent-picker input[type="radio"][value="${aB.id}"]`).click();
+		await expect(confirm.getByRole('radio', { name: 'Default' })).toBeChecked();
+		await confirm.getByRole('radio', { name: 'B', exact: true }).check();
 		await confirm.locator('button.btn-danger').click();
 
 		await expect(async () => {
@@ -85,7 +101,7 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 			const scenes = ents
 				.filter((e: any) => e.type === 'Scene')
 				.sort((x: any, y: any) => x.position - y.position);
-			expect(scenes).toHaveLength(3);
+			expect(scenes.map((s: any) => s.name)).toEqual(['B0', 'S1', 'S2']);
 			expect(scenes.every((s: any) => s.parentId === aB.id)).toBe(true);
 			expect(scenes.map((s: any) => s.position)).toEqual([0, 1, 2]);
 		}).toPass({ timeout: 3000 });
@@ -98,8 +114,9 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		const aA = await (
 			await request.post('/api/entities', { data: { type: 'Act', name: 'A', position: 0 } })
 		).json();
+		await request.post('/api/entities', { data: { type: 'Act', name: 'Default', position: 1 } });
 		const aB = await (
-			await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 1 } })
+			await request.post('/api/entities', { data: { type: 'Act', name: 'B', position: 2 } })
 		).json();
 		const sc = await (
 			await request.post('/api/entities', {
@@ -122,7 +139,8 @@ test.describe('V2 Delete-act with scene reparent (D9 / 7B)', () => {
 		const win = await openTimeline(page);
 		await clickDelete(win, 'A');
 		const confirm = win.locator('.delete-confirm');
-		await confirm.locator(`.reparent-picker input[type="radio"][value="${aB.id}"]`).click();
+		await expect(confirm.getByRole('radio', { name: 'Default' })).toBeChecked();
+		await confirm.getByRole('radio', { name: 'B', exact: true }).check();
 		await confirm.locator('button.btn-danger').click();
 
 		await expect(async () => {

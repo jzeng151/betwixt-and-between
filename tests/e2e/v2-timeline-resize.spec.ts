@@ -152,7 +152,7 @@ test.describe('Timeline resize', () => {
 		page,
 		request
 	}) => {
-		const { a0, a1, ellie } = await seedTwoActStory(request);
+		const { a0, ellie } = await seedTwoActStory(request);
 		// Break Act A into 4 scenes via API to set up scene boundaries at 0.25, 0.5, 0.75
 		for (let i = 0; i < 4; i++) {
 			await request.post('/api/entities', {
@@ -177,11 +177,91 @@ test.describe('Timeline resize', () => {
 		await page.mouse.move(targetX, box.y + box.height / 2, { steps: 8 });
 		await page.mouse.up();
 		await page.keyboard.up('Alt');
-		await page.waitForTimeout(200);
-
-		const ints = await (await request.get('/api/intervals')).json();
-		const iv = ints.find((i: any) => i.entityId === ellie.id);
-		// With Alt + 4 scenes in Act A, snap targets are 0, 0.25, 0.5, 0.75, 1
-		expect([0, 0.25, 0.5, 0.75, 1]).toContain(iv.endPosition);
+		await expect.poll(async () => {
+			const ints = await (await request.get('/api/intervals')).json();
+			return ints.find((i: any) => i.entityId === ellie.id)?.endPosition;
+		}).toBe(0.5);
 	});
 });
+
+for (const [shape, spans] of [
+	['identical', [[0.1, 0.8], [0.1, 0.8]]],
+	['partial', [[0.1, 0.6], [0.35, 0.85]]],
+	['touching', [[0.1, 0.8], [0.2, 0.5], [0.5, 0.7]]],
+	['triple', [[0.1, 0.8], [0.1, 0.8], [0.1, 0.8]]]
+] as const) {
+	test(`overlapping bars: select, resize and delete each ${shape} range by pointer`, async ({ page, request }) => {
+		const { a0, ellie } = await seedTwoActStory(request);
+		// Keep all siblings after a resize to exercise each hit target independently.
+		// An actual PATCH may absorb the other ranges into the edited one.
+		let ranges = spans.map(([startPosition, endPosition], i) => ({
+			id: `range-${i}`, entityId: ellie.id, startActId: a0.id, endActId: a0.id,
+			startSceneId: null, endSceneId: null, startPosition, endPosition
+		}));
+		await page.route('**/api/intervals**', async route => {
+			const req = route.request();
+			if (req.method() === 'GET') return route.fulfill({ json: ranges });
+			const target = ranges.find(row => req.url().endsWith(`/${row.id}`));
+			if (!target) return route.fulfill({ status: 404 });
+			if (req.method() === 'PATCH') {
+				Object.assign(target, req.postDataJSON());
+				return route.fulfill({ json: target });
+			}
+			if (req.method() !== 'DELETE') return route.abort();
+			ranges = ranges.filter(row => row !== target);
+			return route.fulfill({ status: 204 });
+		});
+
+		const win = await openTimeline(page);
+		const bars = win.locator('.bar-wrapper');
+		await expect(bars).toHaveCount(spans.length);
+		const unreachable = await bars.locator('.resize-handle').evaluateAll(handles => handles.filter(handle => {
+			const box = handle.getBoundingClientRect();
+			return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) !== handle;
+		}).map(handle => handle.getAttribute('aria-label')));
+		expect(unreachable).toEqual([]);
+		const labels = await bars.locator('.bar-activate').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
+		const ends = await bars.locator('.resize-handle--right').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
+		for (const range of ranges) {
+			const bar = win.locator(`[data-interval-id="${range.id}"]`);
+			const body = bar.locator('.bar-activate');
+			const hit = await body.evaluate(node => {
+				const box = node.getBoundingClientRect();
+				return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+					?.closest('.bar-wrapper')?.getAttribute('data-interval-id');
+			});
+			expect(hit).toBe(range.id);
+			const dates = `${Math.round(range.startPosition * 100)}–${Math.round(range.endPosition * 100)}% of Act A`;
+			const label = await body.getAttribute('aria-label');
+			expect(label).toContain(dates);
+			await expect(bar.getByRole('slider').last()).toHaveAccessibleName(new RegExp(dates));
+			await body.click();
+			await expect(page.locator('.entity-detail-host')).toBeVisible();
+			await page.locator('.window:has(.entity-detail-host) .win-control.close').click();
+			await expect(page.locator('.entity-detail-host')).toHaveCount(0);
+			const edge = await bar.locator('.resize-handle--right').boundingBox();
+			if (!edge) throw new Error('Missing end handle');
+			const before = range.endPosition;
+			const x = edge.x + edge.width / 2, y = edge.y + edge.height / 2;
+			await page.mouse.move(x, y);
+			await page.mouse.down();
+			await page.mouse.move(x - 15, y, { steps: 4 });
+			await page.mouse.up();
+			await expect.poll(() => range.endPosition).toBeLessThan(before);
+			await expect(bar.getByRole('slider').last()).toHaveAttribute('aria-valuenow', String(range.endPosition));
+		}
+		expect(new Set(labels).size).toBe(spans.length);
+		expect(new Set(ends).size).toBe(spans.length);
+		for (const { id } of [...ranges]) {
+			const bar = win.locator(`[data-interval-id="${id}"]`);
+			await bar.locator('.bar-activate').click({ button: 'right' });
+			page.once('dialog', dialog => dialog.accept());
+			await page.getByRole('menuitem', { name: /Delete range/ }).click();
+			await expect.poll(() => ranges.some(row => row.id === id)).toBe(false);
+			await expect(bar).toHaveCount(0);
+			if (ranges.length === 1) {
+				await expect(bars.locator('svg.interval-bar')).toHaveAttribute('height', '56');
+			}
+		}
+	});
+}

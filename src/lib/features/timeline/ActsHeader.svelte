@@ -9,18 +9,20 @@
 
 <script lang="ts">
 	import { storyFetch } from '$lib/story-fetch.js';
+	import { errorMessage } from '$lib/util/api-error-message.js';
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
-	import { trackWrite } from '$lib/stores/pending-writes.js';
-	import { onMount, onDestroy, tick } from 'svelte';
+	import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+	import { watchResizeInterruption } from './resize-interruption.js';
+	import { onMount, tick } from 'svelte';
 	import { entities } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
-	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
-	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
+	import { refreshTimelineStores, showSavedChange } from '$lib/features/timeline/loaders.js';
 	import type { Entity } from '$lib/stores/entities.js';
 
 	interface Props {
 		acts: Entity[];
+		loadRanges?: () => Promise<void>;
 		scenesByActId: Map<string, Entity[]>;
 		/** Currently selected entity id (Act or Scene). Used to render the
 		 *  amber top-border on the selected act column header. (D2/2B-i) */
@@ -44,6 +46,7 @@
 	}
 	let {
 		acts,
+		loadRanges = intervalsStore.load,
 		scenesByActId,
 		selectedEntityId = null,
 		weights,
@@ -55,13 +58,53 @@
 		onWeightCommit
 	}: Props = $props();
 
+	let needsRefresh = $state(false);
+	let refreshing = $state(false);
+
+	async function refreshAfterSave() {
+		refreshing = true;
+		try {
+			await refreshTimelineStores(loadRanges);
+			needsRefresh = false;
+		} catch {
+			needsRefresh = true;
+		} finally {
+			refreshing = false;
+		}
+	}
+
 	// ── Break into scenes state ───────────────────────────────────────────────
 	let expandingActId: string | null = $state(null);
 	let sceneNamesInput = $state('');
 	let savingScenes = $state(false);
 	let sceneError: string | null = $state(null);
 
+	// A dropped reply is not proof that the batch rolled back. No client IDs
+	// identify these rows, so show what exists instead of guessing by name.
+	let checkScenesOnly = $state(false);
+	let uncertainBatch = $state(false);
+
+	async function checkScenes(actId: string) {
+		try {
+			await entities.refreshAfterMutation();
+			await tick();
+		} catch {
+			checkScenesOnly = true;
+			return 'Could not check whether the scenes were saved. Reconnect and check scenes before retrying.';
+		}
+		const found = scenesByActId.get(actId) ?? [];
+		checkScenesOnly = found.length > 0;
+		if (found.length) {
+			void loadRanges().catch(() => { needsRefresh = true; });
+			return `This act now contains: ${found.map((scene) => scene.name).join(', ')}. Compare the list with your draft before closing it.`;
+		} else {
+			return 'No scenes found yet. The save may still be in progress. Check the names before trying again.';
+		}
+	}
+
 	function openSceneForm(actId: string) {
+		checkScenesOnly = false;
+		uncertainBatch = false;
 		expandingActId = actId;
 		sceneNamesInput = '';
 		sceneError = null;
@@ -73,8 +116,12 @@
 		sceneError = null;
 	}
 
+	$effect(() => {
+		if (expandingActId && !acts.some((act) => act.id === expandingActId)) cancelSceneForm();
+	});
+
 	async function saveScenes() {
-		if (!expandingActId) return;
+		if (!expandingActId || savingScenes) return;
 		const actId = expandingActId;
 		const names = sceneNamesInput
 			.split('\n')
@@ -88,28 +135,27 @@
 		savingScenes = true;
 		sceneError = null;
 		try {
-			// Create scenes sequentially so positions are stable.
-			for (let i = 0; i < names.length; i++) {
-				await storyFetch('/api/entities', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ type: 'Scene', name: names[i], parentId: actId, position: i })
-				}).then(async (res) => {
-					if (!res.ok) throw new Error(await res.text());
-				});
+			if (uncertainBatch) {
+				const checking = checkScenesOnly;
+				const message = await checkScenes(actId);
+				if (checking || checkScenesOnly) {
+					sceneError = message;
+					return;
+				}
 			}
-			// Scene insert changes scene count m → server's recomputeIntervalsForAct
-			// rewrites every interval anchored to scenes in this act, so the intervals
-			// store needs to refresh too. The other 4 mutation sites in this file use
-			// refreshTimelineStores() for the same reason.
-			await refreshTimelineStores();
-			expandingActId = null;
-			sceneNamesInput = '';
-		} catch (err) {
-			sceneError = (err as Error).message;
+			const created = await entities.createEntities(names.map((name, position) => ({
+				type: 'Scene', name, parentId: actId, position
+			})));
+			if (created.length !== names.length) throw new Error('Incomplete batch reply');
+		} catch {
+			uncertainBatch = true;
+			sceneError = await checkScenes(actId);
+			return;
 		} finally {
 			savingScenes = false;
 		}
+		cancelSceneForm();
+		await refreshAfterSave();
 	}
 
 	// ── Act-delete state ──────────────────────────────────────────────────────
@@ -121,23 +167,34 @@
 	// Reparent target — '__delete__' = cascade-delete scenes; otherwise an actId.
 	let reparentTarget: string = $state('__delete__');
 
-	const deletingSceneCount = $derived(
-		deletingActId ? scenesByActId.get(deletingActId)?.length ?? 0 : 0
-	);
+	// The confirmation covers only the scenes shown when this prompt opened.
+	let expectedSceneIds = $state<string[]>([]);
+	const deletingSceneCount = $derived(expectedSceneIds.length);
+	let stalePrompt = $state(false);
+	let reviewingChanges = $state(false);
+	$effect(() => {
+		if (!reviewingChanges) return;
+		// A double-click must not confirm a new set of scenes.
+		const timer = setTimeout(() => { reviewingChanges = false; }, 1000);
+		return () => clearTimeout(timer);
+	});
+
 	// Other root acts the user could move scenes into.
 	const reparentCandidates = $derived(
 		deletingActId ? acts.filter((a) => a.id !== deletingActId) : []
 	);
 
-	function openDeleteConfirm(act: Entity) {
+	function openDeleteConfirm(act: Entity, refreshed = false) {
+		reviewingChanges = refreshed;
+		stalePrompt = false;
+		expectedSceneIds = (scenesByActId.get(act.id) ?? []).map((scene) => scene.id);
 		deletingAct = act;
 		deletingActId = act.id;
 		deleteError = null;
 		// Default: if scenes exist and there are other acts, prefer the next
 		// sibling as the reparent target. Otherwise default to delete.
-		const sceneCount = scenesByActId.get(act.id)?.length ?? 0;
 		const others = acts.filter((a) => a.id !== act.id);
-		if (sceneCount > 0 && others.length > 0) {
+		if (deletingSceneCount > 0 && others.length > 0) {
 			const idx = acts.findIndex((a) => a.id === act.id);
 			reparentTarget = (acts[idx + 1] ?? acts[idx - 1] ?? others[0]).id;
 		} else {
@@ -148,32 +205,109 @@
 		).length;
 	}
 
+	function clearDeleteFailure(id: string) {
+		failedWrites.update(errors => errors.filter(error => error.retryKey !== `delete-act:${id}`));
+	}
+
 	function cancelDelete() {
+		if (deletingActId) clearDeleteFailure(deletingActId);
 		deletingActId = null;
 		deletingAct = null;
 		deleteError = null;
 	}
 
-	async function confirmDelete() {
+	async function refreshDeletePrompt() {
 		if (!deletingActId) return;
+		const id = deletingActId;
+		const message = deleteError;
 		deletingInProgress = true;
-		deleteError = null;
 		try {
-			const url =
-				deletingSceneCount > 0 && reparentTarget !== '__delete__'
-					? `/api/entities/${deletingActId}?moveScenesTo=${reparentTarget}`
-					: `/api/entities/${deletingActId}`;
-			const res = await storyFetch(url, { method: 'DELETE' });
-			if (!res.ok) throw new Error(await res.text());
-			// Reload both stores; interval CASCADE happens server-side.
-			await refreshTimelineStores();
-			deletingActId = null;
-			deletingAct = null;
-		} catch (err) {
-			deleteError = (err as Error).message;
+			await refreshTimelineStores(loadRanges);
+			await tick();
+			const current = acts.find((act) => act.id === id);
+			if (!current) {
+				cancelDelete();
+				return;
+			}
+			openDeleteConfirm(current, true);
+			deleteError = message;
+		} catch {
+			stalePrompt = true;
 		} finally {
 			deletingInProgress = false;
 		}
+	}
+
+	// Read the focused item's old index before Svelte removes its DOM node.
+	let header: HTMLDivElement;
+	$effect.pre(() => {
+		const currentActs = acts;
+		const currentScenes = scenesByActId;
+		const focused = document.activeElement;
+		if (!header || !focused) return;
+		const scene = focused.closest<HTMLElement>('.scene-cell');
+		if (scene && scene.closest('.scenes-row') === header.nextElementSibling) {
+			const group = scene.parentElement!;
+			const actId = group.dataset.actId!;
+			if ([...currentScenes.values()].some((list) => list.some((row) => row.id === scene.dataset.entityId))) return;
+			const index = [...group.children].indexOf(scene);
+			void tick().then(() => {
+				if (!header || document.activeElement !== document.body) return;
+				const cells = group.querySelectorAll<HTMLElement>('.scene-cell');
+				const parent = [...header.querySelectorAll<HTMLElement>('.act-col-header')]
+					.find((column) => column.dataset.entityId === actId);
+				(cells[index] ?? cells[cells.length - 1] ?? parent?.querySelector<HTMLButtonElement>('.act-name') ?? addControl())?.focus();
+			});
+			return;
+		}
+		const column = focused.closest<HTMLElement>('.act-col-header');
+		if (column && header.contains(column) && !currentActs.some((row) => row.id === column.dataset.entityId)) {
+			void focusAfterDelete([...header.children].indexOf(column));
+		}
+	});
+
+	function addControl() {
+		return header?.closest('.timeline')?.querySelector<HTMLButtonElement>('.act-add-btn');
+	}
+
+	async function focusAfterDelete(index: number) {
+		await tick();
+		if (!header || document.activeElement !== document.body) return;
+		const names = header.querySelectorAll<HTMLButtonElement>('.act-name');
+		(names[index] ?? names[names.length - 1] ?? addControl())?.focus();
+	}
+
+	async function confirmDelete(event: MouseEvent) {
+		if (!deletingActId || deletingInProgress || stalePrompt || reviewingChanges) return;
+		const id = deletingActId;
+		const restoreFocus = document.activeElement === event.currentTarget || document.activeElement === document.body;
+		const index = acts.findIndex((act) => act.id === id);
+		const moveScenesTo = deletingSceneCount > 0 && reparentTarget !== '__delete__' ? reparentTarget : null;
+		const query = new URLSearchParams({ expectedSceneIds: expectedSceneIds.join(',') });
+		if (moveScenesTo) query.set('moveScenesTo', moveScenesTo);
+		deletingInProgress = true;
+		deleteError = null;
+		try {
+			const res = await storyFetch(`/api/entities/${id}?${query}`, { method: 'DELETE' }, {
+				retryKey: `delete-act:${id}`
+			});
+			if (res.status === 409) {
+				deleteError = await errorMessage(res) || 'Nothing was deleted. Review the act and try again.';
+				clearDeleteFailure(id);
+				await refreshDeletePrompt();
+				return;
+			}
+			if (!res.ok) throw new Error();
+		} catch {
+			deleteError = 'Could not delete the act. Check the timeline and try again.';
+			return;
+		} finally {
+			deletingInProgress = false;
+		}
+		cancelDelete();
+		showSavedChange({ kind: 'delete', id, moveScenesTo });
+		if (restoreFocus) void focusAfterDelete(index);
+		await refreshAfterSave();
 	}
 
 	// ── Insert-between state ──────────────────────────────────────────────────
@@ -200,21 +334,18 @@
 		if (!name || savingInsert) return;
 		savingInsert = true;
 		insertError = null;
+		const position = insertingAtIdx;
 		try {
-			const res = await storyFetch('/api/entities', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ type: 'Act', name, position: insertingAtIdx })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			insertingAtIdx = null;
-			insertName = '';
-		} catch (err) {
-			insertError = (err as Error).message;
+			const created = await entities.createEntity('Act', name, { position });
+			showSavedChange({ kind: 'act', id: created.id, position });
+			cancelInsert();
+		} catch {
+			insertError = 'Could not confirm the insert. Check the act list before trying again.';
+			return;
 		} finally {
 			savingInsert = false;
 		}
+		await refreshAfterSave();
 	}
 	function handleInsertKey(e: KeyboardEvent) {
 		if (e.key === 'Enter') commitInsert();
@@ -231,10 +362,6 @@
 	let keyboardActPending = 0;
 	let keyboardActTail: Promise<void> = Promise.resolve();
 	let reorderError: string | null = $state(null);
-	const reorderErrorToast = createAutoDismiss((msg) => {
-		reorderError = msg;
-	});
-	onDestroy(() => reorderErrorToast.cancel());
 
 	function actDragStart(e: DragEvent, actId: string) {
 		if (!e.dataTransfer) return;
@@ -255,21 +382,43 @@
 		const side: 'left' | 'right' = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
 		actDropTarget = { idx, actId: acts[idx].id, side };
 	}
-	async function moveAct(actId: string, targetPos: number) {
-		const movedFromIdx = acts.findIndex((act) => act.id === actId);
-		if (movedFromIdx < 0) return;
+	async function saveMove(id: string, move: { position: number; parentId?: string }) {
+		reorderError = null;
+		const kind = move.parentId === undefined ? 'act' : 'scene';
+		let message = `Could not move the ${kind}. Check the order and try again.`;
 		try {
-			const res = await storyFetch(`/api/entities/${actId}`, {
+			const res = await storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ position: targetPos })
+				body: JSON.stringify(move)
 			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
+			if (res.status === 409) {
+				const detail = (await res.json())?.message;
+				if (typeof detail === 'string' && detail.trim()) {
+					if (detail.includes('world-map variants')) {
+						message = 'This move would make two maps of the same location overlap in time. Try a different order.';
+					} else if (detail.includes('duplicate temporal bounds')) {
+						message = 'This move would create duplicate time ranges. Try a different order.';
+					} else {
+						// The overlap warning names the entry and both ranges to fix.
+						message = detail;
+					}
+				}
+			}
+			if (!res.ok) throw new Error(message);
 		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
+			reorderError = message;
 			throw err;
 		}
+		showSavedChange(move.parentId === undefined
+			? { kind: 'act', id, position: move.position }
+			: { kind: 'scene', id, parentId: move.parentId, position: move.position });
+		void refreshAfterSave();
+	}
+
+	async function moveAct(actId: string, targetPos: number) {
+		if (!acts.some((act) => act.id === actId)) return;
+		await saveMove(actId, { position: targetPos });
 	}
 	function moveActWithKeyboard(e: KeyboardEvent, actId: string) {
 		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
@@ -364,25 +513,14 @@
 			document.activeElement.dataset.entityId === sceneId
 			? document.activeElement
 			: null;
-		try {
-			const res = await storyFetch(`/api/entities/${sceneId}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ parentId: targetActId, position: targetPos })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			if (focusOwner) {
-				await tick();
-				if (document.activeElement === document.body || document.activeElement === focusOwner) {
-					[...document.querySelectorAll<HTMLElement>('.scene-cell')]
-						.find((element) => element.dataset.entityId === sceneId)
-						?.focus();
-				}
+		await saveMove(sceneId, { parentId: targetActId, position: targetPos });
+		if (focusOwner) {
+			await tick();
+			if (document.activeElement === document.body || document.activeElement === focusOwner) {
+				[...document.querySelectorAll<HTMLElement>('.scene-cell')]
+					.find((element) => element.dataset.entityId === sceneId)
+					?.focus();
 			}
-		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
-			throw err;
 		}
 	}
 	function onSceneKeydown(e: KeyboardEvent, scene: Entity) {
@@ -490,22 +628,29 @@
 	   flex weight from the right neighbor to this act (or vice versa).
 	   Total weight is preserved so other acts don't reflow. */
 	let widthDrag: {
+		pointerId: number;
+		handle: HTMLElement;
+		stopWatching: () => void;
 		idx: number;
 		startX: number;
 		startWeights: number[];
 	} | null = $state(null);
 
 	function startWidthDrag(e: PointerEvent, idx: number) {
-		if (!weights || idx >= weights.length - 1) return;
+		if (widthDrag || !weights || idx >= weights.length - 1) return;
 		flushKeyboardWeightCommit();
 		e.preventDefault();
 		e.stopPropagation();
+		const handle = e.currentTarget as HTMLElement;
+		handle.setPointerCapture(e.pointerId);
 		widthDrag = {
+			pointerId: e.pointerId,
+			handle,
+			stopWatching: watchResizeInterruption(() => cancelWidthDrag()),
 			idx,
 			startX: e.clientX,
 			startWeights: [...weights]
 		};
-		(e.target as HTMLElement).setPointerCapture(e.pointerId);
 	}
 
 	/* Pixel floor that matches the CSS min-width on .act-col-header and
@@ -516,7 +661,7 @@
 	const MIN_ACT_PX = 60;
 
 	function moveWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights || trackWidthPx === 0) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights || trackWidthPx === 0) return;
 		const dx = e.clientX - widthDrag.startX;
 		const totalWeight = widthDrag.startWeights.reduce((a, b) => a + b, 0);
 		// One pixel of drag = totalWeight / trackWidthPx in weight units.
@@ -534,8 +679,26 @@
 		});
 	}
 
+	function clearWidthDrag() {
+		if (!widthDrag) return;
+		const { handle, pointerId, stopWatching } = widthDrag;
+		widthDrag = null;
+		stopWatching();
+		if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+	}
+
+	function cancelWidthDrag(e?: PointerEvent) {
+		if (!widthDrag || (e && e.pointerId !== widthDrag.pointerId)) return;
+		const { idx, startWeights } = widthDrag;
+		clearWidthDrag();
+		onWeightPreview?.({
+			[acts[idx].id]: startWeights[idx],
+			[acts[idx + 1].id]: startWeights[idx + 1]
+		});
+	}
+
 	function endWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights) return;
 		const i = widthDrag.idx;
 		const updates: Record<string, number> = {};
 		if (Math.abs(weights[i] - widthDrag.startWeights[i]) > 1e-6) {
@@ -544,8 +707,7 @@
 		if (Math.abs(weights[i + 1] - widthDrag.startWeights[i + 1]) > 1e-6) {
 			updates[acts[i + 1].id] = weights[i + 1];
 		}
-		widthDrag = null;
-		(e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+		clearWidthDrag();
 		if (Object.keys(updates).length > 0) {
 			commitWeights(updates);
 		}
@@ -592,13 +754,28 @@
 		} };
 		registerDirtyField(handle);
 		return () => {
+			clearWidthDrag();
 			unregisterDirtyField(handle);
 			flushKeyboardWeightCommit();
 		};
 	});
 </script>
 
-<div class="acts-header">
+{#if needsRefresh}
+	<div class="reorder-error">
+		<div role="alert">Your change was saved, but the timeline did not refresh.</div>
+		<button type="button" onclick={refreshAfterSave} disabled={refreshing}>Refresh timeline</button>
+	</div>
+{/if}
+
+{#if reorderError}
+	<div class="reorder-error">
+		<div role="alert">{reorderError}</div>
+		<button type="button" onclick={() => reorderError = null}>Dismiss</button>
+	</div>
+{/if}
+
+<div class="acts-header" bind:this={header}>
 	{#each acts as act, actIdx (act.id)}
 		{@const sceneCount = scenesByActId.get(act.id)?.length ?? 0}
 		{@const totalWeight = weights?.reduce((sum, weight) => sum + weight, 0) ?? 0}
@@ -628,7 +805,7 @@
 			onclick={(e) => {
 				/* Don't hijack clicks on inner buttons, inputs, textareas, the drag grip, or width-resize handle. */
 				const t = e.target as HTMLElement;
-				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle')) return;
+				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle, .delete-confirm')) return;
 				onSelectAct?.(act.id);
 			}}
 		>
@@ -648,6 +825,8 @@
 						onpointerdown={(e) => startWidthDrag(e, actIdx)}
 						onpointermove={moveWidthDrag}
 						onpointerup={endWidthDrag}
+						onpointercancel={cancelWidthDrag}
+						onlostpointercapture={cancelWidthDrag}
 						onkeydown={(e) => resizeActWithKeyboard(e, actIdx)}
 					></div>
 			{/if}
@@ -666,7 +845,7 @@
 						autofocus
 						aria-label="Insert act before {act.name}"
 					/>
-					{#if insertError}<div class="insert-error">{insertError}</div>{/if}
+					{#if insertError}<div class="insert-error" role="alert">{insertError}</div>{/if}
 				{:else}
 					<button
 						class="insert-btn"
@@ -700,6 +879,7 @@
 						class="act-delete-btn"
 						aria-label="Delete {act.name}"
 						title="Delete act"
+						disabled={deletingInProgress}
 						onclick={() => openDeleteConfirm(act)}
 					>×</button>
 				</div>
@@ -708,8 +888,11 @@
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{deletingAct.name}</strong>?
+						{#if deletingSceneCount && !reparentCandidates.length}
+							Its {deletingSceneCount} scene{deletingSceneCount === 1 ? '' : 's'} will be deleted too.
+						{/if}
 						{#if deleteCount > 0}
-							This removes {deleteCount} interval{deleteCount === 1 ? '' : 's'}.
+							{deleteCount} time {deleteCount === 1 ? 'range is' : 'ranges are'} affected.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}
@@ -745,11 +928,14 @@
 						<button
 							class="btn-danger"
 							onclick={confirmDelete}
-							disabled={deletingInProgress}
+							disabled={deletingInProgress || stalePrompt || reviewingChanges}
 						>{deletingInProgress ? '…' : 'Delete'}</button>
 						<button class="btn-cancel" onclick={cancelDelete} disabled={deletingInProgress}>Cancel</button>
 					</div>
-					{#if deleteError}<div class="scene-error">{deleteError}</div>{/if}
+					{#if deleteError}<div class="scene-error" role="alert">{deleteError}</div>{/if}
+					{#if stalePrompt}
+						<button onclick={refreshDeletePrompt} disabled={deletingInProgress}>Refresh prompt</button>
+					{/if}
 				</div>
 			{:else if expandingActId === act.id}
 				<div class="scene-form">
@@ -760,10 +946,10 @@
 						rows="3"
 						disabled={savingScenes}
 					></textarea>
-					{#if sceneError}<div class="scene-error">{sceneError}</div>{/if}
+					{#if sceneError}<div class="scene-error" role="alert">{sceneError}</div>{/if}
 					<div class="scene-form-btns">
 						<button class="btn-save" onclick={saveScenes} disabled={savingScenes}>
-							{savingScenes ? 'Saving…' : 'Save scenes'}
+							{savingScenes ? 'Working…' : checkScenesOnly ? 'Check scenes' : 'Save scenes'}
 						</button>
 						<button class="btn-cancel" onclick={cancelSceneForm} disabled={savingScenes}>Cancel</button>
 					</div>
@@ -773,7 +959,7 @@
 					{#if sceneCount > 0}
 						{sceneCount} scene{sceneCount === 1 ? '' : 's'}
 					{:else}
-						<button class="break-btn" onclick={() => openSceneForm(act.id)}>
+						<button class="break-btn" disabled={savingScenes || uncertainBatch && expandingActId !== null} onclick={() => openSceneForm(act.id)}>
 							Break into scenes
 						</button>
 					{/if}
@@ -828,10 +1014,6 @@
 			</div>
 		{/each}
 	</div>
-{/if}
-
-{#if reorderError}
-	<div class="reorder-error" role="alert">{reorderError}</div>
 {/if}
 
 <style>
@@ -1284,17 +1466,26 @@
 	}
 
 	.reorder-error {
-		position: fixed;
-		bottom: 16px;
-		left: 50%;
-		transform: translateX(-50%);
-		background: #ef4444;
-		color: #fff;
-		font-size: 12px;
-		padding: 6px 12px;
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
+		justify-content: space-between;
+		flex: none;
+		max-height: 35%;
+		overflow: auto;
+		overflow-wrap: anywhere;
+		background: var(--color-danger-solid);
+		color: var(--color-on-danger);
+		font-size: 13px;
+		padding: 8px 12px;
+	}
+	.reorder-error button {
+		flex: none;
+		cursor: pointer;
+		color: inherit;
+		background: transparent;
+		border: 1px solid currentColor;
 		border-radius: 4px;
-		z-index: 100;
-		pointer-events: none;
 	}
 
 	.scene-name { display: none; }
