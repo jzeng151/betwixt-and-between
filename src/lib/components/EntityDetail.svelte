@@ -40,7 +40,7 @@
 <script lang="ts">
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { onDestroy } from 'svelte';
-	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { CharacterRefreshFailed, entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { openEntity } from '$lib/navigation.js';
 	import { relationships } from '$lib/stores/relationships.js';
 	import { characterSession } from '$lib/features/character/character-session.js';
@@ -237,6 +237,8 @@
 				'characterId' in error && error.characterId === draft.id) {
 				saveError = error.message;
 				savedCharacterId = draft.id;
+			} else if (error instanceof CharacterRefreshFailed) {
+				saveError = `${error.message} Your draft is still here. Try Done again.`;
 			} else {
 				saveError = "Couldn't save character. Your draft is still here. Try Done again.";
 			}

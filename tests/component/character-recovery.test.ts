@@ -586,7 +586,7 @@ it('keeps the newer Motivation available for comparison if Done meets a conflict
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
-it('opens the saved Mira and note beside the revised draft after a lost Done response', async () => {
+function openWithLostResponse() {
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	const fetchOther = fetch;
 	let creates = 0;
@@ -602,6 +602,10 @@ it('opens the saved Mira and note beside the revised draft after a lost Done res
 		}
 	});
 	windowStore.openCharacterDraft();
+}
+
+it('opens the saved Mira and note beside the revised draft after a lost Done response', async () => {
+	openWithLostResponse();
 	try {
 		const ui = render(WindowManager);
 		const draft = await ui.findByRole('dialog', { name: 'New Character' });
@@ -625,6 +629,82 @@ it('opens the saved Mira and note beside the revised draft after a lost Done res
 		expect(within(original).getByText('First note')).toBeVisible();
 		expect(get(windowStore)).toHaveLength(2);
 		expect((await (await list(event())).json()).map((e: { name: string }) => e.name).sort()).toEqual(['Cass', 'Mira', 'Untitled Note']);
+	} finally {
+		for (const win of get(windowStore)) windowStore.close(win.id);
+	}
+});
+
+it.each(['success', 'failed refresh', 'late write', 'pending edit'])('finishing a compared draft shows the stored revision: %s', async scenario => {
+	openWithLostResponse();
+	try {
+		const ui = render(WindowManager);
+		const draft = await ui.findByRole('dialog', { name: 'New Character' });
+		const edit = within(draft);
+		await type(await edit.findByDisplayValue('New Character'), 'Mira');
+		const motivation = edit.getByLabelText('Motivation');
+		await type(motivation, 'Original');
+		const done = edit.getByText('Done');
+		await fireEvent.click(done);
+		await edit.findByText(/Try Done again/);
+		await type(motivation, 'Second version');
+		await fireEvent.click(edit.getByText('+ Add note'));
+		await type(edit.getByPlaceholderText('Write the note…'), 'Temporary');
+		await fireEvent.click(done);
+		await fireEvent.click(await edit.findByText('Open saved character'));
+		const original = await ui.findByRole('dialog', { name: 'Mira' });
+		expect(within(original).getByText('Original')).toBeVisible();
+		await fireEvent.click(edit.getByRole('button', { name: 'Remove note' }));
+		const mira = get(entities).find(e => e.name === 'Mira')!;
+		const read = async () => (await GET(event(undefined, mira.id))).json();
+		const online = fetch;
+		const reply = Promise.withResolvers<void>();
+		const edited = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const order: string[] = [];
+		let failed = false;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (url === '/api/entities' && !init?.method) order.push('read');
+			if (scenario === 'failed refresh' && !failed && url === '/api/entities' && !init?.method) {
+				failed = true;
+				return new Response('Offline', { status: 503 });
+			}
+			const response = await online(url, init);
+			if (init?.method === 'POST' && (scenario === 'late write' || scenario === 'pending edit')) await reply.promise;
+			if (scenario === 'pending edit' && init?.method === 'PATCH') {
+				edited.resolve();
+				await answer.promise;
+				order.push('edit answered');
+			}
+			return response;
+		});
+		await fireEvent.click(done);
+		await vi.waitFor(async () => expect((await read()).data.motivation).toBe('Second version'));
+		if (scenario === 'late write') {
+			// Another write overtakes the saved revision while its response is travelling.
+			await PATCH(event({ fields: ['motivation'], data: { motivation: 'Newer version' } }, mira.id));
+			reply.resolve();
+		}
+		if (scenario === 'pending edit') {
+			const write = entities.updateEntity(mira.id, { data: { color: '#112233' } }, undefined, ['color']);
+			await edited.promise;
+			reply.resolve();
+			await PATCH(event({ fields: ['motivation'], data: { motivation: 'Newer version' } }, mira.id));
+			answer.resolve();
+			await write;
+		}
+		if (scenario === 'failed refresh') {
+			await edit.findByText(/saved.*refresh/i);
+			expect(motivation).toHaveValue('Second version');
+			expect(get(windowStore)).toHaveLength(2);
+			await fireEvent.click(done);
+		}
+		await waitFor(() => expect(draft).not.toBeInTheDocument());
+		if (scenario === 'pending edit') expect(order).toEqual(['edit answered', 'read']);
+		const expected = scenario === 'late write' || scenario === 'pending edit' ? 'Newer version' : 'Second version';
+		expect((await read()).data.motivation).toBe(expected);
+		expect(get(entities).find(e => e.id === mira.id)?.data.motivation).toBe(expected);
+		expect(within(original).getByText(expected)).toBeVisible();
+		expect(get(windowStore)).toHaveLength(1);
 	} finally {
 		for (const win of get(windowStore)) windowStore.close(win.id);
 	}
