@@ -1,12 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
-import { flushPendingWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import NotesSection from '$lib/components/NotesSection.svelte';
 
 afterEach(() => {
   cleanup();
+  failedWrites.set([]);
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -63,12 +65,14 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
-async function openRemoval(outcome = 'ok') {
+async function openRemoval(outcome: string | Promise<Response> = 'ok') {
   const note = { id: 'rain', type: 'Note', name: 'Rainfall', data: { body: 'Keep this.' } };
   const deletes: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH') return new Response(null, { status: 503 });
     if (init?.method === 'DELETE') {
       deletes.push(url);
+      if (outcome instanceof Promise && deletes.length === 1) return outcome;
       if (outcome === 'lost') throw new TypeError('offline');
       if (outcome === 'refused') return new Response(null, { status: 403 });
     }
@@ -105,6 +109,42 @@ it.each(['refused', 'lost'])('retains the note on a %s reply when the server sti
   expect(await ui.findByRole('alert')).toHaveTextContent(/check|try again/i);
   expect(deletes).toEqual(['/api/entities/rain']);
   expect(ui.getByText('Rainfall')).toBeVisible();
+});
+
+it('keeps unsaved prose and Retry in the same editor after a refused deletion', async () => {
+  const { ui, remove } = await openRemoval('refused');
+  await fireEvent.click(ui.getByText('Cancel'));
+  await fireEvent.click(ui.container.querySelector('summary')!);
+  const body = ui.getByPlaceholderText('Write the note…');
+  await fireEvent.input(body, { target: { value: 'Unpublished prose' } });
+  await fireEvent.blur(body);
+  expect(await ui.findByText('Retry')).toBeVisible();
+  await fireEvent.click(remove);
+  await fireEvent.click(ui.getByText('Delete'));
+  await fireEvent.click(await ui.findByText(/^(Close|Cancel)$/));
+  expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Unpublished prose');
+  expect(ui.getByText('Retry')).toBeVisible();
+  await expect(flushPendingWrites()).rejects.toThrow();
+});
+
+it.each(['Close', 'Escape', 'Try again'])('keeps the note while waiting and allows %s after timeout', async action => {
+  let answer!: (reply: Response) => void;
+  const pending = new Promise<Response>(resolve => { answer = resolve; });
+  const { ui, remove, deletes } = await openRemoval(pending);
+  vi.useFakeTimers();
+  await fireEvent.click(ui.getByText('Delete'));
+  await vi.advanceTimersByTimeAsync(30_001);
+  expect(ui.queryByRole('alert')?.textContent).toContain("Couldn't confirm the deletion");
+  expect(remove).toBeInTheDocument();
+  if (action === 'Escape') await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+  else await fireEvent.click(ui.getByText(action));
+  if (action === 'Try again') expect(deletes).toHaveLength(2);
+  else expect(remove).toHaveFocus();
+  expect(ui.queryByRole('dialog')).toBeNull();
+  answer(new Response(null, { status: 204 }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(ui.getByText('No notes yet.')).toBeVisible();
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
 it('returns focus to Remove note on Escape without deleting', async () => {

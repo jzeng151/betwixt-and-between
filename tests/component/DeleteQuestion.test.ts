@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
 import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
 import { entities } from '$lib/stores/entities.js';
-import { failedWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 
 const act = { id: 'a', type: 'Act', name: 'Ledger', data: {} };
 const next = { ...act, id: 'b', name: 'Bridge' };
@@ -25,6 +25,7 @@ async function edit(id: string, label: RegExp) {
 
 afterEach(() => {
 	cleanup();
+	vi.useRealTimers();
 	failedWrites.set([]);
 	vi.unstubAllGlobals();
 });
@@ -82,6 +83,17 @@ it('asks again after a scene arrives elsewhere, without deleting on the stale an
 	expect(deletes[1]).toBe('/api/entities/a?expectedSceneIds=Mirage');
 });
 
+it.each([409, 403])('does not block story switching after dismissing a %i', async status => {
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => init?.method === 'DELETE'
+		? new Response(null, { status }) : Response.json(url === '/api/entities' ? [act] : []));
+	await edit(act.id, /Delete act/);
+	await confirm();
+	await within(question()).findByRole('alert');
+	await fireEvent.click(within(question()).getByRole('button', { name: /Cancel|Close/ }));
+	expect(screen.queryByRole('dialog')).toBeNull();
+	await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
 it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', async outcome => {
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method === 'DELETE') {
@@ -95,6 +107,49 @@ it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', as
 	expect(await within(question()).findByRole('alert')).toHaveTextContent(/check|try again/i);
 	expect(onClose).not.toHaveBeenCalled();
 	expect(get(entities)).toEqual([act]);
+});
+
+it.each([204, 404])('removes the act and scenes on %i even when refresh fails', async status => {
+	let attempts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') {
+			if (++attempts === 1 && status === 404) throw new TypeError('lost reply');
+			return new Response(null, { status });
+		}
+		if (attempts) throw new TypeError('refresh failed');
+		return Response.json(url === '/api/entities' ? [act, scene('River')] : []);
+	});
+	const { onClose } = await edit(act.id, /Delete act/);
+	await confirm();
+	if (status === 404) {
+		await within(question()).findByRole('alert');
+		expect(get(entities)).toHaveLength(2);
+		await fireEvent.click(within(question()).getByRole('button', { name: /Delete|Try again/ }));
+	}
+	expect(get(entities)).toEqual([]);
+	expect(onClose).toHaveBeenCalledOnce();
+	expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('moves the scenes locally on a late act deletion even if refresh fails', async () => {
+	let answer!: (reply: Response) => void;
+	const pending = new Promise<Response>(resolve => { answer = resolve; });
+	let deleting = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') { deleting = true; return pending; }
+		if (deleting) throw new TypeError('refresh failed');
+		return Response.json(url === '/api/entities' ? [act, next, scene('River')] : []);
+	});
+	const { onClose } = await edit(act.id, /Delete act/);
+	vi.useFakeTimers();
+	await confirm();
+	await vi.advanceTimersByTimeAsync(30_001);
+	expect(question()).toHaveTextContent("Couldn't confirm the deletion");
+	expect(get(entities)).toHaveLength(3);
+	answer(new Response(null, { status: 204 }));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(get(entities)).toEqual([next, { ...scene('River'), parentId: next.id }]);
+	expect(onClose).toHaveBeenCalledOnce();
 });
 
 const folder = { id: 'harbour', type: 'Note', name: 'Harbour', data: { isFolder: true } };

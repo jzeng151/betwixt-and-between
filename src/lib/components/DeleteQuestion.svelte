@@ -6,12 +6,15 @@
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
+	import { trackWrite } from '$lib/stores/pending-writes.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 
 	const { entity, onCancel, onDeleted, draft = false }: {
 		entity: Entity; draft?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
+	let cancel: HTMLButtonElement;
+	let retry = $state(false);
 	let busy = $state(false);
 	let error = $state('');
 	const folder = $derived(entity.type === 'Note' && !!entity.data.isFolder);
@@ -38,37 +41,45 @@
 	}
 	onMount(count);
 
+	async function remove() {
+		const { id, type } = entity;
+		if (folder) {
+			const result = await notesStore.deleteFolder(id, preview);
+			if (result !== 'deleted') return result;
+		} else if (!draft) {
+			const target = moveTo, ids = scenes;
+			const query = type === 'Act' ? `?expectedSceneIds=${ids.join(',')}` + (target ? `&moveScenesTo=${target}` : '') : '';
+			const res = await storyFetch(`/api/entities/${id}${query}`, { method: 'DELETE' }, { required: false });
+			if (res.status === 409 && type === 'Act') {
+				await entities.refreshAfterMutation();
+				return 'changed';
+			}
+			if (!res.ok && res.status !== 404) return 'present';
+			void entities.confirmRemoval(id, type, { scenes: ids, moveTo: target });
+		}
+		if (cancel?.isConnected) onDeleted();
+		return 'deleted';
+	}
+
 	async function confirm() {
-		if (busy) return;
+		if (busy || (folder && !preview)) return;
 		busy = true;
 		error = '';
-		try {
-			if (folder) {
-				if (!preview) return;
-				const result = await notesStore.deleteFolder(entity.id, preview);
-				if (result === 'deleted') return onDeleted();
-				error = result === 'changed' ? 'Folder contents changed. Nothing was deleted. Review the new count.'
-					: "Couldn't delete the folder. Check the count and try again.";
-				return count();
-			}
-			if (entity.type === 'Note') {
-				if (!draft) await entities.deleteEntity(entity.id);
-				return onDeleted();
-			}
-			const query = `expectedSceneIds=${scenes.join(',')}` + (moveTo ? `&moveScenesTo=${moveTo}` : '');
-			const res = await storyFetch(`/api/entities/${entity.id}?${query}`, { method: 'DELETE' }, { retryKey: `delete-act:${entity.id}` });
-			if (res.status === 409) {
-				await entities.refreshAfterMutation();
-				error = 'The scenes changed. Nothing was deleted. Review the new count.';
-				return count();
-			}
-			if (!res.ok) return void (error = "Couldn't delete the act. Check the act and try again.");
-			await Promise.all([entities.refreshAfterMutation(), intervals.load(), relationships.load()]);
-			onDeleted();
-		} catch {
-			error = "Couldn't confirm deletion. Check the story before trying again.";
-		} finally {
-			busy = false;
+		// Bound the wait, not the request: even after Close a late success still counts.
+		let timer: ReturnType<typeof setTimeout>;
+		const deadline = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 30_000); });
+		const key = `delete-${folder ? 'folder' : entity.type.toLowerCase()}:${entity.id}`;
+		const result = await trackWrite(Promise.race([remove(), deadline]).catch(() => null), key);
+		clearTimeout(timer!);
+		busy = false;
+		if (result === 'deleted') return;
+		if (result === 'changed') {
+			retry = false;
+			error = `${folder ? 'Folder contents' : 'The scenes'} changed. Nothing was deleted. Review the new count.`;
+			count();
+		} else {
+			retry = true;
+			error = "Couldn't confirm the deletion. Check the story before trying again.";
 		}
 	}
 </script>
@@ -91,7 +102,7 @@
 			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
 			{#if links}<p>Relationships removed: {links}.</p>{/if}
 			{#if scenes.length && targets.length}
-				<select aria-label="Scenes" bind:value={moveTo} disabled={busy}>
+				<select aria-label="Scenes" bind:value={moveTo} disabled={busy || retry}>
 					{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
 					<option value="">Delete scenes too</option>
 				</select>
@@ -99,8 +110,8 @@
 		{/if}
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>
-			<button type="button" disabled={busy} onclick={onCancel}>Cancel</button>
-			<button type="button" disabled={busy || (folder && !preview)} onclick={confirm}>Delete</button>
+			<button type="button" bind:this={cancel} disabled={busy} onclick={onCancel}>{retry ? 'Close' : 'Cancel'}</button>
+			<button type="button" disabled={busy || (folder && !preview)} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
 		</div>
 	</div>
 </div>

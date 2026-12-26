@@ -310,18 +310,32 @@ function createEntityStore() {
 			throw err;
 		}
 		deleting.delete(id);
-		list.remove(id);
-		// The server cascades the delete even if a dependent POST response
-		// has not arrived yet. A later refresh alone cannot fence that reply.
-		intervalsStore.removeEntity(id);
-		relationships.removeEntity(id);
-		mapPlacements.removeEntity(id);
-		if (removed?.type === 'Note') notesStore.invalidateEntries();
-		void finish();
-		await refreshRelated();
+		await confirmRemoval(id, removed?.type, { finish });
 	}
 
-	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
+	function confirmRemoval(id: string, type: EntityType | undefined, { scenes = [], moveTo, finish }: {
+		scenes?: string[]; moveTo?: string; finish?: () => void;
+	}) {
+		const gone = new Set(moveTo ? [id] : [id, ...scenes]);
+		// Fence reads and dependent POSTs started before the deletion.
+		for (const key of gone) {
+			list.remove(key);
+			intervalsStore.removeEntity(key);
+			relationships.removeEntity(key);
+			mapPlacements.removeEntity(key);
+		}
+		if (moveTo) for (const key of scenes) list.protect(key);
+		if (type === 'Note') notesStore.invalidateEntries();
+		if (finish) finish();
+		else {
+			update(rows => rows.filter(row => !gone.has(row.id)).map(row =>
+				moveTo && row.parentId === id && row.type === 'Scene' ? { ...row, parentId: moveTo } : row));
+			if (type === 'Act') void refreshAfterMutation().catch(() => {});
+		}
+		return refreshRelated();
+	}
+
+	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity, confirmRemoval };
 }
 
 export const entities = createEntityStore();
