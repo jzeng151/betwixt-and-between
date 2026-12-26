@@ -33,6 +33,7 @@ interface Draft {
 		id: string;
 		field?: string;
 		released?: boolean;
+		onSaved?: (receipt?: Receipt) => void;
 		name: string;
 		retryKey: string;
 		cancel: () => void;
@@ -135,7 +136,7 @@ type Receipt = { text: string; prior: string; unconfirmedBase?: string };
 export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: Receipt) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare };
+	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare, onSaved };
 	function textOf(entry?: Entity) {
 		const value = field === undefined ? entry?.name : entry?.data[field];
 		return typeof value === 'string' ? value : '';
@@ -179,7 +180,8 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			const current = drafts.get(key);
 			if (!current) return;
 			const ok = prior !== undefined;
-			if (ok) onSaved?.({ text: sent, prior });
+			// New typing in another window doesn't transfer the sender's undo history.
+			if (ok) (owner.released ? current.owner : owner).onSaved?.({ text: sent, prior });
 			if (current.state !== attempt) {
 				if (ok) setDraft(key, { ...current, base: sent });
 				return;
