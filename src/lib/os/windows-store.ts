@@ -1,3 +1,4 @@
+import { registerCharacterDraftCheck } from '$lib/features/character/draft-guard.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { writable, get } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
@@ -529,3 +530,4 @@ function createWindowStore() {
 }
 
 export const windowStore = createWindowStore();
+registerCharacterDraftCheck(() => get(windowStore).some(win => win.characterDraft));

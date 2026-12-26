@@ -1,7 +1,7 @@
 import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
-import { get, writable } from 'svelte/store';
-import { windowStore } from '$lib/os/windows-store.js';
+import { writable } from 'svelte/store';
+import { requireFinishedCharacter } from '$lib/features/character/draft-guard.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { flushBoards } from '$lib/features/whiteboard/store.js';
 import { flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -46,11 +46,7 @@ async function saveWorkspace(id: string) {
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
 	const pending = await Promise.allSettled([flushPendingWrites()]);
-	// Only Done can create a character. Check every tab before acknowledging it,
-	// even when its draft is minimized or its last attempt failed.
-	if (get(windowStore).some(win => win.characterDraft)) {
-		throw new Error('Finish or cancel your character draft before signing out.');
-	}
+	requireFinishedCharacter();
 	// Name the unfinished entry before reporting a generic write failure.
 	requireSavedEntryDrafts();
 	for (const result of [...pending, ...writes]) {
