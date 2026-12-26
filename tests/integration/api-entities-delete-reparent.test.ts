@@ -483,6 +483,12 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		expect(rows).toMatchObject([{ id: span.id, endPosition: 1 / 3 }, { id: frozen.id, endPosition: end }]);
 	});
 
+	function hasDuplicate(ranges: (typeof intervals.$inferSelect)[]) {
+		return ranges.some((a, i) => ranges.slice(i + 1).some(b =>
+			a.entityId === b.entityId && Math.abs(a.startPosition - b.startPosition) <= timeline.POSITION_EPSILON &&
+			Math.abs(a.endPosition - b.endPosition) <= timeline.POSITION_EPSILON));
+	}
+
 	const denseCases = [2, 3, 4, 5, 6].flatMap(count =>
 		Array.from({ length: count }, (_, removed) => ({ count, removed }))
 	);
@@ -499,11 +505,8 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		const body = { type: 'Scene', name: 'Append', parentId, position: count - 1 };
 		expect((await POST(mkEvent({ body }))).status).toBe(201);
 		const [, ranges] = await snapshot();
-		const duplicate = ranges.some((a, i) => ranges.slice(i + 1).some(b =>
-			Math.abs(a.startPosition - b.startPosition) <= timeline.POSITION_EPSILON &&
-			Math.abs(a.endPosition - b.endPosition) <= timeline.POSITION_EPSILON));
 		expect(ranges.map(r => r.id)).toEqual(before[1].map(r => r.id));
-		expect(duplicate).toBe(false);
+		expect(hasDuplicate(ranges)).toBe(false);
 		const frozen = before[1].find(r => !r.startSceneId && !r.endSceneId)!;
 		const saved = ranges.find(r => r.id === frozen.id)!;
 		// Only a deletion before the last slot causes a tie. In that case
@@ -594,16 +597,16 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		}
 		const model = Object.values(acts).map(id => ({ id, scenes: [] as string[] }));
 		const spans = new Map<string, string>();
-		for (const act of model) {
-			const first = await scene(act.id, 'First', 0);
-			const last = await scene(act.id, 'Last', 1);
-			act.scenes.push(first, last);
-			for (const id of act.scenes) {
-				const span = await writeInterval(currentDb, {
-					entityId: ellie, startActId: act.id, endActId: act.id,
-					...(id === first ? { endSceneId: id } : { startSceneId: id })
-				}, userId);
-				spans.set(id, span.id);
+		for (const [i, act] of model.entries()) {
+			const count = [2, 3, 7][i];
+			for (let j = 0; j < count; j++) act.scenes.push(await scene(act.id, `S${j}`, j));
+			let span = await writeInterval(currentDb, { entityId: ellie, startActId: act.id, endActId: act.id }, userId);
+			for (const id of act.scenes) spans.set(id, span.id);
+			await verify(`whole act ${i}`);
+			for (let j = 1; j < count; j++) {
+				span = (await timeline.splitInterval(currentDb, span.id, i + j / count, userId)).right;
+				for (const id of act.scenes.slice(j)) spans.set(id, span.id);
+				await verify(`split ${i} + ${j}/${count}`);
 			}
 		}
 
@@ -613,7 +616,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 				.toEqual(model.map(a => a.id));
 			const actual = rows.filter(r => r.type === 'Scene').sort((a, b) => a.position! - b.position!);
 			expect(ranges.map(r => r.id).sort(), step).toEqual([...new Set(spans.values())].sort());
-			expect(new Set(ranges.map(r => `${r.startPosition}:${r.endPosition}`)).size, step).toBe(ranges.length);
+			expect(hasDuplicate(ranges), step).toBe(false);
 			for (const [i, act] of model.entries()) {
 				expect(actual.filter(s => s.parentId === act.id).map(s => s.id), step).toEqual(act.scenes);
 				for (const range of ranges) {
@@ -630,7 +633,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		}
 
 		for (let round = 0; round < 8; round++) {
-			const actions = ['create', 'batch', 'move', 'delete', 'reparent', 'move'];
+			const actions = ['create', 'batch', 'move', 'delete', 'reparent', 'move', 'round trip', 'reorder', 'act round trip'];
 			while (actions.length) {
 				const removable = model.flatMap(act => act.scenes.filter(id => !spans.has(id)));
 				const allowed = actions.filter(a => a !== 'delete' || removable.length);
@@ -638,7 +641,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 				actions.splice(actions.indexOf(action), 1);
 				const populated = model.filter(a => a.scenes.length);
 				const source = populated[index(populated.length)];
-				const targets = model.filter(a => action !== 'reparent' || a !== source);
+				const targets = model.filter(a => !['reparent', 'round trip'].includes(action) || a !== source);
 				const target = targets[index(targets.length)];
 				const position = index(target.scenes.length + 1);
 				const body = { type: 'Scene', name: 'New', parentId: target.id, position };
@@ -660,10 +663,29 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 					const [id] = target.scenes.splice(position + index(2), 1);
 					await idRoute.DELETE(mkEvent({ params: { id } }));
 					spans.delete(id);
-				} else if (action === 'move') {
-					const [id] = source.scenes.splice(index(source.scenes.length), 1);
+				} else if (action === 'move' || action === 'round trip') {
+					const old = index(source.scenes.length);
+					const [id] = source.scenes.splice(old, 1);
 					await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: target.id, position } }));
 					target.scenes.splice(position, 0, id);
+					if (action === 'round trip') {
+						await verify(`${round}: scene out`);
+						await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: source.id, position: old } }));
+						target.scenes.splice(position, 1);
+						source.scenes.splice(old, 0, id);
+					}
+				} else if (action === 'reorder' || action === 'act round trip') {
+					const old = model.indexOf(source);
+					const to = (old + 1 + index(model.length - 1)) % model.length;
+					const reorder = async (from: number, position: number) => {
+						await idRoute.PATCH(mkEvent({ params: { id: source.id }, body: { position } }));
+						model.splice(position, 0, ...model.splice(from, 1));
+					};
+					await reorder(old, to);
+					if (action === 'act round trip') {
+						await verify(`${round}: act out`);
+						await reorder(to, old);
+					}
 				} else if (action === 'delete') {
 					const id = removable[index(removable.length)];
 					await idRoute.DELETE(mkEvent({ params: { id } }));
