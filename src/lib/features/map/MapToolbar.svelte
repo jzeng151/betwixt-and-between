@@ -1,5 +1,5 @@
 <script module lang="ts">
-	export const copyDetails = 'Layout only: regions, base image, size and grid settings. Does not include painted terrain, ownership changes or history.';
+	export const copyDetails = 'Layout only: regions, base image, size and grid settings. Does not include the map’s location link, time range, painted terrain, ownership changes or history.';
 </script>
 <script lang="ts">
 	import { Copy, ImagePlus } from 'lucide-svelte';

@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import WorldMap from '$lib/features/map/WorldMap.svelte';
 import { entities } from '$lib/stores/entities.js';
+import { mapEventsStore } from '$lib/features/map/map-events-store.js';
 import { worldMaps, worldMapStore } from '$lib/features/map/store.js';
 
 // Keep the real World Map, region dialog and stores; drive the two canvas callbacks without WebGL.
@@ -126,4 +127,25 @@ it.each(['unchanged', 'deleted', 'scenes changed'])('restores a parked edit with
 		await visit('A');
 		expect(view.queryByRole('dialog', { name: 'Edit Region' })).toBeNull();
 	}
+});
+
+it.each([409, 422])('explains when Undo refreshes changed history (%i)', async status => {
+	const { view } = await setup();
+	mapEventsStore.applyPrefetched('A', [{ id: 'paint', worldMapId: 'A', tPosition: 1, kind: 'paint_cells',
+		payloadJsonb: { cells: [] }, sourceEventId: null, createdAt: '2026-01-01T00:00:00Z' }]);
+	const fetchRows = globalThis.fetch;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url.endsWith('/events/undo')
+		? Response.json({ message: 'conflict' }, { status }) : fetchRows(url, init));
+	await tick();
+	const undo = view.getByRole('button', { name: 'Undo' });
+	await fireEvent.click(undo);
+	await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('The map changed elsewhere. Check it, then undo again.'));
+	expect(undo).toBeDisabled();
+});
+
+it('explains the missing map link and range before making a copy', async () => {
+	const { view } = await setup();
+	const copy = view.getByRole('button', { name: /^Duplicate map/ });
+	expect(copy).toHaveAccessibleName(/not include.*location link.*time range/i);
+	expect(copy.title).toEqual(copy.getAttribute('aria-label'));
 });
