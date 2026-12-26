@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
-import { entities } from '$lib/stores/entities.js';
+import { deletionChecks, entities } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 
 const act = { id: 'a', type: 'Act', name: 'Ledger', data: {} };
@@ -40,6 +40,7 @@ afterEach(() => {
 	cleanup();
 	vi.useRealTimers();
 	failedWrites.set([]);
+	deletionChecks.clear();
 	vi.unstubAllGlobals();
 });
 

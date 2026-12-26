@@ -1,5 +1,6 @@
 import { storyFetch } from '$lib/story-fetch.js';
 import { missedReads, pendingRowEdits, rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
+import { SvelteMap } from 'svelte/reactivity';
 import { fromStore, get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
@@ -7,6 +8,7 @@ import { relationships } from '$lib/stores/relationships.js';
 import { mapPlacements } from '$lib/stores/map-placements.js';
 import { notesStore } from '$lib/stores/notes.js';
 
+export const deletionChecks = new SvelteMap<string, { readonly check?: () => Promise<void> }>();
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 export const entitySnapshotReady = writable(false);
 
@@ -251,6 +253,7 @@ function createEntityStore() {
 		retryKey?: string,
 		dataKeys?: readonly string[]
 	): Promise<Entity> {
+		if (deletionChecks.has(id)) throw new Error("Couldn't confirm the deletion. Check again before editing.");
 		const finish = list.begin(id);
 		const optimistic: Partial<Entity> = {
 			...(patch.name !== undefined ? { name: patch.name } : {}),

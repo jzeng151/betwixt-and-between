@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { entities } from '$lib/stores/entities.js';
+import { deletionChecks, entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
@@ -8,6 +8,7 @@ import NotesSection from '$lib/components/NotesSection.svelte';
 afterEach(() => {
   cleanup();
   failedWrites.set([]);
+  deletionChecks.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });

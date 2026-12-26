@@ -1,4 +1,14 @@
 <script module lang="ts">
+	import { deletionChecks } from '$lib/stores/entities.js';
+	// Keep the mounted draft selectable. View mode would show the last saved text.
+	export const protectDraft = (id: string) => (node: HTMLElement) => {
+		if (!deletionChecks.has(id)) return;
+		const fields = [...node.querySelectorAll('input:not([readonly]), textarea:not([readonly]), select:enabled, button:enabled')]
+			.filter(el => el.closest('[data-entity-id]') === node && !el.closest('.shade, .check-delete, .entity-detail-close, .copy-link, [aria-disabled]'));
+		const lock = (active: boolean) => fields.forEach(el => el.toggleAttribute('readOnly' in el ? 'readonly' : 'disabled', active));
+		lock(true);
+		return () => lock(false);
+	};
 	// Match the folder route's accepted true spellings, not JS truthiness.
 	export function isFolder(value: unknown) {
 		return value === true || value === 1 || (typeof value === 'string' &&
@@ -50,7 +60,22 @@
 	}
 	onMount(() => { void count(); });
 
-	async function remove() {
+	async function bounded<T>(run: (signal: AbortSignal) => Promise<T>) {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout>;
+		const deadline = new Promise<null>(resolve => {
+			timer = setTimeout(() => { controller.abort(); resolve(null); }, 30_000);
+		});
+		return Promise.race([run(controller.signal), deadline]).catch(() => null).finally(() => clearTimeout(timer));
+	}
+
+	function close() {
+		if (busy) return;
+		void deletionChecks.get(entity.id)?.check?.();
+		onCancel();
+	}
+
+	async function remove(signal: AbortSignal) {
 		const { id, type } = entity;
 		if (folder) {
 			const result = await notesStore.deleteFolder(id, preview);
@@ -58,7 +83,17 @@
 		} else if (!draft) {
 			const target = moveTo, ids = scenes;
 			const query = type === 'Act' ? `?expectedSceneIds=${ids.join(',')}` + (target ? `&moveScenesTo=${target}` : '') : '';
-			const res = await storyFetch(`/api/entities/${id}${query}`, { method: 'DELETE' }, { required: false });
+			const path = `/api/entities/${id}`, locked = removed;
+			const pending = { get check() { return busy ? undefined : check; } };
+			const unlock = () => locked.forEach(key => { if (deletionChecks.get(key) === pending) deletionChecks.delete(key); });
+			async function check() {
+				const reply = await bounded(signal => storyFetch(path, { signal, cache: 'no-store' }));
+				if (reply?.status === 404) void entities.confirmRemoval(id, type, {});
+				if (reply?.ok || reply?.status === 404) unlock();
+			}
+			for (const key of locked) deletionChecks.set(key, pending);
+			const res = await storyFetch(path + query, { method: 'DELETE', signal }, { required: false });
+			if (res.status < 500) unlock();
 			if (res.status === 409 && type === 'Act') {
 				await entities.refreshAfterMutation();
 				return 'changed';
@@ -74,12 +109,8 @@
 		if (busy || reviewing || (folder && !preview)) return;
 		busy = true;
 		error = '';
-		// Bound the wait, not the request: even after Close a late success still counts.
-		let timer: ReturnType<typeof setTimeout>;
-		const deadline = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 30_000); });
 		const key = `delete-${folder ? 'folder' : entity.type.toLowerCase()}:${entity.id}`;
-		const result = await trackWrite(Promise.race([remove(), deadline]).catch(() => null), key);
-		clearTimeout(timer!);
+		const result = await trackWrite(bounded(remove), key);
 		busy = false;
 		if (result === 'deleted') return;
 		if (result === 'changed') {
@@ -99,7 +130,7 @@
 
 <div class="shade">
 	<div role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details" tabindex="-1"
-		use:focusTrap={{ onEscape: () => !busy && onCancel() }}>
+		use:focusTrap={{ onEscape: close }}>
 		<strong id={title}>Delete {folder ? 'folder ' : ''}{entity.name}?</strong>
 		{#if folder}
 			{#if preview}
@@ -123,7 +154,7 @@
 		{/if}
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>
-			<button type="button" bind:this={cancel} disabled={busy} onclick={onCancel}>{retry ? 'Close' : 'Cancel'}</button>
+			<button type="button" bind:this={cancel} disabled={busy} onclick={close}>{retry ? 'Close' : 'Cancel'}</button>
 			<button type="button" disabled={busy || reviewing || (folder && !preview)} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
 		</div>
 	</div>

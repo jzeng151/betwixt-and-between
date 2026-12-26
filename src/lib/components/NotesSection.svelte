@@ -21,14 +21,14 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { failedWrites } from '$lib/stores/pending-writes.js';
-	import { entities as persistedEntities } from '$lib/stores/entities.js';
+	import { deletionChecks, entities as persistedEntities } from '$lib/stores/entities.js';
 	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
 	const draft = getCharacterDraft();
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
-	import DeleteQuestion from './DeleteQuestion.svelte';
+	import DeleteQuestion, { protectDraft } from './DeleteQuestion.svelte';
 
 	interface Props {
 		entityId: string;
@@ -113,7 +113,10 @@
 			{#each attachedNotes as note (note.id)}
 				{@const isOpen = openSet.has(note.id)}
 				{@const rename = renames.get(note.id)}
-				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
+				{#if deletionChecks.get(note.id)?.check}
+					<p role="status">Couldn't confirm the deletion. <button type="button" onclick={deletionChecks.get(note.id)?.check}>Check again</button></p>
+				{/if}
+				<details {@attach protectDraft(note.id)} class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
 						class="note-summary"
 						onclick={(e) => {
@@ -139,12 +142,12 @@
 						{#if !readOnly}
 							<button
 								type="button"
-								class="note-detach"
+								class="note-detach" aria-disabled={deletionChecks.has(note.id)}
 								aria-label="Remove note"
 								title="Remove note"
 								onclick={(e) => {
 									e.stopPropagation();
-									removing = { ...note, name: rename?.name ?? note.name };
+									if (!deletionChecks.has(note.id)) removing = { ...note, name: rename?.name ?? note.name };
 								}}
 							>×</button>
 						{/if}

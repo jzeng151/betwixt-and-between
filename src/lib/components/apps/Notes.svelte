@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deletionChecks } from '$lib/stores/entities.js';
   import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
   import { focusTrap } from '$lib/actions/focus-trap.js';
@@ -10,7 +11,8 @@
 
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
-  const deletingNote = $derived(selectedEntryId !== null && notesStore.deletingNotes.has(selectedEntryId));
+  const checkDeletion = $derived(selectedEntryId && deletionChecks.get(selectedEntryId)?.check);
+  const deletingNote = $derived(selectedEntryId !== null && (deletionChecks.has(selectedEntryId) || notesStore.deletingNotes.has(selectedEntryId)));
   const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
   let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
@@ -378,8 +380,10 @@
           <span>We don't know whether "{$noteFolders.find(f => f.id === id)?.name ?? 'this folder'}" was deleted. Your text is kept as unsaved.</span>
           <button disabled={deletingFolder} onclick={() => removeFolder(id)}>Check again</button>
         {/each}
+      {:else if checkDeletion}
+        Couldn't confirm the deletion. <button onclick={checkDeletion}>Check again</button>
       {:else if deletingNote}
-        Deleting folder… This note is read-only.
+        Deleting {selectedEntryId && notesStore.deletingNotes.has(selectedEntryId) ? 'folder' : 'note'}… This note is read-only.
       {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
