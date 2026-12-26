@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { get } from 'svelte/store';
+import { worldMapStore } from '$lib/features/map/store.js';
 import Whiteboard from '$lib/features/whiteboard/Whiteboard.svelte';
 import { activeBoardId, boardDrafts, boardList, editBoard, loadBoard, saveBoard } from '$lib/features/whiteboard/store.js';
 import { emptyDocument } from '$lib/features/whiteboard/model.js';
 import { failedWrites } from '$lib/stores/pending-writes.js';
 
 vi.mock('$lib/features/map/store.js', async () => ({
-  worldMaps: (await import('svelte/store')).writable([]), worldMapStore: { loadMaps: async () => {} }
+  worldMaps: (await import('svelte/store')).writable([]), worldMapStore: { loadMaps: vi.fn(async () => {}) }
 }));
 vi.mock('$lib/os/windows-store.js', () => ({ windowStore: { open: vi.fn() } }));
 
@@ -74,6 +75,21 @@ it('keeps the destination active when the initial board finishes loading late', 
   await screen.findByLabelText('Whiteboard canvas');
   expect(picker()).toHaveValue(b.id);
   await saveBoard(b.id);
+});
+
+it('keeps Retry loading available when the list arrives after the map request failed', async () => {
+  activeBoardId.set(null);
+  const list = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(list.promise);
+  vi.mocked(worldMapStore.loadMaps).mockRejectedValueOnce(new Error('Maps unavailable'));
+  render(Whiteboard);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/whiteboards'));
+  list.resolve(Response.json([a]));
+  await waitFor(() => expect(picker()).toHaveValue(a.id));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Maps unavailable');
+  await fireEvent.click(button('Retry loading'));
+  await screen.findByLabelText('Whiteboard canvas');
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
 
 it('clears a failed reload message when the next reload succeeds', async () => {
@@ -157,4 +173,28 @@ it.each(['drag', 'resize'])('keeps a %s that spans image arrival and undoes just
   await fireEvent.click(button('Undo'));
   expect(get(boardDrafts)[a.id].document.elements).toMatchObject([sticky, { type: 'image' }]);
   await saveBoard(a.id);
+});
+
+it('can connect, undo and redo while an upload is pending, even if the destination changes', async () => {
+  const second = { ...sticky, id: crypto.randomUUID(), text: 'Second', x: 300 };
+  fetcher.mockResolvedValueOnce(Response.json([a, b])).mockResolvedValueOnce(Response.json({
+    ...a, document: { ...a.document, elements: [sticky, second] }
+  }));
+  await open();
+  const upload = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(upload.promise);
+  await fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File(['png'], 'photo.png')] } });
+  await fireEvent.click(button('Connector'));
+  await fireEvent.keyDown(button('sticky: First'), { key: 'Enter' });
+  await fireEvent.keyDown(button('sticky: Second'), { key: 'Enter' });
+  const elements = () => get(boardDrafts)[a.id].document.elements;
+  expect(elements().at(-1)).toMatchObject({ type: 'connector', fromId: sticky.id, toId: second.id });
+  await fireEvent.click(button('Undo'));
+  expect(elements()).toHaveLength(2);
+  await fireEvent.click(button('Redo'));
+  await sendToB();
+  upload.resolve(Response.json({ url: `/api/maps/file/${crypto.randomUUID()}_1790395600000.png`, width: 40, height: 20 }));
+  await waitFor(() => expect(elements().map(e => e.type)).toEqual(['sticky', 'sticky', 'connector', 'image']));
+  expect(get(boardDrafts)[b.id].document.elements.map(e => e.type)).toEqual(['sticky', 'reference']);
+  await Promise.all([saveBoard(a.id), saveBoard(b.id)]);
 });

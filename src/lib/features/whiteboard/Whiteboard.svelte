@@ -89,7 +89,9 @@
   async function load() {
     loading = true; error = ''; clearSelection();
     try {
-      await Promise.all([loadBoards(), worldMapStore.loadMaps()]);
+      // Let list selection settle before showing either error, so Retry stays available.
+      const results = await Promise.allSettled([loadBoards(), worldMapStore.loadMaps()]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
       if ($activeBoardId) await switchBoard($activeBoardId);
     } catch (cause) { fail(cause); } finally { loading = false; }
   }
