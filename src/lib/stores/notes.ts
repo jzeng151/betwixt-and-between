@@ -39,15 +39,15 @@ function createNotesStore() {
 	let version = 0;
 	let folderLoadRequest = 0;
 	let entryLoadRequest = 0;
-	let fullLoad = 0;
-	const folderLoads = new Map<string, number>();
-	const loadedFolders = new Map<string, number>();
+	let invalidated = 0;
+	const lastLoad = new Map<string, number>();
+	const rowOrder = new WeakMap<NoteEntry, { time: number; request: number }>();
 	const entriesLoaded = writable(false);
 	const entryRevision = writable(0);
 
 	function invalidateEntries() {
 		entriesLoaded.set(false);
-		fullLoad = ++entryLoadRequest;
+		invalidated = ++entryLoadRequest;
 		entryRevision.update((n) => n + 1);
 	}
 
@@ -231,58 +231,58 @@ function createNotesStore() {
 		folders.set(mapped);
 	}
 
+	function asEntry(row: Record<string, unknown>, request: number): NoteEntry {
+		const entry = {
+			id: row.id as string, name: row.name as string,
+			body: ((row.data as Record<string, unknown>)?.body as string) ?? '',
+			folderId: row.parentId as string | null, position: row.position as number | null
+		};
+		rowOrder.set(entry, { request, time: new Date(row.updatedAt as string).getTime() });
+		return entry;
+	}
+
+	// The server stamps writes. Use request order only to break timestamp ties.
+	function newerRow(current: NoteEntry, incoming: NoteEntry) {
+		const a = rowOrder.get(current);
+		const b = rowOrder.get(incoming);
+		if (!a || !b) return incoming;
+		const delta = b.time - a.time;
+		return delta > 0 || (!delta && b.request >= a.request) ? incoming : current;
+	}
+
 	async function loadEntries(folderId?: string): Promise<void> {
 		const request = ++entryLoadRequest;
-		if (folderId) folderLoads.set(folderId, request);
-		else fullLoad = request;
-		const outdated = () => request < fullLoad || (folderId && folderLoads.get(folderId) !== request);
 		await Promise.all(saving.values());
-		if (outdated()) return;
+		if (request < invalidated) return;
 		const startedVersion = version;
 		const url = folderId ? `/api/notes/entries?folderId=${folderId}` : '/api/notes/entries';
 		const res = await storyFetch(url);
 		if (!res.ok) throw new Error('Failed to load entries');
 		const data = await res.json();
-		if (outdated()) return;
-		let mapped: NoteEntry[] = data.map((r: Record<string, unknown>) => ({
-			id: r.id as string,
-			name: r.name as string,
-			body: ((r.data as Record<string, unknown>)?.body as string) ?? '',
-			folderId: r.parentId as string | null,
-			position: r.position as number | null
-		}));
-		// The editor overlays only dirty fields. Keep an older row only if its draft
-		// would disappear entirely, or if a write finished during this read.
-		mapped = mapped.filter((entry) => (entryVersions.get(entry.id) ?? 0) <= startedVersion);
-		// A newer folder read replaces only its slice, not the rest of a full list.
-		if (folderId) loadedFolders.set(folderId, request);
-		else {
-			const newer = (entry: NoteEntry) => (loadedFolders.get(entry.folderId ?? '') ?? 0) > request;
-			const keep = get(entries).filter(newer);
-			const ids = new Set(keep.map((entry) => entry.id));
-			mapped = [...mapped.filter((entry) => !newer(entry) && !ids.has(entry.id)), ...keep];
+		if (request < invalidated) return;
+		const merged = new Map(get(entries).map(entry => [entry.id, entry]));
+		const loaded = new Set<string>();
+		const superseded = (folder: string | null) =>
+			Math.max(lastLoad.get('') ?? 0, lastLoad.get(folder ?? '') ?? 0) > request;
+		for (const row of data) {
+			if ((entryVersions.get(row.id) ?? 0) > startedVersion) continue;
+			const incoming = asEntry(row, request);
+			const current = merged.get(row.id);
+			// Match by id across all folders: a move replaces the old location too.
+			if (!current && superseded(incoming.folderId)) continue;
+			merged.set(row.id, current ? newerRow(current, incoming) : incoming);
+			loaded.add(row.id);
 		}
-		const loaded = new Set(mapped.map((entry) => entry.id));
-		if (!folderId) {
-			for (const id of drafts.keys()) {
-				if (!loaded.has(id) && (entryVersions.get(id) ?? 0) <= startedVersion && !saving.has(id)) markDeleted(id);
-			}
+		for (const [id, entry] of merged) {
+			if (loaded.has(id) || (folderId && entry.folderId !== folderId) || superseded(entry.folderId)
+				|| (entryVersions.get(id) ?? 0) > startedVersion) continue;
+			if (!drafts.has(id)) merged.delete(id);
+			else if (!folderId && !saving.has(id)) markDeleted(id);
 		}
-		mapped.push(...get(entries).filter((entry) =>
-			!loaded.has(entry.id) && (!folderId || entry.folderId === folderId) &&
-			(drafts.has(entry.id) || (entryVersions.get(entry.id) ?? 0) > startedVersion)
-		));
-
-		if (folderId) {
-			// Merge: replace entries for this folder, keep others
-			entries.update((all) => {
-				const others = all.filter((e) => e.folderId !== folderId);
-				return [...others, ...mapped];
-			});
-		} else {
-			entries.set(mapped);
-			entriesLoaded.set(true);
-		}
+		const scope = folderId ?? '';
+		lastLoad.set(scope, Math.max(request, lastLoad.get(scope) ?? 0));
+		entries.set([...merged.values()]);
+		if (!folderId) entriesLoaded.set(true);
 	}
 
 	async function createFolder(name: string): Promise<NoteFolder> {
@@ -373,15 +373,10 @@ function createNotesStore() {
 		}, { retryKey });
 		if (!res.ok) throw new Error('Failed to create entry');
 		const data = await res.json();
-		const entry: NoteEntry = {
-			id: data.id,
-			name: data.name,
-			body,
-			folderId: data.parentId,
-			position: data.position
-		};
+		const entry = asEntry(data, ++entryLoadRequest);
 		entryVersions.set(entry.id, ++version);
-		entries.update((all) => [...all, entry]);
+		entries.update((all) => all.some(e => e.id === entry.id)
+			? all.map(e => e.id === entry.id ? newerRow(e, entry) : e) : [...all, entry]);
 		await entities.applyNoteMutation({ saved: data });
 		await entities.refreshAfterMutation().catch(() => {});
 		return entry;
@@ -417,18 +412,8 @@ function createNotesStore() {
 			drafts.set(id, next);
 		}
 		entryVersions.set(id, ++version);
-		entries.update((all) =>
-			all.map((e) =>
-				e.id === id
-					? {
-							...e,
-							name: data.name ?? e.name,
-							body: ((data.data as Record<string, unknown>)?.body as string) ?? e.body,
-							folderId: data.parentId
-						}
-					: e
-			)
-		);
+		const saved = asEntry(data, ++entryLoadRequest);
+		entries.update((all) => all.map(e => e.id === id ? newerRow(e, saved) : e));
 		if (!res.ok) throw new Error('The saved text changed');
 		await entities.applyNoteMutation({ saved: data });
 		await entities.refreshAfterMutation().catch(() => {});

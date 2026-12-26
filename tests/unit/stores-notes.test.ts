@@ -434,3 +434,39 @@ it('tracks a failed folder creation once and a successful retry clears it', asyn
 	await expect(flushPendingWrites()).resolves.toBeUndefined();
 	expect(get(failedWrites)).toHaveLength(0);
 });
+
+it('merges seeded overlapping full and folder reads by timestamp, then request order', async () => {
+	let seed = 135;
+	const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2 ** 32;
+	for (let run = 0; run < 120; run++) {
+		noteEntries.set([]);
+		const releases: Array<() => void> = [];
+		const rows = ['drafts', 'research', 'drafts'].map((parentId, i) => ({
+			id: 'moving', name: `Name ${i}`, data: { body: `Text ${i}` }, parentId, updatedAt: Math.floor(random() * 3)
+		}));
+		const full = Math.floor(random() * rows.length);
+		let next = 0;
+		globalThis.fetch = vi.fn(() => new Promise<Response>(resolve => {
+			const row = rows[next++];
+			releases.push(() => resolve(makeResponse([row])));
+		}));
+		const reads: Promise<void>[] = [];
+		for (const [i, row] of rows.entries()) {
+			reads.push(notesStore.loadEntries(i === full ? undefined : row.parentId));
+			await Promise.resolve();
+			expect(releases).toHaveLength(i + 1);
+		}
+		const pending = [0, 1, 2];
+		let winner = -1;
+		while (pending.length) {
+			const [i] = pending.splice(Math.floor(random() * pending.length), 1);
+			releases[i]();
+			await reads[i];
+			if (winner === -1 || rows[i].updatedAt > rows[winner].updatedAt ||
+				(rows[i].updatedAt === rows[winner].updatedAt && i > winner)) winner = i;
+			expect(get(noteEntries), `run ${run} after response ${i}`).toMatchObject([{
+				id: 'moving', name: rows[winner].name, body: rows[winner].data.body, folderId: rows[winner].parentId
+			}]);
+		}
+	}
+});

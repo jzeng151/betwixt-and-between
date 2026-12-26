@@ -795,3 +795,28 @@ it.each([200, 503])('keeps title and body read-only until the folder DELETE sett
     expect(body).toHaveValue('Original');
   }
 });
+
+it.each(['full first', 'folder first'])('opens one moved note with its newest text: %s', async (order) => {
+  const loads = vi.spyOn(notesStore, 'loadEntries');
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const old = { ...saved, updatedAt: 1 };
+  const moved = { ...saved, parentId: 'research', name: 'Moved', data: { body: 'New text' }, updatedAt: 2 };
+  let full!: () => void;
+  let folder!: () => void;
+  vi.mocked(fetch).mockImplementation((url, init) => {
+    if (url === '/api/notes/entries') return new Promise<Response>(resolve => { full = () => resolve(Response.json([old])); });
+    if (String(url).endsWith('folderId=research')) return new Promise<Response>(resolve => { folder = () => resolve(Response.json([moved])); });
+    return normal(url, init);
+  });
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Research'));
+  const first = order === 'full first' ? 0 : 1;
+  [full, folder][first]();
+  await loads.mock.results[first].value;
+  [full, folder][1 - first]();
+  await loads.mock.results[1 - first].value;
+  await fireEvent.click(await ui.findByText('Moved'));
+  expect.soft(get(notesStore.entries).map(row => row.id)).toEqual(['note']);
+  expect.soft(ui.getByPlaceholderText('Entry title')).toHaveValue('Moved');
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('New text');
+});
