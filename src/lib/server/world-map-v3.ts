@@ -1273,7 +1273,8 @@ export async function createMapEvent(
 			if (authoredAtT) {
 				error(
 					409,
-					'A snapshot already exists at this time. Choose another time or update the snapshot.'
+					`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
+					'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
 				);
 			}
 		}
