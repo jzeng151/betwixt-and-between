@@ -2,14 +2,15 @@
 // parallel, while overlapping mutation refreshes run in submission order.
 import { describe, it, expect, vi } from 'vitest';
 
-vi.mock('$lib/stores/entities.js', () => ({
-	entities: { refreshAfterMutation: vi.fn() }
-}));
+vi.mock('$lib/stores/entities.js', async () => {
+	const { writable } = await import('svelte/store');
+	return { entities: { refreshAfterMutation: vi.fn() }, entityLoadStatus: writable('idle') };
+});
 vi.mock('$lib/features/timeline/intervals-store.js', () => ({
 	intervals: { load: vi.fn() }
 }));
 
-import { entities } from '$lib/stores/entities.js';
+import { entities, entityLoadStatus } from '$lib/stores/entities.js';
 import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { get } from 'svelte/store';
 import { refreshTimelineStores, savedChanges, showSavedChange } from '../../src/lib/features/timeline/loaders.js';
@@ -52,7 +53,8 @@ describe('refreshTimelineStores', () => {
 	it('does not retire a later saved move when an older read finishes', async () => {
 		let finish!: () => void;
 		vi.mocked(entities.refreshAfterMutation).mockImplementationOnce(() => new Promise<void>((resolve) => {
-			finish = resolve;
+			entityLoadStatus.set('loading');
+			finish = () => { entityLoadStatus.set('ready'); resolve(); };
 		}));
 		vi.mocked(intervals.load).mockResolvedValue(undefined);
 		showSavedChange({ kind: 'act', id: 'a', position: 1 });
@@ -63,7 +65,10 @@ describe('refreshTimelineStores', () => {
 		finish();
 		await first;
 		expect(get(savedChanges)).toEqual([next]);
-		vi.mocked(entities.refreshAfterMutation).mockResolvedValueOnce(undefined);
+		vi.mocked(entities.refreshAfterMutation).mockImplementationOnce(async () => {
+			entityLoadStatus.set('loading');
+			entityLoadStatus.set('ready');
+		});
 		await refreshTimelineStores();
 		expect(get(savedChanges)).toEqual([]);
 	});

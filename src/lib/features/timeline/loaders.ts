@@ -10,7 +10,7 @@
 // every catch / finally site.
 
 import { derived, get, writable } from 'svelte/store';
-import { entities } from '$lib/stores/entities.js';
+import { entities, entityLoadStatus } from '$lib/stores/entities.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 
 type SavedChange =
@@ -22,7 +22,20 @@ type SavedChange =
 // A read already in flight cannot acknowledge a newer edit.
 const pending = writable<SavedChange[]>([]);
 export const savedChanges = { subscribe: pending.subscribe };
+
+// Follow reads started by any window, including Story Player.
 export function showSavedChange(change: SavedChange) {
+	if (!get(pending).length) {
+		let readCount = 0;
+		const stop = entityLoadStatus.subscribe((status) => {
+			if (status === 'loading') readCount = get(pending).length;
+			else if (status === 'ready' && readCount) {
+				pending.update((changes) => changes.slice(readCount));
+				if (!get(pending).length) stop();
+				readCount = 0;
+			} else readCount = 0;
+		});
+	}
 	pending.update((changes) => [...changes, change]);
 }
 
@@ -36,11 +49,7 @@ let refreshTail: Promise<void> = Promise.resolve();
 /** Reload entities + intervals in mutation order. */
 export function refreshTimelineStores(): Promise<void> {
 	const request = refreshTail.then(async () => {
-		const count = get(pending).length;
-		const reloadEntities = entities.refreshAfterMutation().then(() => {
-			if (count) pending.update((changes) => changes.slice(count));
-		});
-		const results = await Promise.allSettled([reloadEntities, intervalsStore.load()]);
+		const results = await Promise.allSettled([entities.refreshAfterMutation(), intervalsStore.load()]);
 		const failure = results.find((result) => result.status === 'rejected');
 		if (failure?.status === 'rejected') throw failure.reason;
 	});

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import PlayerDock from '$lib/features/timeline/PlayerDock.svelte';
 import Timeline from '$lib/features/timeline/Timeline.svelte';
 import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 import { get } from 'svelte/store';
@@ -277,4 +278,26 @@ it('requires a successful prompt refresh after a plain-text conflict, without re
 	await waitFor(() => expect(confirm).toBeEnabled());
 	expect(view.container.querySelector('.reparent-label')).toHaveTextContent('Move 1 scene');
 	expect(deletes).toBe(1);
+});
+
+it('uses the newer list in both windows when Story Player reloads after a failed move refresh', async () => {
+	const view = await openTimeline();
+	let reads = 0;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') return Response.json({ ...entries[0], position: 1 });
+		if (url !== '/api/entities') return Response.json(ranges);
+		if (++reads === 1) throw new Error('Offline');
+		return Response.json([
+			{ id: 'p', type: 'Act', name: 'Prologue', position: 0 },
+			{ ...entries[1], position: 1 }, { ...entries[0], position: 2 }, ...entries.slice(2)
+		]);
+	}));
+	await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Setup/ }), { key: 'ArrowRight' });
+	await view.findByRole('alert');
+	expect(actNames(view.container)).toEqual(['Return', 'Setup']);
+	playhead.scrubTo(1);
+	const player = render(PlayerDock, { props: { winId: 'player', pinned: false } });
+	await waitFor(() => expect(actNames(view.container)).toHaveLength(3));
+	expect(actNames(view.container)).toEqual(['Prologue', 'Return', 'Setup']);
+	expect(player.container.querySelector('.player-label')).toHaveTextContent('Return');
 });
