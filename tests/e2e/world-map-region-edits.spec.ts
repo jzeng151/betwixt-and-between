@@ -493,3 +493,35 @@ test('recheck scenes after a split refresh fails, even across Cancel', async ({ 
 	await expect(save).toBeHidden();
 	expect(await ids()).toEqual([whole, cross]);
 });
+
+for (const action of ['switch', 'cancel']) {
+	test(`recheck location: ${action} retires a confirmed place without linking it`, async ({ page, request }) => {
+		await clearAll(request);
+		const other = await seedMap(request, 'Hill');
+		const first = await seedMap(request, 'Island');
+		const win = await openMap(page);
+		await win.getByLabel('Active map', { exact: true }).selectOption(first);
+		await win.getByRole('button', { name: 'New location', exact: true }).click();
+		const input = win.getByLabel('Name of new location');
+		await input.fill('Port');
+		await page.route('**/api/entities', async route => {
+			expect((await route.fetch()).ok()).toBe(true);
+			await route.abort();
+		}, { times: 1 });
+		await input.press('Enter');
+		await expect(win.getByRole('alert')).toContainText(/press Enter to use/i);
+		if (action === 'switch') {
+			await win.getByLabel('Active map', { exact: true }).selectOption(other);
+			if (await input.isVisible()) await input.press('Enter');
+		} else await input.press('Escape');
+		await expect(input).toBeHidden();
+		expect((await (await request.get('/api/entities')).json()).map((e: { name: string }) => e.name)).toEqual(['Port']);
+		for (const map of [first, other]) expect((await (await request.get(`/api/maps/${map}`)).json()).locationId).toBeNull();
+		if (action === 'switch') await expect(win.getByText(/Port.*saved/i)).toBeVisible();
+		await page.getByTitle('Settings', { exact: true }).click();
+		const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+		await settings.getByRole('button', { name: 'Account', exact: true }).click();
+		await expect(settings.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+		await expect(settings.getByRole('button', { name: 'Acknowledge failed changes' })).toHaveCount(0);
+	});
+}

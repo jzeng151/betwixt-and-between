@@ -201,6 +201,7 @@
 	let canRedo = $derived($mapEventsRedoStack.length > 0);
 
 	let historyError = $state('');
+	let mapNotice = $state('');
 	async function changeHistory(action: 'undo' | 'redo') {
 		// A switch can leave the previous map's history visible while loading.
 		if (!activeMapId || mapLoading || mapTransitionActive) return;
@@ -622,7 +623,10 @@
 		const actsChanged = previousActOrder !== undefined && previousActOrder !== actOrder;
 		if (switching) {
 			historyError = '';
-			toolbarNewLocationError = '';
+			const place = toolbarLocation.offered() || regionLocation.offered() || pendingLink?.name;
+			mapNotice = place ? `“${place}” is saved. Choose it from Linked location to use it.` : '';
+			cancelCreateToolbarLocation();
+			resetRegionForm();
 		}
 		previousMapId = id;
 		previousActOrder = actOrder;
@@ -1970,9 +1974,7 @@
 		sceneDraft = null;
 		editingRegionId = null;
 		regionError = '';
-		creatingRegionLocation = false;
-		regionNewLocationName = '';
-		regionNewLocationError = '';
+		cancelCreateRegionLocation();
 		// T13: drawnItems was the leaflet-draw layer handle; Pixi
 		// polygon-draw resets its own vertices via PixiPolygonDraw's
 		// active=false effect, so nothing to clear here.
@@ -2052,6 +2054,7 @@
 	}
 
 	function cancelCreateToolbarLocation() {
+		toolbarLocation.reset();
 		pendingLink = null;
 		creatingToolbarLocation = false;
 		toolbarNewLocationName = '';
@@ -2074,6 +2077,7 @@
 	}
 
 	function cancelCreateRegionLocation() {
+		regionLocation.reset();
 		creatingRegionLocation = false;
 		regionNewLocationName = '';
 		regionNewLocationError = '';
@@ -2090,6 +2094,7 @@
 		regionNewLocationError = '';
 		try {
 			const created = await regionLocation.save(name, true);
+			if (!creatingRegionLocation) return;
 			regionFormLocationId = created.id;
 			creatingRegionLocation = false;
 			regionNewLocationName = '';
@@ -2117,12 +2122,14 @@
 			if (pendingLink?.mapId !== mapId || pendingLink.name !== name) {
 				pendingLink = null;
 				const created = await toolbarLocation.save(name, confirm);
+				if (!creatingToolbarLocation || mapId !== activeMapId) return;
 				pendingLink = { mapId, name, locationId: created.id };
 			}
 			await worldMapStore.updateMap(mapId, { locationId: pendingLink.locationId });
 			refreshMapParents(mapId);
 			cancelCreateToolbarLocation();
 		} catch (err) {
+			if (mapId !== activeMapId) return;
 			toolbarNewLocationError = pendingLink
 				? 'Location created, but not linked. Press Enter in the name field to try again.'
 				: err instanceof Error ? err.message : "Couldn't create location. Try again.";
@@ -2734,6 +2741,7 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
+		{#if mapNotice}<div role="status" class="map-notice">{mapNotice}<button aria-label="Dismiss message" onclick={() => (mapNotice = '')}>✕</button></div>{/if}
 		{#if placementError}
 			<div class="placement-error" role="alert">
 				{placementError}
@@ -3473,6 +3481,7 @@
 	   Pixi placements live in Pixi.Graphics (PixiPlacementLayer) and use
 	   the ContextMenu component for click popups. Only .placement-error
 	   (the error toast) remains. */
+	.map-notice { position: relative; z-index: 150; padding: 6px; background: var(--color-surface); font-size: 12px; }
 	.placement-error {
 		padding: 6px 10px;
 		font-size: 12px;

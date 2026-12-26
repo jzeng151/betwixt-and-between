@@ -27,11 +27,11 @@ export function locationDraft() {
 			}
 			const candidate = matches[0];
 			if (candidate && accept && candidate.id === draft.offered) {
-				failedWrites.update((errors) => errors.filter((e) => e.retryKey !== draft.key));
 				attempt = undefined;
 				return candidate;
 			}
 			if (candidate) {
+				failedWrites.update((errors) => errors.filter((e) => e.retryKey !== draft.key));
 				draft.offered = candidate.id;
 				throw new Error(`A new location named “${name}” appeared. Press Enter to use it or cancel to choose another.`);
 			}
@@ -50,5 +50,5 @@ export function locationDraft() {
 			throw new Error("Couldn't confirm the new location. Try again.");
 		}
 	}
-	return { save, reset: () => { attempt = undefined; } };
+	return { save, offered: () => attempt?.offered && attempt.name, reset: () => { attempt = undefined; } };
 }
