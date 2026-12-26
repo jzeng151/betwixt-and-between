@@ -3,12 +3,12 @@
 
   Renders all intervals for one entity as positioned bars across the track.
   Each bar has invisible left/right edge-resize handles (pointer events).
-  Live preview during resize via local `resizing` state; final PATCH sends FK
+  Live preview during resize via local gesture state; final PATCH sends FK
   references resolved from the snapped float position.
 -->
 
 <script lang="ts">
-	import { blockGesture, cancel, collect, dragging, flush, preview, saveRange, saving, unchecked, type Snapshot } from './range-edits.js';
+	import { blockGesture, cancel, changingOrder, collect, dragging, flush, preview, saveRange, saving, unchecked, type Snapshot } from './range-edits.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -117,14 +117,6 @@
 		if (next && document.activeElement === document.body) await focusInterval(next.id);
 	}
 
-	// Live resize preview state; null when not resizing.
-	type ResizeState = {
-		intervalId: string;
-		edge: 'start' | 'end';
-		previewStart: number;
-		previewEnd: number;
-	};
-	let resizing: ResizeState | null = $state(null);
 	async function splitInterval(iv: Interval, fraction: number, origin: Element) {
 		if (blockGesture(iv.id)) return;
 		const focused = document.activeElement === origin;
@@ -135,20 +127,13 @@
 		}
 	}
 
-	/* Local translate state — drag the bar body to shift it temporally
-	   without changing duration (T5). The `moved` flag (4px threshold)
-	   distinguishes drag from click so onSelect still fires for taps. */
-	type TranslateState = {
+	let gesture = $state<{
 		intervalId: string;
-		startX: number;
-		originalStart: number;
-		originalEnd: number;
+		edge?: 'start' | 'end';
 		previewStart: number;
 		previewEnd: number;
 		moved: boolean;
-	};
-	let translating: TranslateState | null = $state(null);
-	const TRANSLATE_THRESHOLD = 4;
+	} | null>(null);
 
 	function sceneCountFor(actIdx: number): number {
 		const act = acts[actIdx];
@@ -180,7 +165,7 @@
 		if (dragging.has(iv.id)) return;
 		e.preventDefault();
 		e.stopPropagation();
-		if (saving.has(iv.id)) return;
+		if (changingOrder.size || saving.has(iv.id)) return;
 		if (e.key === 'Escape') return cancel(iv.id);
 		if (e.key === 'Enter') return flush(iv.id);
 		const state = preview(iv);
@@ -205,161 +190,82 @@
 			?.focus();
 	}
 
-	let cancelResize: (() => void) | null = null;
+	let endGesture: (() => void) | undefined;
+	$effect(() => {
+		const id = gesture?.intervalId;
+		if (id && !intervals.some(row => row.id === id)) endGesture?.();
+	});
 	onDestroy(() => {
-		cancelResize?.();
-		cancelTranslation();
+		endGesture?.();
 		for (const iv of intervals) void flush(iv.id);
 	});
 
-	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
-		if (e.button !== 0) return;
-		if (resizing || translating || blockGesture(iv.id)) return;
-		dragging.add(iv.id);
+	function startGesture(e: PointerEvent, iv: Interval, edge?: 'start' | 'end') {
+		if (e.button !== 0 || gesture) return;
+		if (!edge && ($playhead != null || (e.target as Element).closest('.resize-handle, .hairline-hit'))) return;
+		if (blockGesture(iv.id)) return;
 		e.preventDefault();
-		e.stopPropagation();
-
-		// Capture track left offset at drag start (stable for the duration of the drag).
+		const bar = e.currentTarget as HTMLElement;
+		if (edge) e.stopPropagation();
+		else bar.setPointerCapture(e.pointerId);
 		const trackLeft = rowEl?.getBoundingClientRect().left ?? 0;
-
 		const { startPosition: start, endPosition: end } = iv;
-		resizing = {
-			intervalId: iv.id,
-			edge,
-			previewStart: start,
-			previewEnd: end
-		};
+		gesture = { intervalId: iv.id, edge, previewStart: start, previewEnd: end, moved: false };
+		dragging.add(iv.id);
 		onLockAcquire();
 
 		function onMove(ev: PointerEvent) {
-			if (!resizing || ev.pointerId !== e.pointerId) return;
+			if (!gesture || ev.pointerId !== e.pointerId || !trackWidthPx) return;
+			if (!edge) {
+				const dx = ev.clientX - e.clientX;
+				if (!gesture.moved && Math.abs(dx) <= 4) return; // a tap still selects the bar
+				gesture.moved = true;
+				const span = end - start;
+				const target = fracToPos(Math.max(0, Math.min(1, posToFrac(start) + dx / trackWidthPx)));
+				gesture.previewStart = Math.max(0, Math.min(actCount - span, target));
+				gesture.previewEnd = gesture.previewStart + span;
+				return;
+			}
 			const rawPos = fracToPos((ev.clientX - trackLeft) / trackWidthPx);
 			const clamped = Math.max(0, Math.min(rawPos, actCount));
-			// Default: free-fraction. Hold Alt to snap to act/scene grid.
 			const next = ev.altKey ? smartSnap(clamped, sceneCountFor) : clamped;
-
-			if (edge === 'start') {
-				if (next < resizing.previewEnd - 1e-9) {
-					resizing = { ...resizing, previewStart: next };
-				}
-			} else {
-				if (next > resizing.previewStart + 1e-9) {
-					resizing = { ...resizing, previewEnd: next };
-				}
-			}
+			if (edge === 'start' && next < end - 1e-9) gesture.previewStart = next;
+			if (edge === 'end' && next > start + 1e-9) gesture.previewEnd = next;
 		}
 
-		const stopWatching = watchResizeInterruption(() => onCancel());
-		function detach() {
+		function finish(ev?: PointerEvent) {
+			if (!gesture || (ev && ev.pointerId !== e.pointerId)) return;
+			const { previewStart, previewEnd, moved } = gesture;
+			gesture = null;
+			endGesture = undefined;
 			stopWatching();
 			window.removeEventListener('pointermove', onMove);
-			window.removeEventListener('pointerup', onUp);
-			window.removeEventListener('pointercancel', onCancel);
-			cancelResize = null;
+			window.removeEventListener('pointerup', finish);
+			window.removeEventListener('pointercancel', finish);
+			bar.removeEventListener('lostpointercapture', finish);
+			if (bar.hasPointerCapture?.(e.pointerId)) bar.releasePointerCapture(e.pointerId);
 			dragging.delete(iv.id);
 			onLockRelease();
+			if (ev?.type !== 'pointerup' || !intervals.some(row => row.id === iv.id)) return;
+			if (!edge && !moved) return onSelect?.(entity.id, iv.id);
+			void saveRange(iv, snapshot, edge ? { [edge]: edge === 'start' ? previewStart : previewEnd }
+				: { start: previewStart, end: previewEnd });
 		}
 
-		function onCancel(ev?: PointerEvent) {
-			if (ev && ev.pointerId !== e.pointerId) return;
-			detach();
-			resizing = null;
-		}
-
-		async function onUp(ev: PointerEvent) {
-			if (ev.pointerId !== e.pointerId) return;
-			detach();
-			if (!resizing) return;
-			const { previewStart, previewEnd } = resizing;
-
-			resizing = null;
-			await saveRange(iv, snapshot, { [edge]: edge === 'start' ? previewStart : previewEnd });
-		}
-
+		endGesture = finish;
+		const stopWatching = watchResizeInterruption(() => finish());
 		window.addEventListener('pointermove', onMove);
-		window.addEventListener('pointerup', onUp);
-		window.addEventListener('pointercancel', onCancel);
-		cancelResize = onCancel;
+		window.addEventListener('pointerup', finish);
+		window.addEventListener('pointercancel', finish);
+		bar.addEventListener('lostpointercapture', finish);
 	}
-
-	// ── Bar translation (T5) ──────────────────────────────────────────────
-	function startTranslate(e: PointerEvent, iv: Interval) {
-		/* Left button only; bail if scrubbing (scrub mode is exclusive) or
-		   the click started on a resize or hairline-split target. */
-		if (e.button !== 0) return;
-		if ($playhead != null) return;
-		if (resizing || translating || blockGesture(iv.id)) return;
-		const target = e.target as HTMLElement;
-		if (target.closest('.resize-handle, .hairline-hit')) return;
-		dragging.add(iv.id);
-		e.preventDefault();
-		const { startPosition: start, endPosition: end } = iv;
-		translating = {
-			intervalId: iv.id,
-			startX: e.clientX,
-			originalStart: start,
-			originalEnd: end,
-			previewStart: start,
-			previewEnd: end,
-			moved: false
-		};
-		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-		onLockAcquire();
-	}
-
-	function moveTranslate(e: PointerEvent) {
-		if (!translating || trackWidthPx === 0) return;
-		const dx = e.clientX - translating.startX;
-		if (!translating.moved && Math.abs(dx) > TRANSLATE_THRESHOLD) {
-			translating.moved = true;
-		}
-		if (!translating.moved) return;
-		// Convert pixel dx → story-time delta via the cumulative-fraction
-		// mapping so per-act widths are honored.
-		const startFrac = posToFrac(translating.originalStart);
-		const targetFrac = startFrac + dx / trackWidthPx;
-		let newStart = fracToPos(Math.max(0, Math.min(1, targetFrac)));
-		const span = translating.originalEnd - translating.originalStart;
-		let newEnd = newStart + span;
-		// Clamp into [0, actCount].
-		if (newEnd > actCount) {
-			newEnd = actCount;
-			newStart = newEnd - span;
-		}
-		if (newStart < 0) {
-			newStart = 0;
-			newEnd = span;
-		}
-		translating = { ...translating, previewStart: newStart, previewEnd: newEnd };
-	}
-
-	function cancelTranslation() {
-		if (!translating) return;
-		dragging.delete(translating.intervalId);
-		translating = null;
-		onLockRelease();
-	}
-
-	function endTranslate(e: PointerEvent, iv: Interval) {
-		const t = translating;
-		if (t?.intervalId !== iv.id) return;
-		(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
-		cancelTranslation();
-		if (!t.moved) return onSelect?.(entity.id, iv.id);
-		void saveRange(iv, snapshot, { start: t.previewStart, end: t.previewEnd });
-	}
-
-	// Force re-render when trackWidthPx changes (pxForRange closes over it).
-	$effect(() => {
-		void trackWidthPx;
-	});
 </script>
 
 <div class="row" style:height="{layout.height}px" data-entity-id={entity.id} bind:this={rowEl}>
 	{#each intervals as iv (iv.id)}
-		{@const busy = saving.has(iv.id)}
+		{@const busy = !!changingOrder.size || saving.has(iv.id)}
 		{@const saved = preview(iv)}
-		{@const drag = resizing?.intervalId === iv.id ? resizing : translating?.intervalId === iv.id ? translating : null}
+		{@const drag = gesture?.intervalId === iv.id ? gesture : null}
 		{@const previewStart = drag?.previewStart ?? saved.start}
 		{@const previewEnd = drag?.previewEnd ?? saved.end}
 		{@const span = previewEnd - previewStart}
@@ -388,15 +294,11 @@
 			oncontextmenu={(e) => openMenu(e, iv.id)}
 			onkeydown={(e) => openMenu(e, iv.id)}
 			data-interval-id={iv.id}
-			class:resizing={resizing?.intervalId === iv.id}
-			class:translating={translating?.intervalId === iv.id && translating.moved}
+			class:resizing={!!drag?.edge}
+			class:translating={drag?.moved}
 			style="left: {leftPct}%; width: {widthPct}%;"
 			use:tooltip={{ text: tooltipText, maxWidth: trackWidthPx * 0.6 }}
-			onpointerdown={(e) => startTranslate(e, iv)}
-			onpointermove={moveTranslate}
-			onpointerup={(e) => endTranslate(e, iv)}
-			onpointercancel={cancelTranslation}
-			onlostpointercapture={cancelTranslation}
+			onpointerdown={(e) => startGesture(e, iv)}
 		>
 			<IntervalBar
 				name={entity.name}
@@ -446,7 +348,7 @@
 				aria-valuenow={ariaStart}
 				style:clip-path={`inset(0 ${handleInset}px 0 0)`}
 					tabindex="0"
-					onpointerdown={(e) => startResize(e, iv, 'start')}
+					onpointerdown={(e) => startGesture(e, iv, 'start')}
 					onkeydown={(e) => void resizeWithKeyboard(e, iv, 'start')}
 			></div>
 			<div
@@ -461,7 +363,7 @@
 				aria-valuenow={ariaEnd}
 				style:clip-path={`inset(0 0 0 ${handleInset}px)`}
 					tabindex="0"
-					onpointerdown={(e) => startResize(e, iv, 'end')}
+					onpointerdown={(e) => startGesture(e, iv, 'end')}
 					onkeydown={(e) => void resizeWithKeyboard(e, iv, 'end')}
 			></div>
 		</div>

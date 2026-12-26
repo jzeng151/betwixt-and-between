@@ -8,6 +8,7 @@
 -->
 
 <script lang="ts">
+	import { guardTimeline } from './range-edits.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 	import { errorMessage } from '$lib/util/api-error-message.js';
 
@@ -120,7 +121,7 @@
 		if (expandingActId && !acts.some((act) => act.id === expandingActId)) cancelSceneForm();
 	});
 
-	async function saveScenes() {
+	const saveScenes = guardTimeline('order', async () => {
 		if (!expandingActId || savingScenes) return;
 		const actId = expandingActId;
 		const names = sceneNamesInput
@@ -156,7 +157,7 @@
 		}
 		cancelSceneForm();
 		await refreshAfterSave();
-	}
+	});
 
 	// ── Act-delete state ──────────────────────────────────────────────────────
 	let deletingActId: string | null = $state(null);
@@ -277,7 +278,7 @@
 		(names[index] ?? names[names.length - 1] ?? addControl())?.focus();
 	}
 
-	async function confirmDelete(event: MouseEvent) {
+	const confirmDelete = guardTimeline('order', async (event: MouseEvent) => {
 		if (!deletingActId || deletingInProgress || stalePrompt || reviewingChanges) return;
 		const id = deletingActId;
 		const restoreFocus = document.activeElement === event.currentTarget || document.activeElement === document.body;
@@ -308,7 +309,7 @@
 		showSavedChange({ kind: 'delete', id, moveScenesTo });
 		if (restoreFocus) void focusAfterDelete(index);
 		await refreshAfterSave();
-	}
+	});
 
 	// ── Insert-between state ──────────────────────────────────────────────────
 	// `insertingAtIdx` is the position the new Act will get. Server-side
@@ -328,7 +329,7 @@
 		insertName = '';
 		insertError = null;
 	}
-	async function commitInsert() {
+	const commitInsert = guardTimeline('order', async () => {
 		if (insertingAtIdx == null) return;
 		const name = insertName.trim();
 		if (!name || savingInsert) return;
@@ -346,7 +347,7 @@
 			savingInsert = false;
 		}
 		await refreshAfterSave();
-	}
+	});
 	function handleInsertKey(e: KeyboardEvent) {
 		if (e.key === 'Enter') commitInsert();
 		if (e.key === 'Escape') cancelInsert();
@@ -382,7 +383,7 @@
 		const side: 'left' | 'right' = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
 		actDropTarget = { idx, actId: acts[idx].id, side };
 	}
-	async function saveMove(id: string, move: { position: number; parentId?: string }) {
+	const saveMove = guardTimeline('order', async (id: string, move: { position: number; parentId?: string }) => {
 		reorderError = null;
 		const kind = move.parentId === undefined ? 'act' : 'scene';
 		let message = `Could not move the ${kind}. Check the order and try again.`;
@@ -414,7 +415,7 @@
 			? { kind: 'act', id, position: move.position }
 			: { kind: 'scene', id, parentId: move.parentId, position: move.position });
 		void refreshAfterSave();
-	}
+	});
 
 	async function moveAct(actId: string, targetPos: number) {
 		if (!acts.some((act) => act.id === actId)) return;

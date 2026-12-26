@@ -16,7 +16,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
 	import { workspaceClosing } from '$lib/workspace-session.js';
-	import { checkAgain, deleteWarning, flushDrafts, rangeWarning, rulerKey, uncertain, unchecked } from './range-edits.js';
+	import { checkAgain, deleteWarning, flushDrafts, guardTimeline, rangeWarning, rulerKey, uncertain, unchecked } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -70,10 +70,10 @@
 	onDestroy(() => errorToast.cancel());
 	const showError = (msg: string) => errorToast.show(msg);
 
-	$effect(() => {
-		if ($rangeWarning === null && errorMsg === deleteWarning) errorMsg = null;
-		if ($rangeWarning) { showError($rangeWarning); rangeWarning.set(''); }
-	});
+	onMount(() => rangeWarning.subscribe(message => {
+		if (message === null && errorMsg === deleteWarning) errorMsg = null;
+		if (message) { showError(message); rangeWarning.set(''); }
+	}));
 
 	// ── Derived data ─────────────────────────────────────────────────────────
 
@@ -344,11 +344,9 @@
 
 		try {
 			// Create an interval spanning the entire act (user can resize afterward).
-			await intervalsStore.createInterval({
-				entityId,
-				startActId: act.id,
-				endActId: act.id
-			});
+			await guardTimeline('range', async () => {
+				await intervalsStore.createInterval({ entityId, startActId: act.id, endActId: act.id });
+			})();
 		} catch (err) {
 			showError((err as Error).message);
 		}
@@ -371,7 +369,7 @@
 	// ── + Act control (creates immediately, opens editor) ───────────────
 	let savingAct = $state(false);
 
-	async function addAct() {
+	const addAct = guardTimeline('order', async () => {
 		if (savingAct) return;
 		savingAct = true;
 		try {
@@ -387,7 +385,7 @@
 		} finally {
 			savingAct = false;
 		}
-	}
+	});
 
 	// ── Spotlight window presence ─────────────────────────────────────────────
 	// Drives the Spotlight toggle button so it stays in sync when Escape

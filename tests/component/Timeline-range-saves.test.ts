@@ -1,3 +1,4 @@
+import { get } from 'svelte/store';
 import { Blob } from 'node:buffer';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -55,13 +56,14 @@ it.each(['merge', 'resize', 'lost'])('never replays keys or drags across a reord
 	]).returning();
 	const first = gate(), committed = gate();
 	const edits: unknown[] = [];
+	let moves = 0;
 	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
 		const url = new URL(path, 'http://localhost');
 		const event = { url, locals: { user, db }, params: { id: path.split('/').pop() },
 			request: new Request(url, init) } as never;
 		if (path === '/api/entities') return listEntities(event);
 		if (path === '/api/intervals') return listRanges(event);
-		if (path === `/api/entities/${a.id}`) return moveAct(event);
+		if (path === `/api/entities/${a.id}`) { moves++; return moveAct(event); }
 		expect(path).toBe(`/api/intervals/${part.id}`);
 		edits.push(JSON.parse(String(init?.body)));
 		const response = kind === 'lost' ? new Response('{') : await resize(event);
@@ -74,12 +76,17 @@ it.each(['merge', 'resize', 'lost'])('never replays keys or drags across a reord
 	await drag(handle(), 510);
 	await committed.wait;
 	await key(view.getByRole('slider', { name: /Reorder Setup/ }));
+	if (moves) first.release();
+	expect(moves).toBe(0); // Same-tab move blocked; another tab can still reorder.
+	await fetch(`/api/entities/${a.id}`, { method: 'PATCH', body: JSON.stringify({ position: 1 }) });
+	await entityStore.load({ fresh: true });
 	await waitFor(() => expect(view.getAllByRole('slider', { name: /Reorder/ })[0]).toHaveAccessibleName(/Return/));
 	await waitFor(() => expect(view.queryByText('Loading…')).toBeNull());
 	await key(handle());
 	await drag(handle().parentElement!.querySelector('.resize-handle--left')!, 30);
 	first.release();
-	await flushPendingWrites();
+	if (kind === 'lost') await expect(flushPendingWrites()).rejects.toThrow();
+	else await flushPendingWrites();
 	const rows = await db.select().from(intervals).orderBy(intervals.startPosition);
 	const end = kind === 'merge' ? 0.9 : kind === 'resize' ? 0.7 : 0.4;
 	expect(rows).toMatchObject([{ id: part.id, startPosition: 0, endPosition: expect.closeTo(end, 8) },
@@ -100,9 +107,9 @@ async function ellieRanges(scenario = '') {
 	const [act, ellie, other] = await db.insert(entities).values([
 		{ storyId, name: stale ? 'Setup' : 'Return', type: 'Act', position: 0 },
 		{ storyId, name: 'Ellie', type: 'Character' },
-		...(stale ? [{ storyId, name: 'Return', type: 'Act' as const, position: 1 }] : [])
+		...(stale || scenario === 'reorder' ? [{ storyId, name: stale ? 'Return' : 'Setup', type: 'Act' as const, position: 1 }] : [])
 	]).returning();
-	if (scenario === 'split') await db.insert(entities).values(['A', 'B', 'C', 'D'].map((name, position) => ({
+	if (scenario === 'split' || scenario === 'reorder') await db.insert(entities).values(['Clue', 'Reveal', 'C', 'D'].map((name, position) => ({
 		storyId, name, position, parentId: act.id, type: 'Scene' as const
 	})));
 	const base = { storyId, entityId: ellie.id, startActId: act.id, endActId: act.id };
@@ -112,22 +119,31 @@ async function ellieRanges(scenario = '') {
 	]).returning();
 	const first = gate(), started = gate();
 	const writes: string[] = [];
+	let missRead = false;
 	const url = new URL(`/api/intervals/${part.id}`, 'http://localhost');
 	const event = (init?: RequestInit) => ({ url, locals: { user, db }, params: { id: part.id },
 		request: new Request(url, init) }) as never;
 	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
 		if (path === '/api/entities') return listEntities(event());
+		if (path === '/api/intervals' && missRead) { missRead = false; throw new TypeError('Offline'); }
 		if (path === '/api/intervals') return listRanges(event());
+		if (path === `/api/entities/${act.id}`) {
+			const reply = await moveAct({ ...(event(init) as object), params: { id: act.id } } as never);
+			started.release(); await first.wait;
+			return reply;
+		}
 		writes.push(init?.method ?? 'GET');
 		if (path === `${url.pathname}/split`) { started.release(); await first.wait; return split(event(init)); }
 		expect(path).toBe(url.pathname);
 		if (init?.method === 'DELETE') { started.release(); await first.wait; return remove(event(init)); }
 		if (writes.length === 1) {
+			if (scenario === '502') { started.release(); await first.wait; return new Response(null, { status: 502 }); }
 			const reply = refuse ? new Response('Dates refused', { status: 409 }) : scenario === 'not stored' ? null : await resize(event(init));
 			started.release();
 			await first.wait;
 			if (!reply) throw new TypeError('Offline');
-			if (scenario === 'cut off') return new Response((await reply.text()).slice(0, -1));
+			missRead = scenario === 'check again';
+			if (missRead || scenario === 'cut off') return new Response((await reply.text()).slice(0, -1));
 			return reply;
 		}
 		return resize(event(init));
@@ -150,6 +166,10 @@ async function drag(edge: Element, clientX: number) {
 it.each(['mouse', 'from half', 'three keys', 'unseen', 'cut off', 'not stored', 'refusal'])(
 	'locks both ends and deletion until the merge result is known: %s', async kind => {
 	const { view, end, writes, first, started, rows } = await ellieRanges(kind);
+	if (kind === 'refusal') {
+		const other = render(Timeline);
+		await waitFor(() => expect(other.container.querySelectorAll('.bar-wrapper')).toHaveLength(2));
+	}
 	if (kind === 'from half' || kind === 'three keys') {
 		for (let i = 0; i < (kind === 'from half' ? 1 : 3); i++) await key(end);
 		await key(end, 'Enter');
@@ -172,8 +192,71 @@ it.each(['mouse', 'from half', 'three keys', 'unseen', 'cut off', 'not stored', 
 	expect(end).toHaveAttribute('aria-valuenow', String(saved));
 	expect(bar).toHaveAttribute('aria-busy', 'false');
 	if (saved === 0.9) expect(view.container.querySelectorAll('.bar-wrapper')).toHaveLength(1);
-	if (kind === 'refusal') expect(view.getByRole('alert')).toHaveTextContent('Dates refused');
-	if (['cut off', 'not stored'].includes(kind)) expect(view.getByRole('alert')).toHaveTextContent("Couldn't confirm the change. Check the range.");
+	if (kind === 'refusal') expect(screen.getAllByText('Dates refused')).toHaveLength(2);
+	if (['cut off', 'not stored'].includes(kind)) expect(view.getByRole('alert')).toHaveTextContent("Couldn't confirm the change to Ellie's range. Check it in Timeline.");
+}, 30_000);
+
+it.each(['not stored', '502', 'cut off', 'check again'])('checks the sent end before leaving: %s', async kind => {
+	const { end, writes, first, started, rows } = await ellieRanges(kind);
+	await key(end, 'ArrowLeft');
+	await fireEvent.blur(end);
+	await started.wait;
+	const leaving = flushPendingWrites();
+	first.release();
+	if (kind === 'cut off') {
+		await leaving;
+		expect(screen.queryByRole('alert')).toBeNull();
+	} else {
+		await expect(leaving).rejects.toThrow(/Account/);
+		expect(get(failedWrites)).toMatchObject([{ message: "Couldn't confirm the change to Ellie's range. Check it in Timeline." }]);
+		if (kind === 'check again') {
+			await fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+			await waitFor(() => expect(get(failedWrites)).toEqual([]));
+		} else {
+			expect((await rows())[0].endPosition).toBe(0.4);
+			expect(writes).toEqual(['PATCH']);
+			await drag(end, 180);
+			await flushPendingWrites();
+		}
+	}
+	expect(get(failedWrites)).toEqual([]);
+	expect((await rows())[0].endPosition).toBeCloseTo(0.3);
+	expect(writes).toHaveLength(['cut off', 'check again'].includes(kind) ? 1 : 2);
+}, 30_000);
+
+it.each(['move', 'resize'])('ends a %s when a merge removes its bar', async kind => {
+	const { view, end, writes, first, started, rows } = await ellieRanges();
+	await drag(end, 390);
+	await started.wait;
+	const second = view.container.querySelectorAll<HTMLElement>('.bar-wrapper')[1];
+	second.setPointerCapture = vi.fn();
+	const target = kind === 'move' ? second : second.querySelector('.resize-handle--right')!;
+	await fireEvent.pointerDown(target, { pointerId: 2, button: 0, clientX: 500 });
+	await fireEvent.pointerMove(second, { pointerId: 2, clientX: 450 });
+	await fireEvent.pointerUp(second, { pointerId: 3 });
+	const active = second.classList.contains(kind === 'move' ? 'translating' : 'resizing');
+	first.release();
+	await flushPendingWrites();
+	expect(active).toBe(true);
+	expect(second).not.toBeInTheDocument();
+	await fireEvent.pointerUp(document, { pointerId: 2 });
+	await drag(end, 480);
+	await flushPendingWrites();
+	expect(writes).toEqual(['PATCH', 'PATCH']);
+	expect((await rows())[0].endPosition).toBeCloseTo(0.8);
+}, 30_000);
+
+it('blocks a split on the old ruler while a reorder reply is pending', async () => {
+	const { view, end, writes, first, started, rows } = await ellieRanges('reorder');
+	await key(view.getByRole('slider', { name: /Reorder Return/ }));
+	await started.wait;
+	try {
+		await fireEvent.click(end.parentElement!.querySelector('.hairline-hit')!);
+		expect(writes).toEqual([]);
+		expect(end).toHaveAttribute('aria-disabled', 'true');
+	} finally { first.release(); await flushPendingWrites().catch(() => {}); }
+	await waitFor(() => expect(view.getAllByRole('slider', { name: /Reorder/ })[0]).toHaveAccessibleName(/Setup/));
+	expect(await rows()).toHaveLength(2);
 }, 30_000);
 
 it('does not clear an earlier end failure when only the start saves', async () => {
@@ -327,7 +410,7 @@ it.each(['request', 'body'])('times out a stalled %s at 30 seconds; Check again 
 	await vi.advanceTimersByTimeAsync(29_999);
 	expect(reads).toBe(0);
 	await vi.advanceTimersByTimeAsync(1);
-	await flushPendingWrites();
+	await expect(flushPendingWrites()).rejects.toThrow();
 	expect(end).toHaveAttribute('aria-disabled', 'true');
 	await key(end, 'ArrowLeft');
 	await fireEvent.click(view.getByRole('button', { name: 'Check again' }));
