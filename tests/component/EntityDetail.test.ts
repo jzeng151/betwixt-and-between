@@ -321,7 +321,7 @@ it('lets the writer recover or discard a missing entry’s text even in an empty
   ui.unmount();
   const online = fetch;
   vi.stubGlobal('fetch', () => Promise.resolve(Response.json([])));
-  await entities.load();
+  await entities.refreshAfterMutation();
   const wiki = render(Wiki, { entityId: null, windowId: 'wiki' });
   await expect(drainPendingCommit(true)).rejects.toThrow(/Wiki/);
   expect(wiki.getByDisplayValue('Waterwheel')).toBeVisible();

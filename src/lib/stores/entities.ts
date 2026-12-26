@@ -63,15 +63,29 @@ function createEntityStore() {
 		setSnapshotStatus('ready');
 	}
 
+	function bounded<T>(request: Promise<T>, controller?: AbortController) {
+		let timer: ReturnType<typeof setTimeout>;
+		const result = Promise.race([request, new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				reject(new Error(controller ? 'Saving took too long. Retry your edit in Wiki.' : 'Reloading entries took too long. Try again.'));
+				controller?.abort();
+			}, 30_000);
+		})]);
+		const clear = () => clearTimeout(timer);
+		void result.then(clear, clear);
+		return result;
+	}
+
 	function load({ fresh = false, rollback = false, replacement = false } = {}): Promise<void> {
 		if (!replacement && replacementPromise) return replacementPromise;
 		if (loadPromise && !fresh) return loadPromise;
 		setSnapshotStatus('loading');
-		const request = list.read(async () => {
+		async function readRows() {
 			const res = await storyFetch('/api/entities');
 			if (!res.ok) throw new Error(`entities.load failed: ${res.status} ${await res.text()}`);
 			return res.json();
-		}).then(async () => {
+		}
+		const request = list.read(() => replacement ? bounded(readRows()) : readRows()).then(async () => {
 			if (request !== loadPromise) return;
 			loadPromise = null;
 			markMutationReady();
@@ -265,7 +279,6 @@ function createEntityStore() {
 
 		let conflict = false;
 		const controller = expected && new AbortController();
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		const run = enqueue(id, async () => {
 			const base = expected && await expected;
 			const body = { ...edit.body(), expected: base };
@@ -275,17 +288,11 @@ function createEntityStore() {
 				body: JSON.stringify(body), signal: controller?.signal
 			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
 				conflict = !!expected && res.status === 409;
-				if (!res.ok && !conflict) throw new Error(await res.text());
+				if (!res.ok && !conflict) throw new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text());
 				return (await res.json()) as Entity;
 			});
 			// Text editors track the whole save per field, not just receipt of headers.
-			if (!controller) return request;
-			return Promise.race([request, new Promise<never>((_, reject) => {
-				timer = setTimeout(() => {
-					reject(new Error('Saving took too long. Retry your edit in Wiki.'));
-					controller.abort();
-				}, 30_000);
-			})]);
+			return controller ? bounded(request, controller) : request;
 		});
 
 		let updated: Entity | undefined;
@@ -294,11 +301,11 @@ function createEntityStore() {
 			if (updated.type === 'Note') notesStore.invalidateEntries();
 			if (conflict) throw Object.assign(new Error('This entry changed elsewhere.'), { current: updated });
 		} finally {
-			clearTimeout(timer);
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
 			const recovery = finish(!updated && !edit.queued());
-			if (!updated && !controller?.signal.aborted) await recovery;
+			// A refused text edit is already rolled back. Its list refresh is not a write.
+			if (!updated && !expected) await recovery;
 		}
 		// A structural edit recomputes bars and scene-anchored links even
 		// when the writer immediately follows it with a rename.

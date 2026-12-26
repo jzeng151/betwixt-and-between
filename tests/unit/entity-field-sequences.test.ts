@@ -124,7 +124,8 @@ it.each(batches.flatMap(start => [false, true].map(incoming => ({ start, incomin
 			}
 			return next.receipt.promise;
 		});
-		await entities.load();
+		// A refused edit may still be refreshing the previous seed. Load this fixture afresh.
+		await entities.refreshAfterMutation();
 		async function settle() {
 			const next = queue[0];
 			if (!next) return;
