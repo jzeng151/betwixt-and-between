@@ -228,8 +228,10 @@ test('retrying a failed map link reuses the new location', async ({ page, reques
 test('retry removes a scene even if both delete and recovery were offline', async ({ page, request }) => {
 	const { win, check, ids, range, whole, cross } = await openRegion(page, request);
 	await check.uncheck();
-	await page.route(`**/api/intervals/${range}`, (route) => route.abort(), { times: 1 });
-	await page.route('**/api/intervals', (route) => route.abort(), { times: 1 });
+	await page.route(`**/api/intervals/${range}`, async (route) => {
+		await page.route('**/api/intervals', (recovery) => recovery.abort(), { times: 1 });
+		await route.abort();
+	}, { times: 1 });
 	const save = win.getByRole('button', { name: 'Save Region' });
 	await save.click();
 	await expect(win.getByRole('dialog').getByRole('alert')).toContainText(/scenes/i);
@@ -519,7 +521,10 @@ test('region location retry never creates a second place or picks a namesake', a
 test('recheck scenes after a split refresh fails, even across Cancel', async ({ page, request }) => {
 	const { win, ids, whole, cross } = await openRegion(page, request, 'Edit region', 'split');
 	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
-	await page.route('**/api/intervals', route => route.fulfill({ status: 503 }));
+	await page.route('**/api/intervals/*/split', async route => {
+		await page.route('**/api/intervals', refresh => refresh.fulfill({ status: 503 }));
+		await route.continue();
+	});
 	const split = page.waitForResponse('**/api/intervals/*/split');
 	const save = win.getByRole('button', { name: 'Save Region' });
 	await save.click();

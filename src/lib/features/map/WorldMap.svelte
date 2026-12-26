@@ -30,6 +30,7 @@
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
 	import { scenesInInterval } from './scene-ranges.js';
+	import { bounded } from './map-write.js';
 	import { saveRegion, saveSceneChanges } from './region-save.js';
 	import { locationDraft } from './location-draft.js';
 	import CreateMapOfferModal from '$lib/features/map/CreateMapOfferModal.svelte';
@@ -404,7 +405,6 @@
 	// The fields stay here while a Whiteboard link opens another map in this window.
 	let regionMap = $state.raw<{ id: string; name: string } | null>(null);
 	const showRegionForm = $derived(regionMap !== null && regionMap.id === activeMapId);
-	let parkedScenes: Map<string, string> | undefined;
 	let originalLocationId = $state<string | null>(null);
 	let pendingPolygon: number[][] | null = $state(null);
 	let polygonDraftId: string | undefined;
@@ -439,7 +439,7 @@
 	});
 	let regionFormLocationId = $state<string | null>(null);
 	let regionFormColor = $state('#e8a838');
-	let sceneDraft = $state<{ before: Set<string>; selected: Set<string>; retry?: boolean } | null>(null);
+	let sceneDraft = $state.raw(new Map<string, { act: string; checked: boolean }>());
 	let regionSaving = $state(false);
 	let regionError = $state('');
 	let uploadError = $state<string | null>(null);
@@ -506,22 +506,24 @@
 	const savedScenes = $derived(new Set($intervalsStore
 		.filter((iv) => iv.entityId === regionFormLocationId)
 		.flatMap((iv) => scenesInInterval(iv, scenesByAct))));
-	const regionFormSceneIds = $derived(sceneDraft?.selected ?? savedScenes);
-	// Store updates while saving must not overwrite the writer's checkboxes.
+	// Keep only the writer's changes. Other scenes follow the latest saved ranges.
+	const sceneActs = $derived(new Map(acts.flatMap(a => (scenesByAct.get(a.id) ?? []).map(s => [s.id, a.id] as const))));
+	const regionFormSceneIds = $derived.by(() => {
+		const selected = new Set(savedScenes);
+		for (const [id, { checked }] of sceneDraft) checked ? selected.add(id) : selected.delete(id);
+		return selected;
+	});
 	$effect(() => {
 		void regionFormLocationId;
-		sceneDraft = null;
-		parkedScenes = undefined;
-	});
-	const sceneState = $derived(new Map(acts.flatMap(a => (scenesByAct.get(a.id) ?? [])
-		.map(s => [s.id, `${a.id}:${savedScenes.has(s.id)}`] as const))));
-	$effect(() => {
-		if (regionMap && !showRegionForm && sceneDraft) parkedScenes ??= sceneState;
+		sceneDraft = new Map();
 	});
 	const editedRegion = $derived.by(() => scopedRegions.find(r => r.id === editingRegionId));
 	$effect(() => {
 		if (!editedRegion || regionSaving || regionFormLocationId !== originalLocationId) return;
-		if (sceneDraft && originalLocationId !== editedRegion.locationId) regionError = 'The scenes changed. Check them, then save.';
+		if (originalLocationId !== editedRegion.locationId) {
+			const place = locations.find(l => l.id === editedRegion?.locationId);
+			regionError = `This region is now ${place ? `linked to ${place.name}` : 'unlinked'}. Check the scenes, then save.`;
+		}
 		originalLocationId = regionFormLocationId = editedRegion.locationId;
 	});
 	// ── Store loads ───────────────────────────────────────────────────────
@@ -1945,10 +1947,9 @@
 	// ── Scene scope helpers ──────────────────────────────────────────────────
 
 	function toggleScene(sceneId: string) {
-		const next = new Set(regionFormSceneIds);
-		if (next.has(sceneId)) next.delete(sceneId);
-		else next.add(sceneId);
-		sceneDraft = { ...sceneDraft, before: sceneDraft?.before ?? savedScenes, selected: next };
+		const next = new Map(sceneDraft);
+		if (!next.delete(sceneId)) next.set(sceneId, { act: sceneActs.get(sceneId)!, checked: !savedScenes.has(sceneId) });
+		sceneDraft = next;
 	}
 
 	function startEditRegion(regionId: string) {
@@ -1986,12 +1987,11 @@
 
 	function resetRegionForm() {
 		regionMap = null;
-		parkedScenes = undefined;
 		pendingPolygon = null;
 		polygonDraftId = undefined;
 		originalLocationId = regionFormLocationId = null;
 		regionFormColor = '#e8a838';
-		sceneDraft = null;
+		sceneDraft = new Map();
 		editingRegionId = null;
 		regionError = '';
 		cancelCreateRegionLocation();
@@ -2257,7 +2257,7 @@
 
 	let scenesUnavailable = $state(false);
 	async function checkScenes() {
-		try { await intervalsStore.load(); scenesUnavailable = false; }
+		try { await bounded(() => intervalsStore.load()); scenesUnavailable = false; }
 		catch { scenesUnavailable = true; }
 	}
 
@@ -2270,58 +2270,50 @@
 		regionError = '';
 		let saved = false;
 		try {
-			const changed = draft ? [...new Set([...draft.before, ...draft.selected])]
-				.filter(id => draft.before.has(id) !== draft.selected.has(id)) : [];
-			// A scene-only edit no longer has a PATCH to check the region still exists.
-			if (editingRegionId && changed.length && locationId === originalLocationId) {
-				if ((await worldMapStore.loadMapRegions(mapId)).status !== 'loaded') throw new Error('Regions unavailable');
-				if (editedRegion && editedRegion.locationId !== locationId) return;
+			const linkChanged = !editingRegionId || locationId !== originalLocationId;
+			if (draft.size) {
+				try {
+					const [regions] = await bounded(() => Promise.all([
+						linkChanged ? null : worldMapStore.loadMapRegions(mapId),
+						entities.load({ fresh: true }), intervalsStore.load()
+					]));
+					if (regions && regions.status !== 'loaded') throw new Error('Regions unavailable');
+					if (regions && editedRegion && editedRegion.locationId !== locationId) return;
+				} catch {
+					regionError = "Couldn't check the saved scenes. Try Save again.";
+					return;
+				}
 			}
-			if (parkedScenes && changed.length) await checkScenes();
 			if (!showRegionForm || scenesUnavailable) return;
 			if (editingRegionId && !mapRegionsHealthy) throw new Error('Regions unavailable');
 			if (editingRegionId && !editedRegion) {
 				regionError = 'This region was deleted. Cancel to return to the map.';
 				return;
 			}
-			if (parkedScenes && changed.some(id => parkedScenes?.get(id) !== sceneState.get(id))) {
-				sceneDraft = null;
-				parkedScenes = undefined;
+			if ([...draft].some(([id, choice]) => sceneActs.get(id) !== choice.act || savedScenes.has(id) === choice.checked)) {
+				sceneDraft = new Map();
 				regionError = 'The scenes changed. Check them, then save.';
 				return;
 			}
-			parkedScenes = undefined;
 			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId, originalLocationId);
-			if (editingRegionId && regionFormColor !== (editedRegion?.color ?? '#e8a838')) mapNotice = 'Region colors come from factions. This color was not saved.';
+			if (regionFormColor !== (editedRegion?.color ?? '#e8a838')) mapNotice = 'Region colors come from factions. This color was not saved.';
 			originalLocationId = locationId;
 			// Retry an interrupted scene save as an edit, never a second polygon.
 			editingRegionId = region.id;
 			saved = true;
-			invalidateCycleCache(mapId);
-			void relationships.load().catch(() => {
-				placementError = "Region saved. Reload to refresh linked locations.";
-			});
-			if (locationId && draft) {
-				let before = draft.before;
-				if (draft.retry) {
-					// A failed optimistic delete can also lose its recovery fetch.
-					// Recheck only the scenes in this draft, not new unrelated rows.
-					await intervalsStore.load();
-					before = new Set([...before].filter((id) => savedScenes.has(id)));
-				}
-				await saveSceneChanges(locationId, before, draft.selected, scenesByAct);
+			if (linkChanged) {
+				invalidateCycleCache(mapId);
+				void relationships.load().catch(() => {
+					placementError = "Region saved. Reload to refresh linked locations.";
+				});
 			}
+			if (locationId && draft.size) await saveSceneChanges(locationId, savedScenes, regionFormSceneIds, scenesByAct);
 			resetRegionForm();
 		} catch {
-			if (saved && draft) {
+			if (saved && draft.size) {
 				await checkScenes();
-				// A split may have succeeded before a trim failed. Keep the intended
-				// selection, but retry only the differences still outstanding.
-				sceneDraft = {
-					before: new Set([...draft.before, ...draft.selected]),
-					selected: draft.selected,
-					retry: true
-				};
+				// Retry only the changes that did not reach storage.
+				if (!scenesUnavailable) sceneDraft = new Map([...draft].filter(([id, choice]) => savedScenes.has(id) !== choice.checked));
 				regionError = "Region saved, but some scenes didn't save. Check the timeline and try again.";
 			} else {
 				regionError = "Couldn't save region. Try again.";

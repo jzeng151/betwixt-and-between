@@ -1,3 +1,4 @@
+import { bounded } from './map-write.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
@@ -52,16 +53,6 @@ function createMapEventsStore() {
 	const store = writable<MapEvent[]>([]);
 	const uncertain = writable<string | null>(null);
 	let recoverUndo: ((rows: MapEvent[]) => void) | undefined;
-	async function bounded<T>(run: (signal: AbortSignal) => Promise<T>, ms = 30_000) {
-		const controller = new AbortController();
-		let timer: ReturnType<typeof setTimeout>;
-		const timeout = new Promise<never>((_, reject) => {
-			timer = setTimeout(() => { controller.abort(); reject(new Error('Map request timed out.')); }, ms);
-		});
-		try { return await Promise.race([run(controller.signal), timeout]); }
-		finally { clearTimeout(timer!); }
-	}
-
 	async function recheck(mapId: string) {
 		if (lastLoadedMapId !== mapId) return;
 		const token = ++loadToken;

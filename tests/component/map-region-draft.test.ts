@@ -1,3 +1,11 @@
+import { Blob } from 'node:buffer';
+import { createTestDb, seedTestUser, seedRegionWithAnchorBackfill } from '../helpers/test-db.js';
+import { entities as rows, worldMaps as mapsTable, intervals as ranges } from '../../src/lib/server/db/schema.js';
+import { GET as getMap } from '../../src/routes/api/maps/[id]/+server.js';
+import { GET as getEntities } from '../../src/routes/api/entities/+server.js';
+import { GET as getIntervals, POST } from '../../src/routes/api/intervals/+server.js';
+import { PATCH, DELETE } from '../../src/routes/api/intervals/[id]/+server.js';
+import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
@@ -39,10 +47,13 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-async function setup(withPlaces = true) {
+async function setup(withPlaces = true, api?: {
+	mapId: string;
+	request: (url: string, init?: RequestInit) => Promise<Response> | undefined;
+}) {
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-	const maps = ['A', 'B'].map(id => ({ id, name: id, width: 120, height: 120, locationId: null }));
+	const maps = [api?.mapId ?? 'A', 'B'].map(id => ({ id, name: id, width: 120, height: 120, locationId: null }));
 	const region = { id: 'r', mapId: 'A', locationId: 'port', polygon };
 	const places = withPlaces ? [{ id: 'port', type: 'Location', name: 'Port' }, { id: 'bay', type: 'Location', name: 'Bay' }] : [];
 	const story = [...places, { id: 'act', type: 'Act', name: 'Voyage' },
@@ -50,6 +61,8 @@ async function setup(withPlaces = true) {
 	const data = { regions: withPlaces ? [region] : [], intervals: [] as object[], story, maps };
 	const writes: { url: string; body: object }[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = api?.request(url, init);
+		if (response) return response;
 		if (init?.method && init.method !== 'GET') {
 			const body = JSON.parse(String(init.body));
 			writes.push({ url, body });
@@ -62,8 +75,8 @@ async function setup(withPlaces = true) {
 		if (url === '/api/intervals') return Response.json(data.intervals);
 		return Response.json(/anchors|events|factions/.test(url) ? { rows: [] } : []);
 	});
-	await Promise.all([entities.load(), worldMapStore.loadMaps()]);
-	const view = render(WorldMap, { mapTarget: { id: 'A' } });
+	await Promise.all([entities.load(), intervals.load(), worldMapStore.loadMaps()]);
+	const view = render(WorldMap, { mapTarget: { id: maps[0].id } });
 	const drawButton = () => view.getByRole('button', { name: 'Draw region' });
 	await waitFor(() => expect(drawButton()).toBeEnabled());
 	async function visit(id: string) {
@@ -97,6 +110,7 @@ it('keeps the polygon, typed name and selections on the original map across a Wh
 	expect(form().getByLabelText('Landing')).toBeChecked();
 	await fireEvent.click(form().getByText('Save Region'));
 	await waitFor(() => expect(writes).toHaveLength(2));
+	expect(view.getByText('Region colors come from factions. This color was not saved.')).toBeVisible();
 	expect(writes).toMatchObject([
 		{ url: '/api/maps/A/regions', body: { locationId: 'port', polygon, color: '#3b82f6' } },
 		{ url: '/api/intervals', body: { entityId: 'port', startSceneId: 's' } }
@@ -242,5 +256,166 @@ it('rechecks a scene-only edit before writing ranges when the region has just be
 	data.regions = [];
 	await fireEvent.click(form.getByText('Save Region'));
 	await waitFor(() => expect(form.getByRole('alert')).toHaveTextContent(/region was deleted/i));
+	expect(writes).toEqual([]);
+});
+// Drive the mounted dialog against the same database as a second writer.
+async function openPort() {
+	vi.stubGlobal('Blob', Blob);
+	const db = await createTestDb();
+	const user = await seedTestUser(db);
+	const storyId = user.id;
+	const [act, port] = await db.insert(rows).values([
+		{ storyId, type: 'Act', name: 'Voyage', position: 0 }, { storyId, type: 'Location', name: 'Port' }
+	]).returning();
+	const [landing, sailing] = await db.insert(rows).values(['Landing', 'Sailing'].map((name, position) =>
+		({ storyId, type: 'Scene' as const, parentId: act.id, name, position }))).returning();
+	const [map] = await db.insert(mapsTable).values({ storyId, name: 'A', width: 120, height: 120 }).returning();
+	const region = await seedRegionWithAnchorBackfill(db, { mapId: map.id, locationId: port.id, polygon });
+	const sent: string[] = [];
+	function request(path: string, init?: RequestInit) {
+		const url = new URL(path, 'http://localhost');
+		const method = init?.method ?? 'GET';
+		const handler = path === '/api/entities' ? getEntities : path === `/api/maps/${map.id}` ? getMap
+			: path === '/api/intervals' ? (method === 'POST' ? POST : getIntervals)
+			: path.startsWith('/api/intervals/') ? (method === 'DELETE' ? DELETE : PATCH) : undefined;
+		if (!handler) return;
+		sent.push(`${method} ${path}`);
+		return Promise.resolve(handler({ locals: { db, user }, url, params: { id: path.split('/').pop() },
+			request: new Request(url, init) } as unknown as Parameters<typeof getMap>[0] & Parameters<typeof getIntervals>[0] &
+			Parameters<typeof PATCH>[0] & Parameters<typeof getEntities>[0]));
+	}
+	const location = { entityId: port.id, startActId: act.id, endActId: act.id };
+	const create = async (fields: object) => (await request('/api/intervals', {
+		method: 'POST', body: JSON.stringify({ ...location, ...fields })
+	})!).json();
+	const range = await create({ startSceneId: landing.id, endSceneId: landing.id });
+	const { view, visit, writes } = await setup(true, { mapId: map.id, request });
+	edit(region.id);
+	await tick();
+	const form = () => within(view.getByRole('dialog', { name: 'Edit Region' }));
+	expect(form().getByLabelText('Landing')).toBeChecked();
+	const toggle = (name: string) => fireEvent.click(form().getByLabelText(name));
+	async function save() {
+		sent.length = 0;
+		await fireEvent.click(form().getByText('Save Region'));
+		await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+		expect(writes).toEqual([]);
+		return db.select().from(ranges);
+	}
+	return { map, visit, create, form, toggle, save, range, sailing, sent,
+		remove: () => request(`/api/intervals/${range.id}`, { method: 'DELETE' }),
+		extend: () => request(`/api/intervals/${range.id}`, { method: 'PATCH', body: JSON.stringify({ endSceneId: sailing.id }) }) };
+}
+
+it.each([true, false])('unticking Landing keeps an extension to Sailing (visited B: %s)', { timeout: 20_000 }, async away => {
+	const port = await openPort();
+	if (away) await port.visit('B');
+	await port.extend();
+	if (away) await port.visit(port.map.id);
+	await port.toggle('Landing');
+	expect(await port.save()).toMatchObject([{ id: port.range.id, startSceneId: port.sailing.id, endSceneId: port.sailing.id }]);
+});
+
+it('keeps a separate Sailing range added while the editor was open', async () => {
+	const port = await openPort();
+	const added = await port.create({ startSceneId: port.sailing.id, endSceneId: port.sailing.id });
+	await port.toggle('Landing');
+	expect(await port.save()).toMatchObject([{ id: added.id }]);
+	expect(port.sent.slice(0, -1)).toEqual(expect.arrayContaining(['GET /api/entities', 'GET /api/intervals']));
+});
+
+it('ticking Sailing does not bring back Landing removed elsewhere', async () => {
+	const port = await openPort();
+	await port.remove();
+	await port.toggle('Sailing');
+	expect(await port.save()).toMatchObject([{ startSceneId: port.sailing.id, endSceneId: port.sailing.id }]);
+});
+
+it('removing Landing preserves a partial fixed-date range inside Sailing', async () => {
+	const port = await openPort();
+	const fixed = await port.create({ startPosition: 0.625, endPosition: 0.875 });
+	await port.toggle('Landing');
+	expect(await port.save()).toMatchObject([{ id: fixed.id, startPosition: fixed.startPosition, endPosition: fixed.endPosition }]);
+});
+
+it('clears the last scene', async () => {
+	const port = await openPort();
+	await port.toggle('Landing');
+	expect(await port.save()).toEqual([]);
+});
+
+it('unticking Landing after another writer removed it shows the saved choices without writing', async () => {
+	const port = await openPort();
+	await port.remove();
+	await port.toggle('Landing');
+	port.sent.length = 0;
+	await fireEvent.click(port.form().getByText('Save Region'));
+	await waitFor(() => expect(port.form().getByRole('alert')).toHaveTextContent('The scenes changed. Check them, then save.'));
+	expect(port.form().getByLabelText('Landing')).not.toBeChecked();
+	expect(port.sent.every(s => s.startsWith('GET '))).toBe(true);
+});
+
+it.each(['deleted', 'moved'])('rejects a choice when the scene was %s without a map switch', async reason => {
+	const { view, data, writes } = await setup();
+	edit('r');
+	await tick();
+	const form = within(view.getByRole('dialog'));
+	await fireEvent.click(form.getByLabelText('Landing'));
+	if (reason === 'deleted') data.story.pop();
+	else {
+		data.story.push({ id: 'other', type: 'Act', name: 'Elsewhere' });
+		data.story.splice(-2, 1, { id: 's', type: 'Scene', name: 'Landing', parentId: 'other' });
+	}
+	await fireEvent.click(form.getByText('Save Region'));
+	await waitFor(() => expect(form.getByRole('alert')).toHaveTextContent('The scenes changed. Check them, then save.'));
+	expect(writes).toEqual([]);
+});
+
+it.each(['offline', 'unanswered'])('saves nothing on an %s preflight and lets Save retry', async failure => {
+	const { view, writes } = await setup();
+	edit('r');
+	await tick();
+	const form = within(view.getByRole('dialog'));
+	await fireEvent.click(form.getByLabelText('Landing'));
+	const request = globalThis.fetch;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (url === '/api/intervals' && !init?.method && failure === 'offline') return Response.json({}, { status: 503 });
+		if (url === '/api/entities' && failure === 'unanswered') return new Promise(() => {});
+		return request(url, init);
+	});
+	vi.useFakeTimers();
+	try {
+		await fireEvent.click(form.getByText('Save Region'));
+		await vi.advanceTimersByTimeAsync(30_001);
+	} finally { vi.useRealTimers(); }
+	expect(writes).toEqual([]);
+	expect(form.getByRole('alert')).toHaveTextContent(/check.*scenes/i);
+	expect(form.getByLabelText('Landing')).toBeChecked();
+	vi.stubGlobal('fetch', request);
+	await fireEvent.click(form.getByText('Save Region'));
+	await waitFor(() => expect(writes.map(w => w.url)).toEqual(['/api/intervals']));
+});
+
+it('closes an unchanged edit without even a relationship read', async () => {
+	const { view } = await setup();
+	edit('r');
+	await tick();
+	const requests = vi.fn(globalThis.fetch);
+	vi.stubGlobal('fetch', requests);
+	await fireEvent.click(view.getByText('Save Region'));
+	await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+	expect(requests).not.toHaveBeenCalled();
+});
+
+it('names the new place when another writer relinks the region', async () => {
+	const { view, data, writes } = await setup();
+	edit('r');
+	await tick();
+	const form = within(view.getByRole('dialog'));
+	await fireEvent.click(form.getByLabelText('Landing'));
+	data.regions[0].locationId = 'bay';
+	await fireEvent.click(form.getByText('Save Region'));
+	await waitFor(() => expect(form.getByRole('alert')).toHaveTextContent('This region is now linked to Bay. Check the scenes, then save.'));
+	expect(form.getByRole('combobox')).toHaveValue('bay');
 	expect(writes).toEqual([]);
 });
