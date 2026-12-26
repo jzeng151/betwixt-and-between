@@ -58,6 +58,18 @@ async function type(input: HTMLElement, value: string) {
 	await fireEvent.blur(input);
 }
 
+it('shows unexpected stored objects as empty text and can replace one after a conflict', async () => {
+	const ui = open();
+	await PATCH(event({ data: { body: { old: true } } }));
+	await type(ui.body, 'Readable');
+	const savedText = await ui.findByLabelText('Saved text');
+	expect.soft(savedText).toHaveValue('');
+	await fireEvent.click(ui.getByRole('button', { name: 'Save my draft' }));
+	await expect.soft(flushPendingWrites()).resolves.toBeUndefined();
+	expect((await saved()).data.body).toBe('Readable');
+	expect(ui.queryByLabelText('Saved text')).toBeNull();
+});
+
 it('a stuck recovery read expires, releases future refreshes and cannot publish late', async () => {
 	const ui = open();
 	const delayed = Promise.withResolvers<Response>();

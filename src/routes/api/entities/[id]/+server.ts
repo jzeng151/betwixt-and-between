@@ -96,7 +96,8 @@ export const PATCH: RequestHandler = async (event) => {
 			const next = sql`${JSON.stringify(changes)}::jsonb`;
 			checks.push(sql`not exists (
 				select 1 from jsonb_each_text(${prior}) as old(key, value)
-				where coalesce(${entities.data}->>old.key, '') not in
+				where (case when jsonb_typeof(${entities.data}->old.key) = 'string'
+					then ${entities.data}->>old.key else '' end) not in
 					(coalesce(old.value, ''), coalesce(${next}->>old.key, ''))
 			)`);
 			// A named key omitted from the replacement is a removal (form Cancel).

@@ -117,7 +117,10 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', commitNow, cancel, compare };
-	const textOf = (entry?: Entity) => field === undefined ? entry?.name ?? '' : String(entry?.data[field] ?? '');
+	function textOf(entry?: Entity) {
+		const value = field === undefined ? entry?.name : entry?.data[field];
+		return typeof value === 'string' ? value : '';
+	}
 	const row = confirmedRow(entities, id);
 
 	async function commitNow(submit?: SubmitField, choosing = false): Promise<void> {
