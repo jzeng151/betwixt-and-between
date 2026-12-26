@@ -16,7 +16,6 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
-	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
 	import Palette from '$lib/os/Palette.svelte';
 	import ActsHeader from '$lib/features/timeline/ActsHeader.svelte';
@@ -38,15 +37,17 @@
 
 	// ── Data load ────────────────────────────────────────────────────────────
 	let loaded = $state(false);
-	onMount(async () => {
+	let loadFailed = $state(false);
+	async function loadStructure() {
+		loadFailed = false;
 		try {
-			await refreshTimelineStores();
-		} catch (err) {
-			console.error('[Timeline] failed to load:', err);
-		} finally {
+			await entities.refreshAfterMutation();
 			loaded = true;
+		} catch {
+			loadFailed = true;
 		}
-	});
+	}
+	onMount(loadStructure);
 
 	onDestroy(() => {
 		playhead.pause();
@@ -68,6 +69,32 @@
 
 	const acts = $derived($timelineStructure.acts);
 	const scenesByActId = $derived($timelineStructure.scenesByActId);
+
+	// Any window can replace the ruler. Remove the old controls immediately
+	// and serialize reads so an earlier response cannot reopen them.
+	const ruler = $derived(JSON.stringify(acts.map(act => [
+		act.id, ...(scenesByActId.get(act.id) ?? []).map(scene => scene.id)
+	])));
+	let rangeRead = $state.raw<{ ruler: string; pending?: Promise<void>; failed?: boolean }>();
+	const rangesReady = $derived(loaded && rangeRead?.ruler === ruler && !rangeRead.pending && !rangeRead.failed);
+
+	function loadRanges(): Promise<void> {
+		const key = ruler;
+		const previous = rangeRead?.pending;
+		if (previous && rangeRead?.ruler === key) return previous;
+		const request = previous ? previous.catch(() => {}).then(intervalsStore.load) : intervalsStore.load();
+		rangeRead = { ruler: key, pending: request };
+		request.then(() => {
+			if (rangeRead?.pending === request) rangeRead = { ruler: key };
+		}, () => {
+			if (rangeRead?.pending === request) rangeRead = { ruler: key, failed: true };
+		});
+		return request;
+	}
+
+	$effect(() => {
+		if (loaded && rangeRead?.ruler !== ruler) void loadRanges();
+	});
 
 	const characters = $derived($entities.filter((e) => e.type === 'Character'));
 	const events = $derived($entities.filter((e) => e.type === 'Event'));
@@ -215,11 +242,25 @@
 	});
 
 	// ── Per-bar render state ─────────────────────────────────────────────────
+	const names = $derived(new Map($entities.map(row => [row.id, row.name])));
+	function rangeName(iv: Interval) {
+		// Positions supply fractions only. The anchors identify what a delete removes.
+		const start = names.get(iv.startActId) ?? 'Unknown act';
+		const end = names.get(iv.endActId) ?? 'Unknown act';
+		const from = iv.startPosition - Math.floor(iv.startPosition);
+		const to = iv.endPosition - Math.ceil(iv.endPosition) + 1;
+		if (!iv.startSceneId && !iv.endSceneId) {
+			return presenceLabel(from, iv.startActId === iv.endActId ? to : 1 + to, { actNames: [start, end] });
+		}
+		const first = iv.startSceneId ? `${start}, ${names.get(iv.startSceneId) ?? 'Unknown scene'}`
+			: from === 0 ? `start of ${start}` : `${Math.round(from * 100)}% into ${start}`;
+		const last = iv.endSceneId ? `${end}, ${names.get(iv.endSceneId) ?? 'Unknown scene'}`
+			: to === 1 ? `end of ${end}` : `${Math.round(to * 100)}% into ${end}`;
+		return iv.startSceneId && iv.startSceneId === iv.endSceneId ? first : `${first} → ${last}`;
+	}
+
 	function tooltipFor(entity: Entity, interval: Interval): string {
-		const range = presenceLabel(interval.startPosition, interval.endPosition, {
-			actNames: acts.map((act) => act.name),
-			sceneCounts: Object.fromEntries(acts.map((act, index) => [index, (scenesByActId.get(act.id) ?? []).length]))
-		});
+		const range = rangeName(interval);
 		const note = dataNoteSnippet(entity);
 		return note ? `${entity.name} · ${range}\n${note}` : `${entity.name} · ${range}`;
 	}
@@ -234,7 +275,7 @@
 	const V2_MIME = 'application/x-betwixt-v2-entity';
 
 	function handleDragover(e: DragEvent) {
-		if (interactionLockCount > 0 || N === 0) return;
+		if (!rangesReady || interactionLockCount > 0 || N === 0) return;
 		// Only react to drags that carry our marker. dataTransfer.types is
 		// the only field readable during dragover (the actual data is hidden
 		// until drop). Match case-insensitively per the spec.
@@ -250,7 +291,7 @@
 	async function handleDrop(e: DragEvent) {
 		e.preventDefault();
 		dragOver = false;
-		if (interactionLockCount > 0 || N === 0 || !trackEl) return;
+		if (!rangesReady || interactionLockCount > 0 || N === 0 || !trackEl) return;
 
 		// Read from the V2-specific MIME first; fall back to text/plain only
 		// if the custom type is present (defensive — should always be set).
@@ -538,6 +579,7 @@
 		</div>
 
 		<ActsHeader
+			{loadRanges}
 			{acts}
 			{scenesByActId}
 			selectedEntityId={null}
@@ -572,7 +614,16 @@
 			onclick={clickTrackToScrub}
 		>
 			<div class="rows-inner">
-				{#if !loaded}
+				{#if loadFailed || rangeRead?.failed}
+					<div class="row-empty" role="status">
+						Could not refresh the timeline ranges.
+						<button onclick={(event) => {
+							event.stopPropagation();
+							if (loadFailed) void loadStructure();
+							else void loadRanges();
+						}}>Retry ranges</button>
+					</div>
+				{:else if !rangesReady}
 					<div class="row-empty">Loading…</div>
 				{:else if rowEntities.length === 0 && acts.length > 0}
 					<div class="row-empty drop-hint">
@@ -584,7 +635,7 @@
 					</div>
 				{/if}
 
-				{#each rowEntities as entity, idx (entity.id)}
+				{#each rangesReady ? rowEntities : [] as entity, idx (entity.id)}
 					<div
 						class="row-wrap"
 						class:row-dimmed={$timelineFilter.entityId !== null

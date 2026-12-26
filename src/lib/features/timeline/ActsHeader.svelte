@@ -22,6 +22,7 @@
 
 	interface Props {
 		acts: Entity[];
+		loadRanges?: () => Promise<void>;
 		scenesByActId: Map<string, Entity[]>;
 		/** Currently selected entity id (Act or Scene). Used to render the
 		 *  amber top-border on the selected act column header. (D2/2B-i) */
@@ -45,6 +46,7 @@
 	}
 	let {
 		acts,
+		loadRanges = intervalsStore.load,
 		scenesByActId,
 		selectedEntityId = null,
 		weights,
@@ -62,7 +64,7 @@
 	async function refreshAfterSave() {
 		refreshing = true;
 		try {
-			await refreshTimelineStores();
+			await refreshTimelineStores(loadRanges);
 			needsRefresh = false;
 		} catch {
 			needsRefresh = true;
@@ -93,7 +95,7 @@
 		const found = scenesByActId.get(actId) ?? [];
 		checkScenesOnly = found.length > 0;
 		if (found.length) {
-			void intervalsStore.load().catch(() => { needsRefresh = true; });
+			void loadRanges().catch(() => { needsRefresh = true; });
 			return `This act now contains: ${found.map((scene) => scene.name).join(', ')}. Compare the list with your draft before closing it.`;
 		} else {
 			return 'No scenes found yet. The save may still be in progress. Check the names before trying again.';
@@ -207,7 +209,7 @@
 		const message = deleteError;
 		deletingInProgress = true;
 		try {
-			await refreshTimelineStores();
+			await refreshTimelineStores(loadRanges);
 			await tick();
 			const current = acts.find((act) => act.id === id);
 			if (!current) {

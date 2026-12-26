@@ -87,20 +87,31 @@
 		return { slots, height };
 	});
 
-	let menu = $state<{ id: string; label: string; x: number; y: number } | null>(null);
+	function describeRange(iv: Interval) {
+		const slot = layout.slots.get(iv.id)!;
+		const depth = slot.ends.length;
+		const description = tooltipFor(entity, iv);
+		return depth > 1
+			? description.replace(/^[^\n]*/, line => `${line} · range ${slot.lane + 1} of ${depth}`)
+			: description;
+	}
 
-	function openMenu(event: MouseEvent | KeyboardEvent, id: string, label: string) {
+	let menu = $state<{ id: string; x: number; y: number } | null>(null);
+	const menuRange = $derived(menu && intervals.find(iv => iv.id === menu?.id));
+	const menuLabel = $derived(menuRange && describeRange(menuRange).split('\n', 1)[0]);
+
+	function openMenu(event: MouseEvent | KeyboardEvent, id: string) {
 		if (event instanceof KeyboardEvent && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
 		event.preventDefault();
 		const bar = (event.currentTarget as HTMLElement).querySelector<SVGElement>('.bar-activate')!;
 		bar.focus();
 		const rect = bar.getBoundingClientRect();
-		menu = { id, label, x: event instanceof MouseEvent ? event.clientX : rect.left,
+		menu = { id, x: event instanceof MouseEvent ? event.clientX : rect.left,
 			y: event instanceof MouseEvent ? event.clientY : rect.bottom };
 	}
 
 	async function deleteRange() {
-		if (!menu || !window.confirm(`Delete this timeline range?\n${menu.label}\nThe entry itself will stay.`)) return;
+		if (!menu || !menuLabel || !window.confirm(`Delete this timeline range?\n${menuLabel}\nThe entry itself will stay.`)) return;
 		const { id } = menu;
 		const index = intervals.findIndex(iv => iv.id === id);
 		if (index < 0) return;
@@ -292,7 +303,11 @@
 	}
 
 	let cancelResize: (() => void) | null = null;
-	onDestroy(() => cancelResize?.());
+	onDestroy(() => {
+		cancelResize?.();
+		if (translating) onLockRelease();
+		for (const state of keyboardResizes.values()) state.queuedPatch = null;
+	});
 
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
 		if (e.button !== 0) return;
@@ -504,10 +519,7 @@
 		{@const depth = slot.ends.length}
 		{@const handleInset = Math.max(0, 12 - widthPx / (depth > 1 ? 3 : 2))}
 		{@const heightPx = depth > 1 ? layout.height / depth : 56}
-		{@const description = tooltipFor(entity, iv)}
-		{@const tooltipText = depth > 1
-			? description.replace(/^[^\n]*/, line => `${line} · range ${slot.lane + 1} of ${depth}`)
-			: description}
+		{@const tooltipText = describeRange(iv)}
 		{@const rangeLabel = tooltipText.split('\n', 1)[0]}
 		<!-- svelte-ignore a11y_click_events_have_key_events -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -516,8 +528,8 @@
 			class:stacked={depth > 1}
 			style:top={depth > 1 ? `${slot.lane * heightPx}px` : null}
 			style:height={depth > 1 ? `${heightPx}px` : null}
-			oncontextmenu={(e) => openMenu(e, iv.id, rangeLabel)}
-			onkeydown={(e) => openMenu(e, iv.id, rangeLabel)}
+			oncontextmenu={(e) => openMenu(e, iv.id)}
+			onkeydown={(e) => openMenu(e, iv.id)}
 			data-interval-id={iv.id}
 			class:resizing={resizing?.intervalId === iv.id}
 			class:translating={translating?.intervalId === iv.id && translating.moved}
@@ -594,10 +606,10 @@
 	{/each}
 </div>
 
-{#if menu}
+{#if menu && menuLabel}
 	<ContextMenu x={menu.x} y={menu.y} onClose={() => menu = null} items={[
 		{ label: 'Send to whiteboard…', onSelect: () => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name) },
-		{ label: `Delete range: ${menu.label}…`, onSelect: deleteRange }
+		{ label: `Delete range: ${menuLabel}…`, onSelect: deleteRange }
 	]} />
 {/if}
 

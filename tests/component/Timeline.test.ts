@@ -419,3 +419,103 @@ it.each(['/api/entities', '/api/intervals'])('does not submit Insert before twic
 	await waitFor(() => expect(view.queryByRole('alert')).toBeNull());
 	expect(posts).toBe(1);
 });
+
+const stormRanges = [
+	{ ...ranges[0], id: 'in-setup' },
+	{ ...ranges[0], id: 'in-return', startActId: 'b', endActId: 'b', startPosition: 1, endPosition: 2 }
+];
+
+it('reloads ranges when Story Player discovers Prologue and deletes only the named Setup range', async () => {
+	vi.stubGlobal('fetch', vi.fn(async url => Response.json(url === '/api/entities' ? entries : stormRanges)));
+	const view = await openTimeline();
+	const deleted: string[] = [];
+	const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+	let offline = true;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (url === '/api/entities') return Response.json([{ id: 'p', name: 'Prologue', type: 'Act' }, ...entries]);
+		if (options?.method === 'DELETE') {
+			deleted.push(url);
+			return new Response(null, { status: 204 });
+		}
+		if (offline) throw new Error('Offline');
+		return Response.json(stormRanges.map(iv => ({ ...iv, startPosition: iv.startPosition + 1, endPosition: iv.endPosition + 1 })));
+	}));
+	const player = render(PlayerDock, { props: { winId: 'player', pinned: false } });
+	await waitFor(() => expect(actNames(view.container)).toEqual(['Prologue', 'Setup', 'Return']));
+	player.unmount();
+	const removeSetup = async () => {
+		const bar = view.getByRole('button', { name: 'Storm · Setup' });
+		await fireEvent.contextMenu(bar);
+		await fireEvent.click(view.getByRole('menuitem', { name: /Delete range.*Setup/ }));
+	};
+	if (view.queryByRole('button', { name: 'Storm · Setup' })) await removeSetup();
+	expect(deleted).toEqual([]);
+	const retry = await view.findByRole('button', { name: /Retry ranges/ });
+	expect(view.container.querySelector('.bar-wrapper')).toBeNull();
+	offline = false;
+	await fireEvent.click(retry);
+	await view.findByRole('button', { name: 'Storm · Setup' });
+	await removeSetup();
+	expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Storm · Setup'));
+	expect(deleted).toEqual(['/api/intervals/in-setup']);
+});
+
+it('removes old range controls and their menu until the saved reorder has fresh ranges', async () => {
+	const view = await openTimeline();
+	await fireEvent.contextMenu(view.getByRole('button', { name: 'Storm · Setup' }));
+	await view.findByRole('menuitem', { name: /Delete range/ });
+	let offline = true;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') return Response.json({ ...entries[0], position: 1 });
+		if (url === '/api/entities') return Response.json([entries[1], entries[0], ...entries.slice(2)]);
+		if (offline) throw new Error('Offline');
+		return Response.json([{ ...ranges[0], startPosition: 1, endPosition: 2 }]);
+	}));
+	await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Setup/ }), { key: 'ArrowRight' });
+	const refresh = await view.findByRole('button', { name: 'Refresh timeline' });
+	expect(view.queryByRole('menuitem', { name: /Delete range/ })).toBeNull();
+	expect(view.container.querySelector('.bar-wrapper')).toBeNull();
+	offline = false;
+	await fireEvent.click(refresh);
+	await view.findByRole('button', { name: 'Storm · Setup' });
+});
+
+it('reloads on a scene-only reorder and waits for the new read before enabling ranges', async () => {
+	const view = await openTimeline();
+	let release!: (value: Response) => void;
+	const read = new Promise<Response>(resolve => { release = resolve; });
+	const load = vi.fn(() => read);
+	vi.stubGlobal('fetch', vi.fn(async url => url === '/api/entities'
+		? Response.json([entries[0], entries[1], entries[3], entries[2], ...entries.slice(4)]) : load()));
+	await entities.load({ fresh: true });
+	await waitFor(() => expect(load).toHaveBeenCalledOnce());
+	expect(view.container.querySelector('.bar-wrapper')).toBeNull();
+	release(Response.json(ranges));
+	await view.findByRole('button', { name: 'Storm · Setup' });
+});
+
+it('names the actual start and end anchors in the range and delete question, not the ruler positions', async () => {
+	const list = [...entries, { id: 's3', type: 'Scene', name: 'Closing', parentId: 'b' }];
+	const anchored = { ...ranges[0], startSceneId: 's2', endActId: 'b', endSceneId: 's3' };
+	vi.stubGlobal('fetch', vi.fn(async url => Response.json(url === '/api/entities' ? list : [anchored])));
+	const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+	const view = await openTimeline();
+	const label = /Storm.*Setup.*Hook.*Return.*Closing/;
+	const bar = view.container.querySelector('.bar-activate')!;
+	expect(bar).toHaveAccessibleName(label);
+	await fireEvent.contextMenu(bar);
+	await fireEvent.click(view.getByRole('menuitem', { name: /Delete range/ }));
+	expect(confirm).toHaveBeenCalledWith(expect.stringMatching(label));
+});
+
+it('checks the range anchors again if a name changes with the menu open', async () => {
+	const view = await openTimeline();
+	const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+	await fireEvent.contextMenu(view.getByRole('button', { name: 'Storm · Setup' }));
+	const remove = view.getByRole('menuitem', { name: /Delete range/ });
+	vi.stubGlobal('fetch', vi.fn(async () => Response.json([{ ...entries[0], name: 'Opening act' }, ...entries.slice(1)])));
+	await entities.load({ fresh: true });
+	await view.findByRole('button', { name: 'Storm · Opening act' });
+	await fireEvent.click(remove);
+	expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Storm · Opening act'));
+});

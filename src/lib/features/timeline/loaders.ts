@@ -58,9 +58,9 @@ export const timelineActCount = derived([entities, savedChanges], ([$entities, c
 let refreshTail: Promise<void> = Promise.resolve();
 
 /** Reload entities + intervals in mutation order. */
-export function refreshTimelineStores(): Promise<void> {
+export function refreshTimelineStores(loadRanges = intervalsStore.load): Promise<void> {
 	const request = refreshTail.then(async () => {
-		const results = await Promise.allSettled([entities.refreshAfterMutation(), intervalsStore.load()]);
+		const results = await Promise.allSettled([entities.refreshAfterMutation(), loadRanges()]);
 		const failure = results.find((result) => result.status === 'rejected');
 		if (failure?.status === 'rejected') throw failure.reason;
 	});
