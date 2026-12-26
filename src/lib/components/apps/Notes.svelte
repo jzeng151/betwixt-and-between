@@ -1,6 +1,6 @@
 <script lang="ts">
-  import DeleteQuestion, { hasUnsavedChanges } from '../DeleteQuestion.svelte';
-  import { deletionChecks } from '$lib/stores/entities.js';
+  import DeleteQuestion from '../DeleteQuestion.svelte';
+  import { entryDraft, deletionChecks } from '$lib/stores/entities.js';
   import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
   import { focusTrap } from '$lib/actions/focus-trap.js';
@@ -336,7 +336,8 @@
                 <span>{countError}</span> <button onclick={() => countFolder(folder.id)}>Try again</button>
               {:else if preview}
                 <span>Delete "{folder.name}" and the {preview.notes.length} {preview.notes.length === 1 ? 'note' : 'notes'} inside?</span>
-                {#if preview.notes.some(hasUnsavedChanges)}This includes unsaved changes.{/if}
+                {#if entryDraft(folder.id)?.name}Draft title: "{entryDraft(folder.id)?.name}".{/if}
+                {#if [folder.id, ...preview.notes, ...preview.folders, ...preview.others].some(entryDraft)}This includes unsaved changes.{/if}
                 {#if preview.folders.length}Subfolders also deleted: {preview.folders.length}.{/if}
                 {#if preview.others.length}Other items also deleted: {preview.others.length}.{/if}
               {:else}Counting notes…{/if}

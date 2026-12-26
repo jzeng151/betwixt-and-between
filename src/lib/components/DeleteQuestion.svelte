@@ -1,8 +1,6 @@
 <script module lang="ts">
-	import { deletionChecks, entities, type Entity } from '$lib/stores/entities.js';
+	import { entryDraft, deletionChecks, entities, type Entity } from '$lib/stores/entities.js';
 	import { notesStore, type FolderPreview } from '$lib/stores/notes.js';
-	import { hasEntryDraft } from '$lib/util/pending-commit.js';
-	export const hasUnsavedChanges = (id: string) => notesStore.drafts.has(id) || hasEntryDraft(entities, id);
 	// Keep the mounted draft selectable. View mode would show the last saved text.
 	export const protectDraft = (id: string) => (node: HTMLElement) => {
 		if (!deletionChecks.has(id)) return;
@@ -27,8 +25,8 @@
 	import { trackWrite } from '$lib/stores/pending-writes.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 
-	const { entity, onCancel, onDeleted, draft = false, notebook = false, renaming = false }: {
-		entity: Pick<Entity, 'id' | 'name' | 'type'> & { data?: Entity['data'] }; notebook?: boolean; draft?: boolean; renaming?: boolean; onCancel: () => void; onDeleted: () => void;
+	const { entity, onCancel, onDeleted, draft = false, notebook = false }: {
+		entity: Pick<Entity, 'id' | 'name' | 'type'> & { data?: Entity['data'] }; notebook?: boolean; draft?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
 	let cancel = $state<HTMLButtonElement>();
@@ -46,7 +44,7 @@
 	const removed = $derived(new Set(moveTo ? [entity.id] : [entity.id, ...scenes]));
 	const impact = $derived(moveTo ? current?.move : current?.cascade);
 	const saved = $derived(current?.name ?? entity.name);
-	const name = $derived(notebook ? notesStore.drafts.get(entity.id)?.name ?? saved : renaming ? entity.name : saved);
+	const name = $derived(entryDraft(entity.id)?.name ?? saved);
 
 	// Freeze the choice and membership together, even if another window refreshes the store.
 	function count() {
@@ -92,7 +90,7 @@
 			const unlock = () => locked.forEach(key => { if (deletionChecks.get(key) === pending) deletionChecks.delete(key); });
 			async function check() {
 				const reply = await bounded(signal => storyFetch(path, { signal, cache: 'no-store' }));
-				if (reply?.status === 404) void entities.confirmRemoval(id, type, {});
+				if (reply?.status === 404) void entities.confirmRemoval(id, type, { verify: ids });
 				if (reply?.ok || reply?.status === 404) unlock();
 			}
 			for (const key of locked) deletionChecks.set(key, pending);
@@ -105,8 +103,7 @@
 				return 'changed';
 			}
 			if (result.status === 'present' || result.status === 'unknown') return 'present';
-			if (notebook) notesStore.removeLocalEntry(id);
-			void entities.confirmRemoval(id, type, result.status === 'deleted' ? { scenes: ids, moveTo: target } : {});
+			void entities.confirmRemoval(id, type, result.status === 'deleted' ? { scenes: ids, moveTo: target } : { verify: ids });
 		}
 		if (cancel?.isConnected) onDeleted();
 		return 'deleted';
@@ -145,7 +142,7 @@
 				<p id="{title}-details">Also deleted: {preview.notes.length} note{preview.notes.length === 1 ? '' : 's'}.
 					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
 					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
-			{:else if !error}<p id="{title}-details">Counting notes…</p>{/if}
+			{:else if !error || reviewing}<p id="{title}-details" role="status">Counting notes…</p>{/if}
 		{:else if !draft && !current}
 			{#if !error}<p id="{title}-details" role="status">Counting…</p>{/if}
 		{:else if entity.type === 'Note' && !notebook}
@@ -166,9 +163,9 @@
 			{#if impact?.spans}<p>Timeline intervals affected: {impact.spans}.</p>{/if}
 			{#if impact?.links}<p>Relationships removed: {impact.links}.</p>{/if}
 			{#if impact?.rescoped}<p>Relationships affected by timing changes: {impact.rescoped}.</p>{/if}
-			{#if draft || renaming || hasUnsavedChanges(entity.id) || preview?.notes.some(hasUnsavedChanges)}<p>This includes unsaved changes.</p>{/if}
-			{#each current?.scenes.filter(row => removed.has(row.id) && hasUnsavedChanges(row.id)) ?? [] as scene}
-				<p>Unsaved changes in "{scene.name}" are deleted too.</p>
+			{#if draft || entryDraft(entity.id) || (preview && [...preview.notes, ...preview.folders, ...preview.others].some(entryDraft))}<p>This includes unsaved changes.</p>{/if}
+			{#each current?.scenes.filter(row => removed.has(row.id) && entryDraft(row.id)) ?? [] as scene}
+				<p>Unsaved changes in "{entryDraft(scene.id)?.name ?? scene.name}" are deleted too.</p>
 			{/each}
 		</div>
 		{#if error}<p role="alert">{error}</p>{/if}

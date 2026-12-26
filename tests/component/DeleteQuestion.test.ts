@@ -219,12 +219,16 @@ it.each([true, false])('returns focus after deleting an act in the Wiki (empty: 
 
 it('names the folder from Home and rechecks its notes on a stale answer', async () => {
 	let current = preview;
+	let resume!: () => void;
 	const deleted: unknown[] = [];
 	let gone = false;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url === '/api/entities') return Response.json(gone ? [] : [folder]);
 		if (url === '/api/notes/folders/harbour') {
-			if (init?.method !== 'DELETE') return Response.json(current);
+			if (init?.method !== 'DELETE') {
+				if (deleted.length) await new Promise<void>(resolve => resume = resolve);
+				return Response.json(current);
+			}
 			deleted.push(JSON.parse(String(init.body)));
 			if (init.body !== JSON.stringify(current)) return new Response(null, { status: 409 });
 			gone = true;
@@ -238,6 +242,9 @@ it('names the folder from Home and rechecks its notes on a stale answer', async 
 	current = { ...preview, notes: [...preview.notes, 'Wharf'], revisions: ['1', '2', '3'] };
 	vi.useFakeTimers();
 	await confirm();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(question()).toHaveTextContent('Counting notes…');
+	resume();
 	await vi.advanceTimersByTimeAsync(0);
 	expect(question()).toHaveTextContent('3 notes');
 	await reviewChangedCount();

@@ -13,7 +13,7 @@ import * as entry from '../../src/routes/api/entities/[id]/+server.js';
 import { GET as list } from '../../src/routes/api/entities/+server.js';
 import { GET as edges, POST as link } from '../../src/routes/api/relationships/+server.js';
 import { notesStore } from '$lib/stores/notes.js';
-import { GET as folderPreview } from '../../src/routes/api/notes/folders/[id]/+server.js';
+import { GET as folderPreview, DELETE as deleteFolder } from '../../src/routes/api/notes/folders/[id]/+server.js';
 import { PATCH as saveNote, DELETE as deleteNote } from '../../src/routes/api/notes/entries/[id]/+server.js';
 import { GET as entries } from '../../src/routes/api/notes/entries/+server.js';
 import { GET as folders } from '../../src/routes/api/notes/folders/+server.js';
@@ -35,7 +35,7 @@ async function route(path: string, init: RequestInit = {}) {
 	const method = init.method ?? 'GET';
 	const handler = path === '/api/entities' ? list : path === '/api/relationships' ? method === 'POST' ? link : edges
 		: url.pathname === '/api/notes/entries' ? entries : path === '/api/notes/folders' ? folders
-		: path.startsWith('/api/notes/folders/') ? folderPreview : path.startsWith('/api/notes/entries/') ? method === 'DELETE' ? deleteNote : saveNote
+		: path.startsWith('/api/notes/folders/') ? method === 'DELETE' ? deleteFolder : folderPreview : path.startsWith('/api/notes/entries/') ? method === 'DELETE' ? deleteNote : saveNote
 		: path === '/api/intervals' ? method === 'POST' ? addInterval : spans : method === 'DELETE' ? entry.DELETE : method === 'PATCH' ? entry.PATCH : entry.GET;
 	try {
 		return await handler({ url, request: new Request(url, init), params: { id: url.pathname.split('/').at(-1) },
@@ -70,6 +70,7 @@ afterEach(async () => {
 	cleanup();
 	_resetPendingCommitRegistry();
 	await notesStore.flushDrafts();
+	for (const key of notesStore.drafts.keys()) notesStore.removeLocalEntry(key);
 	await Promise.allSettled(reads);
 	failedWrites.set([]);
 	vi.unstubAllGlobals();
@@ -628,4 +629,113 @@ it('waits for this tab’s pending text save before previewing an act', async ()
 	await fireEvent.click(editor.getByText('Delete'));
 	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 	expect((await route(`/api/entities/${act}`)).status).toBe(404);
+});
+async function failTitle(editor: ReturnType<typeof edit>, title: string, attached = false) {
+	send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{' } : init);
+	if (attached) await fireEvent.click(editor.getByRole('button', { name: 'Rename' }));
+	const input = editor.getByDisplayValue(title);
+	await fireEvent.input(input, { target: { value: 'Harvest' } });
+	if (attached) await fireEvent.keyDown(input, { key: 'Enter' });
+	else await fireEvent.blur(input);
+	await editor.findByText('Retry');
+	send = route;
+	expect(get(failedWrites)).toHaveLength(1);
+}
+
+it.each(['attached to Home', 'attached to Notes', 'folder to Notes', 'Wiki to Notes', 'Wiki to Home folder',
+	'notebook to Home', 'notebook to Remove note', 'Wiki to act', 'Wiki to scene'])('names and retires only the discarded draft: %s', async path => {
+	const [folder] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Harbour', data: { isFolder: true } }).returning();
+	const [note] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Rainfall', parentId: folder.id }).returning();
+	const isScene = path.endsWith('act') || path.endsWith('scene');
+	const whole = path.includes('folder');
+	if (path.startsWith('attached') || path.endsWith('Remove note')) {
+		await db.insert(schema.relationships).values({ storyId, fromId: note.id, toId: act, type: 'note_of' });
+	}
+	await Promise.all([entities.load(), relationships.load()]);
+	if (path.startsWith('attached')) {
+		await failTitle(within(render(NotesSection, { entityId: act }).container), note.name, true);
+	} else if (path.startsWith('notebook')) {
+		const book = render(Notes, { entryId: note.id });
+		const body = await book.findByLabelText('Note body');
+		send = (url, init) => route(url, init?.method === 'PATCH' ? { ...init, body: '{"body":false}' } : init);
+		await fireEvent.input(body, { target: { value: 'Notebook draft' } });
+		expect(await notesStore.flushDrafts()).toBe(false);
+		await book.findByText(/Couldn't save/);
+	} else {
+		const row = isScene ? { id: scene, name: 'River' } : path.startsWith('folder') ? folder : note;
+		await failTitle(edit(row.id), row.name);
+	}
+	if (path.endsWith('Notes')) {
+		await notesStore.loadFolders();
+		const book = within(render(Notes).container);
+		const harbour = await book.findByText('Harbour');
+		if (whole) {
+			await fireEvent.contextMenu(harbour);
+			await fireEvent.click(book.getByRole('menuitem', { name: 'Delete' }));
+		} else {
+			await fireEvent.click(harbour);
+			await fireEvent.click(await book.findByTitle('Delete entry'));
+		}
+	} else if (path.endsWith('Remove note')) {
+		const ui = render(NotesSection, { entityId: act });
+		await fireEvent.click(ui.getByRole('button', { name: 'Remove note' }));
+	} else if (path.endsWith('act')) {
+		const dialog = await openAct();
+		await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	} else {
+		const row = isScene ? scene : whole ? folder.id : note.id;
+		await fireEvent.click(edit(row).getByText(/^Delete (scene|folder|note)$/));
+	}
+	const button = screen.getByRole('button', { name: 'Delete' });
+	await waitFor(() => expect(button).toBeEnabled());
+	const question = button.closest('[role=dialog], .confirm-delete-bar');
+	expect.soft(question).toHaveTextContent(/unsaved changes/i);
+	if (!path.startsWith('notebook') && !path.endsWith('Home folder')) {
+		expect.soft(question).toHaveTextContent('Harvest');
+		expect.soft(question).toHaveTextContent(isScene ? 'River' : whole ? 'Harbour' : 'Rainfall');
+	}
+	await fireEvent.click(button);
+	await waitFor(() => expect(button).not.toBeInTheDocument());
+	await Promise.allSettled(reads);
+	expect((await route(`/api/entities/${isScene ? scene : note.id}`)).status).toBe(404);
+	expect(screen.queryByText('Retry')).toBeNull();
+	expect.soft(get(failedWrites)).toEqual([]);
+	expect.soft(notesStore.drafts.has(note.id)).toBe(false);
+	expect(requireSavedEntryDrafts).not.toThrow();
+	await flushPendingWrites();
+});
+
+it.each([false, true])('retires the scene draft after Close discovers the timed out cascade committed (refresh fails: %s)', async fails => {
+	await parkScene();
+	const dialog = await openAct();
+	await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	const hold = gate(), committed = gate(), missed = gate();
+	send = async (url, init) => {
+		if (fails && url === '/api/entities') { missed.release(); throw new Error('offline'); }
+		const reply = await route(url, init);
+		if (init?.method === 'DELETE') {
+			committed.release();
+			await hold.ready;
+			throw new TypeError('lost reply');
+		}
+		return reply;
+	};
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	try {
+		await fireEvent.click(dialog.getByText('Delete'));
+		await committed.ready;
+		await vi.advanceTimersByTimeAsync(30_001);
+		vi.useRealTimers();
+		expect(requireSavedEntryDrafts).toThrow();
+		await fireEvent.click(dialog.getByText('Close'));
+		if (fails) {
+			await missed.ready;
+			expect(requireSavedEntryDrafts).toThrow();
+			send = route;
+			await entities.refreshAfterMutation();
+		}
+		await waitFor(() => expect(get(entities).some(row => row.id === scene)).toBe(false));
+		expect(requireSavedEntryDrafts).not.toThrow();
+		await flushPendingWrites();
+	} finally { hold.release(); }
 });

@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { missedReads, pendingRowEdits, rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
+import { failedWrites, missedReads, pendingRowEdits, rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
 import { SvelteMap } from 'svelte/reactivity';
 import { fromStore, get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
@@ -7,7 +7,19 @@ import { intervals as intervalsStore } from '$lib/features/timeline/intervals-st
 import { relationships } from '$lib/stores/relationships.js';
 import { mapPlacements } from '$lib/stores/map-placements.js';
 import { notesStore } from '$lib/stores/notes.js';
-import { retireEntryDrafts } from '$lib/util/pending-commit.js';
+import { retireEntryDrafts, wikiDraft } from '$lib/util/pending-commit.js';
+
+export const attachedTitles = new SvelteMap<string, { name: string; failed: boolean }>();
+export function entryDraft(id: string) {
+	const wiki = wikiDraft(entities, id), note = notesStore.drafts.get(id), attached = attachedTitles.get(id);
+	if (wiki || note || attached) return { name: note?.name ?? attached?.name ?? wiki?.name };
+}
+
+export function retireDrafts(id: string) {
+	retireEntryDrafts(entities, id);
+	if (notesStore.drafts.has(id)) notesStore.clearDraft(id);
+	if (attachedTitles.delete(id)) failedWrites.update(errors => errors.filter(f => f.retryKey !== `attached-title:${id}`));
+}
 
 export const deletionChecks = new SvelteMap<string, { readonly check?: () => Promise<void> }>();
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -39,6 +51,8 @@ function createEntityStore() {
 		return visible && structuredClone(pending.saved(id) ?? visible);
 	}
 	const deleting = new Set<string>();
+	// A missing act alone cannot tell us which scenes moved. Keep checking through failed refreshes.
+	const verifyScenes = new Set<string>();
 	const enqueue = rowWriteQueue();
 	let loadPromise: Promise<void> | null = null;
 	let replacementPromise: Promise<void> | null = null;
@@ -82,6 +96,7 @@ function createEntityStore() {
 	function load({ fresh = false, rollback = false, replacement = false } = {}): Promise<void> {
 		if (!replacement && replacementPromise) return replacementPromise;
 		if (loadPromise && !fresh) return loadPromise;
+		const checking = [...verifyScenes];
 		setSnapshotStatus('loading');
 		async function readRows() {
 			const res = await storyFetch('/api/entities');
@@ -91,6 +106,9 @@ function createEntityStore() {
 		const request = list.read(() => replacement ? bounded(readRows()) : readRows()).then(async () => {
 			if (request !== loadPromise) return;
 			loadPromise = null;
+			for (const key of checking) {
+				if (verifyScenes.delete(key) && !get(list).some(row => row.id === key)) retireDrafts(key);
+			}
 			markMutationReady();
 			if (!fresh) {
 				const retry = [...get(missedReads)].filter((read) => read !== replaceSnapshot);
@@ -343,24 +361,25 @@ function createEntityStore() {
 		await confirmRemoval(id, removed?.type, { finish });
 	}
 
-	function confirmRemoval(id: string, type: EntityType | undefined, { scenes = [], moveTo, finish }: {
-		scenes?: string[]; moveTo?: string; finish?: () => void;
+	function confirmRemoval(id: string, type: EntityType | undefined, { scenes = [], moveTo, finish, verify = [] }: {
+		scenes?: string[]; verify?: string[]; moveTo?: string; finish?: () => void;
 	}) {
 		const gone = new Set(moveTo ? [id] : [id, ...scenes]);
 		// Fence reads and dependent POSTs started before the deletion.
 		for (const key of gone) {
 			list.remove(key);
-			retireEntryDrafts(entities, key);
+			retireDrafts(key);
 			intervalsStore.removeEntity(key);
 			relationships.removeEntity(key);
 			mapPlacements.removeEntity(key);
 		}
 		if (moveTo) for (const key of scenes) list.protect(key);
-		if (type === 'Note') notesStore.invalidateEntries();
+		if (type === 'Note') { notesStore.removeLocalEntry(id); notesStore.invalidateEntries(); }
 		if (finish) finish();
 		else {
 			update(rows => rows.filter(row => !gone.has(row.id)).map(row =>
 				moveTo && row.parentId === id && row.type === 'Scene' ? { ...row, parentId: moveTo } : row));
+			for (const key of verify) verifyScenes.add(key);
 			if (type === 'Act') void refreshAfterMutation().catch(() => {});
 		}
 		return refreshRelated();

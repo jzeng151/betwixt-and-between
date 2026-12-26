@@ -1,7 +1,7 @@
 import { storyFetch } from '$lib/story-fetch.js';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { derived, get, writable } from 'svelte/store';
-import { entities } from '$lib/stores/entities.js';
+import { entities, retireDrafts } from '$lib/stores/entities.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
 export type FolderPreview = { notes: string[]; folders: string[]; others: string[]; revisions?: string[] };
@@ -371,9 +371,10 @@ function createNotesStore() {
 				markDeleted(key);
 			} else {
 				merged.delete(key);
-				clearDraft(key);
+				retireDrafts(key);
 			}
 		}
+		for (const key of [id, ...preview.folders]) if (!remaining.has(key) && !live.has(key)) retireDrafts(key);
 		++folderLoadRequest;
 		folders.set(currentFolders);
 		entries.set([...merged.values()]);
@@ -411,11 +412,9 @@ function createNotesStore() {
 		}, { required: false })).catch(() => null);
 		if (res?.status === 409) return 'changed';
 		if (!res?.ok) return reconcileDeletion(id, target);
-		const removed = new Set([id, ...target.notes, ...target.folders]);
-		for (const key of target.notes) {
-			clearDraft(key);
-			entryVersions.set(key, ++version);
-		}
+		const removed = new Set([id, ...target.notes, ...target.folders, ...target.others]);
+		for (const key of removed) retireDrafts(key);
+		for (const key of target.notes) entryVersions.set(key, ++version);
 		++folderLoadRequest;
 		folders.update((all) => all.filter((f) => !removed.has(f.id)));
 		entries.update((all) => all.filter((e) => !removed.has(e.id)));
@@ -503,6 +502,7 @@ function createNotesStore() {
 		await flushDrafts(id);
 		const res = await storyFetch(`/api/notes/entries/${id}`, { method: 'DELETE' });
 		if (!res.ok && res.status !== 404) throw new Error('Failed to delete entry');
+		retireDrafts(id);
 		removeLocalEntry(id);
 		publish({ deletedId: id });
 	}
@@ -520,6 +520,7 @@ function createNotesStore() {
 		conflicts,
 		resolveConflict,
 		recoverDraft,
+		clearDraft,
 		removeLocalEntry,
 		waitForSave: (id: string) => saving.get(id) ?? (!saveErrors.has(id) && drafts.has(id) ? flushDrafts(id) : undefined),
 		flushDrafts,

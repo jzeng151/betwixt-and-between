@@ -12,16 +12,9 @@
   in one shot; the new disclosure auto-opens so the user can type.
 -->
 
-<script module lang="ts">
-	import { SvelteMap } from 'svelte/reactivity';
-	// Keep failed renames available if the writer reopens the character window.
-	const renames = new SvelteMap<string, { name: string; failed: boolean }>();
-</script>
-
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { failedWrites } from '$lib/stores/pending-writes.js';
-	import { deletionChecks, entities as persistedEntities } from '$lib/stores/entities.js';
+	import { attachedTitles as renames, deletionChecks, entities as persistedEntities } from '$lib/stores/entities.js';
 	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
 	const draft = getCharacterDraft();
 	const entities = editorEntities();
@@ -96,8 +89,6 @@
 	async function removed(id: string) {
 		removing = undefined;
 		draft?.removeNote(id);
-		renames.delete(id);
-		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== `attached-title:${id}`));
 		await tick();
 		add?.focus();
 	}
@@ -147,7 +138,7 @@
 								title="Remove note"
 								onclick={(e) => {
 									e.stopPropagation();
-									if (!deletionChecks.has(note.id)) removing = { ...note, name: rename?.name ?? note.name };
+									if (!deletionChecks.has(note.id)) removing = note;
 								}}
 							>×</button>
 						{/if}
@@ -174,7 +165,7 @@
 	{/if}
 	{#if removing && !readOnly}
 		{@const note = removing}
-		<DeleteQuestion entity={note} draft={!!draft} renaming={renames.has(note.id)} onCancel={() => removing = undefined} onDeleted={() => removed(note.id)} />
+		<DeleteQuestion entity={note} draft={!!draft} onCancel={() => removing = undefined} onDeleted={() => removed(note.id)} />
 	{/if}
 	{#if createError}<p class="notes-error">{createError}</p>{/if}
 </section>
