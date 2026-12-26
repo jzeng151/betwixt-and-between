@@ -260,13 +260,11 @@ function createMapEventsStore() {
 		});
 	}
 
-	// Slice 2 D3 (T7) — pop the latest live event from the server, push
-	// onto the redo stack. Surfaces 422 ("No events to undo") to callers
-	// unchanged so the UI can disable the undo button on empty stack.
-	function undo(mapId: string): Promise<MapEvent | null> {
+	// Extra queued Undos on empty history are silent, unlike a server conflict.
+	function undo(mapId: string) {
 		return gesture(() => undoImpl(mapId));
 	}
-	async function undoImpl(mapId: string): Promise<MapEvent | null> {
+	async function undoImpl(mapId: string): Promise<MapEvent | 'refreshed' | null> {
 		const gridGeneration = gridRedoGeneration;
 		// Optimistic undo: predict the command group the server will pop — the
 		// latest live event plus any events sharing its commandId — and remove
@@ -313,7 +311,7 @@ function createMapEventsStore() {
 			rollback();
 			throw err;
 		}
-		if (undone.length === 0) return null;
+		if (undone.length === 0) return 'refreshed';
 		const undoneIds = new Set(undone.map((e) => e.id));
 		// Latest popped event (commit DESC) is what callers historically
 		// got back — preserve that for return-shape compatibility.

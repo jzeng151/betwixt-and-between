@@ -209,9 +209,8 @@
 		const mapId = activeMapId;
 		historyError = '';
 		try {
-			const undoRequested = action === 'undo' && canUndo;
-			const changed = await mapEventsStore[action](mapId);
-			if (undoRequested && !changed && activeMapId === mapId) historyError = 'The map changed elsewhere. Check it, then undo again.';
+			const result = await mapEventsStore[action](mapId);
+			if (result === 'refreshed' && activeMapId === mapId) historyError = 'The map changed elsewhere. Check it, then undo again.';
 		} catch {
 			if (!$uncertain) historyError = action === 'undo' ? 'Undo failed. Try again.' : 'Redo failed. Try again.';
 		} finally {
