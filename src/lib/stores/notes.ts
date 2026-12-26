@@ -21,7 +21,7 @@ export type NoteEntry = {
 
 type NoteDraft = Partial<Pick<NoteEntry, 'name' | 'body'>>;
 
-type PendingDraft = NoteDraft & { expectedName?: string; expectedBody?: string };
+type PendingDraft = NoteDraft & { expectedName?: string; expectedBody?: string; deleted?: boolean; copying?: boolean };
 
 function createNotesStore() {
 	const folders = writable<NoteFolder[]>([]);
@@ -60,7 +60,7 @@ function createNotesStore() {
 
 	function conflicts(entry: NoteEntry) {
 		const draft = drafts.get(entry.id);
-		if (!draft) return null;
+		if (!draft || draft.deleted) return null;
 		const name = draft.expectedName !== undefined && draft.expectedName !== entry.name && draft.name?.trim() !== entry.name;
 		const body = draft.expectedBody !== undefined && draft.expectedBody !== entry.body && draft.body !== entry.body;
 		return name || body ? { name, body } : null;
@@ -73,10 +73,55 @@ function createNotesStore() {
 		updateSaveState();
 	}
 
-	function resolveConflict(entry: NoteEntry, choice: 'draft' | 'saved') {
+	function markDeleted(id: string) {
+		const draft = drafts.get(id);
+		if (!draft || draft.deleted) return;
+		drafts.set(id, { ...draft, deleted: true });
+		saveErrors.add(id);
+		updateSaveState();
+	}
+
+	function removeLocalEntry(id: string) {
+		entryVersions.set(id, ++version);
+		entries.update((all) => all.filter((e) => e.id !== id));
+		clearDraft(id);
+	}
+
+	async function recoverDraft(entry: NoteEntry, copy: boolean) {
+		const draft = drafts.get(entry.id);
+		if (!draft?.deleted || draft.copying) return;
+		if (!copy) return removeLocalEntry(entry.id);
+		const pending = { ...draft, copying: true };
+		drafts.set(entry.id, pending);
+		try {
+			// The sidebar may still include a deleted folder to keep its drafts reachable.
+			const folderId = entry.folderId && (await fetchFolders()).some((f) => f.id === entry.folderId)
+				? entry.folderId : null;
+			const created = await createEntry(draft.name?.trim() || entry.name, folderId,
+				draft.body ?? entry.body, `note-draft:${entry.id}`);
+			if (drafts.get(entry.id) !== pending) return;
+			removeLocalEntry(entry.id);
+			return created;
+		} finally {
+			if (drafts.get(entry.id) === pending) drafts.set(entry.id, draft);
+		}
+	}
+
+	async function resolveConflict(entry: NoteEntry, choice: 'draft' | 'saved') {
 		const conflict = conflicts(entry);
 		if (!conflict || saving.has(entry.id)) return;
-		const next = { ...drafts.get(entry.id) };
+		const draft = drafts.get(entry.id);
+		if (choice === 'saved') {
+			// This choice can discard the last copy without a PATCH. Check it still exists.
+			const res = await storyFetch(`/api/notes/entries/${entry.id}`);
+			if (res.status === 404) return markDeleted(entry.id);
+			if (!res.ok) throw new Error('Could not verify saved note');
+			const row = await res.json();
+			if (drafts.get(entry.id) !== draft || saving.has(entry.id)) return;
+			if (row.name !== entry.name || (row.data?.body ?? '') !== entry.body) return loadEntries();
+			if (!get(entries).includes(entry)) return;
+		}
+		const next = { ...draft };
 		if (conflict.name) {
 			if (choice === 'draft') next.expectedName = entry.name;
 			else {
@@ -117,7 +162,7 @@ function createNotesStore() {
 			if (active) return active;
 			if (!drafts.has(noteId)) return true;
 			const current = get(entries).find((e) => e.id === noteId);
-			if (current && conflicts(current)) {
+			if (drafts.get(noteId)?.deleted || (current && conflicts(current))) {
 				saveErrors.add(noteId);
 				updateSaveState();
 				return false;
@@ -158,16 +203,20 @@ function createNotesStore() {
 		return results.every(Boolean);
 	}
 
-	async function loadFolders(): Promise<void> {
+	async function fetchFolders(): Promise<NoteFolder[]> {
 		const res = await storyFetch('/api/notes/folders');
 		if (!res.ok) throw new Error('Failed to load folders');
 		const data = await res.json();
-		const mapped: NoteFolder[] = data.map((r: Record<string, unknown>) => ({
+		return data.map((r: Record<string, unknown>) => ({
 			id: r.id as string,
 			name: r.name as string,
 			position: r.position as number | null,
 			parentId: r.parentId as string | null
 		}));
+	}
+
+	async function loadFolders(): Promise<void> {
+		const mapped = await fetchFolders();
 		const draftFolders = new Set(get(entries).filter((entry) => drafts.has(entry.id)).map((entry) => entry.folderId));
 		mapped.push(...get(folders).filter((folder) => draftFolders.has(folder.id) && !mapped.some((row) => row.id === folder.id)));
 		folders.set(mapped);
@@ -194,6 +243,11 @@ function createNotesStore() {
 		// would disappear entirely, or if a write finished during this read.
 		mapped = mapped.filter((entry) => (entryVersions.get(entry.id) ?? 0) <= startedVersion);
 		const loaded = new Set(mapped.map((entry) => entry.id));
+		if (!folderId) {
+			for (const id of drafts.keys()) {
+				if (!loaded.has(id) && (entryVersions.get(id) ?? 0) <= startedVersion && !saving.has(id)) markDeleted(id);
+			}
+		}
 		mapped.push(...get(entries).filter((entry) =>
 			!loaded.has(entry.id) && (!folderId || entry.folderId === folderId) &&
 			(drafts.has(entry.id) || (entryVersions.get(entry.id) ?? 0) > startedVersion)
@@ -250,8 +304,7 @@ function createNotesStore() {
 		const res = await storyFetch(`/api/notes/folders/${id}`, { method: 'DELETE' });
 		if (!res.ok && res.status !== 404) throw new Error('Failed to delete folder');
 		for (const entryId of entryIds) {
-			drafts.delete(entryId);
-			saveErrors.delete(entryId);
+			clearDraft(entryId);
 			entryVersions.set(entryId, ++version);
 		}
 		updateSaveState();
@@ -262,18 +315,18 @@ function createNotesStore() {
 		await entities.refreshAfterMutation().catch(() => {});
 	}
 
-	async function createEntry(name: string, folderId: string | null): Promise<NoteEntry> {
+	async function createEntry(name: string, folderId: string | null, body = '', retryKey?: string): Promise<NoteEntry> {
 		const res = await storyFetch('/api/notes/entries', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name, body: '', parentId: folderId })
-		});
+			body: JSON.stringify({ name, body, parentId: folderId })
+		}, { retryKey });
 		if (!res.ok) throw new Error('Failed to create entry');
 		const data = await res.json();
 		const entry: NoteEntry = {
 			id: data.id,
 			name: data.name,
-			body: '',
+			body,
 			folderId: data.parentId,
 			position: data.position
 		};
@@ -301,6 +354,7 @@ function createNotesStore() {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload)
 		}, { retryKey });
+		if (res.status === 404) markDeleted(id);
 		if (!res.ok && res.status !== 409) throw new Error('Failed to update entry');
 		const data = await res.json();
 		// Typing during this save starts from our own acknowledged text. A 409
@@ -334,11 +388,7 @@ function createNotesStore() {
 		await flushDrafts(id);
 		const res = await storyFetch(`/api/notes/entries/${id}`, { method: 'DELETE' });
 		if (!res.ok && res.status !== 404) throw new Error('Failed to delete entry');
-		drafts.delete(id);
-		saveErrors.delete(id);
-		entryVersions.set(id, ++version);
-		updateSaveState();
-		entries.update((all) => all.filter((e) => e.id !== id));
+		removeLocalEntry(id);
 		await entities.applyNoteMutation({ deletedId: id });
 		await entities.refreshAfterMutation().catch(() => {});
 	}
@@ -354,6 +404,7 @@ function createNotesStore() {
 		editDraft,
 		conflicts,
 		resolveConflict,
+		recoverDraft,
 		flushDrafts,
 		loadFolders,
 		loadEntries,

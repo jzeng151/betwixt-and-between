@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { entities } from '$lib/stores/entities.js';
 import Notes from '$lib/components/apps/Notes.svelte';
 import { notesStore } from '$lib/stores/notes.js';
@@ -19,6 +20,7 @@ beforeEach(() => {
   failSave = false;
   writes = [];
   notesStore.drafts.clear();
+  notesStore.entries.set([]);
   notesStore.saveState.set('saved');
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/entities/note' && init?.method === 'PATCH') {
@@ -32,6 +34,7 @@ beforeEach(() => {
       saved = { ...saved, name: draft.name?.trim() ?? saved.name, data: { body: draft.body ?? saved.data.body } };
       return Response.json(saved);
     }
+    if (url === '/api/notes/entries/note') return Response.json(saved);
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
   }));
 });
@@ -351,7 +354,7 @@ it.each(['note', 'folder'])('keeps a remotely deleted %s accessible after reopen
   ui = render(Notes);
   await Promise.all([loadFolders.mock.results[0].value, loadEntries.mock.results[0].value]);
   await tick();
-  expect(ui.getByText('Retry saving')).toBeInTheDocument();
+  expect(ui.getByText('Recover draft of Opening')).toBeInTheDocument();
   await fireEvent.click(ui.getByText('Drafts'));
   await loadEntries.mock.results[1].value;
   await tick();
@@ -546,7 +549,7 @@ it('offers both texts when a saved edit beats the background refresh to the serv
   await fireEvent.click(await reopened.findByText('Review changes to Opening'));
   expect(reopened.getByPlaceholderText('Start writing...')).toHaveValue('Unsent');
   await fireEvent.click(reopened.getByText('Use saved text'));
-  expect(reopened.getByPlaceholderText('Start writing...')).toHaveValue('New version');
+  await waitFor(() => expect(reopened.getByPlaceholderText('Start writing...')).toHaveValue('New version'));
   expect(get(notesStore.saveState)).toBe('saved');
   expect(writes).toEqual([]);
 });
@@ -619,4 +622,65 @@ it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a f
     const calls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/entries/note'));
     expect(JSON.parse(calls.at(-1)![1]!.body as string)).toMatchObject({ expectedName: 'Attached title', expectedBody: 'Other body' });
   }
+});
+
+it.each(['Use saved text', 'Save my draft'])('keeps a deleted conflict copyable after %s and clears failed writes on recovery', async (choice) => {
+  failedWrites.set([]);
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Only copy' } });
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...saved, data: { body: 'Other version' } }, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+  const copies: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (String(url).endsWith('/entries/note')) return new Response('', { status: 404 });
+    if (init?.method === 'POST') {
+      const row = JSON.parse(init.body as string);
+      copies.push(row);
+      if (copies.length === 1) return new Response('', { status: 503 });
+      return Response.json({ ...saved, id: 'copy', name: row.name, data: { body: row.body } });
+    }
+    return normalFetch(url, init);
+  });
+  await fireEvent.click(ui.getByText(choice));
+  await ui.findByText(/This note was deleted/);
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Only copy');
+  expect(await notesStore.flushDrafts()).toBe(false);
+  if (choice === 'Save my draft') {
+    const save = ui.getByText('Save as new note');
+    await fireEvent.click(save);
+    await ui.findByText(/Couldn't save a new note/);
+    expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Only copy');
+    await fireEvent.click(save);
+    await waitFor(() => expect(ui.container.querySelector('.content')).toHaveAttribute('data-entity-id', 'copy'));
+    expect(get(notesStore.saveState)).toBe('saved');
+    expect(copies[1]).toMatchObject({ name: 'Opening', body: 'Only copy', parentId: 'drafts' });
+    expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Only copy');
+    expect(get(notesStore.entries).find(row => row.id === 'copy')?.body).toBe('Only copy');
+  } else {
+    await fireEvent.click(ui.getByText('Discard draft'));
+    expect(ui.queryByPlaceholderText('Start writing...')).toBeNull();
+  }
+  expect(get(notesStore.entries).some(row => row.id === 'note')).toBe(false);
+  expect(await notesStore.flushDrafts()).toBe(true);
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
+it('keeps the draft if the saved choice cannot be verified or has changed again', async () => {
+  const ui = await openNote();
+  const editor = await ui.findByPlaceholderText('Start writing...');
+  await fireEvent.input(editor, { target: { value: 'Only copy' } });
+  saved.data.body = 'Other version';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 503 }));
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await ui.findByText(/Couldn't check the saved note/);
+  expect(editor).toHaveValue('Only copy');
+  saved.data.body = 'Yet another version';
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(ui.getByLabelText('Saved text')).toHaveValue('Yet another version'));
+  expect(editor).toHaveValue('Only copy');
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(editor).toHaveValue('Yet another version'));
 });

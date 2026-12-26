@@ -56,7 +56,32 @@
   );
 
   const conflict = $derived(selectedEntry && notesStore.conflicts(selectedEntry));
-  const otherConflict = $derived($noteEntries.find(notesStore.conflicts));
+  const otherConflict = $derived($noteEntries.find((entry) => notesStore.drafts.get(entry.id)?.deleted || notesStore.conflicts(entry)));
+  let resolutionError = $state('');
+
+  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard') {
+    const entry = selectedEntry;
+    if (!entry) return;
+    resolutionError = '';
+    try {
+      if (choice === 'draft' || choice === 'saved') {
+        await notesStore.resolveConflict(entry, choice);
+        return;
+      }
+      const created = await notesStore.recoverDraft(entry, choice === 'copy');
+      if (selectedEntryId !== entry.id || notesStore.drafts.has(entry.id)) return;
+      if (created) {
+        selectedFolderId = created.folderId;
+        selectEntry(created.id);
+      } else {
+        selectedEntryId = null;
+      }
+    } catch {
+      if (selectedEntryId === entry.id) resolutionError = choice === 'copy'
+        ? "Couldn't save a new note. Your draft is here. Try again."
+        : "Couldn't check the saved note. Your draft is here. Try again.";
+    }
+  }
 
   $effect(() => {
     if (!entryId) return;
@@ -132,6 +157,7 @@
   function selectEntry(id: string) {
     ++navigation;
     typedTitle = null;
+    resolutionError = '';
     confirmDeleteEntryId = null;
     selectedEntryId = id;
   }
@@ -312,14 +338,16 @@
       <div role="alert">Couldn't create the note. Check the folder and try again.</div>
     {/if}
     <div class="save-status" role="status">
-      {#if conflict}
+      {#if draft?.deleted}
+        This note was deleted. Copy your draft, save it as a new note, or discard it.
+      {:else if conflict}
         This note changed elsewhere. Choose which version to keep for all changes shown.
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;
           selectedFolderId = otherConflict.folderId;
           selectEntry(otherConflict.id);
-        }}>Review changes to {otherConflict.name}</button>
+        }}>{notesStore.drafts.get(otherConflict.id)?.deleted ? 'Recover draft of' : 'Review changes to'} {otherConflict.name}</button>
       {:else if $saveState === 'error'}
         Couldn't save. Your draft is kept in this session.
         <button onclick={() => notesStore.flushDrafts()}>Retry saving</button>
@@ -328,13 +356,20 @@
       {:else}Saved{/if}
     </div>
     {#if viewMode === 'editor' && selectedEntry}
+      {#if resolutionError}<div role="alert">{resolutionError}</div>{/if}
       <div class="entry-actions">
-        <button onclick={() => selectFolder(selectedFolderId)}>Back to notes</button>
-        <button onclick={() => selectedEntry && sendReferenceToBoard({ kind: 'entity', id: selectedEntry.id }, selectedEntry.name)}>Send to whiteboard…</button>
+        {#if draft?.deleted}
+          <button disabled={draft.copying} onclick={() => resolve('copy')}>Save as new note</button>
+          <button disabled={draft.copying} onclick={() => resolve('discard')}>Discard draft</button>
+        {:else}
+          <button onclick={() => selectFolder(selectedFolderId)}>Back to notes</button>
+          <button onclick={() => selectedEntry && sendReferenceToBoard({ kind: 'entity', id: selectedEntry.id }, selectedEntry.name)}>Send to whiteboard…</button>
+        {/if}
       </div>
       <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
+        readonly={draft?.copying}
         type="text"
         value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
         onblur={() => (typedTitle = null)}
@@ -353,13 +388,14 @@
           </label>
         {/if}
         <div class="entry-actions">
-          <button onclick={() => selectedEntry && notesStore.resolveConflict(selectedEntry, 'saved')}>Use saved text</button>
-          <button onclick={() => selectedEntry && notesStore.resolveConflict(selectedEntry, 'draft')}>Save my draft</button>
+          <button onclick={() => resolve('saved')}>Use saved text</button>
+          <button onclick={() => resolve('draft')}>Save my draft</button>
         </div>
       {/if}
       <textarea
         aria-label={conflict ? 'My draft' : 'Note body'}
         class="entry-body"
+        readonly={draft?.copying}
         bind:this={bodyInput}
         value={draft?.body ?? selectedEntry.body}
         oninput={(event) => editField('body', event.currentTarget.value)}
