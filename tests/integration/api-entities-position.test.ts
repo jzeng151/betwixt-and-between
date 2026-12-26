@@ -15,9 +15,11 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { drizzle } from 'drizzle-orm/pglite';
 import { eq, and, isNull, asc } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
+import * as timeline from '../../src/lib/server/intervals.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -63,6 +65,28 @@ describe('POST /api/entities — Act with position (D1, insert semantics)', () =
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
 		acts = await seedActs(currentDb, userId);
+	});
+
+	it('keeps spans on their acts when an append normalizes tied positions and timestamps', async () => {
+		const tied = [
+			'ffffffff-ffff-4fff-8fff-ffffffffffff', '00000000-0000-4000-8000-000000000001'
+		];
+		await currentDb.insert(entities).values(tied.map(id => ({
+			id, storyId: userId, name: id, type: 'Act' as const, position: 5
+		})));
+		const [character] = await currentDb.insert(entities).values({
+			storyId: userId, name: 'Hero', type: 'Character'
+		}).returning();
+		for (const id of tied) {
+			await writeInterval(currentDb, { entityId: character.id, startActId: id, endActId: id }, userId);
+		}
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail' } }));
+		const ordered = await getActsOrdered();
+		expect(ordered.at(-1)?.name).toBe('Tail');
+		for (const range of await currentDb.select().from(intervals)) {
+			expect(ordered[range.startPosition].id).toBe(range.startActId);
+			expect(ordered[range.endPosition - 1].id).toBe(range.endActId);
+		}
 	});
 
 	it('append (position >= acts.length): no sibling bump, just inserts', async () => {
@@ -192,6 +216,94 @@ describe('PATCH /api/entities/[id] — Act position cascade (D18 / Issue 12A)', 
 		acts = await seedActs(currentDb, userId);
 	});
 
+	it('locks this story for update before reading act order and holds it through the writes', async () => {
+		const queries: string[] = [];
+		const event = mkEvent({ params: { id: acts.act1 }, body: { position: 0 } });
+		event.locals.db = drizzle(currentDb.$client, { logger: { logQuery: q => queries.push(q) } });
+		// One connection cannot prove blocking. Check the actual story row in the
+		// writing transaction as well as the SQL mode (shared locks also set xmax).
+		await currentDb.$client.exec(`
+			CREATE FUNCTION pg_temp.require_story_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NOT EXISTS (SELECT FROM stories WHERE id = NEW.user_id AND xmax::text::bigint = txid_current()) THEN
+					RAISE EXCEPTION 'missing story lock';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER check_story_lock BEFORE UPDATE ON entities
+			FOR EACH ROW EXECUTE FUNCTION pg_temp.require_story_lock();
+		`);
+		try {
+			const res = await idRoute.PATCH(event);
+			expect(res.status).toBe(200);
+		} finally {
+			await currentDb.$client.exec('DROP TRIGGER check_story_lock ON entities; DROP FUNCTION pg_temp.require_story_lock()');
+		}
+		const firstRead = queries.findIndex(q => /from "entities"/i.test(q));
+		const lock = queries.findIndex(q => /from "stories" .*for update/i.test(q));
+		expect(lock).toBeGreaterThanOrEqual(0);
+		expect(firstRead).toBeGreaterThan(lock);
+		expect((await getActsOrdered()).map(a => a.id)).toEqual([acts.act1, acts.act0, acts.act2]);
+	});
+
+	it('uses the order committed by another tab before this move starts its transaction', async () => {
+		// PGlite has one connection. Finish the other request in the gap before BEGIN.
+		const begin = currentDb.transaction.bind(currentDb);
+		const spy = vi.spyOn(currentDb, 'transaction').mockImplementationOnce(async (fn) => {
+			await idRoute.PATCH(mkEvent({ params: { id: acts.act2 }, body: { position: 0 } }));
+			return begin(fn);
+		});
+		try {
+			await idRoute.PATCH(mkEvent({ params: { id: acts.act1 }, body: { position: 0 } }));
+		} finally {
+			spy.mockRestore();
+		}
+		expect((await getActsOrdered()).map(a => [a.id, a.position])).toEqual([
+			[acts.act1, 0], [acts.act2, 1], [acts.act0, 2]
+		]);
+	});
+
+	it('closes the deleted slot before appending an act by list index', async () => {
+		await idRoute.DELETE(mkEvent({ params: { id: acts.act1 } }));
+		expect((await getActsOrdered()).map(a => a.position)).toEqual([0, 1]);
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail', position: 2 } }));
+		expect((await getActsOrdered()).map(a => a.name)).toEqual(['Act 0', 'Act 2', 'Tail']);
+	});
+
+	it('moves the first remaining act to the end across an old gap and a null position', async () => {
+		await currentDb.delete(entities).where(eq(entities.id, acts.act0));
+		await currentDb.update(entities).set({ position: null }).where(eq(entities.id, acts.act2));
+		await idRoute.PATCH(mkEvent({ params: { id: acts.act1 }, body: { position: 1 } }));
+		expect((await getActsOrdered()).map(a => [a.id, a.position])).toEqual([[acts.act2, 0], [acts.act1, 1]]);
+	});
+
+	it('appends after unnumbered acts without detaching their intervals', async () => {
+		await currentDb.update(entities).set({ position: null }).where(eq(entities.id, acts.act2));
+		const [c] = await currentDb.insert(entities).values({ type: 'Character', name: 'Ellie', storyId: userId }).returning();
+		await writeInterval(currentDb, { entityId: c.id, startActId: acts.act2, endActId: acts.act2 }, userId);
+		await POST(mkEvent({ body: { type: 'Act', name: 'Tail', position: 3 } }));
+		expect((await getActsOrdered()).map(a => a.name)).toEqual(['Act 0', 'Act 1', 'Act 2', 'Tail']);
+		expect(await currentDb.select().from(intervals)).toMatchObject([{ startPosition: 2, endPosition: 3 }]);
+	});
+
+	it('compacts both scene lists on departure, append and delete', async () => {
+		const [leave, stay, incoming, last] = await currentDb.insert(entities).values([
+			{ storyId: userId, type: 'Scene', name: 'Leave', parentId: acts.act0, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Stay', parentId: acts.act0, position: 1 },
+			{ storyId: userId, type: 'Scene', name: 'Incoming', parentId: acts.act2, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Last', parentId: acts.act1, position: null }
+		]).returning();
+		const list = async (parent: string) => (await currentDb.select().from(entities)
+			.where(eq(entities.parentId, parent)).orderBy(entities.position)).map(s => [s.id, s.position]);
+		await idRoute.PATCH(mkEvent({ params: { id: leave.id }, body: { parentId: acts.act1, position: 1 } }));
+		expect(await list(acts.act0)).toEqual([[stay.id, 0]]);
+		expect(await list(acts.act1)).toEqual([[last.id, 0], [leave.id, 1]]);
+		await idRoute.PATCH(mkEvent({ params: { id: incoming.id }, body: { parentId: acts.act0, position: 1 } }));
+		expect(await list(acts.act0)).toEqual([[stay.id, 0], [incoming.id, 1]]);
+		await idRoute.DELETE(mkEvent({ params: { id: stay.id } }));
+		expect(await list(acts.act0)).toEqual([[incoming.id, 0]]);
+	});
+
 	it('no-op when position is unchanged', async () => {
 		const before = await getActsOrdered();
 		const res = await idRoute.PATCH(
@@ -273,16 +385,32 @@ describe('PATCH /api/entities/[id] — Act position cascade (D18 / Issue 12A)', 
 		expect(reparented.position).toBe(0);
 	});
 
-	it('transaction rollback if cascade fails partway (atomic)', async () => {
-		// Try to PATCH a non-existent act — should 404 and not modify siblings.
-		const before = await getActsOrdered();
-		await expect(
-			idRoute.PATCH(
-				mkEvent({ params: { id: '00000000-0000-0000-0000-000000000000' }, body: { position: 1 } })
-			)
-		).rejects.toMatchObject({ status: 404 });
-		const after = await getActsOrdered();
-		expect(after.map((a) => a.position)).toEqual(before.map((a) => a.position));
+	it('rolls back an act reorder when recomputation fails after writing the interval', async () => {
+		const [character] = await currentDb.insert(entities)
+			.values({ storyId: userId, type: 'Character', name: 'Ellie' }).returning();
+		await writeInterval(currentDb, {
+			entityId: character.id, startActId: acts.act0, endActId: acts.act0
+		}, userId);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.recomputeAllIntervals;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'recomputeAllIntervals').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows[0].startPosition === 2;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(idRoute.PATCH(mkEvent({ params: { id: acts.act0 }, body: { position: 2 } }))).rejects.toThrow('after writes');
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 
 	it('PATCH position on Scene cascades within parent act only', async () => {
