@@ -1,3 +1,6 @@
+<script module lang="ts">
+	export const copyDetails = 'Layout only: regions, base image, size and grid settings. Does not include the map’s location link, time range, painted terrain, ownership changes or history.';
+</script>
 <script lang="ts">
 	import { Copy, ImagePlus } from 'lucide-svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
@@ -70,7 +73,7 @@
 		onCommitRename: () => void;
 		onCancelRename: () => void;
 		onStartCreateToolbarLocation: () => void;
-		onCommitCreateToolbarLocation: () => void;
+		onCommitCreateToolbarLocation: (confirm?: boolean) => void;
 		onCancelCreateToolbarLocation: () => void;
 		onOpenVariantForm: () => void;
 		onDuplicate: () => void;
@@ -173,9 +176,9 @@
 				bind:value={toolbarNewLocationName}
 				autofocus
 				disabled={toolbarNewLocationBusy}
-				onblur={onCommitCreateToolbarLocation}
+				onblur={() => onCommitCreateToolbarLocation()}
 				onkeydown={(e) => {
-					if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+					if (e.key === 'Enter') onCommitCreateToolbarLocation(true);
 					if (e.key === 'Escape') onCancelCreateToolbarLocation();
 				}}
 			/>
@@ -185,7 +188,13 @@
 				title="Linked location — what this map depicts"
 				aria-label="Linked location"
 				value={activeMap.locationId ?? ''}
-				onchange={(e) => onChangeLinkedLocation((e.target as HTMLSelectElement).value)}
+				aria-disabled={toolbarNewLocationBusy}
+				onchange={(e) => {
+					const choice = e.currentTarget.value;
+					// Keep the saved value until the map store confirms the change.
+					e.currentTarget.value = activeMap?.locationId ?? '';
+					if (!toolbarNewLocationBusy) onChangeLinkedLocation(choice);
+				}}
 			>
 				<option value="">(no linked location)</option>
 				{#each locations as loc}
@@ -194,6 +203,7 @@
 			</select>
 			<button
 				class="btn-icon"
+				disabled={toolbarNewLocationBusy}
 				onclick={onStartCreateToolbarLocation}
 				title="Create a new Location and link it to this map"
 				aria-label="New location"
@@ -212,8 +222,8 @@
 			class="btn-icon"
 			onclick={onDuplicate}
 			disabled={duplicating || $mapGeometrySaving.has(activeMap.id)}
-			title="Duplicate this map (clones regions; clears variant range)"
-			aria-label="Duplicate map"
+			title={`Duplicate map. ${copyDetails}`}
+			aria-label={`Duplicate map. ${copyDetails}`}
 		>
 			<Copy size={15} aria-hidden="true" />
 		</button>

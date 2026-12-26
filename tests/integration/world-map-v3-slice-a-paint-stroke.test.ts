@@ -318,6 +318,28 @@ describe('Slice A — paint_stroke counts toward AUTO_ANCHOR_K', () => {
 		expect(await currentDb.select().from(mapAnchors).where(eq(mapAnchors.id, otherCache.id))).toHaveLength(1);
 	});
 
+	it.each(['paint_cells', 'transfer_region', 'paint_stroke'])(
+		'refuses %s at a saved snapshot without recording a hidden change',
+		async (kind) => {
+			const { POST: createRegion } = await import('../../src/routes/api/maps/[id]/regions/+server.js');
+			const { POST: createFaction } = await import('../../src/routes/api/factions/+server.js');
+			const params = await seedMap();
+			const region = await (await createRegion(mkEvent({ params, body: {
+				polygon: [[0, 0], [0, 1], [1, 1]]
+			} }))).json();
+			const faction = await (await createFaction(mkEvent({ body: { name: 'New', color: '#ff6600' } }))).json();
+			const { anchors } = await loadProjectionInputs(params.id);
+			await CREATE_ANCHOR(mkEvent({ params, body: { tPosition: 0, stateJsonb: anchors[0].stateJsonb } }));
+			const payloadJsonb = kind === 'transfer_region'
+				? { region_id: region.id, new_faction_id: faction.id }
+				: kind === 'paint_cells' ? { cells: [{ x: 0, y: 0, biome: 'plains' }] } : fillStroke();
+			await expect(CREATE_EVENT(mkEvent({ params, body: { kind, tPosition: 0, payloadJsonb } })))
+				.rejects.toMatchObject({ status: 409, body: { message: expect.stringMatching(/snapshot/i) } });
+			expect((await loadProjectionInputs(params.id)).events).toEqual([]);
+			expect((await CREATE_EVENT(mkEvent({ params, body: { kind, tPosition: 1, payloadJsonb } }))).status).toBe(201);
+		}
+	);
+
 	it('keeps the prior cache when the next bake meets an authored snapshot', async () => {
 		const map = await seedMap();
 		await CREATE_ANCHOR(mkEvent({ params: { id: map.id }, body: {
@@ -330,9 +352,11 @@ describe('Slice A — paint_stroke counts toward AUTO_ANCHOR_K', () => {
 		}
 		const [cache] = await currentDb.select().from(mapAnchors)
 			.where(sql`${mapAnchors.worldMapId} = ${map.id} AND ${mapAnchors.isSynthetic}`);
-		await CREATE_EVENT(mkEvent({ params: { id: map.id }, body: {
-			tPosition: 100, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'plains' }] }
-		} }));
+		// Older maps can contain a hidden change at the snapshot's time.
+		await currentDb.insert(mapEvents).values({
+			worldMapId: map.id, tPosition: 100, kind: 'paint_cells',
+			payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'plains' }] }
+		});
 		for (let t = 21; t <= 40; t++) {
 			const result = await (await CREATE_EVENT(mkEvent({ params: { id: map.id }, body: {
 				tPosition: t, kind: 'paint_stroke', payloadJsonb: fillStroke()

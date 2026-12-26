@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { and, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/pglite';
 import { entities, relationships, mapAnchors, mapEvents, factions, worldMaps } from '../../src/lib/server/db/schema.js';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -19,6 +20,9 @@ let userId: string;
 const { GET: LIST_MAPS, POST: CREATE_MAP } = await import(
 	'../../src/routes/api/maps/+server.js'
 );
+const projectionRoute = await import('../../src/routes/api/maps/[id]/projection-context/+server.js');
+const provenanceRoute = await import('../../src/routes/api/maps/[id]/provenance/+server.js');
+
 const mapIdRoute = await import('../../src/routes/api/maps/[id]/+server.js');
 const { POST: CREATE_REGION } = await import(
 	'../../src/routes/api/maps/[id]/regions/+server.js'
@@ -159,6 +163,33 @@ describe('/api/maps/[id]', () => {
 		userId = _user.id;
 	});
 
+	it('rejects a blank rename without changing the map', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		await expect(mapIdRoute.PATCH(mkEvent({ params, body: { name: '   ' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/name/i) } });
+		expect((await readJson(await mapIdRoute.GET(mkEvent({ params })))).name).toBe('Atlas');
+	});
+
+	it('rejects a blank layer name', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		const layer = { id: 'art', name: '   ', opacity: 1, blendMode: 'normal' };
+		await expect(mapIdRoute.PATCH(mkEvent({ params, body: { artLayersJsonb: [layer] } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/layer name/i) } });
+	});
+
+	it.each([
+		['read', mapIdRoute.GET], ['rename', mapIdRoute.PATCH], ['delete', mapIdRoute.DELETE],
+		['duplicate', DUPLICATE_MAP], ['upload', uploadImageRoute.POST],
+		['draw', CREATE_REGION], ['edit region', regionIdRoute.PATCH], ['erase', regionIdRoute.DELETE],
+		['events', LIST_EVENTS], ['anchors', LIST_ANCHORS],
+		['projection', projectionRoute.GET], ['provenance', provenanceRoute.GET]
+	] as const)('rejects a malformed map ID on %s', async (_, handler) => {
+		const rid = crypto.randomUUID();
+		const url = new URL(`http://localhost/?regionId=${rid}&t=0`);
+		await expect(handler(mkEvent({ url, params: { id: 'invalid', rid }, body: { name: 'M' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/map/i) } });
+	});
+
 	it('GET returns map with empty regions', async () => {
 		const created = await readJson(
 			await CREATE_MAP(mkEvent({ body: { name: 'Test' } }))
@@ -290,6 +321,25 @@ describe('/api/maps/[id]', () => {
 		await expect(
 			mapIdRoute.PATCH(mkEvent({ params: { id: created.id }, body: { gridCellsX: 16 } }))
 		).rejects.toMatchObject({ status: 409 });
+	});
+
+	it('saves snapshots after erasing blank cells and shrinking the grid', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Map' } })));
+		const kept = [{ x: 1, y: 1, biome: 'plains' }, { x: 2, y: 2, biome: 'unset' }];
+		const cells = [...kept, { x: 20, y: 0, biome: 'unset' }, { x: 0, y: 20, biome: 'unset' }];
+		await CREATE_EVENT(mkEvent({ params, body: { kind: 'paint_cells', tPosition: 1, payloadJsonb: { cells } } }));
+		await mapIdRoute.PATCH(mkEvent({ params, body: { gridCellsX: 16, gridCellsY: 16 } }));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const anchors = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const events = await readJson(await LIST_EVENTS(mkEvent({ params })));
+		const state = projectState(2, anchors.rows, events.rows, { allowedFactions: new Map(), allowedRegions: new Set() });
+		const stateJsonb = { cells: state.cells };
+		const saved = await readJson(await CREATE_ANCHOR(mkEvent({ params, body: { tPosition: 2, stateJsonb } })));
+		expect(saved.stateJsonb.cells).toEqual(kept);
+		const updated = await readJson(await anchorIdRoute.PATCH(mkEvent({
+			params: { id: params.id, anchorId: saved.id }, body: { stateJsonb }
+		})));
+		expect(updated.stateJsonb.cells).toEqual(kept);
 	});
 
 	it('PATCH allows shrinking the grid when no painted cell exceeds the new bounds', async () => {
@@ -467,6 +517,21 @@ describe('/api/maps/[id]/regions', () => {
 		currentDb = await createTestDb();
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
+	});
+
+	it('replays a region draft on this map only and refuses a changed outline', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const draftId = crypto.randomUUID();
+		const polygon = [[0, 0], [20, 0], [0, 20]];
+		const create = (shape = polygon) => CREATE_REGION(mkEvent({ params: { id }, body: { draftId, polygon: shape } }));
+		const first = await readJson(await create());
+		expect(await readJson(await create())).toEqual(first);
+		expect(first.id).toBe(draftId);
+		await expect(create([[0, 0], [30, 0], [0, 30]])).rejects.toMatchObject({ status: 409 });
+		const map = await readJson(await mapIdRoute.GET(mkEvent({ params: { id } })));
+		expect(map.regions.map((row: { id: string }) => row.id)).toEqual([draftId]);
+		userId = (await seedTestUser(currentDb)).id;
+		await expect(create()).rejects.toMatchObject({ status: 404 });
 	});
 
 	it('POST creates a region with valid polygon', async () => {
@@ -754,6 +819,24 @@ describe('/api/maps/[id]/upload-image', () => {
 		'base64'
 	);
 
+	it.each(['duplicate', 'upload'])('does not %s another account’s map or write an image', async (action) => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Private' } })));
+		const before = await currentDb.select().from(worldMaps);
+		const anchors = await currentDb.select().from(mapAnchors);
+		userId = (await seedTestUser(currentDb)).id;
+		const file = new File([pngBuffer], 'test.png', { type: 'image/png' });
+		const event = mkFormDataEvent({ params, file });
+		const put = vi.fn();
+		event.platform = { env: { MAP_UPLOADS: { put } } };
+		const form = vi.spyOn(event.request, 'formData');
+		const result = action === 'upload' ? uploadImageRoute.POST(event) : DUPLICATE_MAP(mkEvent({ params }));
+		await expect(result).rejects.toMatchObject({ status: 404 });
+		expect(form).not.toHaveBeenCalled();
+		expect(put).not.toHaveBeenCalled();
+		expect(await currentDb.select().from(worldMaps)).toEqual(before);
+		expect(await currentDb.select().from(mapAnchors)).toEqual(anchors);
+	});
+
 	it('upload-image returns 404 for missing map', async () => {
 		const file = new File([pngBuffer], 'test.png', { type: 'image/png' });
 		await expect(
@@ -793,13 +876,17 @@ describe('/api/maps/[id]/upload-image', () => {
 		const map = await readJson(
 			await CREATE_MAP(mkEvent({ body: { name: 'M' } }))
 		);
-		const bigBuffer = new Uint8Array(6 * 1024 * 1024);
-		const file = new File([bigBuffer], 'big.png', { type: 'image/png' });
-		await expect(
-			uploadImageRoute.POST(
-				mkFormDataEvent({ params: { id: map.id }, file })
-			)
-		).rejects.toMatchObject({ status: 400 });
+		const limit = 5 * 1024 * 1024;
+		const upload = (size: number) => {
+			const file = new File([pngBuffer, new Uint8Array(size - pngBuffer.length)], 'big.png', { type: 'image/png' });
+			const event = mkFormDataEvent({ params: { id: map.id }, file });
+			event.platform = { env: { MAP_UPLOADS: { put: vi.fn() } } };
+			return uploadImageRoute.POST(event);
+		};
+		expect((await upload(limit)).status).toBe(200);
+		await expect(upload(limit + 1)).rejects.toMatchObject({
+			status: 400, body: { message: expect.stringMatching(/5 MB/) }
+		});
 	});
 
 	it('upload-image rejects invalid file extension', async () => {
@@ -999,6 +1086,248 @@ describe('region → implied part_of edge', () => {
 		[100, 100],
 		[0, 100]
 	];
+
+	async function seedPlaces() {
+		return currentDb.insert(entities).values(['West', 'East', 'City'].map((name) => ({
+			storyId: userId, type: 'Location' as const, name
+		}))).returning();
+	}
+
+	it('locks the story before adding a parent and rolls back a reverse link', async () => {
+		const [a, b] = await seedPlaces();
+		const west = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'West', locationId: a.id } })));
+		const east = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'East', locationId: b.id } })));
+		// Create Neutral first so its foreign key doesn't lock the story for us.
+		await CREATE_REGION(mkEvent({ params: west, body: { polygon } }));
+		// PGlite serializes transactions on one connection. Check for a locking
+		// read inside the transaction, before the relationship is written.
+		await currentDb.$client.exec(`
+			CREATE FUNCTION require_story_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NOT EXISTS (SELECT FROM stories WHERE id = NEW.user_id
+					AND xmax::text::bigint = txid_current()) THEN
+					RAISE EXCEPTION 'missing story lock';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER check_lock BEFORE INSERT ON relationships
+			FOR EACH ROW EXECUTE FUNCTION require_story_lock();
+		`);
+		// xmax alone also matches a shared lock, which won't serialize writers.
+		const queries: string[] = [];
+		const db = drizzle(currentDb.$client, { logger: { logQuery: (query) => queries.push(query) } });
+		const draw = (id: string, locationId: string) => {
+			const event = mkEvent({ params: { id }, body: { locationId, polygon } });
+			event.locals.db = db;
+			return CREATE_REGION(event);
+		};
+		expect((await draw(west.id, b.id)).status).toBe(201);
+		const firstRead = queries.findIndex((q) => /from "?relationships"?\s/i.test(q));
+		expect(firstRead).toBeGreaterThan(0);
+		expect(queries.slice(0, firstRead)).toContainEqual(
+			expect.stringMatching(/from "?stories"?\s.*for (no key )?update\b/i)
+		);
+		await expect(draw(east.id, a.id)).rejects.toMatchObject({ status: 400 });
+		expect(await partOfRow(b.id, a.id)).not.toBeNull();
+		expect((await readJson(await mapIdRoute.GET(mkEvent({ params: east })))).regions).toEqual([]);
+	});
+
+	async function draw(parent: string, child: string) {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M', locationId: parent } })));
+		const region = await readJson(await CREATE_REGION(mkEvent({ params: { id }, body: { polygon, locationId: child } })));
+		return { id, rid: region.id };
+	}
+
+	it('restores the parent still drawn on the first map after removing a region', async () => {
+		const [west, east, city] = await seedPlaces();
+		await draw(west.id, city.id);
+		const params = await draw(east.id, city.id);
+		expect(await partOfRow(city.id, east.id)).not.toBeNull();
+		await regionIdRoute.DELETE(mkEvent({ params }));
+		expect(await partOfRow(city.id, west.id)).not.toBeNull();
+		expect(await partOfRow(city.id, east.id)).toBeNull();
+	});
+
+	it('restores only the last unambiguous parent after removing two of three regions', async () => {
+		const [west, east, city] = await seedPlaces();
+		const [north] = await currentDb.insert(entities).values({ storyId: userId, name: 'North', type: 'Location' }).returning();
+		await draw(west.id, city.id);
+		const second = await draw(east.id, city.id);
+		const third = await draw(north.id, city.id);
+		expect(await partOfRow(city.id, north.id)).not.toBeNull();
+		await regionIdRoute.DELETE(mkEvent({ params: third }));
+		expect(await currentDb.select().from(relationships)).toEqual([]);
+		await regionIdRoute.DELETE(mkEvent({ params: second }));
+		expect(await partOfRow(city.id, west.id)).not.toBeNull();
+	});
+
+	it.each(['removing a third drawing', 'clearing the parent by hand'])(
+		'applies a replacement before restoring the previous parent after %s', async (setup) => {
+			const [west, east, city] = await seedPlaces();
+			await draw(west.id, city.id);
+			const params = await draw(east.id, city.id);
+			if (setup === 'removing a third drawing') {
+				const [north] = await currentDb.insert(entities).values({
+					storyId: userId, name: 'North', type: 'Location'
+				}).returning();
+				const third = await draw(north.id, city.id);
+				await regionIdRoute.DELETE(mkEvent({ params: third }));
+			} else {
+				await currentDb.delete(relationships).where(eq(relationships.fromId, city.id));
+			}
+			expect(await currentDb.select().from(relationships)).toEqual([]);
+			await draw(city.id, east.id);
+			const response = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: west.id } }));
+			expect(response.status).toBe(200);
+			const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+			expect(map.regions).toMatchObject([{ id: params.rid, locationId: west.id }]);
+			expect(await partOfRow(west.id, east.id)).not.toBeNull();
+			expect(await partOfRow(east.id, city.id)).not.toBeNull();
+			expect(await partOfRow(city.id, west.id)).toBeNull();
+		}
+	);
+
+	it('allows unlinking a region when restoring its previous parent would create a loop', async () => {
+		const [west, east, city] = await seedPlaces();
+		await draw(west.id, city.id);
+		const params = await draw(east.id, city.id);
+		await draw(city.id, west.id);
+		const response = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: null } }));
+		expect(response.status).toBe(200);
+		const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+		expect(map.regions).toMatchObject([{ id: params.rid, locationId: null }]);
+		expect(await partOfRow(west.id, city.id)).not.toBeNull();
+		expect(await partOfRow(city.id, east.id)).toBeNull();
+		expect(await partOfRow(city.id, west.id)).toBeNull();
+	});
+
+	it('never replaces another manual parent when removing a region', async () => {
+		const [west, east, city] = await seedPlaces();
+		await draw(west.id, city.id);
+		const params = await draw(east.id, city.id);
+		const [north] = await currentDb.insert(entities).values({ storyId: userId, name: 'North', type: 'Location' }).returning();
+		const [edge] = await currentDb.update(relationships).set({ toId: north.id })
+			.where(eq(relationships.fromId, city.id)).returning();
+		expect(edge.toId).toBe(north.id);
+		await regionIdRoute.DELETE(mkEvent({ params }));
+		expect(await currentDb.select().from(relationships)).toEqual([edge]);
+	});
+
+	it.each(['unlink', 'relink', 'delete'])('keeps a plain manual parent on map %s', async (action) => {
+		const [west, east, city] = await seedPlaces();
+		const [edge] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: city.id, toId: west.id, type: 'part_of'
+		}).returning();
+		const params = await draw(west.id, city.id);
+		expect(await partOfRow(city.id, west.id)).toEqual(edge);
+		if (action === 'delete') {
+			expect((await mapIdRoute.DELETE(mkEvent({ params }))).status).toBe(204);
+			await expect(mapIdRoute.GET(mkEvent({ params }))).rejects.toMatchObject({ status: 404 });
+		} else {
+			const locationId = action === 'unlink' ? null : east.id;
+			await mapIdRoute.PATCH(mkEvent({ params, body: { locationId } }));
+			expect((await readJson(await mapIdRoute.GET(mkEvent({ params })))).locationId).toBe(locationId);
+		}
+		expect(await currentDb.select().from(relationships)).toEqual([edge]);
+	});
+
+	it.each(['region', 'map'])('allows deleting a %s when restoring the old parent would create a loop', async (action) => {
+		const [west, east, city] = await seedPlaces();
+		await draw(west.id, city.id);
+		const params = await draw(east.id, city.id);
+		await draw(city.id, west.id);
+		const reverse = await partOfRow(west.id, city.id);
+		expect(reverse).not.toBeNull();
+		const route = action === 'region' ? regionIdRoute : mapIdRoute;
+		expect((await route.DELETE(mkEvent({ params }))).status).toBe(204);
+		if (action === 'region') {
+			expect((await readJson(await mapIdRoute.GET(mkEvent({ params })))).regions).toEqual([]);
+			expect(await partOfRow(city.id, east.id)).toBeNull();
+		} else {
+			await expect(mapIdRoute.GET(mkEvent({ params }))).rejects.toMatchObject({ status: 404 });
+			expect(await partOfRow(city.id, east.id)).not.toBeNull();
+		}
+		expect(await partOfRow(west.id, city.id)).toEqual(reverse);
+		expect(await partOfRow(city.id, west.id)).toBeNull();
+	});
+
+	it('keeps a writer-labelled parent when drawing and erasing on either map', async () => {
+		const [west, east, city] = await seedPlaces();
+		const [edge] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: city.id, toId: west.id, type: 'part_of', label: 'Home'
+		}).returning();
+		for (const parent of [west, east]) {
+			const params = await draw(parent.id, city.id);
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+			await regionIdRoute.DELETE(mkEvent({ params }));
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+		}
+	});
+
+	it('uses the current map parent if the map was relinked while drawing', async () => {
+		const [west, east, city] = await seedPlaces();
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M', locationId: west.id } })));
+		const event = mkEvent({ params });
+		event.request.json = async () => {
+			await mapIdRoute.PATCH(mkEvent({ params, body: { locationId: east.id } }));
+			return { locationId: city.id, polygon };
+		};
+		await CREATE_REGION(event);
+		expect(await partOfRow(city.id, east.id)).not.toBeNull();
+	});
+
+	it.each(['unlink', 'replace', 'unlink after relink'])(
+		'keeps a manual parent linked by a concurrent edit during %s', async (action) => {
+			const [west, east, city] = await seedPlaces();
+			const [edge] = await currentDb.insert(relationships).values({
+				storyId: userId, fromId: city.id, toId: west.id, type: 'part_of'
+			}).returning();
+			const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'West', locationId: west.id } })));
+			const initial = action === 'unlink after relink' ? east.id : null;
+			const region = await readJson(await CREATE_REGION(mkEvent({ params: { id }, body: { polygon, locationId: initial } })));
+			expect(region.locationId).toBe(initial);
+			const params = { id, rid: region.id };
+			const event = mkEvent({ params });
+			const requested = action === 'replace' ? east.id : null;
+			event.request.json = async () => {
+				const linked = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: city.id } }));
+				expect((await readJson(linked)).locationId).toBe(city.id);
+				expect(await partOfRow(city.id, west.id)).toEqual(edge);
+				return { locationId: requested };
+			};
+			expect((await regionIdRoute.PATCH(event)).status).toBe(200);
+			const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+			expect(map.regions).toMatchObject([{ id: params.rid, locationId: requested }]);
+			expect(await partOfRow(city.id, west.id)).toEqual(edge);
+			if (requested) expect(await partOfRow(east.id, west.id)).not.toBeNull();
+			else expect(await partOfRow(east.id, west.id)).toBeNull();
+		}
+	);
+
+	it('rejects malformed location IDs on region add and edit', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Atlas' } })));
+		const region = await readJson(await CREATE_REGION(mkEvent({ params, body: { polygon } })));
+		const body = { polygon, locationId: 'invalid' };
+		await expect.soft(CREATE_REGION(mkEvent({ params, body }))).rejects.toMatchObject({ status: 400 });
+		await expect.soft(regionIdRoute.PATCH(mkEvent({ params: { id: params.id, rid: region.id }, body })))
+			.rejects.toMatchObject({ status: 400 });
+	});
+
+	it.each(['create', 'edit'])('refuses another account’s location on region %s', async (action) => {
+		const [parent, child] = await seedPlaces();
+		const params = await draw(parent.id, child.id);
+		const other = await seedTestUser(currentDb);
+		const [location] = await currentDb.insert(entities).values({
+			storyId: other.id, type: 'Location', name: 'Private'
+		}).returning();
+		const anchors = await currentDb.select().from(mapAnchors);
+		const links = await currentDb.select().from(relationships);
+		const event = mkEvent({ params, body: { polygon, locationId: location.id } });
+		const result = action === 'create' ? CREATE_REGION(event) : regionIdRoute.PATCH(event);
+		await expect(result).rejects.toMatchObject({ status: 400, body: { message: 'Location not found' } });
+		expect(await currentDb.select().from(mapAnchors)).toEqual(anchors);
+		expect(await currentDb.select().from(relationships)).toEqual(links);
+	});
 
 	it('POST region with locationId upserts part_of(L, P)', async () => {
 		const [parent] = await currentDb
@@ -1431,7 +1760,26 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 		});
 	});
 
-	it('G1: anchor + map insert is atomic — if the row insert fails, no orphan anchor', async () => {
+	it('G1: anchor + map insert is atomic when the second write fails', async () => {
+		await currentDb.$client.exec(`
+			CREATE FUNCTION reject_baseline() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF EXISTS (SELECT FROM world_maps WHERE id = NEW.world_map_id) THEN
+					RAISE EXCEPTION 'baseline insert failed';
+				END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER fail_baseline BEFORE INSERT ON map_anchors
+			FOR EACH ROW EXECUTE FUNCTION reject_baseline();
+		`);
+		await expect(CREATE_MAP(mkEvent({ body: { name: 'M' } }))).rejects.toMatchObject({
+			cause: { message: 'baseline insert failed' }
+		});
+		expect(await currentDb.select().from(worldMaps)).toEqual([]);
+		expect(await currentDb.select().from(mapAnchors)).toEqual([]);
+	});
+
+	it('G1: a duplicate default map leaves the first map and its baseline intact', async () => {
 		// Trip the "default variant already exists" check with a duplicate locationId.
 		// First map for the location succeeds; second should fail at the worldMaps
 		// insert (unique partial index) before any anchor is created.
@@ -1444,10 +1792,6 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 			CREATE_MAP(mkEvent({ body: { name: 'B', locationId: loc.id } }))
 		).rejects.toMatchObject({ status: 409 });
 
-		// Exactly one map → exactly one anchor. If the transaction leaked, we'd
-		// see an anchor for the failed B insert with no matching world_maps row,
-		// which the FK + cascade would prevent anyway — this is the belt-and-
-		// suspenders assertion.
 		const maps = await currentDb
 			.select()
 			.from(worldMaps)
@@ -1607,19 +1951,22 @@ describe('Slice 1b — baseline anchor invariant (G1 + G2)', () => {
 	it('G2: source map keeps its own baseline anchor untouched after duplicate', async () => {
 		const sourceRes = await CREATE_MAP(mkEvent({ body: { name: 'Source' } }));
 		const source = await readJson(sourceRes);
+		await CREATE_REGION(mkEvent({
+			params: { id: source.id }, body: { polygon: [[0, 0], [1, 0], [0, 1]] }
+		}));
 		const sourceAnchorsBefore = await currentDb
 			.select()
 			.from(mapAnchors)
 			.where(eq(mapAnchors.worldMapId, source.id));
 
-		await DUPLICATE_MAP(mkEvent({ params: { id: source.id } }));
+		expect(sourceAnchorsBefore[0].stateJsonb).toMatchObject({ regions: [expect.objectContaining({ polygon: expect.any(Array) })] });
+		expect((await DUPLICATE_MAP(mkEvent({ params: { id: source.id } }))).status).toBe(201);
 
 		const sourceAnchorsAfter = await currentDb
 			.select()
 			.from(mapAnchors)
 			.where(eq(mapAnchors.worldMapId, source.id));
-		expect(sourceAnchorsAfter).toHaveLength(sourceAnchorsBefore.length);
-		expect(sourceAnchorsAfter[0].id).toBe(sourceAnchorsBefore[0].id);
+		expect(sourceAnchorsAfter).toEqual(sourceAnchorsBefore);
 	});
 });
 
@@ -2361,6 +2708,61 @@ describe('Slice 2 D3 — undo endpoint (T7)', () => {
 		return currentDb.insert(mapEvents).values(rows).returning();
 	}
 
+	it.each([true, false])('repeats a targeted undo without touching the previous stroke (grouped %s)', async (grouped) => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const params = { id };
+		const paint = async (x: number, commandId?: string) => readJson(await CREATE_EVENT(mkEvent({ params, body: {
+			kind: 'paint_cells', commandId, tPosition: 3 - x, payloadJsonb: { cells: [{ x, y: 0, biome: 'Grass' }] }
+		} })));
+		const first = await paint(0);
+		const commandId = grouped ? crypto.randomUUID() : undefined;
+		if (grouped) await paint(1, commandId);
+		const last = await paint(2, commandId);
+		const undo = (body: object) => UNDO_EVENT({
+			...mkEvent({ params }),
+			request: new Request('http://localhost/undo', { method: 'POST', body: JSON.stringify(body) })
+		});
+		const target = grouped ? { commandId } : { eventId: last.id };
+		const popped = await readJson(await undo(target));
+		expect(popped).toHaveLength(grouped ? 2 : 1);
+		expect(await readJson(await undo(target))).toEqual(popped);
+		await expect(undo({ commandId: crypto.randomUUID() })).rejects.toMatchObject({ status: 409 });
+		await expect(undo({ commandId: 'bad' })).rejects.toMatchObject({ status: 400 });
+		expect((await readJson(await LIST_EVENTS(mkEvent({ params })))).rows).toMatchObject([{ id: first.id }]);
+	});
+
+	it('repeats an event draft exactly once, never on another map or with changed content', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const body = {
+			draftId: crypto.randomUUID(), commandId: crypto.randomUUID(), kind: 'paint_cells', tPosition: 2,
+			payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'Grass' }] }
+		};
+		const post = (mapId = id, patch = {}) => CREATE_EVENT(mkEvent({ params: { id: mapId }, body: { ...body, ...patch } }));
+		const first = await readJson(await post());
+		expect((await readJson(await post())).id).toBe(first.id);
+		expect(first.id).toBe(body.draftId);
+		await expect(post(id, { tPosition: 3 })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { commandId: crypto.randomUUID() })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { payloadJsonb: { cells: [{ x: 1, y: 1, biome: 'Grass' }] } })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { draftId: 'bad' })).rejects.toMatchObject({ status: 400 });
+		expect((await readJson(await LIST_EVENTS(mkEvent({ params: { id } })))).rows).toHaveLength(1);
+		userId = (await seedTestUser(currentDb)).id;
+		const other = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Bay' } })));
+		await expect(post(other.id)).rejects.toMatchObject({ status: 409 });
+		await expect(post()).rejects.toMatchObject({ status: 404 });
+	});
+
+	it('acknowledges a repeated redo already saved at an inherited negative date', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Bay' } })));
+		const draftId = crypto.randomUUID();
+		const paint = { commandId: crypto.randomUUID(), tPosition: -0.25, kind: 'paint_cells',
+			payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'Grass' }] } };
+		await currentDb.insert(mapEvents).values({ ...paint, id: draftId, worldMapId: id });
+		const res = await CREATE_EVENT(mkEvent({ params: { id }, body: { ...paint, draftId } }));
+		expect(await readJson(res)).toMatchObject({ id: draftId, tPosition: -0.25 });
+		expect(await currentDb.select().from(mapEvents)).toHaveLength(1);
+	});
+
 	it('pops by (created_at DESC, id DESC), not by t_position', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		// Event A: t=10, created earlier. Event B: t=1, created later.
@@ -2652,6 +3054,36 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		expect(result).toBe(winner.id);
 	});
 
+	it('projects the saved snapshot at story time zero after reloading the map', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
+		const cells = [{ x: 1, y: 2, biome: 'plains' }];
+		await CREATE_ANCHOR(mkEvent({ params, body: { tPosition: 0, stateJsonb: { regions: [], cells } } }));
+		const { rows } = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const ctx = { allowedFactions: new Map(), allowedRegions: new Set<string>() };
+		expect(projectState(0, rows, [], ctx).cells).toEqual(cells);
+		expect(projectState(1, rows, [], ctx).cells).toEqual(cells);
+	});
+
+	it('projects pre-story snapshots at zero identically from raw anchors and the GET response', async () => {
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
+		const cells = [{ x: 1, y: 2, biome: 'plains' }];
+		await currentDb.insert(mapAnchors).values({
+			worldMapId: params.id, tPosition: -1.5, stateJsonb: { regions: [], cells }
+		});
+		const raw = await currentDb.select().from(mapAnchors)
+			.where(eq(mapAnchors.worldMapId, params.id)).orderBy(mapAnchors.tPosition);
+		const { rows } = await readJson(await LIST_ANCHORS(mkEvent({ params })));
+		const { projectState } = await import('../../src/lib/features/map/projection.js');
+		const ctx = { allowedFactions: new Map(), allowedRegions: new Set<string>() };
+		expect(raw[0].tPosition).toBe(-Infinity);
+		const expected = projectState(0, raw as Parameters<typeof projectState>[1], [], ctx);
+		expect(expected.cells).toEqual(cells);
+		expect(projectState(0, rows, [], ctx)).toEqual(expected);
+		expect(rows[0].tPosition).toBe(-Number.MAX_VALUE);
+		expect(rows[1].tPosition).toBe(-1.5);
+	});
+
 	it('P1 #3: -Infinity tPosition cursor encodes/decodes cleanly', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		await currentDb.insert(mapAnchors).values({
@@ -2670,12 +3102,7 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		);
 		const body1 = await readJson(res1);
 		expect(body1.rows).toHaveLength(1);
-		// JSON.stringify(-Infinity) is `null` — preserved as the
-		// existing wire-format quirk (pre-existing behavior, not part
-		// of this hardening). The cursor still needs to round-trip
-		// the actual -Infinity value through the encoder; the next
-		// LIST call below proves that.
-		expect(body1.rows[0].tPosition).toBeNull();
+		expect(body1.rows[0].tPosition).toBeLessThan(0);
 		expect(body1.next_cursor).not.toBeNull();
 
 		// Pre-fix: the next request would 400 because cursor.t decoded as

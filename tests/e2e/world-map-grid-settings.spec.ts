@@ -113,7 +113,7 @@ test('a save finishing after a map switch cannot close or overwrite the new draf
 		await saving;
 		await expect(panel.getByLabel('Columns')).toBeDisabled();
 		await expect.soft(win.locator('input[type=file]')).toBeDisabled();
-		await expect.soft(win.getByRole('button', { name: 'Duplicate map', exact: true })).toBeDisabled();
+		await expect.soft(win.getByRole('button', { name: /^Duplicate map.*layout/i })).toBeDisabled();
 		await expect.soft(win.getByTitle('Grid settings', { exact: true })).toBeDisabled();
 		await win.locator('.map-switcher').selectOption(second.id);
 		await win.locator('.map-switcher').selectOption(first.id);
@@ -201,7 +201,8 @@ test('saving closes stale grid drafts in another map window', async ({ page, req
 	await expect(page.getByRole('dialog', { name: 'Map grid settings' })).toHaveCount(0);
 	await expect(windows.nth(0).getByTitle('Grid settings', { exact: true })).toBeFocused();
 	await windows.nth(1).getByTitle('Grid settings', { exact: true }).click();
-	await expect(windows.nth(1).getByLabel('Layout')).toHaveValue('hex');
+	const second = windows.nth(1).getByRole('dialog', { name: 'Map grid settings' });
+	await expect(second.getByLabel('Layout')).toHaveValue('hex');
 });
 
 for (const height of [200, 540]) {

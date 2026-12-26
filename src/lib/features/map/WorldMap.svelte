@@ -15,6 +15,7 @@
 	import type { MapEvent } from '$lib/features/map/map-events-store.js';
 	import type { MapPlacement } from '$lib/types/map-placement.js';
 	import { entities } from '$lib/stores/entities.js';
+	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { isInScope } from '$lib/os/scope-store.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -28,15 +29,15 @@
 	import { windowStore } from '$lib/os/windows-store.js';
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
-	import {
-		coalesceToRanges,
-		scenesInInterval as scenesInIntervalPure
-	} from '$lib/features/map/scene-ranges.js';
+	import { scenesInInterval } from './scene-ranges.js';
+	import { bounded } from './map-write.js';
+	import { saveRegion, saveSceneChanges } from './region-save.js';
+	import { locationDraft } from './location-draft.js';
 	import CreateMapOfferModal from '$lib/features/map/CreateMapOfferModal.svelte';
 	import VariantFormModal from '$lib/features/map/VariantFormModal.svelte';
 	import RegionFormModal from '$lib/features/map/RegionFormModal.svelte';
 	import MapBreadcrumb from '$lib/features/map/MapBreadcrumb.svelte';
-	import MapToolbar from '$lib/features/map/MapToolbar.svelte';
+	import MapToolbar, { copyDetails } from '$lib/features/map/MapToolbar.svelte';
 	import PixiStage from '$lib/features/map/PixiStage.svelte';
 	import PixiBackgroundLayer from '$lib/features/map/PixiBackgroundLayer.svelte';
 	import PixiGridLayer from '$lib/features/map/PixiGridLayer.svelte';
@@ -197,39 +198,30 @@
 	// them. canUndo follows the live event log; canRedo follows the client
 	// redo stack the store maintains.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
+	const uncertain = mapEventsStore.uncertain;
 	let canUndo = $derived($mapEventsStore.length > 0);
 	let canRedo = $derived($mapEventsRedoStack.length > 0);
 
-	async function handleUndo() {
-		if (!activeMapId) return;
-		// codex P2: block undo while the map is loading. On a map switch
-		// activeMapId flips before mapEventsStore.load() clears the old map's
-		// rows, so canUndo can read true from the PREVIOUS map while the overlay
-		// is up — and undo would POST /events/undo against the NEW map, deleting
-		// its latest event. mapLoading stays true until anchors/events settle.
-		if (mapLoading || mapTransitionActive) return;
-		// Capture before await: undo/redo are keyboard-triggerable (no pointerdown to
-		// pin), so a cycle can move on mid-request; invalidate the mutated map's staged
-		// bundle, not the active one (Codex PR #72 #104).
+	let historyError = $state('');
+	let mapNotice = $state('');
+	async function changeHistory(action: 'undo' | 'redo') {
+		// A switch can leave the previous map's history visible while loading.
+		if (!activeMapId || mapLoading || mapTransitionActive) return;
 		const mapId = activeMapId;
+		historyError = '';
 		try {
-			await mapEventsStore.undo(activeMapId);
+			const result = await mapEventsStore[action](mapId);
+			if (result === 'refreshed' && activeMapId === mapId) historyError = canUndo
+				? 'The map changed elsewhere. Check it, then undo again.' : 'The map changed elsewhere.';
+		} catch {
+			if (!$uncertain) historyError = action === 'undo' ? 'Undo failed. Try again.' : 'Redo failed. Try again.';
+		} finally {
+			// Some chunks may have reached the server before a redo failed.
 			invalidateCycleCache(mapId);
-		} catch (err) {
-			console.error('Undo failed:', err);
 		}
 	}
-	async function handleRedo() {
-		if (!activeMapId) return;
-		if (mapLoading || mapTransitionActive) return;
-		const mapId = activeMapId;
-		try {
-			await mapEventsStore.redo(activeMapId);
-			invalidateCycleCache(mapId);
-		} catch (err) {
-			console.error('Redo failed:', err);
-		}
-	}
+	const handleUndo = () => changeHistory('undo');
+	const handleRedo = () => changeHistory('redo');
 
 	// Slice 4 PR-F (DS4) — author a move_entity keyframe at the current playhead.
 	// Shared by the Move-tool drag (PixiPlacementLayer) and keyboard nudge. Uses
@@ -410,8 +402,12 @@
 
 	// UI state
 	let activeMapId = $state<string | null>(null);
-	let showRegionForm = $state(false);
+	// The fields stay here while a Whiteboard link opens another map in this window.
+	let regionMap = $state.raw<{ id: string; name: string } | null>(null);
+	const showRegionForm = $derived(regionMap !== null && regionMap.id === activeMapId);
+	let originalLocationId = $state<string | null>(null);
 	let pendingPolygon: number[][] | null = $state(null);
+	let polygonDraftId: string | undefined;
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
 	// drives the PixiPolygonDraw overlay; `pixiDrawSeed` is the right-click
 	// origin point that seeds the first vertex (Variant D, Cartographer's
@@ -443,13 +439,14 @@
 	});
 	let regionFormLocationId = $state<string | null>(null);
 	let regionFormColor = $state('#e8a838');
-	let regionFormSceneIds = $state<Set<string>>(new Set());
+	let sceneDraft = $state.raw(new Map<string, { act: string; checked: boolean }>());
+	let regionSaving = $state(false);
+	let regionError = $state('');
 	let uploadError = $state<string | null>(null);
 	let preparingCanvas = $state(false);
 	let canvasWidth = $state<number | undefined>(1024);
 	let canvasHeight = $state<number | undefined>(768);
 	let editingRegionId: string | null = $state(null);
-	let editingOriginalLocationId: string | null = $state(null);
 	let renamingMapName = $state<string | null>(null);
 	let deleteConfirm = $state<{ id: string; name: string; regionCount: number } | null>(null);
 	let deleting = $state(false);
@@ -506,21 +503,29 @@
 
 	let scenesByAct = $derived(getScenesByActId($entities));
 
-	// Pre-fill scene checkboxes from existing intervals when location changes
-		$effect(() => {
-			const locId = regionFormLocationId;
-			if (!locId) {
-				regionFormSceneIds = new Set();
-				return;
-			}
-			const sceneIds = new Set<string>();
-			for (const iv of $intervalsStore.filter((i) => i.entityId === locId)) {
-				for (const sid of scenesInInterval(iv)) {
-					sceneIds.add(sid);
-				}
-			}
-			regionFormSceneIds = sceneIds;
-		});
+	const savedScenes = $derived(new Set($intervalsStore
+		.filter((iv) => iv.entityId === regionFormLocationId)
+		.flatMap((iv) => scenesInInterval(iv, scenesByAct))));
+	// Keep only the writer's changes. Other scenes follow the latest saved ranges.
+	const sceneActs = $derived(new Map(acts.flatMap(a => (scenesByAct.get(a.id) ?? []).map(s => [s.id, a.id] as const))));
+	const regionFormSceneIds = $derived.by(() => {
+		const selected = new Set(savedScenes);
+		for (const [id, { checked }] of sceneDraft) checked ? selected.add(id) : selected.delete(id);
+		return selected;
+	});
+	$effect(() => {
+		void regionFormLocationId;
+		sceneDraft = new Map();
+	});
+	const editedRegion = $derived.by(() => scopedRegions.find(r => r.id === editingRegionId));
+	$effect(() => {
+		if (!editedRegion || regionSaving || regionFormLocationId !== originalLocationId) return;
+		if (originalLocationId !== editedRegion.locationId) {
+			const place = locations.find(l => l.id === editedRegion?.locationId);
+			regionError = `This region is now ${place ? `linked to ${place.name}` : 'unlinked'}. Check the scenes, then save.`;
+		}
+		originalLocationId = regionFormLocationId = editedRegion.locationId;
+	});
 	// ── Store loads ───────────────────────────────────────────────────────
 
 	// Codex P2 on PR #55 (commit 4ccb183): factionsStore is loaded once on
@@ -544,7 +549,7 @@
 
 	onMount(() => {
 		retryMapList();
-		intervalsStore.load();
+		void checkScenes();
 		relationships.load();
 		// Factions are user-scoped (not map-scoped) — load once per session.
 		// The map-scoped stores (anchors, events) load on activeMapId change.
@@ -628,8 +633,31 @@
 	// confirmDelete around each loadMapRegions call.
 	let mapRegionsHealthy = $state(false);
 
+	// Timeline publishes the new ordered ids after an act edit. Names, scenes
+	// and other entity edits don't change the dates in map history.
+	const actOrder = $derived(acts.map((act) => act.id).join(','));
+	let previousActOrder: string | undefined;
+	let previousMapId: string | null = null;
 	$effect(() => {
 		const id = activeMapId;
+		const switching = previousMapId !== id;
+		const actsChanged = previousActOrder !== undefined && previousActOrder !== actOrder;
+		if (switching) {
+			historyError = '';
+			const place = toolbarLocation.offered() || regionLocation.offered() || pendingLink?.name;
+			mapNotice = place ? `“${place}” is saved. Choose it from Linked location to use it.` : '';
+			cancelCreateToolbarLocation();
+		}
+		previousMapId = id;
+		previousActOrder = actOrder;
+		if (actsChanged) {
+			idleAuthoredTimes = {};
+			cycleDataCache.clear();
+			cyclePrefetching.clear();
+			cycleFailed.clear();
+			cycleGeneration++;
+			cyclePreloadedMapId = null;
+		}
 		if (!id) {
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
@@ -654,11 +682,23 @@
 		anchorsEventsSettled = false;
 		// Slice 3 E2 — layer prefs are independent of anchors/events; load
 		// in parallel. Failure is non-blocking (store returns defaults).
-		void layerPrefs.load(id).catch((err) => {
+		if (switching) void layerPrefs.load(id).catch((err) => {
 			if (cancelled) return;
 			console.error('Failed to load layer prefs:', err);
 		});
-		void Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id)])
+		const loadHistory = async () => {
+			if (cancelled) return;
+			if (actsChanged && !switching && get(mapEventsRedoStack).length) {
+				historyError = 'Redo cleared because the acts changed. Make the edit again at the new story time.';
+			}
+			await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id, { actsChanged })]);
+		};
+		// Entity detail removes acts optimistically. Wait for that write and any
+		// queued undo before reloading. An unrelated failed save must not block it.
+		const history = actsChanged
+			? flushPendingWrites().catch(() => {}).then(() => mapEventsStore.enqueue(loadHistory))
+			: loadHistory();
+		void history
 			.then(() => {
 				if (cancelled) return;
 				// Slice 2 D5: stores now page through completely via cursor
@@ -1524,7 +1564,7 @@
 	// A snapshot in that window would persist an empty regions[] for a
 	// map that actually has regions.
 	let dataLoading = $derived(
-		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
+		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy || !!$uncertain
 	);
 
 	// Bug 2 — the saved layer config AND the placements load on their own
@@ -1537,7 +1577,7 @@
 	// `placementsLoading` is declared with the placements loader below.
 	let mapLoading = $derived(
 		activeMapId != null &&
-			($layerPrefs.status === 'loading' ||
+			($uncertain === activeMapId || $layerPrefs.status === 'loading' ||
 				!anchorsEventsSettled ||
 				!regionsSettled ||
 				!factionsSettled ||
@@ -1571,8 +1611,10 @@
 	// Leaflet flow.
 
 	function handlePolygonCreated(latLngs: number[][]) {
+		if (regionMap || !activeMap) return;
 		pendingPolygon = latLngs;
-		showRegionForm = true;
+		polygonDraftId = crypto.randomUUID();
+		regionMap = activeMap;
 	}
 
 	function startPixiDraw(stageX?: number, stageY?: number) {
@@ -1905,83 +1947,54 @@
 	// ── Scene scope helpers ──────────────────────────────────────────────────
 
 	function toggleScene(sceneId: string) {
-		const next = new Set(regionFormSceneIds);
-		if (next.has(sceneId)) next.delete(sceneId);
-		else next.add(sceneId);
-		regionFormSceneIds = next;
-	}
-
-	function scenesInInterval(iv: typeof $intervalsStore[0]): string[] {
-		return scenesInIntervalPure(iv, scenesByAct);
+		const next = new Map(sceneDraft);
+		if (!next.delete(sceneId)) next.set(sceneId, { act: sceneActs.get(sceneId)!, checked: !savedScenes.has(sceneId) });
+		sceneDraft = next;
 	}
 
 	function startEditRegion(regionId: string) {
-		const region = $mapRegions.find((r) => r.id === regionId);
-		if (!region || !activeMapId) return;
+		const region = scopedRegions.find((r) => r.id === regionId);
+		if (regionMap || !region || !activeMap) return;
 		// Opening the edit form is region authoring: pin so cycling can't switch maps
 		// before Save sends this map's region id to a different map (Codex PR #72).
 		pinView();
 		editingRegionId = regionId;
-		editingOriginalLocationId = region.locationId;
-		regionFormLocationId = region.locationId;
+		originalLocationId = regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
-		const sceneIds = new Set<string>();
-		if (region.locationId) {
-			for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
-				for (const sid of scenesInInterval(iv)) {
-					sceneIds.add(sid);
-				}
-			}
-		}
-		regionFormSceneIds = sceneIds;
-		showRegionForm = true;
+		regionMap = activeMap;
 	}
 
 	async function handleDeleteRegion(regionId: string) {
 		if (!activeMapId) return;
-		// Deleting a region is manual interaction: pin so PR2 cycling can't switch
-		// maps across the awaited DELETE + post-delete interval cleanup. The cleanup's
-		// `otherRegions` check reads the singleton `$mapRegions`, so a mid-flight cycle
-		// would let the switched map's rows make `otherRegions` look empty and wrongly
-		// delete the location's scene intervals. Pinning keeps the store on this map;
-		// the captured `mapId` additionally guards the DELETE + cache call (Codex PR #72).
 		pinView();
 		const mapId = activeMapId;
-		const region = $mapRegions.find((r) => r.id === regionId);
+		placementError = '';
 		try {
 			await worldMapStore.deleteRegion(mapId, regionId);
 			invalidateCycleCache(mapId);
-		} catch (err) {
-			console.error('Failed to delete region:', err);
-		}
-		if (region?.locationId) {
-			const otherRegions = $mapRegions.filter(
-				(r) => r.locationId === region.locationId && r.id !== regionId
-			);
-			if (otherRegions.length === 0) {
-				for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
-					try { await intervalsStore.deleteInterval(iv.id); } catch {}
-				}
-			}
+		} catch {
+			placementError = "Couldn't delete region. Try again.";
+			return;
 		}
 		// The server may have dropped an implied part_of edge — refresh the
 		// store so breadcrumb + drill-down stop pretending the sublocation
 		// is still part of this map's anchor.
-		await relationships.load();
+		void relationships.load().catch(() => {
+			placementError = "Region deleted. Reload to refresh linked locations.";
+		});
 		if (editingRegionId === regionId) resetRegionForm();
 	}
 
 	function resetRegionForm() {
-		showRegionForm = false;
+		regionMap = null;
 		pendingPolygon = null;
-		regionFormLocationId = null;
+		polygonDraftId = undefined;
+		originalLocationId = regionFormLocationId = null;
 		regionFormColor = '#e8a838';
-		regionFormSceneIds = new Set();
+		sceneDraft = new Map();
 		editingRegionId = null;
-		editingOriginalLocationId = null;
-		creatingRegionLocation = false;
-		regionNewLocationName = '';
-		regionNewLocationError = '';
+		regionError = '';
+		cancelCreateRegionLocation();
 		// T13: drawnItems was the leaflet-draw layer handle; Pixi
 		// polygon-draw resets its own vertices via PixiPolygonDraw's
 		// active=false effect, so nothing to clear here.
@@ -2015,10 +2028,31 @@
 		}
 	}
 
+	// Relinking or deleting a map can change the parent of every place on it.
+	// A failed refresh must not invite a second write after a successful save.
+	function refreshMapParents(mapId: string) {
+		invalidateCycleCache(mapId);
+		void relationships.load().catch(() => {
+			placementError = 'Map changes saved. Reload to refresh parent locations.';
+		});
+	}
+
 	async function changeLinkedLocation(value: string) {
-		if (!activeMapId) return;
-		const next = value === '' ? null : value;
-		await worldMapStore.updateMap(activeMapId, { locationId: next });
+		if (!activeMapId || toolbarNewLocationBusy) return;
+		const mapId = activeMapId;
+		toolbarNewLocationBusy = true;
+		toolbarNewLocationError = '';
+		try {
+			await worldMapStore.updateMap(mapId, { locationId: value || null });
+			refreshMapParents(mapId);
+		} catch (err) {
+			if (mapId !== activeMapId) return;
+			toolbarNewLocationError = err instanceof Error && /default/i.test(err.message)
+				? 'This location already has a default map. Choose another location or unlink its default map first.'
+				: "Couldn't change the linked location. Choose another location or try again.";
+		} finally {
+			toolbarNewLocationBusy = false;
+		}
 	}
 
 	// Inline "+ New Location" for the toolbar picker (T2). Closes the chicken-
@@ -2027,8 +2061,12 @@
 	let toolbarNewLocationName = $state('');
 	let toolbarNewLocationError = $state('');
 	let toolbarNewLocationBusy = $state(false);
+	const regionLocation = locationDraft();
+	const toolbarLocation = locationDraft();
+	let pendingLink: { mapId: string; name: string; locationId: string } | null = null;
 
 	function startCreateToolbarLocation() {
+		toolbarLocation.reset();
 		if (!activeMapId) return;
 		creatingToolbarLocation = true;
 		toolbarNewLocationName = '';
@@ -2036,6 +2074,8 @@
 	}
 
 	function cancelCreateToolbarLocation() {
+		toolbarLocation.reset();
+		pendingLink = null;
 		creatingToolbarLocation = false;
 		toolbarNewLocationName = '';
 		toolbarNewLocationError = '';
@@ -2050,12 +2090,14 @@
 	let regionNewLocationBusy = $state(false);
 
 	function startCreateRegionLocation() {
+		regionLocation.reset();
 		creatingRegionLocation = true;
 		regionNewLocationName = '';
 		regionNewLocationError = '';
 	}
 
 	function cancelCreateRegionLocation() {
+		regionLocation.reset();
 		creatingRegionLocation = false;
 		regionNewLocationName = '';
 		regionNewLocationError = '';
@@ -2071,7 +2113,8 @@
 		regionNewLocationBusy = true;
 		regionNewLocationError = '';
 		try {
-			const created = await entities.createEntity('Location', name);
+			const created = await regionLocation.save(name, true);
+			if (!creatingRegionLocation) return;
 			regionFormLocationId = created.id;
 			creatingRegionLocation = false;
 			regionNewLocationName = '';
@@ -2082,7 +2125,7 @@
 		}
 	}
 
-	async function commitCreateToolbarLocation() {
+	async function commitCreateToolbarLocation(confirm = false) {
 		const name = toolbarNewLocationName.trim();
 		if (!name) {
 			cancelCreateToolbarLocation();
@@ -2096,12 +2139,20 @@
 		toolbarNewLocationBusy = true;
 		toolbarNewLocationError = '';
 		try {
-			const created = await entities.createEntity('Location', name);
-			await worldMapStore.updateMap(mapId, { locationId: created.id });
-			creatingToolbarLocation = false;
-			toolbarNewLocationName = '';
+			if (pendingLink?.mapId !== mapId || pendingLink.name !== name) {
+				pendingLink = null;
+				const created = await toolbarLocation.save(name, confirm);
+				if (!creatingToolbarLocation || mapId !== activeMapId) return;
+				pendingLink = { mapId, name, locationId: created.id };
+			}
+			await worldMapStore.updateMap(mapId, { locationId: pendingLink.locationId });
+			refreshMapParents(mapId);
+			cancelCreateToolbarLocation();
 		} catch (err) {
-			toolbarNewLocationError = err instanceof Error ? err.message : String(err);
+			if (mapId !== activeMapId) return;
+			toolbarNewLocationError = pendingLink
+				? 'Location created, but not linked. Press Enter in the name field to try again.'
+				: err instanceof Error ? err.message : "Couldn't create location. Try again.";
 		} finally {
 			toolbarNewLocationBusy = false;
 		}
@@ -2140,13 +2191,14 @@
 		try {
 			await worldMapStore.deleteMap(oldId);
 		} catch {
-			deleteError = "Couldn't delete. The server rejected the request.";
+			deleteError = "Couldn't delete the map. Try again.";
 			deleting = false;
 			return;
 		}
 		// Delete succeeded — the dialog is done. Switching maps and
 		// loading the next map's regions are post-delete UX; failures
 		// there are not delete failures and must not resurrect the dialog.
+		refreshMapParents(oldId);
 		deleteConfirm = null;
 		const nextId = $worldMaps.find((m) => m.id !== oldId)?.id ?? null;
 		activeMapId = nextId;
@@ -2203,83 +2255,72 @@
 		}
 	}
 
+	let scenesUnavailable = $state(false);
+	async function checkScenes() {
+		try { await bounded(() => intervalsStore.load()); scenesUnavailable = false; }
+		catch { scenesUnavailable = true; }
+	}
+
 	async function handleSaveRegion() {
-		if (!activeMapId) return;
-		if (!editingRegionId && !pendingPolygon) return;
-			// Snapshot form state before any async work — the pre-fill $effect
-			// re-fires when deletes update $intervalsStore and can clear sceneIds.
-			// Capture the map id too: an automatic cycle can flip activeMapId while
-			// a write awaits, so reading it again post-await would target/invalidate
-			// the wrong map (Codex PR #72). Authoring also pins (suspending cycling),
-			// but the captured id is the robust guarantee.
-			const saveMapId = activeMapId;
-			const saveLocationId = regionFormLocationId;
-			const saveSceneIds = new Set(regionFormSceneIds);
-			const saveColor = regionFormColor;
-			const saveEditingId = editingRegionId;
-			const saveOrigLocId = editingOriginalLocationId;
-			const savePolygon = pendingPolygon;
-
-
-		if (editingRegionId) {
-			try {
-				await worldMapStore.updateRegion(saveMapId, editingRegionId, {
-					locationId: regionFormLocationId,
-					color: regionFormColor
+		if (!showRegionForm || !activeMapId || regionSaving || regionNewLocationBusy) return;
+		const mapId = activeMapId;
+		const locationId = regionFormLocationId;
+		const draft = sceneDraft;
+		regionSaving = true;
+		regionError = '';
+		let saved = false;
+		try {
+			const linkChanged = !editingRegionId || locationId !== originalLocationId;
+			if (draft.size) {
+				try {
+					const [regions] = await bounded(() => Promise.all([
+						linkChanged ? null : worldMapStore.loadMapRegions(mapId),
+						entities.load({ fresh: true }), intervalsStore.load()
+					]));
+					if (regions && regions.status !== 'loaded') throw new Error('Regions unavailable');
+					if (regions && editedRegion && editedRegion.locationId !== locationId) return;
+				} catch {
+					regionError = "Couldn't check the saved scenes. Try Save again.";
+					return;
+				}
+			}
+			if (!showRegionForm || scenesUnavailable) return;
+			if (editingRegionId && !mapRegionsHealthy) throw new Error('Regions unavailable');
+			if (editingRegionId && !editedRegion) {
+				regionError = 'This region was deleted. Cancel to return to the map.';
+				return;
+			}
+			if ([...draft].some(([id, choice]) => sceneActs.get(id) !== choice.act || savedScenes.has(id) === choice.checked)) {
+				sceneDraft = new Map();
+				regionError = 'The scenes changed. Check them, then save.';
+				return;
+			}
+			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId, originalLocationId);
+			if (regionFormColor !== (editedRegion?.color ?? '#e8a838')) mapNotice = 'Region colors come from factions. This color was not saved.';
+			originalLocationId = locationId;
+			// Retry an interrupted scene save as an edit, never a second polygon.
+			editingRegionId = region.id;
+			saved = true;
+			if (linkChanged) {
+				invalidateCycleCache(mapId);
+				void relationships.load().catch(() => {
+					placementError = "Region saved. Reload to refresh linked locations.";
 				});
-				invalidateCycleCache(saveMapId);
-			} catch (err) {
-				console.error('Failed to update region:', err);
 			}
-			// Clean up old location intervals if location changed
-			if (editingOriginalLocationId && editingOriginalLocationId !== regionFormLocationId) {
-				await Promise.all(
-					$intervalsStore
-						.filter((i) => i.entityId === editingOriginalLocationId)
-						.map((iv) => intervalsStore.deleteInterval(iv.id).catch(() => {}))
-				);
+			if (locationId && draft.size) await saveSceneChanges(locationId, savedScenes, regionFormSceneIds, scenesByAct);
+			resetRegionForm();
+		} catch {
+			if (saved && draft.size) {
+				await checkScenes();
+				// Retry only the changes that did not reach storage.
+				if (!scenesUnavailable) sceneDraft = new Map([...draft].filter(([id, choice]) => savedScenes.has(id) !== choice.checked));
+				regionError = "Region saved, but some scenes didn't save. Check the timeline and try again.";
+			} else {
+				regionError = "Couldn't save region. Try again.";
 			}
-		} else {
-			try {
-				await worldMapStore.createRegion(saveMapId, {
-					locationId: regionFormLocationId,
-					polygon: pendingPolygon!,
-					color: regionFormColor
-				});
-				invalidateCycleCache(saveMapId);
-			} catch (err) {
-				console.error('Failed to create region:', err);
-			}
+		} finally {
+			regionSaving = false;
 		}
-
-		// The server may have just upserted (or dropped) the implied part_of
-		// edge between region.locationId and this map's anchor. Refresh so the
-		// breadcrumb/drill-down hierarchy sees the new sublocation.
-		await relationships.load();
-
-		// Write intervals for the selected location
-		if (saveLocationId && saveSceneIds.size > 0) {
-			// Clear existing intervals for this location first (both create and edit)
-			await Promise.all(
-				$intervalsStore
-					.filter((i) => i.entityId === saveLocationId)
-					.map((iv) => intervalsStore.deleteInterval(iv.id))
-			);
-				const ranges = coalesceToRanges(saveSceneIds, scenesByAct);
-			await Promise.all(
-				ranges.map((range) =>
-					intervalsStore.createInterval({
-						entityId: saveLocationId,
-						startActId: range.startActId,
-						startSceneId: range.startSceneId,
-						endActId: range.endActId,
-						endSceneId: range.endSceneId
-					}).catch((err) => { console.error('Failed to create interval:', err); })
-				)
-			);
-		}
-
-		resetRegionForm();
 	}
 
 	function handleCancelRegion() {
@@ -2392,6 +2433,7 @@
 		try {
 			const clone = await worldMapStore.duplicateMap(activeMapId);
 			await switchMap(clone.id);
+			mapNotice = `Map copied. ${copyDetails}`;
 		} catch (err) {
 			console.error('Duplicate map failed:', err);
 		}
@@ -2471,8 +2513,8 @@
 		/>
 		{#if toolbarNewLocationError}
 			<div class="placement-error" role="alert">
-				Couldn't create location: {toolbarNewLocationError}
-				<button type="button" onclick={() => (toolbarNewLocationError = '')}>✕</button>
+				{toolbarNewLocationError}
+				<button type="button" aria-label="Dismiss location error" onclick={() => (toolbarNewLocationError = '')}>✕</button>
 			</div>
 		{/if}
 		<!-- Slice 3 T8' drop target. Wraps PixiStage so palette chip drags
@@ -2486,7 +2528,11 @@
 			ondragover={handleAssetDragOver}
 			ondrop={handleAssetDrop}
 		>
-		{#if mapLoadingOverlayVisible}
+		{#if $uncertain && $uncertain === activeMapId}
+			<div class="map-loading-overlay" role="alert">Couldn’t confirm map history.
+				<button onclick={() => mapEventsStore.recheck().catch(() => {})}>Check again</button>
+			</div>
+		{:else if mapLoadingOverlayVisible}
 			<!-- Bug 2: cover the canvas while the saved layer config AND the
 			     placements load, so the user sees an intentional loading state
 			     instead of layers/markers flashing or popping in.
@@ -2561,8 +2607,8 @@
 					isInScope={$isInScope}
 					events={causeEvents}
 					onEventCommitted={revealAuthoredTime}
-					onDrawHere={pixiDrawingActive ? undefined : startPixiDraw}
-					onEditRegion={(id) => startEditRegion(id)}
+					onDrawHere={pixiDrawingActive || regionMap ? undefined : startPixiDraw}
+					onEditRegion={regionMap ? undefined : startEditRegion}
 					onDeleteRegion={(id) => void handleDeleteRegion(id)}
 					onDrillIntoLocation={(locId) => {
 						// codex PR#57 iter3 P2: drillIntoLocation returns false
@@ -2718,7 +2764,7 @@
 				onSelect={(t) => { cancelPixiDraw(); activeTool = t; }}
 				onDraw={() => { if (pixiDrawingActive) cancelPixiDraw(); else { activeTool = 'select'; startPixiDraw(); } }}
 				drawing={pixiDrawingActive}
-				drawEnabled={!dataLoading && !mapLoading && !mapTransitionActive && !showRegionForm}
+				drawEnabled={!dataLoading && !mapLoading && !mapTransitionActive && !regionMap}
 				placeEnabled={!!activeMap?.locationId}
 				moveEnabled={!!activeMap?.locationId}
 				canUndo={canUndo && !mapLoading && !mapTransitionActive}
@@ -2735,10 +2781,25 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
+		{#if regionMap && !showRegionForm}
+			{@const owner = $worldMaps.find(m => m.id === regionMap?.id)}
+			<div role="status" class="map-notice">
+				{#if owner}Your unfinished region on “{owner.name}” is kept. Go back there to finish it.
+				{:else}The map with your unfinished region was deleted.{/if}
+				<button type="button" disabled={regionSaving || regionNewLocationBusy} onclick={resetRegionForm}>Discard it</button>
+			</div>
+		{/if}
+		{#if mapNotice}<div role="status" class="map-notice">{mapNotice}<button aria-label="Dismiss message" onclick={() => (mapNotice = '')}>✕</button></div>{/if}
 		{#if placementError}
 			<div class="placement-error" role="alert">
 				{placementError}
 				<button type="button" onclick={() => (placementError = '')}>✕</button>
+			</div>
+		{/if}
+		{#if historyError}
+			<div class="placement-error" role="alert">
+				{historyError}
+				<button type="button" aria-label="Dismiss history error" onclick={() => (historyError = '')}>✕</button>
 			</div>
 		{/if}
 		{#if strokeError}
@@ -2871,6 +2932,9 @@
 		bind:newLocationName={regionNewLocationName}
 		newLocationError={regionNewLocationError}
 		newLocationBusy={regionNewLocationBusy}
+		saving={regionSaving}
+		onCheck={scenesUnavailable ? checkScenes : undefined}
+		error={regionError}
 		onSave={handleSaveRegion}
 		onCancel={handleCancelRegion}
 		onStartCreateLocation={startCreateRegionLocation}
@@ -3465,6 +3529,7 @@
 	   Pixi placements live in Pixi.Graphics (PixiPlacementLayer) and use
 	   the ContextMenu component for click popups. Only .placement-error
 	   (the error toast) remains. */
+	.map-notice { position: relative; z-index: 150; padding: 6px; background: var(--color-surface); font-size: 12px; }
 	.placement-error {
 		padding: 6px 10px;
 		font-size: 12px;

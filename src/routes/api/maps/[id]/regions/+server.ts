@@ -1,17 +1,19 @@
-import { json, error } from '@sveltejs/kit';
+import { json, error, isHttpError } from '@sveltejs/kit';
 import { worldMaps, entities } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { readJson } from '$lib/server/read-json.js';
-import { isSelfIntersecting } from '$lib/server/validation.js';
-import { ensurePartOf } from '$lib/server/location-hierarchy.js';
+import { isSelfIntersecting, isUuid } from '$lib/server/validation.js';
+import { ensurePartOf, lockLocationHierarchy } from '$lib/server/location-hierarchy.js';
 import { fanOutRegionAdd } from '$lib/server/anchor-region-write-through.js';
-import { ensureNeutralFaction } from '$lib/server/world-map-v3.js';
+import { ensureNeutralFaction, readBaselineRegionsForStory } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 
 	// Verify map exists AND belongs to user.
 	const [map] = await db
@@ -25,7 +27,8 @@ export const POST: RequestHandler = async (event) => {
 	// Slice 2 D1: color is no longer accepted — visual color resolves
 	// through faction_id (defaults to Neutral). The body shape narrows
 	// to { locationId?, polygon }.
-	const { locationId, polygon } = body;
+	const { locationId, polygon, draftId } = body;
+	if (draftId !== undefined && !isUuid(draftId)) error(400, 'Invalid region draft id.');
 
 	if (!Array.isArray(polygon) || polygon.length < 3) {
 		error(400, 'Polygon must have at least 3 vertices');
@@ -62,6 +65,7 @@ export const POST: RequestHandler = async (event) => {
 	// uppercase JSON value. Use the validated `loc.id` (PG-canonicalized)
 	// for all anchor JSON writes.
 	if (typeof locationId === 'string') {
+		if (!isUuid(locationId)) error(400, 'Choose a location from this story.');
 		// codex PR review iter 7: the prior validation accepted any user-
 		// owned entity. Post-T6 the anchor JSON locationId is a free-form
 		// string with no FK and no type discriminator; without an explicit
@@ -88,16 +92,35 @@ export const POST: RequestHandler = async (event) => {
 	// transaction protects the part_of edge from a region "creation"
 	// that fails after the anchor write — if ensurePartOf rejects on
 	// cycle/single-parent, the anchor mutation rolls back.
-	const newRegionId = crypto.randomUUID();
+	const newRegionId = draftId?.toLowerCase() ?? crypto.randomUUID();
 
 	let created: { id: string; mapId: string; locationId: string | null; polygon: number[][] };
 	try {
 		created = await db.transaction(async (tx) => {
+			if (resolvedLocationId) await lockLocationHierarchy(tx, storyId);
+			if (draftId) {
+				// Serialize retries before inspecting the canonical outline. Replaying
+				// fanOutRegionAdd would reset owners on later snapshots to Neutral.
+				const [locked] = await tx.select({ id: worldMaps.id }).from(worldMaps)
+					.where(and(eq(worldMaps.id, map.id), eq(worldMaps.storyId, storyId))).for('update');
+				if (!locked) error(404, 'Map not found');
+				const saved = (await readBaselineRegionsForStory(tx, storyId, map.id))
+					.find((region) => region.id === newRegionId);
+				if (saved) {
+					if (saved.locationId !== resolvedLocationId || JSON.stringify(saved.polygon) !== JSON.stringify(polygon)) {
+						error(409, 'This region was already saved with different details. Reopen it to edit.');
+					}
+					return saved;
+				}
+			}
 			// Slice 2 D1: ensure the user has a Neutral faction before the
 			// region's anchor entry needs to reference one. Idempotent.
 			const neutralFactionId = await ensureNeutralFaction(tx, storyId);
-			if (resolvedLocationId && map.locationId) {
-				await ensurePartOf(tx, storyId, resolvedLocationId, map.locationId);
+			if (resolvedLocationId) {
+				const [current] = await tx.select({ locationId: worldMaps.locationId }).from(worldMaps)
+					.where(and(eq(worldMaps.id, map.id), eq(worldMaps.storyId, storyId)));
+				if (!current) error(404, 'Map not found');
+				await ensurePartOf(tx, storyId, resolvedLocationId, current.locationId);
 			}
 			await fanOutRegionAdd(tx, event.params.id!, storyId, {
 				id: newRegionId,
@@ -113,10 +136,9 @@ export const POST: RequestHandler = async (event) => {
 			};
 		});
 	} catch (err) {
-		// SvelteKit HttpError thrown from ensurePartOf surfaces .status; preserve it.
-		const status = (err as { status?: number }).status;
-		if (typeof status === 'number') throw err;
-		error(400, (err as Error).message);
+		if (isHttpError(err)) throw err;
+		console.error('Could not create map region', err);
+		error(500, 'Could not save the region. Please try again.');
 	}
 
 	return json(created, { status: 201 });

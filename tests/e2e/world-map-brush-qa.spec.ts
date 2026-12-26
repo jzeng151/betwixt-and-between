@@ -11,7 +11,7 @@
  *    not the previous one (create + undo share one serialization chain).
  */
 
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { E2E_USER_HEADERS } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
@@ -28,6 +28,13 @@ async function clearAll(request: APIRequestContext) {
 	for (const e of ents) await request.delete(`/api/entities/${e.id}`);
 	const maps: Array<{ id: string }> = await (await request.get('/api/maps')).json();
 	for (const m of maps) await request.delete(`/api/maps/${m.id}`);
+}
+
+// Compare a crop of the canvas with itself before painting. Move the pointer
+// outside so the hover preview can't pass for a painted cell.
+async function patchAt(page: Page, x: number, y: number) {
+	await page.mouse.move(0, 0);
+	return page.screenshot({ clip: { x: Math.round(x) - 32, y: Math.round(y) - 32, width: 64, height: 64 } });
 }
 
 async function distinctPaintedCells(request: APIRequestContext, mapId: string): Promise<number> {
@@ -144,6 +151,9 @@ test('undo reverts a single-click paint (button) and a stroke (keyboard)', async
 	const cx = box.x + box.width * 0.5;
 	const cy = box.y + box.height * 0.5;
 
+	const blank = await patchAt(page, cx, cy);
+	const painted = async () => !(await patchAt(page, cx, cy)).equals(blank);
+
 	// Single click = one cell, one command (command_complete=true).
 	await page.mouse.move(cx, cy);
 	await page.mouse.down();
@@ -152,12 +162,14 @@ test('undo reverts a single-click paint (button) and a stroke (keyboard)', async
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBeGreaterThan(0);
 
+	await expect.poll(painted).toBe(true);
 	// Undo via the palette button reverts the single paint.
 	await win.locator('[data-testid="map-tool-selector"] .history-button', { hasText: 'Undo' }).click();
 	await expect
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBe(0);
 
+	await expect.poll(painted).toBe(false);
 	// Paint a multi-cell stroke, then undo via keyboard (Ctrl+Z).
 	await page.mouse.move(box.x + box.width * 0.2, cy);
 	await page.mouse.down();
@@ -167,6 +179,7 @@ test('undo reverts a single-click paint (button) and a stroke (keyboard)', async
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBeGreaterThan(4);
 
+	await expect.poll(painted).toBe(true);
 	// The World Map window is already focused from the interactions above, so
 	// the window-scoped Ctrl+Z handler fires. (Don't click the canvas to focus
 	// — the brush is active and a click would paint a new cell.)
@@ -175,11 +188,13 @@ test('undo reverts a single-click paint (button) and a stroke (keyboard)', async
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBe(0);
 
+	await expect.poll(painted).toBe(false);
 	// Redo via the palette button re-applies the stroke (optimistic redo).
 	await win.locator('[data-testid="map-tool-selector"] .history-button', { hasText: 'Redo' }).click();
 	await expect
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBeGreaterThan(0);
+	await expect.poll(painted).toBe(true);
 });
 
 test('spamming undo past history clears every stroke (no leftover, no race)', async ({
@@ -209,9 +224,12 @@ test('spamming undo past history clears every stroke (no leftover, no race)', as
 	const box = await canvas.boundingBox();
 	if (!box) throw new Error('no box');
 	const cy = box.y + box.height * 0.5;
+	const points = [0.3, 0.5, 0.7].map((fx) => box.x + box.width * fx);
+	const blank: Buffer[] = [];
+	for (const x of points) blank.push(await patchAt(page, x, cy));
 	// Three separate single-click strokes at distinct cells.
-	for (const fx of [0.3, 0.5, 0.7]) {
-		await page.mouse.move(box.x + box.width * fx, cy);
+	for (const x of points) {
+		await page.mouse.move(x, cy);
 		await page.mouse.down();
 		await page.mouse.up();
 	}
@@ -220,6 +238,9 @@ test('spamming undo past history clears every stroke (no leftover, no race)', as
 		.poll(async () => (await livePaintEvents(request, map.id)).length, { timeout: 8000 })
 		.toBe(3);
 
+	for (const [i, x] of points.entries()) {
+		await expect.poll(async () => (await patchAt(page, x, cy)).equals(blank[i])).toBe(false);
+	}
 	// Spam undo well past the 3 strokes. Serialized undo + the empty-store
 	// guard mean the extra presses no-op (no 422 storm) and nothing bounces
 	// back.
@@ -228,8 +249,10 @@ test('spamming undo past history clears every stroke (no leftover, no race)', as
 	await expect
 		.poll(async () => distinctPaintedCells(request, map.id), { timeout: 8000 })
 		.toBe(0);
-	// And it stays at 0 (no late out-of-order response re-adds a stroke).
-	await page.waitForTimeout(500);
+	await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+	for (const [i, x] of points.entries()) {
+		await expect.poll(async () => (await patchAt(page, x, cy)).equals(blank[i])).toBe(true);
+	}
 	expect(await distinctPaintedCells(request, map.id)).toBe(0);
 });
 
@@ -314,6 +337,10 @@ test('undo right after a paint (POST in flight) undoes the new stroke, not the p
 	if (!box) throw new Error('no box');
 	const cy = box.y + box.height * 0.5;
 
+	const ax = box.x + box.width * 0.3;
+	const bx = box.x + box.width * 0.7;
+	const blankA = await patchAt(page, ax, cy);
+	const blankB = await patchAt(page, bx, cy);
 	// Paint cell A and let it fully commit server-side.
 	await page.mouse.move(box.x + box.width * 0.3, cy);
 	await page.mouse.down();
@@ -323,19 +350,26 @@ test('undo right after a paint (POST in flight) undoes the new stroke, not the p
 		.toBe(1);
 	const cellA = (await paintedCellKeys(request, map.id))[0];
 
-	// Now delay the events POST, paint cell B, and immediately undo while B's
-	// POST is still in flight. Serialized create+undo must undo B (the latest),
-	// leaving A. The pre-fix race undid A (B not yet live server-side).
+	// Hold the second POST until its optimistic paint is visible and Undo is queued.
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
 	await page.route('**/api/maps/*/events', async (route) => {
-		if (route.request().method() === 'POST') await new Promise((r) => setTimeout(r, 700));
+		await held;
 		await route.continue();
-	});
-	await page.mouse.move(box.x + box.width * 0.7, cy);
-	await page.mouse.down();
-	await page.mouse.up();
-	await page.keyboard.press('Control+z');
-
-	// A survives, B is gone.
+	}, { times: 1 });
+	const posting = page.waitForRequest((r) => r.url().endsWith('/events') && r.method() === 'POST');
+	const undone = page.waitForResponse((r) => r.url().endsWith('/events/undo'));
+	try {
+		await page.mouse.click(bx, cy);
+		await posting;
+		await expect.poll(async () => (await patchAt(page, bx, cy)).equals(blankB)).toBe(false);
+		await page.keyboard.press('Control+z');
+	} finally {
+		release();
+	}
+	expect((await undone).ok()).toBe(true);
+	await expect.poll(async () => (await patchAt(page, ax, cy)).equals(blankA)).toBe(false);
+	await expect.poll(async () => (await patchAt(page, bx, cy)).equals(blankB)).toBe(true);
 	await expect
 		.poll(async () => paintedCellKeys(request, map.id), { timeout: 10000 })
 		.toEqual([cellA]);
