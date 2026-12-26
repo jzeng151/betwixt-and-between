@@ -10,7 +10,7 @@
 <script lang="ts">
 	import { setContext, onDestroy, tick } from 'svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
-	import { conflictingDrafts, missingEntryDrafts } from '$lib/util/pending-commit.js';
+	import { conflictingDrafts, recoverableDrafts } from '$lib/util/pending-commit.js';
 	import { entities, entityLoadStatus, entitySnapshotReady } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -215,7 +215,7 @@
 		return out;
 	});
 	const conflicts = $derived(conflictingDrafts(entities, $entities));
-	const missing = $derived(missingEntryDrafts(entities, $entities));
+	const unsaved = $derived(recoverableDrafts(entities, $entities));
 </script>
 
 {#snippet recovery()}
@@ -228,15 +228,20 @@
 			<button type="button" onclick={keepDraft}>Save my draft</button>
 		</section>
 	{/each}
-	{#if missing.length}
+	{#if unsaved.length}
 		<section class="recovery" aria-label="Unsaved Wiki drafts">
-			<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
-			<button type="button" disabled={$entityLoadStatus === 'loading'} onclick={() => entities.load().catch(() => {})}>Reload entries</button>
-			{#each missing as { owner, value } (owner)}
+			{#if unsaved.some(d => d.missing)}
+				<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
+				<button type="button" disabled={$entityLoadStatus === 'loading'} onclick={() => entities.load().catch(() => {})}>Reload entries</button>
+			{/if}
+			{#each unsaved as { owner, value, missing } (owner)}
 				<label>
 					{owner.name} – {owner.field ?? 'title'}
 					<textarea readonly {value}></textarea>
 				</label>
+				{#if !missing}
+					<button type="button" onclick={() => owner.commitNow().catch(() => {})}>Save my draft</button>
+				{/if}
 				<button type="button" onclick={owner.cancel}>Discard draft</button>
 			{/each}
 		</section>
@@ -245,6 +250,7 @@
 
 {#if !$entitySnapshotReady}
 	<div class="empty-state">
+		{@render recovery()}
 		{#if $entityLoadStatus === 'error'}
 			<p role="alert">Couldn't load your wiki.</p>
 			<button onclick={() => entities.load().catch(() => {})}>Retry</button>

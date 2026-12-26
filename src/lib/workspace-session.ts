@@ -1,3 +1,4 @@
+import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
 import { writable } from 'svelte/store';
 import { notesStore } from '$lib/stores/notes.js';
@@ -44,6 +45,7 @@ async function saveWorkspace(id: string) {
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
 	await flushPendingWrites();
+	requireSavedEntryDrafts();
 	for (const result of writes) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");

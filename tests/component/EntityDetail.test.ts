@@ -327,7 +327,9 @@ it('lets the writer recover or discard a missing entry’s text even in an empty
   expect(wiki.getByDisplayValue('Waterwheel')).toBeVisible();
   vi.stubGlobal('fetch', online);
   await fireEvent.click(wiki.getByRole('button', { name: 'Reload entries' }));
-  await waitFor(() => expect(wiki.queryByDisplayValue('Waterwheel')).toBeNull());
+  await waitFor(() => expect(wiki.queryByRole('button', { name: 'Reload entries' })).toBeNull());
+  expect(wiki.getByDisplayValue('Waterwheel')).toBeVisible();
+  expect(wiki.getByRole('button', { name: 'Save my draft' })).toBeEnabled();
   const restored = openAlpha();
   expect(restored.body()).toHaveValue('Waterwheel');
   restored.unmount();
