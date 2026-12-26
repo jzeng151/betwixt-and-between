@@ -758,14 +758,16 @@
 		if ($playhead !== null) idleAuthoredTimes = {};
 	});
 
+	const snapshotHistory = $derived({ anchors: $mapAnchorsStore, events: $mapEventsStore });
 	let renderedState = $derived.by<RenderedState | null>(() => {
 		if (!projectionCtx) return null;
+		const { anchors, events } = snapshotHistory;
 		const latestHistoryT = Math.max(
-			$mapAnchorsStore.reduce(
+			anchors.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			),
-			$mapEventsStore.reduce(
+			events.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			)
@@ -788,7 +790,7 @@
 						centroidByLocation: causalInput.centroidByLocation
 					}
 				: causalInput;
-		return projectState(t, $mapAnchorsStore, $mapEventsStore, projectionCtx, $placementsStore, causal);
+		return projectState(t, anchors, events, projectionCtx, $placementsStore, causal);
 	});
 	$effect(() => {
 		if (
@@ -2552,6 +2554,7 @@
 					onReady={(mapId) => (waterReadyMapId = mapId)}
 				/>
 				<PixiRegionLayer
+					{snapshotHistory}
 					regions={scopedRegions}
 					{renderedState}
 					mapId={activeMapId}

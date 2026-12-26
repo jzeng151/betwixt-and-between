@@ -33,8 +33,9 @@
 	import { easeToward } from './ease.js';
 	import { hexToRgb, rgbToTint, easeRgb, type Rgb } from './color-ease.js';
 	import { factions as factionsStore, type Faction } from './factions-store.js';
-	import { mapEventsStore } from './map-events-store.js';
-	import { mapAnchorsStore } from './map-anchors-store.js';
+	import { mapEventsStore, type MapEvent } from './map-events-store.js';
+	import { mapAnchorsStore, type MapAnchor } from './map-anchors-store.js';
+	import { worldMapStore } from './store.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
@@ -55,6 +56,7 @@
 	let {
 		regions,
 		renderedState,
+		snapshotHistory,
 		mapId,
 		dataLoading = false,
 		reducedMotion = false,
@@ -70,6 +72,7 @@
 	}: {
 		regions: MapRegion[];
 		renderedState: RenderedState | null;
+		snapshotHistory: { anchors: MapAnchor[]; events: MapEvent[] };
 		mapId: string | null;
 		// Slice 5 PR-E — the user's Events, for the "set cause" authoring picker.
 		// {id,name} only; WorldMap passes $entities filtered to type='Event'.
@@ -255,7 +258,10 @@
 		return `${label} (t=${t.toFixed(2)})`;
 	}
 
+	let snapshotPending = false;
+	let destroyed = false;
 	async function snapshotWorldState() {
+		if (snapshotPending) return;
 		if (!mapId) {
 			actionError = 'No active map';
 			return;
@@ -276,7 +282,29 @@
 		const moment = snapshotMoment(tPosition);
 		const snapshotMapId = mapId;
 		const conflict = `A snapshot already exists for ${moment}. Choose a different moment on the Timeline to save another.`;
+		snapshotPending = true;
 		try {
+			// Other map windows can replace these shared rows independently. Check
+			// the actual inputs to this picture, not a later read of the stores.
+			const { anchors, events } = snapshotHistory;
+			if (
+				!anchors.length || anchors.some((row) => row.worldMapId !== snapshotMapId) ||
+				events.some((row) => row.worldMapId !== snapshotMapId) ||
+				(!regions.length && anchors[0].stateJsonb.regions?.length)
+			) {
+				const [geometry, freshAnchors, freshEvents] = await Promise.all([
+					worldMapStore.prefetchMapRegions(snapshotMapId),
+					mapAnchorsStore.prefetch(snapshotMapId),
+					mapEventsStore.prefetch(snapshotMapId)
+				]);
+				if (destroyed || mapId !== snapshotMapId) return;
+				if (!geometry || !freshAnchors.length) throw new Error('Incomplete map history');
+				worldMapStore.applyPrefetchedRegions(snapshotMapId, geometry.regions);
+				mapAnchorsStore.applyPrefetched(snapshotMapId, freshAnchors);
+				mapEventsStore.applyPrefetched(snapshotMapId, freshEvents);
+				actionError = 'Another map window changed the picture. Nothing was saved. Look at the map and try again.';
+				return;
+			}
 			const renderedRegionMap = new Map<string, string | null>();
 			if (renderedState) {
 				for (const r of renderedState.regions) {
@@ -317,8 +345,8 @@
 			};
 			// Automatic checkpoints can be replaced. Avoid a failed write for an
 			// authored snapshot, even when Postgres returned the keys in a new order.
-			const existing = get(mapAnchorsStore).find((row) =>
-				row.worldMapId === snapshotMapId && row.tPosition === tPosition &&
+			const existing = anchors.find((row) =>
+				row.tPosition === tPosition &&
 				!('isSynthetic' in row && row.isSynthetic)
 			);
 			if (existing) {
@@ -330,18 +358,22 @@
 				return;
 			}
 			await mapAnchorsStore.create(snapshotMapId, { tPosition, stateJsonb });
-			if (mapId !== snapshotMapId) return;
+			if (destroyed || mapId !== snapshotMapId) return;
 			const count = stateJsonb.regions.length;
 			flashInfo(
 				`Snapshot saved for ${moment} — ${count} region${count === 1 ? '' : 's'}, ${ownedRegionCount} owned`
 			);
 		} catch (err) {
-			if (mapId !== snapshotMapId) return;
-			const raw = err instanceof Error ? err.message : String(err);
+			if (destroyed || mapId !== snapshotMapId) return;
 			// Another tab may have saved at this moment since the map loaded.
-			actionError = /already exists|unique|duplicate key|conflict/i.test(raw)
-				? conflict
-				: `Couldn't save the snapshot for ${moment}. Try again. ${raw}`;
+			if (err instanceof Error && err.message.includes('An anchor already exists at this t_position')) {
+				actionError = conflict;
+			} else {
+				console.error('Failed to save map snapshot:', err);
+				actionError = `Couldn't save the snapshot for ${moment}. Try again.`;
+			}
+		} finally {
+			snapshotPending = false;
 		}
 	}
 
@@ -801,6 +833,7 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		if (actionInfoTimer) {
 			clearTimeout(actionInfoTimer);
 			actionInfoTimer = null;
