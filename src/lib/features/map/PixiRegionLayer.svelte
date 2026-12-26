@@ -259,13 +259,10 @@
 			return;
 		}
 		actionError = null;
-		// State at the playhead's current value, baked into a new anchor.
-		// Captures faction ownership AS RENDERED right now — same shape
-		// as the baseline anchor commit 3a writes for new maps + migration
-		// 0012 backfilled for legacy maps.
-		// Hoisted out of the try so the catch's friendly UNIQUE-conflict
-		// message can reference tPosition.
-		const tPosition = get(playhead) ?? 0;
+		// With the playhead off, the picture may be from later in the story.
+		// Only the baseline or pre-story history belongs at the start.
+		const t = renderedState?.tPosition ?? 0;
+		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
 		try {
 			const renderedRegionMap = new Map<string, string | null>();
 			if (renderedState) {
