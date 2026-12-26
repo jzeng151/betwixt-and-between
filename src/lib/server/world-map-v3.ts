@@ -579,10 +579,7 @@ export async function createMapAnchor(
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
 		// Note: '-Infinity' sentinel is created by the 0012 backfill, not by
 		// authored writes. App code must never write Infinity/-Infinity here.
-		// t >= 0 is load-bearing: the act-reorder cascade parks anchors at
-		// ANCHOR_PARK_BASE - i (recompute.ts) on the assumption that no
-		// authored t_position is negative — an authored negative t could
-		// collide with a parked row and abort the whole cascade.
+		// Negative dates are reserved for history inherited from deleted acts.
 		error(400, 'tPosition must be a finite number >= 0');
 	}
 	validateAnchorStateShape(input.stateJsonb);
@@ -702,8 +699,9 @@ export async function updateMapAnchor(
 
 	const updates: Record<string, unknown> = {};
 	if ('tPosition' in patch) {
-		// t >= 0: same parking-range invariant as createMapAnchor.
-		if (typeof patch.tPosition !== 'number' || !isFinite(patch.tPosition) || patch.tPosition < 0) {
+		// Allow an inherited snapshot to be saved in place, not backdated.
+		if (typeof patch.tPosition !== 'number' || !isFinite(patch.tPosition) ||
+			(patch.tPosition < 0 && patch.tPosition !== existing.tPosition)) {
 			error(400, 'tPosition must be a finite number >= 0');
 		}
 		updates.tPosition = patch.tPosition;
@@ -1198,17 +1196,7 @@ export async function createMapEvent(
 ): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean }> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
-	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
-		// t >= 0 parity with createMapAnchor's A1 guard (the A1 audit added the
-		// bound to anchor writes but missed events — Codex). Load-bearing: a
-		// paint event's t becomes a synthetic anchor's t_position via
-		// maybeWriteAutoAnchor, and the act-reorder cascade parks anchors at
-		// ANCHOR_PARK_BASE - i (= -1_000_000 - i, recompute.ts). A crafted
-		// negative event t like -1_000_000 would surface as a synthetic anchor
-		// that collides with a parked row on the (world_map_id, t_position)
-		// unique index and abort the whole reorder/delete transaction.
-		error(400, 'tPosition must be a finite number >= 0');
-	}
+	if (!Number.isFinite(input.tPosition)) error(400, 'tPosition must be a finite number');
 	if (!EVENT_KINDS.includes(input.kind)) {
 		error(400, `Unknown event kind: ${input.kind}`);
 	}
@@ -1266,6 +1254,20 @@ export async function createMapEvent(
 		// upstream already restricts to user-owned maps, so this is only a
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		// Redo posts the undone event again. Only the cascade can introduce a
+		// negative date; check the original under the same lock used by a cut.
+		if (input.tPosition < 0) {
+			const payload = sql`${JSON.stringify(input.payloadJsonb)}::jsonb`;
+			const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
+				eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
+				eq(mapEvents.kind, input.kind), sql`${mapEvents.undoneAt} IS NOT NULL`,
+				// Undo adds the current grid dimensions to legacy cell payloads.
+				input.kind === 'paint_cells'
+					? sql`${mapEvents.payloadJsonb}->'cells' = ${payload}->'cells'`
+					: sql`${mapEvents.payloadJsonb} = ${payload}`
+			)).limit(1);
+			if (!original) error(400, 'Only an undone map edit can be replayed before the story starts.');
+		}
 
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;

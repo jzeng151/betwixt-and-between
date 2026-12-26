@@ -4,7 +4,7 @@ import { createTestDb, seedActs, seedTestUser, type TestDb } from '../helpers/te
 import { fillStroke, mkEvent } from '../helpers/map-test-harness.js';
 import { entities, mapAnchors, mapEvents, worldMaps } from '../../src/lib/server/db/schema.js';
 import { projectState, type ProjectionAnchor } from '../../src/lib/features/map/projection.js';
-import { createMapEvent, deleteMapAnchor, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
+import { createMapEvent, deleteMapAnchor, updateMapAnchor, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
 import { GET as getAnchors } from '../../src/routes/api/maps/[id]/anchors/+server.js';
 import { POST as batchPost } from '../../src/routes/api/entities/batch/+server.js';
 import { POST } from '../../src/routes/api/entities/+server.js';
@@ -56,6 +56,30 @@ async function addAct(position: number) {
 }
 
 describe('Map history across act changes', () => {
+	it('allows redo at an undone prehistory date but not new negative dates', async () => {
+		const replay = { kind: 'paint_stroke' as const, tPosition: -1.25, payloadJsonb: fillStroke() };
+		await expect(createMapEvent(db, storyId, worldMapId, replay)).rejects.toMatchObject({ status: 400 });
+		await db.insert(mapEvents).values({ worldMapId, ...replay, undoneAt: new Date() });
+		await expect(createMapEvent(db, storyId, worldMapId, { ...replay, tPosition: -Infinity }))
+			.rejects.toMatchObject({ status: 400 });
+		await createMapEvent(db, storyId, worldMapId, replay);
+		expect((await history()).frame(0).strokes).toHaveLength(1);
+	});
+
+	it('edits a prehistory snapshot in place and deletes it without touching the baseline', async () => {
+		const [snapshot] = await db.insert(mapAnchors).values({
+			worldMapId, tPosition: -1.5, stateJsonb: { cells: [] }
+		}).returning();
+		await expect(updateMapAnchor(db, storyId, worldMapId, snapshot.id, { tPosition: -2 }))
+			.rejects.toMatchObject({ status: 400 });
+		await updateMapAnchor(db, storyId, worldMapId, snapshot.id, {
+			tPosition: -1.5, stateJsonb: { regions: [], artifacts: [], chains: [], cells: [cell(1)] }
+		});
+		expect((await history()).frame(0).cells).toEqual([cell(1)]);
+		await deleteMapAnchor(db, storyId, worldMapId, snapshot.id);
+		expect((await history()).anchors.map((a) => a.tPosition)).toEqual([-Infinity]);
+	});
+
 	it.each(['single', 'batch'])('keeps a saved endpoint erasure with its act on %s append and reorder', async (mode) => {
 		const erased = { ...cell(1), biome: 'unset' };
 		await createMapEvent(db, storyId, worldMapId, paint(2.25, 1));
