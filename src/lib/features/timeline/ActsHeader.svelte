@@ -114,6 +114,10 @@
 		sceneError = null;
 	}
 
+	$effect(() => {
+		if (expandingActId && !acts.some((act) => act.id === expandingActId)) cancelSceneForm();
+	});
+
 	async function saveScenes() {
 		if (!expandingActId || savingScenes) return;
 		const actId = expandingActId;

@@ -367,3 +367,27 @@ it('moves focus from a removed scene to its sibling or parent, not away from oth
 	await entities.load({ fresh: true });
 	expect(add).toHaveFocus();
 });
+
+it('releases a failed scene draft when its act is deleted', async () => {
+	let rows = entries.slice(0, 2);
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'POST') return new Response('Refused', { status: 400 });
+		if (options?.method === 'DELETE') {
+			rows = [entries[1]];
+			return new Response(null, { status: 204 });
+		}
+		return Response.json(url === '/api/entities' ? rows : []);
+	}));
+	const view = await openTimeline();
+	await fireEvent.click(view.getAllByText('Break into scenes')[0]);
+	await fireEvent.input(view.getByRole('textbox'), { target: { value: 'Lost scene' } });
+	await fireEvent.click(view.getByText('Save scenes'));
+	await view.findByRole('alert');
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+	await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+	await waitFor(() => expect(actNames(view.container)).toEqual(['Return']));
+	const next = view.getByText('Break into scenes');
+	expect(next).toBeEnabled();
+	await fireEvent.click(next);
+	expect(view.getByRole('textbox')).toHaveValue('');
+});
