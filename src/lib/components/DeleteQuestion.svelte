@@ -31,8 +31,9 @@
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
 	let moveTo = $state('');
-	const spans = $derived($intervals.filter(i => i.entityId === entity.id || i.startActId === entity.id || i.endActId === entity.id).length);
-	const links = $derived($relationships.filter(r => r.fromId === entity.id || r.toId === entity.id).length);
+	const removed = $derived(new Set(moveTo ? [entity.id] : [entity.id, ...scenes]));
+	const spans = $derived($intervals.filter(i => removed.has(i.entityId) || i.startActId === entity.id || i.endActId === entity.id).length);
+	const links = $derived($relationships.filter(r => removed.has(r.fromId) || removed.has(r.toId)).length);
 
 	// Freeze the choice and membership together, even if another window refreshes the store.
 	function count() {

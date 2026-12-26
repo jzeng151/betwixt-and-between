@@ -95,3 +95,36 @@ it('keeps a moved scene and its failed draft through a 404 and failed refresh', 
 	expect(prose).toHaveValue('Keep the river');
 	expect(editor.getByText('Retry')).toBeVisible();
 });
+
+async function attach(parent: string, name: string) {
+	const [note] = await db.insert(schema.entities).values({ storyId, type: 'Note', name }).returning();
+	await db.insert(schema.relationships).values({ storyId, fromId: note.id, toId: parent, type: 'note_of' });
+	return note.id;
+}
+
+it.each([true, false])('matches actual removed links and intervals when deleting scenes: %s', async deleting => {
+	await attach(act, 'Ledger');
+	await attach(scene, 'Rain');
+	await attach(target, 'Survivor');
+	await db.insert(schema.relationships).values({ storyId, fromId: act, toId: scene, type: 'other' });
+	for (const entityId of [scene, act]) {
+		await db.insert(schema.intervals).values({ storyId, entityId, startActId: target, endActId: target,
+			startPosition: 1, endPosition: 2 });
+	}
+	await Promise.all([entities.load(), relationships.load(), intervals.load()]);
+	const dialog = await openAct();
+	const select = dialog.getByRole('combobox');
+	const counts = () => ['Relationships removed', 'Timeline intervals affected'].map(label =>
+		Number(dialog.getByText(new RegExp(label)).textContent?.match(/\d+/)?.[0]));
+	expect(counts()).toEqual([2, 1]);
+	await fireEvent.change(select, { target: { value: '' } });
+	const cascade = counts();
+	if (!deleting) await fireEvent.change(select, { target: { value: target } });
+	const shown = counts();
+	await fireEvent.click(dialog.getByText('Delete'));
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	const removed = [4 - (await db.select().from(schema.relationships)).length, 2 - (await db.select().from(schema.intervals)).length];
+	expect(removed).toEqual(deleting ? [3, 2] : [2, 1]);
+	expect(shown).toEqual(removed);
+	expect(cascade).toEqual([3, 2]);
+});
