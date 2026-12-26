@@ -325,8 +325,7 @@ function createMapEventsStore() {
 		const poppedRow = popped;
 		// Optimistic: re-add the event to the store NOW (temp id) so the terrain
 		// reappears without waiting for the re-POST (the redo delay QA flagged).
-		// Swapped for the server row on success; on failure remove it and push
-		// the event back onto the redo stack so the user can retry.
+		// A refusal must not block the next edit. Only requeue uncertain failures.
 		const tempId = `temp:${crypto.randomUUID()}`;
 		const optimistic: MapEvent = {
 			...poppedRow,
@@ -336,18 +335,17 @@ function createMapEventsStore() {
 		if (lastLoadedMapId === mapId) {
 			store.update((rows) => [...rows, optimistic].sort(compareEvents));
 		}
-		const rollback = () => {
+		const rollback = (retry: boolean) => {
 			if (lastLoadedMapId === mapId) {
 				store.update((rows) => rows.filter((r) => r.id !== tempId));
 			}
-			if (poppedRow.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration) {
+			if (retry && redoStackForMapId === mapId &&
+				(poppedRow.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)) {
 				redoStore.update((stack) => [...stack, poppedRow]);
 			}
 		};
 
-		// `create` would clear the redo stack on success — we just popped
-		// from it, so the clear is a no-op. Use the raw POST so the
-		// behavior stays explicit.
+		// `create` would clear the remaining redo stack on success.
 		let res: Response;
 		try {
 			res = await storyFetch(`/api/maps/${mapId}/events`, {
@@ -361,12 +359,13 @@ function createMapEventsStore() {
 				})
 			});
 		} catch (err) {
-			rollback();
-			throw err;
+			rollback(true);
+			throw new Error('Check your connection and try again.', { cause: err });
 		}
 		if (!res.ok) {
-			rollback();
-			throw new Error(`Failed to redo: ${await errorMessage(res)}`);
+			const refused = res.status >= 400 && res.status < 500;
+			rollback(!refused);
+			throw new Error(refused ? await errorMessage(res) : 'Try again in a moment.');
 		}
 		// Redo re-POSTs the event, so it can invalidate synthetic anchors too
 		// (codex P2, PR #58) — evict them client-side just like create().
