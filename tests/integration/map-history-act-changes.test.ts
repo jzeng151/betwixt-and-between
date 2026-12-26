@@ -59,6 +59,40 @@ async function addAct(position: number) {
 const left = 9.313225746154785e-10;
 
 describe('Map history across act changes', () => {
+	it('keeps the sole act’s endpoint before new paint on a replacement first act', async () => {
+		await DELETE(request(acts.act2));
+		await DELETE(request(acts.act1));
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: 1, stateJsonb: { cells: [cell(1)] } });
+		await DELETE(request(acts.act0));
+		const idle = await history();
+		expect(idle.anchors[1].tPosition).toBeLessThan(0);
+		await addAct(0);
+		await createMapEvent(db, storyId, worldMapId, { kind: 'paint_stroke', tPosition: 0, payloadJsonb: fillStroke() });
+		const opening = (await history()).frame(0);
+		expect(opening.cells).toEqual([cell(1)]);
+		expect(opening.strokes).toHaveLength(1);
+	});
+
+	it('matches numeric replay for a randomized story with no act edits', async () => {
+		let seed = 138;
+		const dates = [0, left, 0.5, 1, 1 + left, 1.5, 2, 2 + left, 2.5, 3];
+		const strokes = Array.from({ length: 60 }, (_, i) => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return {
+				worldMapId, tPosition: dates[seed % dates.length], kind: 'paint_stroke',
+				createdAt: new Date(1000 * i), payloadJsonb: fillStroke({ brushSize: (i + 1) / 100 })
+			};
+		});
+		await db.insert(mapEvents).values(strokes);
+		const { frame } = await history();
+		strokes.sort((a, b) => a.tPosition - b.tPosition);
+		for (const at of dates) {
+			expect(frame(at).strokes.map((s) => s.brushSize)).toEqual(
+				strokes.filter((s) => s.tPosition <= at).map((s) => s.payloadJsonb.brushSize)
+			);
+		}
+	});
+
 	it('shows a freeform stroke dragged fully left after deleting the first act with a snapshot', async () => {
 		await db.insert(mapAnchors).values({ worldMapId, tPosition: 0.5, stateJsonb: { cells: [cell(1)] } });
 		expect((await DELETE(request(acts.act0))).status).toBe(204);
