@@ -9,11 +9,12 @@ export function saveRegion(
 	regionId: string | null,
 	polygon: number[][] | null,
 	locationId: string | null,
-	color: string
+	color: string,
+	draftId?: string
 ) {
 	if (regionId) return worldMapStore.updateRegion(mapId, regionId, { locationId, color });
 	if (!polygon) throw new Error('Missing region outline');
-	return worldMapStore.createRegion(mapId, { locationId, color, polygon });
+	return worldMapStore.createRegion(mapId, { locationId, color, polygon, draftId });
 }
 
 // Ranges belong to the location, not the polygon. Only shrink ranges containing

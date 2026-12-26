@@ -519,6 +519,21 @@ describe('/api/maps/[id]/regions', () => {
 		userId = _user.id;
 	});
 
+	it('replays a region draft on this map only and refuses a changed outline', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const draftId = crypto.randomUUID();
+		const polygon = [[0, 0], [20, 0], [0, 20]];
+		const create = (shape = polygon) => CREATE_REGION(mkEvent({ params: { id }, body: { draftId, polygon: shape } }));
+		const first = await readJson(await create());
+		expect(await readJson(await create())).toEqual(first);
+		expect(first.id).toBe(draftId);
+		await expect(create([[0, 0], [30, 0], [0, 30]])).rejects.toMatchObject({ status: 409 });
+		const map = await readJson(await mapIdRoute.GET(mkEvent({ params: { id } })));
+		expect(map.regions.map((row: { id: string }) => row.id)).toEqual([draftId]);
+		userId = (await seedTestUser(currentDb)).id;
+		await expect(create()).rejects.toMatchObject({ status: 404 });
+	});
+
 	it('POST creates a region with valid polygon', async () => {
 		const map = await readJson(
 			await CREATE_MAP(mkEvent({ body: { name: 'M' } }))

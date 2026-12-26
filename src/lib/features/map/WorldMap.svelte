@@ -398,6 +398,7 @@
 	let activeMapId = $state<string | null>(null);
 	let showRegionForm = $state(false);
 	let pendingPolygon: number[][] | null = $state(null);
+	let polygonDraftId: string | undefined;
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
 	// drives the PixiPolygonDraw overlay; `pixiDrawSeed` is the right-click
 	// origin point that seeds the first vertex (Variant D, Cartographer's
@@ -1586,6 +1587,7 @@
 
 	function handlePolygonCreated(latLngs: number[][]) {
 		pendingPolygon = latLngs;
+		polygonDraftId = crypto.randomUUID();
 		showRegionForm = true;
 	}
 
@@ -1961,6 +1963,7 @@
 	function resetRegionForm() {
 		showRegionForm = false;
 		pendingPolygon = null;
+		polygonDraftId = undefined;
 		regionFormLocationId = null;
 		regionFormColor = '#e8a838';
 		sceneDraft = null;
@@ -2229,7 +2232,7 @@
 		regionError = '';
 		let saved = false;
 		try {
-			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor);
+			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId);
 			// Retry an interrupted scene save as an edit, never a second polygon.
 			editingRegionId = region.id;
 			saved = true;

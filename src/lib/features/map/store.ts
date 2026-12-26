@@ -239,7 +239,7 @@ function createWorldMapStore() {
 		});
 		if (!res.ok) throw new Error(await errorMessage(res));
 		const created: MapRegion = await res.json();
-		regions.update((all) => [...all, created]);
+		regions.update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 		return created;
 	}
 

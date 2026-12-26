@@ -7,7 +7,7 @@ import { readJson } from '$lib/server/read-json.js';
 import { isSelfIntersecting, isUuid } from '$lib/server/validation.js';
 import { ensurePartOf, lockLocationHierarchy } from '$lib/server/location-hierarchy.js';
 import { fanOutRegionAdd } from '$lib/server/anchor-region-write-through.js';
-import { ensureNeutralFaction } from '$lib/server/world-map-v3.js';
+import { ensureNeutralFaction, readBaselineRegionsForStory } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async (event) => {
@@ -27,7 +27,8 @@ export const POST: RequestHandler = async (event) => {
 	// Slice 2 D1: color is no longer accepted — visual color resolves
 	// through faction_id (defaults to Neutral). The body shape narrows
 	// to { locationId?, polygon }.
-	const { locationId, polygon } = body;
+	const { locationId, polygon, draftId } = body;
+	if (draftId !== undefined && !isUuid(draftId)) error(400, 'Invalid region draft id.');
 
 	if (!Array.isArray(polygon) || polygon.length < 3) {
 		error(400, 'Polygon must have at least 3 vertices');
@@ -91,12 +92,27 @@ export const POST: RequestHandler = async (event) => {
 	// transaction protects the part_of edge from a region "creation"
 	// that fails after the anchor write — if ensurePartOf rejects on
 	// cycle/single-parent, the anchor mutation rolls back.
-	const newRegionId = crypto.randomUUID();
+	const newRegionId = draftId?.toLowerCase() ?? crypto.randomUUID();
 
 	let created: { id: string; mapId: string; locationId: string | null; polygon: number[][] };
 	try {
 		created = await db.transaction(async (tx) => {
 			if (resolvedLocationId) await lockLocationHierarchy(tx, storyId);
+			if (draftId) {
+				// Serialize retries before inspecting the canonical outline. Replaying
+				// fanOutRegionAdd would reset owners on later snapshots to Neutral.
+				const [locked] = await tx.select({ id: worldMaps.id }).from(worldMaps)
+					.where(and(eq(worldMaps.id, map.id), eq(worldMaps.storyId, storyId))).for('update');
+				if (!locked) error(404, 'Map not found');
+				const saved = (await readBaselineRegionsForStory(tx, storyId, map.id))
+					.find((region) => region.id === newRegionId);
+				if (saved) {
+					if (saved.locationId !== resolvedLocationId || JSON.stringify(saved.polygon) !== JSON.stringify(polygon)) {
+						error(409, 'This region was already saved with different details. Reopen it to edit.');
+					}
+					return saved;
+				}
+			}
 			// Slice 2 D1: ensure the user has a Neutral faction before the
 			// region's anchor entry needs to reference one. Idempotent.
 			const neutralFactionId = await ensureNeutralFaction(tx, storyId);

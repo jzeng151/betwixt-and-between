@@ -361,3 +361,35 @@ test('cancel after a refused trim following a successful split keeps both untouc
 		{ id: range, startSceneId: scene }, { startSceneId: end, endSceneId: end }
 	]);
 });
+
+test('retry after a lost region reply saves only one polygon', async ({ page, request }) => {
+	await clearAll(request);
+	const id = await seedMap(request, 'Shoals');
+	const win = await openMap(page);
+	const box = (await win.locator('.pixi-stage canvas').boundingBox())!;
+	await win.getByRole('button', { name: 'Draw region', exact: true }).click();
+	for (const [x, y] of [[0.3, 0.35], [0.65, 0.35], [0.5, 0.7]]) {
+		await page.mouse.click(box.x + x * box.width, box.y + y * box.height);
+	}
+	await page.keyboard.press('Enter');
+	const dialog = win.getByRole('dialog', { name: 'New Region' });
+	const blue = dialog.getByLabel('Color #3b82f6');
+	await blue.click();
+	const url = `/api/maps/${id}/regions`;
+	await page.route(`**${url}`, async (route) => {
+		expect((await route.fetch()).ok()).toBe(true);
+		await route.abort();
+	}, { times: 1 });
+	const first = page.waitForRequest(`**${url}`);
+	await dialog.getByRole('button', { name: 'Save Region' }).click();
+	const draft = (await first).postDataJSON();
+	expect(draft.polygon).toHaveLength(3);
+	await expect(dialog.getByRole('alert')).toContainText(/try again/i);
+	await expect(blue).toHaveClass(/active/);
+	const retry = page.waitForRequest(`**${url}`);
+	await dialog.getByRole('button', { name: 'Save Region' }).click();
+	expect((await retry).postDataJSON()).toEqual(draft);
+	await expect(dialog).toBeHidden();
+	const map = await (await request.get(`/api/maps/${id}`)).json();
+	expect(map.regions.map((r: { polygon: number[][] }) => r.polygon)).toEqual([draft.polygon]);
+});
