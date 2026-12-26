@@ -1,6 +1,6 @@
 import { SvelteMap } from 'svelte/reactivity';
 import { writable } from 'svelte/store';
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import type { Entity } from '$lib/stores/entities.js';
 import { intervals, type Interval } from './intervals-store.js';
 import { positionToStartFKs, positionToEndFKs } from './timeline-helpers.js';
@@ -12,10 +12,11 @@ export function rulerKey({ acts, scenesByActId }: Ruler) {
 	return JSON.stringify(acts.map(act => [act.id, ...(scenesByActId.get(act.id) ?? []).map(scene => scene.id)]));
 }
 
-type Edit = { start?: number; end?: number; acts: Entity[]; stops?: number[] };
+type Edge = { position: number; acts: Entity[]; stops?: number[] };
+type Edit = { start?: Edge; end?: Edge; task?: Promise<boolean> };
 const latest = new SvelteMap<string, Edit>();
-const running = new Map<string, Promise<boolean>>();
-const finishing = new Set<string>();
+// A split holds the lock without a deletion snapshot.
+const finishing = new Map<string, Interval | undefined>();
 export const rangeWarning = writable('');
 
 // An integer end belongs to the preceding act, not the next one.
@@ -24,11 +25,10 @@ function at(acts: Entity[], id: string, fraction: number) {
 	return index < 0 ? NaN : index + fraction;
 }
 
-function project(edit: Edit, acts: Entity[]) {
-	const { start, end } = edit;
+function project({ start, end }: Edit, acts: Entity[]) {
 	return {
-		start: start == null ? undefined : at(acts, edit.acts[Math.floor(start)]?.id, start % 1),
-		end: end == null ? undefined : at(acts, edit.acts[Math.ceil(end) - 1]?.id, end % 1 || 1)
+		start: start && at(acts, start.acts[Math.floor(start.position)]?.id, start.position % 1),
+		end: end && at(acts, end.acts[Math.ceil(end.position) - 1]?.id, end.position % 1 || 1)
 	};
 }
 
@@ -44,21 +44,33 @@ export function preview(iv: Interval, acts: Entity[]) {
 	return { start: iv.startPosition, end: iv.endPosition };
 }
 
-// Split and delete are barriers, not replacements for a waiting edit.
+function clearFailures(id: string) {
+	const story = new URL(window.location.href).searchParams.get('story');
+	const key = JSON.stringify([story, 'PATCH', `/api/intervals/${id}`]).slice(0, -1) + ',';
+	failedWrites.update(list => list.filter(f => typeof f.retryKey !== 'string' || !f.retryKey.startsWith(key)));
+}
+
+// A split follows the waiting changes. Delete supersedes them, not the request already sent.
 export async function finishRange(id: string, read: Snapshot, splitAt?: number) {
 	if (finishing.has(id)) return;
-	finishing.add(id);
-	const { acts } = read();
+	const { acts, intervals: rows } = read();
+	finishing.set(id, splitAt == null ? rows.find(iv => iv.id === id) : undefined);
 	async function finish() {
-		const prior = running.get(id);
-		if (prior && !(await prior)) return;
+		const prior = latest.get(id)?.task;
+		if (prior && !(await prior) && splitAt != null) return;
+		if (splitAt == null || prior) await withRefreshLimit(intervals.load());
 		const current = read();
 		const row = current.intervals.find(iv => iv.id === id);
-		if (row && splitAt == null) return intervals.deleteInterval(id);
-		if (row && splitAt != null) {
-			const point = at(current.acts, acts[Math.floor(splitAt)]?.id, splitAt % 1);
-			if (row.startPosition < point && point < row.endPosition) return intervals.splitIntervalAt(id, point);
+		if (splitAt == null) {
+			const expected = finishing.get(id);
+			if (row && expected && (Object.keys(expected) as (keyof Interval)[]).every(k => row[k] === expected[k])) {
+				await intervals.deleteInterval(id);
+				return clearFailures(id);
+			}
+			return rangeWarning.set('The range changed. Nothing was deleted.');
 		}
+		const point = at(current.acts, acts[Math.floor(splitAt)]?.id, splitAt % 1);
+		if (row && row.startPosition < point && point < row.endPosition) return intervals.splitIntervalAt(id, point);
 		rangeWarning.set('The range changed. Check its dates and try again.');
 		void intervals.load().catch(() => {});
 	}
@@ -67,35 +79,34 @@ export async function finishRange(id: string, read: Snapshot, splitAt?: number) 
 	try { await request; } finally { finishing.delete(id); }
 }
 
-export function saveRange(id: string, change: Edit, read: Snapshot) {
+export function saveRange(id: string, change: { start?: number; end?: number; acts: Entity[]; stops?: number[] }, read: Snapshot) {
 	if (finishing.has(id)) return Promise.resolve(false);
-	const prior = latest.get(id);
-	latest.set(id, { ...(prior && project(prior, change.acts)), ...change });
-	if (!prior) {
-		const request = trackWrite(drain(id, read));
-		running.set(id, request);
-		void request.then(() => { if (running.get(id) === request) running.delete(id); });
-	}
-	return running.get(id)!;
+	const edit = { ...latest.get(id) };
+	if (change.start != null) edit.start = { ...change, position: change.start };
+	if (change.end != null) edit.end = { ...change, position: change.end };
+	latest.set(id, edit);
+	edit.task ??= trackWrite(drain(id, read));
+	return edit.task;
 }
 
-// A merge can extend a range beyond the requested stop. Only keyboard repeats
-// on the same ruler should step on from that new edge, never a pointer edit.
-function continueKeys(sent: Edit, saved: Interval, next: Edit) {
-	if (next === sent || !next.stops || !sent.stops || next.acts !== sent.acts) return;
+// A carried edge is settled. Rebase only keys pressed again on the same ruler.
+function settle(sent: Edit, saved: Interval, next: Edit) {
 	for (const side of ['start', 'end'] as const) {
-		const from = sent[side], to = next[side];
+		const before = sent[side], after = next[side];
+		if (before === after) { delete next[side]; continue; }
+		if (!before?.stops || !after?.stops || before.acts !== after.acts || before.position === saved[`${side}Position`]) continue;
+		const from = before.position, to = after.position;
 		let edge = saved[`${side}Position`];
-		if (from == null || to == null || edge === from) continue;
-		const steps = next.stops.filter(p => p > Math.min(from, to) && p <= Math.max(from, to));
-		const stops = to > from ? next.stops : [...next.stops].reverse();
+		const steps = after.stops.filter(p => p > Math.min(from, to) && p <= Math.max(from, to));
+		const stops = to > from ? after.stops : [...after.stops].reverse();
 		for (const _ of steps) edge = stops.find(p => to > from ? p > edge : p < edge) ?? edge;
-		next[side] = edge;
+		next[side] = { ...after, position: edge };
 	}
+	return next;
 }
 
 async function drain(id: string, read: Snapshot): Promise<boolean> {
-	let order: string | undefined = rulerKey(read());
+	let order = rulerKey(read()), failed = false;
 	try {
 		while (true) {
 			const edit = latest.get(id)!;
@@ -103,9 +114,10 @@ async function drain(id: string, read: Snapshot): Promise<boolean> {
 			const current = rulerKey(snapshot);
 			const changed = order !== current;
 			// A PATCH response may predate a reorder. Its row was protected during the earlier GET.
-			if (changed) {
+			if (changed || failed) {
 				await withRefreshLimit(intervals.load());
 				snapshot = read();
+				if (finishing.get(id)) return false;
 				if (edit !== latest.get(id) || current !== rulerKey(snapshot)) continue;
 			}
 			const { acts, scenesByActId, intervals: rows } = snapshot;
@@ -114,26 +126,31 @@ async function drain(id: string, read: Snapshot): Promise<boolean> {
 			const left = start ?? row?.startPosition ?? NaN;
 			const right = end ?? row?.endPosition ?? NaN;
 			// Never let a reordered edit absorb a previously separate range.
-			const wouldMerge = changed && row && rows.some(other => other.entityId === row.entityId &&
+			const wouldMerge = row && rows.some(other => other.entityId === row.entityId &&
 				(row.endPosition <= other.startPosition || other.endPosition <= row.startPosition) &&
 				left < other.endPosition && other.startPosition < right);
-			if (!row || !(left < right) || wouldMerge) {
+			if (!row || !(left < right) || (changed && wouldMerge)) {
 				rangeWarning.set('The range changed. The last edit was not applied. Check its dates and try again.');
 				if (!changed) void intervals.load().catch(() => {});
 				return false;
 			}
 			order = current;
+			failed = false;
 			try {
-				const saved = await intervals.updateInterval(id, {
+				const patch = {
 					...(start != null && positionToStartFKs(start, acts, scenesByActId)),
 					...(end != null && positionToEndFKs(end, acts, scenesByActId))
-				});
-				continueKeys(edit, saved, latest.get(id)!);
+				};
+				const saved = await intervals.updateInterval(id, patch);
+				clearFailures(id);
+				// Only the writer's own unmerged change is covered by the original confirmation.
+				if (finishing.get(id) && !wouldMerge) finishing.set(id, { ...row, ...patch, updatedAt: saved.updatedAt });
+				if (latest.get(id) !== edit) latest.set(id, settle(edit, saved, { ...latest.get(id) }));
 			} catch {
-				order = undefined; // Check that the range survived before sending a waiting edit.
-				if (latest.get(id) === edit) rangeWarning.set('Could not save the range. Check its dates and try again.');
+				failed = true; // Check that the range survived before sending a waiting edit.
+				if (!finishing.get(id) && latest.get(id) === edit) rangeWarning.set('Could not save the range. Check its dates and try again.');
 			}
-			if (latest.get(id) === edit) return order !== undefined;
+			if (finishing.get(id) || latest.get(id) === edit) return !failed;
 		}
 	} catch {
 		rangeWarning.set('Could not check the changed range. Refresh the timeline before trying again.');

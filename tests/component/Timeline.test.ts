@@ -538,7 +538,7 @@ it('reloads ranges when Story Player discovers Prologue and deletes only the nam
 	await view.findByRole('button', { name: 'Storm · Setup' });
 	await removeSetup();
 	expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Storm · Setup'));
-	expect(deleted).toEqual(['/api/intervals/in-setup']);
+	await waitFor(() => expect(deleted).toEqual(['/api/intervals/in-setup']));
 });
 
 it('removes old range controls and their menu until the saved reorder has fresh ranges', async () => {

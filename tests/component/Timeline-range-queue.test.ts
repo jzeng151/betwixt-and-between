@@ -1,5 +1,5 @@
 import { Blob } from 'node:buffer';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { entities as entityStore } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -9,7 +9,8 @@ import { entities, intervals } from '$lib/server/db/schema.js';
 import { GET as listEntities } from '../../src/routes/api/entities/+server.js';
 import { PATCH as moveAct } from '../../src/routes/api/entities/[id]/+server.js';
 import { GET as listRanges } from '../../src/routes/api/intervals/+server.js';
-import { PATCH as resize } from '../../src/routes/api/intervals/[id]/+server.js';
+import { PATCH as resize, DELETE as remove } from '../../src/routes/api/intervals/[id]/+server.js';
+import { POST as split } from '../../src/routes/api/intervals/[id]/split/+server.js';
 
 vi.mock('$lib/components/EntityDetail.svelte', () => ({ pendingEditMode: new Set() }));
 
@@ -86,6 +87,135 @@ it.each([false, true])('keeps both ranges after reordering between keyboard save
 	expect(edits[1]).toMatchObject({ endActId: b.id });
 }, 30_000);
 
+async function ellieRanges(refuse = false, scenes = false) {
+	vi.stubGlobal('Blob', Blob);
+	const db = await createTestDb();
+	const user = await seedTestUser(db);
+	const storyId = user.id;
+	const [act, ellie] = await db.insert(entities).values([
+		{ storyId, name: 'Return', type: 'Act', position: 0 }, { storyId, name: 'Ellie', type: 'Character' }
+	]).returning();
+	if (scenes) await db.insert(entities).values(['Before', 'After'].map((name, position) => ({
+		storyId, name, position, parentId: act.id, type: 'Scene' as const
+	})));
+	const base = { storyId, entityId: ellie.id, startActId: act.id, endActId: act.id };
+	const [part, sibling] = await db.insert(intervals).values([
+		{ ...base, startPosition: 0, endPosition: 0.4 }, { ...base, startPosition: 0.55, endPosition: 0.9 }
+	]).returning();
+	const first = gate(), last = gate(), started = gate();
+	const edits: { startPosition?: number; endPosition?: number }[] = [];
+	const writes: string[] = [];
+	const url = new URL(`/api/intervals/${part.id}`, 'http://localhost');
+	const event = (init?: RequestInit) => ({ url, locals: { user, db }, params: { id: part.id },
+		request: new Request(url, init) }) as never;
+	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+		if (path === '/api/entities') return listEntities(event());
+		if (path === '/api/intervals') return listRanges(event());
+		writes.push(init?.method ?? 'GET');
+		if (path === `${url.pathname}/split`) return split(event(init));
+		expect(path).toBe(url.pathname);
+		if (init?.method === 'DELETE') return remove(event(init));
+		edits.push(JSON.parse(String(init?.body)));
+		if (edits.length === 1) {
+			const reply = refuse ? new Response(null, { status: 409 }) : await resize(event(init));
+			started.release();
+			await first.wait;
+			return reply;
+		}
+		await last.wait;
+		return resize(event(init));
+	});
+	const view = render(Timeline);
+	const end = await view.findByRole('slider', { name: /Interval end: .*first 40%/ });
+	return { view, end, edits, writes, first, last, started, part, sibling,
+		rows: () => db.select().from(intervals).orderBy(intervals.startPosition),
+		external: (startPosition = 0.2) => resize(event({ method: 'PATCH', body: JSON.stringify({ startPosition }) })) };
+}
+
+async function drag(edge: Element, clientX: number) {
+	await fireEvent.pointerDown(edge, { pointerId: 1, button: 0 });
+	await fireEvent.pointerMove(window, { pointerId: 1, clientX });
+	await fireEvent.pointerUp(window, { pointerId: 1 });
+}
+
+it.each(['mouse', 'keyboard', 'refusal', 'refusal before merge'])('keeps the merged end while saving a later start: %s', async kind => {
+	const refused = kind.startsWith('refusal');
+	const goal = kind === 'refusal' ? 0.5 : 0.7;
+	const { view, end, edits, first, last, started, rows } = await ellieRanges(refused);
+	await drag(end, goal * 600);
+	await started.wait;
+	const start = view.getByRole('slider', { name: /Interval start: .*first 40%/ });
+	if (kind === 'keyboard') await fireEvent.keyDown(start, { key: 'ArrowRight' });
+	else await drag(start, 60);
+	first.release();
+	try {
+		await waitFor(() => expect(edits).toHaveLength(2));
+		expect(end).toHaveAttribute('aria-valuenow', refused ? String(goal) : '0.9');
+	} finally { last.release(); }
+	await flushPendingWrites();
+	expect(edits.map(e => [e.startPosition, e.endPosition])).toEqual([
+		[undefined, goal], [0.1, refused ? goal : undefined]
+	]);
+	const current = await rows();
+	expect(current[0]).toMatchObject({ startPosition: 0.1, endPosition: kind === 'refusal' ? 0.5 : 0.9 });
+	expect(end).toHaveAttribute('aria-valuenow', String(current[0].endPosition));
+}, 30_000);
+
+async function confirmDelete(bar: Element, label = 'first 40% of Return') {
+	const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+	await fireEvent.contextMenu(bar);
+	await fireEvent.click(screen.getByRole('menuitem', { name: /Delete range/ }));
+	expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(label));
+}
+
+it.each(['same window', 'second window', 'refusal', 'running merge', 'external edit'])(
+	'deletes only the range the writer confirmed: %s', async kind => {
+	const { view, end, first, last, started, sibling, part, rows, writes, external } = await ellieRanges(kind === 'refusal');
+	const target = kind === 'second window' ? render(Timeline) : view;
+	const bar = await waitFor(() => {
+		const b = target.container.querySelector(`[data-interval-id="${part.id}"] .bar-activate`);
+		expect(b).toBeTruthy();
+		return b!;
+	});
+	if (kind === 'running merge') await drag(end, 420);
+	else for (let i = 0; i < 3; i++) await fireEvent.keyDown(end, { key: 'ArrowRight' });
+	await started.wait;
+	await confirmDelete(bar);
+	if (kind === 'external edit') expect((await external()).ok).toBe(true);
+	first.release();
+	last.release();
+	await flushPendingWrites();
+	const current = await rows();
+	if (kind === 'running merge' || kind === 'external edit') {
+		expect(current[0]).toMatchObject({ id: part.id, endPosition: kind === 'running merge' ? 0.9 : 0.5 });
+		expect(writes).toEqual(['PATCH']);
+		expect(await view.findByRole('alert')).toHaveTextContent('The range changed. Nothing was deleted.');
+		expect(end).toHaveAttribute('aria-valuenow', String(current[0].endPosition));
+		if (kind === 'running merge') {
+			await confirmDelete(bar, 'first 90% of Return');
+			await flushPendingWrites();
+			expect(await rows()).toEqual([]);
+		}
+	} else {
+		expect(current).toMatchObject([{ id: sibling.id, startPosition: 0.55, endPosition: 0.9 }]);
+		expect(writes).toEqual(['PATCH', 'DELETE']);
+	}
+}, 30_000);
+
+it.each([true, false])('splits a merged range only while the point is still inside: %s', async inside => {
+	const { view, end, first, started, writes, rows, external } = await ellieRanges(false, true);
+	await drag(end, 420);
+	await started.wait;
+	await fireEvent.click(view.container.querySelector('.hairline-hit')!);
+	if (!inside) expect((await external(0.6)).ok).toBe(true);
+	first.release();
+	await flushPendingWrites();
+	expect(writes).toEqual(inside ? ['PATCH', 'POST'] : ['PATCH']);
+	expect((await rows()).map(row => [row.startPosition, row.endPosition])).toEqual(
+		inside ? [[0, 0.5], [0.5, 0.9]] : [[0.6, 0.9]]
+	);
+}, 30_000);
+
 const acts = [
 	{ id: 'a', type: 'Act', name: 'Setup', position: 0 },
 	{ id: 'b', type: 'Act', name: 'Return', position: 1 },
@@ -158,7 +288,7 @@ it.each(['refused', 'cut off'])('still saves the last key after the first respon
 	expect(writes).toEqual([1.9, 1.6]);
 });
 
-it.each(['split', 'delete'])('waits for the last key before a %s', async kind => {
+it.each(['split', 'delete'])('keeps the last key before split but drops it before delete: %s', async kind => {
 	const { first, last, writes } = holdFirst(kind);
 	const view = await shrink();
 	if (kind === 'split') await fireEvent.click(view.container.querySelector('.hairline-hit')!);
@@ -170,7 +300,7 @@ it.each(['split', 'delete'])('waits for the last key before a %s', async kind =>
 	first.release();
 	last.release();
 	await flushPendingWrites();
-	expect(writes).toEqual([1.9, 1.6, kind === 'split' ? 1.5 : 'DELETE']);
+	expect(writes).toEqual(kind === 'split' ? [1.9, 1.6, 1.5] : [1.9, 'DELETE']);
 });
 
 it.each(['act', 'range'])('drops a waiting resize and split for a missing %s and explains the reload', async kind => {
