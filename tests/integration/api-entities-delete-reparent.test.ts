@@ -28,6 +28,8 @@ let userId: string;
 
 // vi.mock removed — routes now read event.locals.db (T8b S5' A1)
 
+const { POST } = await import('../../src/routes/api/entities/+server.js');
+const { POST: batchPost } = await import('../../src/routes/api/entities/batch/+server.js');
 const idRoute = await import('../../src/routes/api/entities/[id]/+server.js');
 
 function mkEvent(overrides: { url?: URL; params?: Record<string, string>; body?: unknown } = {}): any {
@@ -306,13 +308,47 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		currentDb.select().from(intervals).orderBy(intervals.id)
 	]);
 
-	for (const action of ['move scene', 'move scenes on act deletion']) {
-		async function move(sceneId: string, position = 0) {
+	for (const action of ['move scene', 'move scenes on act deletion', 'create scene', 'batch create']) {
+		async function insert(sceneId: string, position = 0) {
+			const body = { type: 'Scene', name: 'New', parentId: acts.act0, position };
+			if (action === 'create scene') return POST(mkEvent({ body }));
+			if (action === 'batch create') return batchPost(mkEvent({ body: { entities: [body, { type: 'Note', name: 'Side note' }] } }));
 			if (action === 'move scene') {
 				return idRoute.PATCH(mkEvent({ params: { id: sceneId }, body: { parentId: acts.act0, position } }));
 			}
 			const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
 			return idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }));
+		}
+
+		it(`${action}: rejects equal dates with different anchors even after an earlier overlap`, async () => {
+			const s = await scene(acts.act0, 'S', 0);
+			const t = await scene(acts.act0, 'T', 1);
+			await scene(acts.act0, 'V', 2);
+			const u = await scene(acts.act1, 'U', 0);
+			const range = await writeInterval(currentDb, {
+				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: s, endSceneId: t
+			}, userId);
+			await timeline.splitInterval(currentDb, range.id, 1 / 3, userId);
+			await idRoute.DELETE(mkEvent({ params: { id: s } }));
+			const before = await snapshot();
+			expect(before[1].map(row => row.endPosition).sort()).toEqual([1 / 3, 1 / 2]);
+			await expect(insert(u, 1)).rejects.toMatchObject({ status: 409 });
+			expect(await snapshot()).toEqual(before);
+		});
+		if (action === 'create scene' || action === 'batch create') {
+			it(`${action}: keeps the original last scene covered once when appending`, async () => {
+				await scene(acts.act0, 'First', 0);
+				const last = await scene(acts.act0, 'Last', 1);
+				const span = await writeInterval(currentDb, {
+					entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: last
+				}, userId);
+				await currentDb.insert(intervals).values({ ...span, id: crypto.randomUUID() });
+				expect((await insert(last, 2)).status).toBe(201);
+				expect(await currentDb.select().from(intervals)).toMatchObject([{
+					startSceneId: last, endSceneId: last, startPosition: 1 / 3, endPosition: 2 / 3
+				}]);
+			});
+			continue;
 		}
 
 		async function seedMove() {
@@ -336,25 +372,9 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			expect(before[1]).toContainEqual(expect.objectContaining({
 				startPosition: 0.5, endPosition: 1, startSceneId: null, endSceneId: null
 			}));
-			await expect(move(moving.startSceneId!, 1)).rejects.toMatchObject({
+			await expect(insert(moving.startSceneId!, 1)).rejects.toMatchObject({
 				status: 409, body: { message: expect.stringMatching(/overlap/i) }
 			});
-			expect(await snapshot()).toEqual(before);
-		});
-
-		it(`${action}: rejects equal dates with different anchors even after an earlier overlap`, async () => {
-			const s = await scene(acts.act0, 'S', 0);
-			const t = await scene(acts.act0, 'T', 1);
-			await scene(acts.act0, 'V', 2);
-			const u = await scene(acts.act1, 'U', 0);
-			const range = await writeInterval(currentDb, {
-				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: s, endSceneId: t
-			}, userId);
-			await timeline.splitInterval(currentDb, range.id, 1 / 3, userId);
-			await idRoute.DELETE(mkEvent({ params: { id: s } }));
-			const before = await snapshot();
-			expect(before[1].map(row => row.endPosition).sort()).toEqual([1 / 3, 1 / 2]);
-			await expect(move(u, 1)).rejects.toMatchObject({ status: 409 });
 			expect(await snapshot()).toEqual(before);
 		});
 
@@ -363,7 +383,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 			const copy = crypto.randomUUID();
 			await currentDb.insert(intervals).values({ ...moved, id: copy });
 			const other = await writeInterval(currentDb, { entityId: ellie, startActId: acts.act2, endActId: acts.act2 }, userId);
-			await move(moved.startSceneId!);
+			await insert(moved.startSceneId!);
 			const rows = await currentDb.select().from(intervals).orderBy(intervals.startPosition);
 			expect(rows).toMatchObject([
 				{ startSceneId: moved.startSceneId, endSceneId: moved.endSceneId, startPosition: 0, endPosition: 1 },
@@ -377,12 +397,95 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 				entityId: ellie, startActId: acts.act0, endActId: acts.act0, startPosition: 0.25, endPosition: 0.75
 			}, userId);
 			const before = await snapshot();
-			await expect(move(moved.startSceneId!)).rejects.toMatchObject({
+			await expect(insert(moved.startSceneId!)).rejects.toMatchObject({
 				status: 409, body: { message: expect.stringMatching(/overlap/i) }
 			});
 			expect(await snapshot()).toEqual(before);
 		});
 	}
+
+	it('keeps every span on its original scenes through seeded edits', async () => {
+		// Use an independent list model. Each covered scene has its own span for
+		// the same character, so losing or joining adjacent spans is observable.
+		let seed = 137;
+		function index(length: number) {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return Math.floor((seed / 2 ** 32) * length);
+		}
+		const model = Object.values(acts).map(id => ({ id, scenes: [] as string[] }));
+		const spans = new Map<string, string>();
+		for (const act of model) {
+			const first = await scene(act.id, 'First', 0);
+			const last = await scene(act.id, 'Last', 1);
+			act.scenes.push(first, last);
+			for (const id of act.scenes) {
+				const span = await writeInterval(currentDb, {
+					entityId: ellie, startActId: act.id, endActId: act.id,
+					...(id === first ? { endSceneId: id } : { startSceneId: id })
+				}, userId);
+				spans.set(id, span.id);
+			}
+		}
+
+		async function verify(step: string) {
+			const [rows, ranges] = await snapshot();
+			const actual = rows.filter(r => r.type === 'Scene').sort((a, b) => a.position! - b.position!);
+			expect(ranges.map(r => r.id).sort(), step).toEqual([...spans.values()].sort());
+			expect(new Set(ranges.map(r => `${r.startPosition}:${r.endPosition}`)).size, step).toBe(ranges.length);
+			for (const [i, act] of model.entries()) {
+				expect(actual.filter(s => s.parentId === act.id).map(s => s.id), step).toEqual(act.scenes);
+				for (const [j, id] of act.scenes.entries()) {
+					if (!spans.has(id)) continue;
+					const range = ranges.find(r => r.id === spans.get(id))!;
+					expect(range.startPosition, step).toBeCloseTo(i + j / act.scenes.length, 10);
+					expect(range.endPosition, step).toBeCloseTo(i + (j + 1) / act.scenes.length, 10);
+				}
+			}
+		}
+
+		for (let round = 0; round < 8; round++) {
+			const actions = ['create', 'batch', 'move', 'delete', 'reparent', 'move', 'delete'];
+			while (actions.length) {
+				const removable = model.flatMap(act => act.scenes.filter(id => !spans.has(id)));
+				const allowed = actions.filter(a => a !== 'delete' || removable.length);
+				const action = allowed[index(allowed.length)];
+				actions.splice(actions.indexOf(action), 1);
+				const populated = model.filter(a => a.scenes.length);
+				const source = populated[index(populated.length)];
+				const targets = model.filter(a => action !== 'reparent' || a !== source);
+				const target = targets[index(targets.length)];
+				const position = index(target.scenes.length + 1);
+				const body = { type: 'Scene', name: 'New', parentId: target.id, position };
+				if (action === 'create') {
+					const row = await (await POST(mkEvent({ body }))).json();
+					target.scenes.splice(position, 0, row.id);
+				} else if (action === 'batch') {
+					const response = await batchPost(mkEvent({ body: { entities: [body, { ...body, position: position + 1 }] } }));
+					const [a, b] = await response.json();
+					target.scenes.splice(position, 0, a.id, b.id);
+				} else if (action === 'move') {
+					const [id] = source.scenes.splice(index(source.scenes.length), 1);
+					await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: target.id, position } }));
+					target.scenes.splice(position, 0, id);
+				} else if (action === 'delete') {
+					const id = removable[index(removable.length)];
+					await idRoute.DELETE(mkEvent({ params: { id } }));
+					const list = model.find(a => a.scenes.includes(id))!.scenes;
+					list.splice(list.indexOf(id), 1);
+				} else {
+					const url = new URL(`http://localhost/api/entities/${source.id}?moveScenesTo=${target.id}`);
+					url.searchParams.set('expectedSceneIds', source.scenes.join(','));
+					await idRoute.DELETE(mkEvent({ params: { id: source.id }, url }));
+					target.scenes.push(...source.scenes);
+					model.splice(model.indexOf(source), 1);
+					await verify(`${round}: reparent`);
+					const act = await (await POST(mkEvent({ body: { type: 'Act', name: 'Next' } }))).json();
+					model.push({ id: act.id, scenes: [] });
+				}
+				await verify(`${round}: ${action}`);
+			}
+		}
+	}, 30000);
 
 	it('rejects a within-act reorder that would cover another range for the same character', async () => {
 		const [scene] = await currentDb.insert(entities).values([
