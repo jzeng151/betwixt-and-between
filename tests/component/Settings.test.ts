@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import Settings from '$lib/components/apps/Settings.svelte';
 import { versionError, PreferencesMigrationError, __setStorageForTesting, __reloadFromStorageForTesting } from '$lib/os/preferences-store.js';
-import { __resetSyncForTesting, __setFetchForTesting, hydratePreferences } from '$lib/os/preferences-sync.js';
+import { __resetSyncForTesting, __setFetchForTesting, hydratePreferences, applyPreferencePatch, flushPendingPreferences } from '$lib/os/preferences-sync.js';
 
 vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
 
@@ -35,6 +35,28 @@ it('warns when the saved settings could not be upgraded', () => {
   versionError.set(new PreferencesMigrationError());
   const ui = render(Settings);
   expect(ui.getByRole('alert')).toHaveTextContent(/update the app and reload/i);
+});
+
+it('explains a paused profile save and lets the writer retry it in Settings', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
+  let profileId = 'original';
+  const saved: string[] = [];
+  __setFetchForTesting(async (_, init) => {
+    if (init?.method !== 'PATCH') return Response.json({ data: {}, version: 1, profileId });
+    if (profileId !== 'original') return Response.json({ message: 'stale version' }, { status: 409 });
+    saved.push(JSON.parse(String(init.body)).profileId);
+    return Response.json({ version: 2 });
+  });
+  await hydratePreferences();
+  const ui = render(Settings);
+  applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+  profileId = 'other';
+  await expect(flushPendingPreferences()).rejects.toThrow(/profile/);
+  expect(ui.getByRole('alert')).toHaveTextContent(/kept in this tab/i);
+  profileId = 'original';
+  await fireEvent.click(ui.getByRole('button', { name: /retry save/i }));
+  await vi.waitFor(() => expect(ui.queryByRole('alert')).not.toBeInTheDocument());
+  expect(saved).toEqual(['original']);
 });
 
 it('fetches profiles once per active ID, even when the list reflects another tab', async () => {

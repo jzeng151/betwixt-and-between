@@ -8,6 +8,8 @@
   import { preferences, setPreference, getCacheError, versionError } from '$lib/os/preferences-store.js';
   import {
     applyPreferencePatch,
+    profileConflict,
+    flushPendingPreferences,
     switchProfile,
     createProfile,
     preferencesProfileId,
@@ -136,6 +138,17 @@
     } catch (e) {
       if (request !== profileRequest) return;
       profilesError = e instanceof Error ? e.message : 'failed to load profiles';
+    }
+  }
+
+  async function retryProfileSave() {
+    busy = true;
+    try {
+      await flushPendingPreferences();
+    } catch (e) {
+      profileConflict.set(e instanceof Error ? e.message : 'Could not save settings. Try again.');
+    } finally {
+      busy = false;
     }
   }
 
@@ -347,6 +360,10 @@
     <button class="sidebar-item" class:active={activeSection === 'export'} disabled={busy} onclick={() => (activeSection = 'export')}>Export</button>
   </nav>
   <div class="panel">
+    {#if $profileConflict}
+      <p class="inline-error" role="alert">{$profileConflict}</p>
+      <button type="button" disabled={busy} onclick={retryProfileSave}>Retry save</button>
+    {/if}
     {#if $versionError}
       <p class="inline-error" role="alert">{$versionError.message}</p>
     {/if}

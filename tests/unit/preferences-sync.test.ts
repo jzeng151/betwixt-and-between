@@ -748,6 +748,40 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 	// behaviour under test (it was a no-op while `switching` was set first).
 	beforeEach(() => __setDebounceForTesting(100_000));
 
+	it.each(['stale version', 'active profile changed'])('holds a %s edit until the original profile returns', async (message) => {
+		let active = PROFILE_A;
+		let startRecovery!: () => void, finishRecovery!: () => void;
+		const started = new Promise<void>((resolve) => { startRecovery = resolve; });
+		const gate = new Promise<void>((resolve) => { finishRecovery = resolve; });
+		mockFetch(async ({ method, index }) => {
+			if (method === 'PATCH') return index === 1 ? fakeRes(409, { message }) : fakeRes(200, { version: 3 });
+			if (index === 2) {
+				startRecovery();
+				await gate;
+			}
+			return fakeRes(200, { data: {}, version: index ? 2 : 1, profileId: active, userId: 'own' });
+		});
+		await hydratePreferences();
+		applyPreset(get(preferences).appearance, { theme: 'light', accentColor: '#abcdef' });
+		applyPreferencePatch({ set: { appearance: { entityTypeColors: { Character: '#123456' } } } });
+		const saving = flushPendingPreferences();
+		await started;
+		active = PROFILE_B;
+		finishRecovery();
+		const result = await saving.catch((error) => error);
+		expect(calls.filter((c) => c.method === 'PATCH').map((c) => c.body.profileId)).toEqual([PROFILE_A]);
+		expect(result).toHaveProperty('message', expect.stringMatching(/profile.*kept.*tab/i));
+		expect(get(preferences).appearance.entityTypeColors?.Character).toBe('#123456');
+		active = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, version: 2, set: { appearance: {
+				theme: 'light', accentColor: '#abcdef', entityTypeColors: { Character: '#123456' }
+			} }
+		} });
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 	it('switchProfile flushes the pending edit to the current profile before activating', async () => {
 		mockFetch((c) => {
 			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: PROFILE_A });
@@ -812,9 +846,7 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		expect(patches.at(-1)?.body.set.appearance.theme).toBe('light');
 	});
 
-	// codex PR #69: a profile-change 409 (active profile changed under us) must
-	// DROP the old-profile patch, not requeue + replay it onto the new profile.
-	it('drops a pending patch on a profile-change 409 instead of replaying it', async () => {
+	it('holds a pending patch on a profile-change 409 instead of replaying it', async () => {
 		let activeProfile = PROFILE_A;
 		mockFetch((c) => {
 			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
@@ -826,23 +858,20 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		activeProfile = PROFILE_B; // server reports a different active profile on re-hydrate
 
 		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
-		await __flushForTesting(); // PATCH → 409 profile-change → drop + re-hydrate
+		await __flushForTesting(); // PATCH → 409 profile-change → pause
 
 		const patchesBefore = calls.filter((c) => c.method === 'PATCH').length;
 		await __flushForTesting();
-		// Nothing pending to replay — the old-profile edit was dropped, not re-sent.
+		// A background flush must not replay the old edit.
 		expect(calls.filter((c) => c.method === 'PATCH').length).toBe(patchesBefore);
-		// Sign-out must report the rejected edit even though the queue is empty.
+		// Account must report the unsaved edit.
 		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
 		expect(get(failedWrites)[0].message).toContain('another tab switched profiles');
 		failedWrites.set([]);
 		await expect(flushPendingWrites()).resolves.toBeUndefined();
 	});
 
-	// codex PR #69: a profile-change 409 must drop the WHOLE pending queue, not just
-	// the drained patch — a second edit queued during the in-flight PATCH was also
-	// authored against the old profile and would otherwise replay onto the new one.
-	it('drops the whole pending queue on a profile-change 409', async () => {
+	it('holds the whole pending queue on a profile-change 409', async () => {
 		let releasePatch!: () => void;
 		const gate = new Promise<void>((r) => (releasePatch = r));
 		let activeProfile = PROFILE_A;
@@ -863,10 +892,10 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
 		activeProfile = PROFILE_B; // the re-hydrate will report the new active profile
 
-		releasePatch(); // patch1 → 409 profile-change → clears the whole queue, re-hydrates
+		releasePatch(); // patch1 → 409 profile-change → pauses the whole queue
 		await new Promise((r) => setTimeout(r, 0));
 		await __flushForTesting();
-		// The queued second edit was dropped — never replayed onto PROFILE_B.
+		// The queued second edit was not replayed onto PROFILE_B.
 		expect(
 			calls.filter((c) => c.method === 'PATCH' && c.body?.set?.appearance?.accentColor === '#abcdef')
 		).toHaveLength(0);
