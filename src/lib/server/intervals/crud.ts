@@ -18,7 +18,7 @@
  *
  *   2. updateInterval(db, id, patch, storyId)
  *      Chokepoint for UPDATE. Same validation surface as writeInterval plus
- *      same-entity overlap → union merge with absorbed-row reporting.
+ *      new same-entity overlap → union merge with absorbed-row reporting.
  *
  *   3. splitInterval(db, id, atPosition, storyId)
  *      Split a multi-act interval at an internal position. Resolves FKs from
@@ -30,7 +30,7 @@
  *      both the old and new parent acts.
  */
 
-import { sql, eq, and, isNull } from 'drizzle-orm';
+import { sql, eq, and, isNull, ne, or } from 'drizzle-orm';
 import { entities, intervals } from '../db/schema.js';
 import {
 	POSITION_EPSILON,
@@ -42,6 +42,8 @@ import { validateFKTypes } from './polymorphic-fk.js';
 import { assertNoOverlap } from './invariants.js';
 import {
 	computeIntervalPositions,
+	chunked,
+	BULK_UPDATE_CHUNK,
 	recomputeIntervalsForAct,
 	sceneIndexOf
 } from './recompute.js';
@@ -197,18 +199,17 @@ export async function updateInterval(
 		}
 	}
 
-	// Same-entity overlap → merge into the union range (UX request: dragging
-	// the right edge of one bar past the left edge of another for the same
-	// character/event should join them rather than throwing). Adjacent
-	// intervals (touching at a boundary) do NOT trigger merge; the half-open
-	// `[a1, a2) ∩ [b1, b2) ≠ ∅` rule keeps boundary touch as no-overlap.
+	// A structural edit can leave two spans on the same dates. Only merge
+	// neighbors the writer newly crosses, not ones already overlapping.
 	const sameEntity = await db
 		.select()
 		.from(intervals)
 		.where(and(eq(intervals.entityId, merged.entityId), eq(intervals.storyId, storyId)));
 	const overlappers = sameEntity.filter(
 		(row) =>
-			row.id !== id &&
+			row.id !== existing.id &&
+			(row.entityId !== existing.entityId ||
+				existing.endPosition <= row.startPosition || row.endPosition <= existing.startPosition) &&
 			derived.startPosition < row.endPosition &&
 			row.startPosition < derived.endPosition
 	);
@@ -278,7 +279,7 @@ export async function updateInterval(
 			startPosition: unionStart,
 			endPosition: unionEnd,
 		})
-		.where(and(eq(intervals.id, id), eq(intervals.storyId, storyId)))
+		.where(and(eq(intervals.id, existing.id), eq(intervals.storyId, storyId)))
 		.returning();
 	return { updated, absorbed };
 }
@@ -389,28 +390,66 @@ export async function splitInterval(
 // =============================================================================
 
 /**
- * Reparent a Scene to a different Act, optionally specifying its new sibling
- * position. Updates intervals anchored to that scene to point at the new
- * parent act (P2-3 from the eng review's outside voice — without this fix,
- * scene-anchored intervals carry stale start_act_id / end_act_id after the
- * scene's parent_id changes).
- *
- * Behavior:
- *   1. Validate target is an Act. (NOTE: there is no same-parent/same-position
- *      no-op guard — a same-act call still bumps siblings at position >=
- *      newPosition. The route only calls this when parentId actually changes,
- *      so the case is unreachable from the API; other callers beware.)
- *   2. Bump siblings in the target act at position >= newPosition by +1
- *      (cascade — see CONSIDERATIONS D18 generalized cascade primitive).
- *   3. Update scene's parent_id and position.
- *   4. Update intervals.start_act_id / end_act_id for any interval anchored
- *      to this scene (start_scene_id = sceneId or end_scene_id = sceneId).
- *   5. Recompute intervals for BOTH the old and new parent acts (composition
- *      changed in both — m may differ, scene boundaries shift).
- *
- * Atomicity caveat: see writeInterval's note. T1's sync refactor will wrap
- * this in db.transaction(...).
+ * Clients send a list index, not a stored position. Number the other siblings
+ * in timeline order, leaving a slot for the incoming row. A null index appends
+ * (or simply closes gaps after a departure). Only rewrite changed siblings.
  */
+export async function reserveTimelineSlot(
+	db: Db, storyId: string, parentId: string | null, index: number | null, movingId?: string
+) {
+	const siblings = await db.select({ id: entities.id, position: entities.position }).from(entities)
+		.where(and(
+			eq(entities.storyId, storyId),
+			eq(entities.type, parentId === null ? 'Act' : 'Scene'),
+			parentId === null ? isNull(entities.parentId) : eq(entities.parentId, parentId),
+			movingId ? ne(entities.id, movingId) : undefined
+		)).orderBy(entities.position, entities.createdAt, entities.id);
+	const count = siblings.length;
+	const position = Math.max(0, Math.min(index ?? count, count));
+	const changes = siblings.flatMap((row, i) => {
+		const next = i < position ? i : i + 1;
+		return row.position === next ? [] : [sql`(${row.id}::uuid, ${next}::integer)`];
+	});
+	for (const values of chunked(changes, BULK_UPDATE_CHUNK)) {
+		await db.execute(sql`
+			UPDATE ${entities} SET position = sibling.pos
+			FROM (VALUES ${sql.join(values, sql`, `)}) AS sibling(id, pos)
+			WHERE ${entities.id} = sibling.id AND ${entities.storyId} = ${storyId}
+		`);
+	}
+	return { position, count, renumbered: changes.length > 0 };
+}
+
+/** Move an endpoint inward before SET NULL freezes its old fraction. When
+ * no other scene is covered, keep the existing frozen-span behaviour. */
+export async function shrinkSceneSpans(db: Db, storyId: string, actId: string, sceneId: string) {
+	const scenes = await db.select({ id: entities.id }).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
+		.orderBy(entities.position, entities.createdAt);
+	const index = scenes.findIndex(s => s.id === sceneId);
+	if (index < 0) return;
+	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
+	const next = scenes[index + 1];
+	const prev = scenes[index - 1];
+	if (next) {
+		await db.update(intervals).set({ startSceneId: next.id }).where(and(
+			sameAct, eq(intervals.startSceneId, sceneId), or(
+				ne(intervals.endSceneId, sceneId),
+				and(isNull(intervals.endSceneId), sql`${intervals.endPosition} = ceil(${intervals.endPosition})`)
+			)
+		));
+	}
+	if (prev) {
+		await db.update(intervals).set({ endSceneId: prev.id }).where(and(
+			sameAct, eq(intervals.endSceneId, sceneId), or(
+				ne(intervals.startSceneId, sceneId),
+				and(isNull(intervals.startSceneId), sql`${intervals.startPosition} = floor(${intervals.startPosition})`)
+			)
+		));
+	}
+}
+
+/** Reparent a scene and refresh both acts in the caller's transaction. */
 export async function moveSceneToAct(
 	db: Db,
 	sceneId: string,
@@ -429,33 +468,16 @@ export async function moveSceneToAct(
 
 	const [target] = await db.select().from(entities).where(and(eq(entities.id, newActId), eq(entities.storyId, storyId)));
 	if (!target) throw new Error(`Target act not found: ${newActId}`);
-	if (target.type !== 'Act') {
+	if (target.type !== 'Act' || target.parentId) {
 		throw new Error(`Target ${newActId} has type='${target.type}', expected 'Act'`);
 	}
 
 	const oldActId = scene.parentId;
-
-	await db
-		.update(entities)
-		.set({
-			position: sql`${entities.position} + 1` as unknown as number,
-		})
-		.where(
-			and(
-				eq(entities.storyId, storyId),
-				eq(entities.type, 'Scene'),
-				eq(entities.parentId, newActId),
-				sql`${entities.position} >= ${newPosition}`
-			)
-		);
-
-	await db
-		.update(entities)
-		.set({
-			parentId: newActId,
-			position: newPosition,
-		})
-		.where(and(eq(entities.id, sceneId), eq(entities.storyId, storyId)));
+	newActId = target.id;
+	const { position } = await reserveTimelineSlot(db, storyId, newActId, newPosition, scene.id);
+	await db.update(entities).set({ parentId: newActId, position })
+		.where(and(eq(entities.id, scene.id), eq(entities.storyId, storyId)));
+	if (oldActId !== newActId) await reserveTimelineSlot(db, storyId, oldActId, null);
 
 	await db
 		.update(intervals)
