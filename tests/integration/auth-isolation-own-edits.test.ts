@@ -47,6 +47,8 @@ async function seed() {
 	const right = await writeInterval(db, { entityId: ally.id, startActId: act2, endActId: act2 }, storyId);
 	const dates = { startActId: act1, startSceneId: first.id, endActId: act1, endSceneId: last.id };
 	await writeInterval(db, { entityId: cause.id, ...dates }, storyId);
+	const mixed = await writeInterval(db, { entityId: reason.id, ...dates, endSceneId: null }, storyId);
+	await writeInterval(db, { entityId: hill.id, ...dates, startSceneId: null }, storyId);
 	const dated = { ...dates, startPosition: 1, endPosition: 2 };
 	const [link, parent] = await db.insert(relationships).values([
 		{ storyId, fromId: hero.id, toId: ally.id, type: 'allied_with', ...dated },
@@ -55,7 +57,7 @@ async function seed() {
 	]).returning();
 	const [map, variant] = await db.insert(worldMaps).values([
 		{ storyId, name: 'Island', locationId: place.id },
-		{ storyId, name: 'Earlier', locationId: place.id, ...dated }
+		{ storyId, name: 'Earlier', locationId: port.id, ...dated }
 	]).returning();
 	const [red, blue, unused] = await db.insert(factions).values([
 		{ storyId, name: 'Red', color: '#aa0000' }, { storyId, name: 'Blue', color: '#0000aa' },
@@ -83,7 +85,7 @@ async function seed() {
 	]);
 	await db.insert(appearancePresets).values({ storyId, presetId, name: 'Preset' });
 	return { writer, story, act0, act1, act2, first, middle, last, hero, ally, place, port, hill, cause,
-		folder, target, note, span, left, right, dates, link, parent, map, variant, red, blue, unused,
+		folder, target, note, mixed, span, left, right, dates, link, parent, map, variant, red, blue, unused,
 		region, snapshot, transfer, placement, board };
 }
 
@@ -171,3 +173,113 @@ it.each(['stories', 'whiteboards'] as const)('counts only the writer’s own %s 
 	expect(rows).toHaveLength(100);
 	expect(rows).toContainEqual(expect.objectContaining({ id, name: 'Last' }));
 }));
+
+type Check = (state: State) => void;
+type Edit = [string, () => [Call, ...Check[]], ((tx: Tx) => Promise<void>)?];
+function has(table: keyof State, fields: Record<string, unknown>): Check {
+	return state => expect(state[table]).toContainEqual(expect.objectContaining(fields));
+}
+function removed(table: keyof State, fields: Record<string, unknown>): Check {
+	return state => {
+		has(table, fields)(originalA);
+		expect(state[table]).not.toContainEqual(expect.objectContaining(fields));
+	};
+}
+function edits(cases: Edit[]) {
+	it.each(cases)('%s leaves the other writer’s rows untouched', (_, build, prepare) => isolated(async tx => {
+		await prepare?.(tx);
+		const [call, ...checks] = build();
+		expect((await request(tx, call)).ok).toBe(true);
+		const after = await saved(tx, a.writer.id);
+		expect(after).not.toEqual(originalA);
+		for (const check of checks) check(after);
+	}));
+}
+
+function insert(type: 'Act' | 'Scene', batch: boolean): Edit {
+	return [`insert ${type} between siblings${batch ? ' in batch' : ''}`, () => {
+		const row = { type, name: 'Between', position: 1 };
+		const item = type === 'Scene' ? { ...row, parentId: a.act1 } : row;
+		return [batch ? { route: 'POST entities/batch', body: { entities: [item] } }
+			: { route: 'POST entities', body: item }, has('entities', row)];
+	}];
+}
+
+edits([
+	insert('Act', false), insert('Act', true), insert('Scene', false), insert('Scene', true),
+	['move an act forward', () => [
+		{ route: 'PATCH entities/[id]', id: a.act1, body: { position: 2 } },
+		has('entities', { id: a.act1, position: 2 }), has('entities', { id: a.act2, position: 1 }),
+		has('mapEvents', { id: a.transfer.id, t_position: 2.5 })
+	]],
+	['move an act back', () => [
+		{ route: 'PATCH entities/[id]', id: a.act1, body: { position: 0 } },
+		has('entities', { id: a.act1, position: 0 }), has('entities', { id: a.act0, position: 1 }),
+		has('mapAnchors', { id: a.snapshot.id, t_position: 0.25 })
+	]],
+	['reorder scenes', () => [
+		{ route: 'PATCH entities/[id]', id: a.middle.id, body: { position: 0 } },
+		has('entities', { id: a.middle.id, position: 0 }), has('entities', { id: a.first.id, position: 1 })
+	]],
+	['move a scene to another act', () => [
+		{ route: 'PATCH entities/[id]', id: a.first.id, body: { parentId: a.act0, position: 1, name: 'Moved' } },
+		has('entities', { id: a.first.id, parent_id: a.act0, name: 'Moved' }),
+		has('relationships', { id: a.link.id, start_act_id: a.act0 }),
+		has('mapPlacements', { id: a.placement.id, start_act_id: a.act0 }),
+		has('worldMaps', { id: a.variant.id, start_act_id: a.act0 })
+	]],
+	['delete a scene', () => [
+		{ route: 'DELETE entities/[id]', id: a.middle.id }, removed('entities', { id: a.middle.id })
+	]],
+	['delete an act and its scenes', () => [
+		{ route: 'DELETE entities/[id]', id: a.act1 },
+		removed('entities', { id: a.act1 }), removed('entities', { parent_id: a.act1 })
+	]],
+	['delete an act with moveScenesTo', () => [
+		{ route: 'DELETE entities/[id]', id: a.act1, query: { moveScenesTo: a.act0 } },
+		removed('entities', { id: a.act1 }),
+		has('intervals', { entity_id: a.cause.id, start_act_id: a.act0, end_act_id: a.act0 }),
+		...[a.first, a.middle, a.last].map(scene => has('entities', { id: scene.id, parent_id: a.act0 }))
+	], async tx => {
+		// #137 covers moving a scene-start range ending at the deleted act’s boundary.
+		await tx.delete(intervals).where(eq(intervals.id, a.mixed.id));
+	}],
+	['resize a range', () => [
+		{ route: 'PATCH intervals/[id]', id: a.span.id, body: { startPosition: 0.25, endPosition: 2.75 } },
+		has('intervals', { id: a.span.id, start_position: 0.25, end_position: 2.75 })
+	]],
+	['split a range', () => [
+		{ route: 'POST intervals/[id]/split', id: a.span.id, body: { atPosition: 1 } },
+		has('intervals', { id: a.span.id, start_position: 0, end_position: 1 }),
+		has('intervals', { entity_id: a.hero.id, start_position: 1, end_position: 3 })
+	]],
+	['merge ranges', () => [
+		{ route: 'PATCH intervals/[id]', id: a.left.id, body: { endActId: a.act2 } },
+		has('intervals', { id: a.left.id, end_position: 3 }), removed('intervals', { id: a.right.id })
+	]],
+	['delete a range', () => [
+		{ route: 'DELETE intervals/[id]', id: a.span.id }, removed('intervals', { id: a.span.id })
+	]],
+	['create a dated link', () => [
+		{ route: 'POST relationships', body: { fromId: a.hero.id, toId: a.ally.id, type: 'rivals', ...a.dates } },
+		has('relationships', { type: 'rivals', start_position: 1, end_position: 2 })
+	]],
+	['change a dated link', () => [
+		{ route: 'PATCH relationships/[id]', id: a.link.id, body: { startActId: a.act0, startSceneId: null } },
+		has('relationships', { id: a.link.id, start_position: 0, end_position: 2 })
+	]],
+	['delete a dated link', () => [
+		{ route: 'DELETE relationships/[id]', id: a.link.id }, removed('relationships', { id: a.link.id })
+	]],
+	['create a part_of link', () => [
+		{ route: 'POST relationships', body: { fromId: a.hill.id, toId: a.place.id, type: 'part_of' } },
+		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id })
+	]],
+	['change a part_of link', () => [
+		{ route: 'PATCH relationships/[id]', id: a.parent.id, body: { label: 'Harbour' } },
+		has('relationships', { id: a.parent.id, label: 'Harbour' })
+	]],
+	['delete a part_of link', () => [
+		{ route: 'DELETE relationships/[id]', id: a.parent.id }, removed('relationships', { id: a.parent.id })
+	]]
+]);
