@@ -201,7 +201,8 @@ test('saving closes stale grid drafts in another map window', async ({ page, req
 	await expect(page.getByRole('dialog', { name: 'Map grid settings' })).toHaveCount(0);
 	await expect(windows.nth(0).getByTitle('Grid settings', { exact: true })).toBeFocused();
 	await windows.nth(1).getByTitle('Grid settings', { exact: true }).click();
-	await expect(windows.nth(1).getByLabel('Layout')).toHaveValue('hex');
+	const second = windows.nth(1).getByRole('dialog', { name: 'Map grid settings' });
+	await expect(second.getByLabel('Layout')).toHaveValue('hex');
 });
 
 for (const height of [200, 540]) {
