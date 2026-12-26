@@ -691,6 +691,24 @@ describe('T4 downgrade-state recovery on hydrate (codex)', () => {
 		expect(get(versionError)).toBeInstanceOf(PreferencesVersionError);
 	});
 
+	it('retries my edit after a conflict even when a newer foreign cache stays protected', async () => {
+		const saved = JSON.stringify({ schemaVersion: 6, appearance: { accentColor: '#abcdef' } });
+		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': 'other' });
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		mockFetch(({ method, index }) => method === 'GET'
+			? fakeRes(200, { data: {}, version: index ? 2 : 1, initialized: true, userId: 'own', profileId: 'A' })
+			: index === 1 ? fakeRes(409, { message: 'stale version' }) : fakeRes(200, { version: 3 }));
+		await hydratePreferences();
+		applyPreferencePatch({ set: { appearance: { accentColor: '#112233' } } });
+		await flushPendingPreferences();
+		expect(calls.map((c) => c.method)).toEqual(['GET', 'PATCH', 'GET', 'PATCH']);
+		expect(calls.at(-1)?.body).toMatchObject({ profileId: 'A', version: 2, set: { appearance: { accentColor: '#112233' } } });
+		expect(get(preferences).appearance.accentColor).toBe('#112233');
+		expect(storage.getItem('btw:preferences')).toBe(saved);
+		expect(storage.getItem('btw:preferences:owner')).toBe('other');
+	});
+
 	it.each(['own', 'foreign'])('protects a newer %s cache and its owner through server hydration and edits', async (owner) => {
 		const saved = JSON.stringify({ schemaVersion: 99, appearance: { accentColor: '#123456' } });
 		const storage = memStorage({ 'btw:preferences': saved, 'btw:preferences:owner': owner });

@@ -330,6 +330,9 @@ async function hydratePreferencesNow(): Promise<void> {
 	// it. Unknown ids (no userId in the response, e.g. deploy skew) fall back to
 	// the prior, un-scoped behavior rather than wrongly discarding.
 	const currentUserId = typeof body.userId === 'string' ? body.userId : null;
+	// After hydration the in-memory edits belong to the signed-in writer,
+	// even if a newer browser copy still belongs to somebody else.
+	const sameWriter = currentUserId !== null && get(_userId) === currentUserId;
 	_userId.set(currentUserId);
 	const storedOwner = getStoredOwner();
 	const foreignCache = currentUserId != null && storedOwner != null && storedOwner !== currentUserId;
@@ -363,7 +366,7 @@ async function hydratePreferencesNow(): Promise<void> {
 		accumulate({ set: { ...delta, schemaVersion: PREFERENCES_CODE_MAX_VERSION }, unset: [] });
 	}
 
-	if (foreignCache) {
+	if (foreignCache && !sameWriter) {
 		// Discard the other user's local store entirely, INCLUDING any pending edits
 		// the new user made before the GET resolved (Settings can render during that
 		// window, and a reset/swatch click there was computed against the foreign
