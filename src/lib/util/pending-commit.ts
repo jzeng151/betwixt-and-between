@@ -5,6 +5,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { notesStore } from '$lib/stores/notes.js';
+import type { Entity } from '$lib/stores/entities.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -117,6 +118,12 @@ class DraftConflict extends Error {
 	}
 }
 
+// Match the Notes endpoint's PostgreSQL boolean spellings, including old folders.
+function isNoteBody(entry: Entity | undefined, field?: string) {
+	return field === 'body' && entry?.type === 'Note' &&
+		!/^[ \t\n\v\f\r]*(?:t|tr|tru|true|y|ye|yes|on|1)[ \t\n\v\f\r]*$/i.test(String(entry.data.isFolder ?? ''));
+}
+
 export function entityField(entities: EntityStore, id: string, field?: string) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
@@ -128,7 +135,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 		const saved = field === undefined ? before.name : String(before.data[field] ?? '');
 		if (saved !== base && saved !== value && saved !== pending) throw new DraftConflict(saved);
-		if (before.type === 'Note' && field === 'body' && 'applyNoteMutation' in entities) {
+		if (isNoteBody(before, field) && 'applyNoteMutation' in entities) {
 			const response = await storyFetch(`/api/notes/entries/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -176,7 +183,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			// The Notes endpoint needs the previous response for expectedBody.
 			// Other fields go straight to the store: it updates the list now and
 			// serializes the PATCHes (including reading their response bodies).
-			if (field === 'body' && row()?.type === 'Note' && 'applyNoteMutation' in entities) {
+			if (isNoteBody(row(), field) && 'applyNoteMutation' in entities) {
 				await state.done.catch(() => {});
 				if (drafts.get(key)?.value === value) await commitNow();
 				return;

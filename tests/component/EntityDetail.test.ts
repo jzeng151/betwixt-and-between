@@ -661,3 +661,21 @@ it.each([false, true])('Escape after a refusal never sends the cancelled body wi
   await drainPendingCommit(true);
   expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' } });
 });
+
+it.each([true, ' TrU\t', ' Y ', 'ye', 'on', 1])('saves a note folder body as an entity (isFolder: %s)', async isFolder => {
+  const folder = { ...note, data: { ...note.data, isFolder } };
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
+    ? Promise.resolve(Response.json([folder])) : original(url, init));
+  await entities.load();
+  patch.mockImplementation(async (url, change) => url === '/api/entities/n'
+    ? Response.json({ ...folder, ...change }) : new Response(null, { status: 404 }));
+  const ui = render(EntityDetail, { entityId: 'n', initialMode: 'edit' });
+  const body = ui.container.querySelector<HTMLTextAreaElement>('[data-field="body"] textarea')!;
+  await type(body, 'Folder notes');
+  body.blur();
+  await flushPendingWrites().catch(() => {});
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/n', { data: { body: 'Folder notes', isFolder } });
+  expect(get(entities)[0].data.body).toBe('Folder notes');
+  expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
