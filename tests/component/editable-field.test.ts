@@ -193,7 +193,7 @@ describe('EditableField — kind=textarea', () => {
 		await waitFor(() => expect(updateEntityMock).toHaveBeenCalledTimes(3));
 		expect(updateEntityMock.mock.calls[1][1].data.synopsis).toBe('attempt-1');
 		expect(updateEntityMock).toHaveBeenLastCalledWith(
-			'act-1', { data: { synopsis: 'attempt-1' } }, 'entity:act-1:data:synopsis'
+			'act-1', { data: { synopsis: 'attempt-1' } }, 'entity:act-1:data:synopsis', ['synopsis']
 		);
 	});
 });

@@ -219,13 +219,13 @@
 </script>
 
 {#snippet recovery()}
-	{#each conflicts as { owner, value, saved } (owner)}
+	{#each conflicts as { owner, value, saved, keepDraft, useSaved } (owner)}
 		<section class="recovery" aria-label="Compare Wiki drafts">
 			<p role="alert">{owner.name} – {owner.field ?? 'title'} changed elsewhere. Compare the saved text with your draft below and choose which to keep.</p>
 			<label>Saved text<textarea readonly value={saved}></textarea></label>
 			<label>My draft<textarea readonly {value}></textarea></label>
-			<button type="button" onclick={owner.useSaved}>Use saved text</button>
-			<button type="button" onclick={owner.keepDraft}>Save my draft</button>
+			<button type="button" onclick={useSaved}>Use saved text</button>
+			<button type="button" onclick={keepDraft}>Save my draft</button>
 		</section>
 	{/each}
 	{#if missing.length}

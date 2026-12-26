@@ -2,7 +2,7 @@
  * Story switching requires every commit to succeed before leaving the document. */
 
 import { SvelteMap } from 'svelte/reactivity';
-import { get } from 'svelte/store';
+import { fromStore, get } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { notesStore } from '$lib/stores/notes.js';
 import type { Entity } from '$lib/stores/entities.js';
@@ -35,8 +35,7 @@ interface Draft {
 		field?: string;
 		name: string;
 		cancel: () => void;
-		keepDraft: () => void;
-		useSaved: () => void;
+		compare: () => { saved: string; useSaved: () => void; keepDraft: () => void } | undefined;
 	};
 	base: string;
 	state:
@@ -108,7 +107,7 @@ export function missingEntryDrafts(entities: EntityStore, rows: { id: string }[]
 export function conflictingDrafts(entities: EntityStore, rows: { id: string }[]) {
 	return [...drafts.values()].flatMap(({ owner, state, value }) =>
 		owner.entities === entities && state.kind === 'conflict' && rows.some(row => row.id === owner.id)
-			? [{ owner, value, saved: state.saved }] : []
+			? [{ owner, value, ...owner.compare()! }] : []
 	);
 }
 
@@ -127,13 +126,15 @@ function isNoteBody(entry: Entity | undefined, field?: string) {
 export function entityField(entities: EntityStore, id: string, field?: string) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner = { entities, id, field, name: '', commitNow, cancel, keepDraft, useSaved };
+	const owner = { entities, id, field, name: '', commitNow, cancel, compare };
+	const view = fromStore(entities);
+	const textOf = (entry: Entity) => field === undefined ? entry.name : String(entry.data[field] ?? '');
 	const row = () => get(entities).find(entry => entry.id === id);
 
 	async function write(value: string, base: string, pending?: string) {
 		const before = row();
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
-		const saved = field === undefined ? before.name : String(before.data[field] ?? '');
+		const saved = textOf(before);
 		if (saved !== base && saved !== value && saved !== pending) throw new DraftConflict(saved);
 		if (isNoteBody(before, field) && 'applyNoteMutation' in entities) {
 			const response = await storyFetch(`/api/notes/entries/${id}`, {
@@ -150,20 +151,20 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 			return;
 		}
 		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
-		const request = entities.updateEntity(id, patch, retryKey);
+		const request = entities.updateEntity(id, patch, retryKey, field === undefined ? undefined : [field]);
 		// An incoming snapshot can be replaced by the queued PATCH response.
 		// Keep that version for comparison, excluding our own optimistic edits.
 		let elsewhere: string | undefined;
 		const unsubscribe = pending === undefined ? undefined : entities.subscribe(rows => {
 			const entry = rows.find(entry => entry.id === id);
 			if (!entry) return;
-			const text = field === undefined ? entry.name : String(entry.data[field] ?? '');
+			const text = textOf(entry);
 			if (text !== base && text !== pending && text !== value) elsewhere = text;
 		});
 		try {
 			await request;
 		} catch (error) {
-			if (elsewhere !== undefined) throw new DraftConflict(elsewhere);
+			if (elsewhere !== undefined && elsewhere !== drafts.get(key)?.base) throw new DraftConflict(elsewhere);
 			throw error;
 		} finally {
 			unsubscribe?.();
@@ -204,7 +205,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 				setDraft(key, { ...current, base: sent });
 				return;
 			}
-			if (elsewhere !== undefined) {
+			if (elsewhere !== undefined && elsewhere !== current.base) {
 				setDraft(key, { ...current, base: sent, state: { kind: 'conflict', saved: elsewhere, submitted: sent } });
 				throw new DraftConflict(elsewhere);
 			}
@@ -226,23 +227,21 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		return done;
 	}
 
-	function useSaved() {
+	function compare() {
 		const draft = drafts.get(key);
 		if (draft?.state.kind !== 'conflict') return;
-		const { saved, submitted } = draft.state;
-		if (submitted === undefined) return cancel();
-		// The queued write already reached storage. Restore the other version
-		// only after the writer has explicitly chosen it.
-		setDraft(key, { ...draft, value: saved, base: submitted, state: { kind: 'typing' } });
-		void trackWrite(commitNow().catch(() => {}));
-	}
-
-	function keepDraft() {
-		const draft = drafts.get(key);
-		if (draft?.state.kind !== 'conflict') return;
-		// A further change since the comparison needs a new decision.
-		setDraft(key, { ...draft, base: draft.state.submitted ?? draft.state.saved, state: { kind: 'typing' } });
-		void trackWrite(commitNow().catch(() => {}));
+		const entry = view.current.find(e => e.id === id);
+		const current = entry && textOf(entry);
+		// A queued save may already have replaced the version we observed.
+		const saved = current === draft.state.submitted ? draft.state.saved : current ?? draft.state.saved;
+		function choose(value: string) {
+			const latest = row();
+			if (!draft || current === undefined || drafts.get(key) !== draft || !latest || textOf(latest) !== current) return;
+			if (value === current) return cancel();
+			setDraft(key, { ...draft, value, base: current, state: { kind: 'typing' } });
+			void trackWrite(commitNow().catch(() => {}));
+		}
+		return { saved, useSaved: () => choose(saved), keepDraft: () => choose(draft.value) };
 	}
 
 	function cancel() {
@@ -259,12 +258,7 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 
 	return {
 		get draft() { return drafts.get(key); },
-		get conflict() {
-			const state = drafts.get(key)?.state;
-			return state?.kind === 'conflict' ? state : undefined;
-		},
-		keepDraft,
-		useSaved,
+		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, current: string) {
 			const draft = drafts.get(key);

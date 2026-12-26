@@ -679,3 +679,37 @@ it.each([true, ' TrU\t', ' Y ', 'ye', 'on', 1])('saves a note folder body as an 
   expect(get(entities)[0].data.body).toBe('Folder notes');
   expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
 });
+
+it('offers Retry, not a conflict, when only One of three queued edits succeeds', async () => {
+  const ui = openAlpha();
+  const one = Promise.withResolvers<Response>();
+  const saved = { ...alpha, data: { ...alpha.data, body: 'One' } };
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
+    ? Promise.resolve(Response.json([saved])) : original(url, init));
+  patch.mockReturnValueOnce(one.promise).mockResolvedValueOnce(failure()).mockResolvedValueOnce(failure());
+  for (const text of ['One', 'Two', 'Three']) {
+    await type(ui.body(), text);
+    ui.body().blur();
+  }
+  one.resolve(Response.json(saved));
+  await expect(flushPendingWrites()).rejects.toThrow();
+  expect(ui.queryByText(/changed elsewhere/)).toBeNull();
+  expect(ui.body()).toHaveValue('Three');
+  await fireEvent.click(await ui.retry());
+  await flushPendingWrites();
+  expect(patch.mock.calls.map(([, change]) => change.data?.body)).toEqual(['One', 'Two', 'Three', 'Three']);
+});
+
+it('updates a comparison when Notes saves again before Use saved text', async () => {
+  patch.mockResolvedValueOnce(Response.json({ ...note, data: { body: 'Second' } }, { status: 409 }));
+  const ui = await attachedNote();
+  expect(await ui.findByLabelText('Saved text')).toHaveValue('Second');
+  const saved = { ...get(entities).find(e => e.id === 'n')!, data: { body: 'Third' } };
+  await entities.applyNoteMutation({ saved });
+  await waitFor(() => expect(ui.getByLabelText('Saved text')).toHaveValue('Third'));
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
+  await drainPendingCommit(true);
+  expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Third');
+  expect(patch).toHaveBeenCalledOnce();
+});
