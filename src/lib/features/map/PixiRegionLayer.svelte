@@ -37,7 +37,9 @@
 	import { mapAnchorsStore } from './map-anchors-store.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
+	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
 	import { entities } from '$lib/stores/entities.js';
+	import { writeRetryKey } from '$lib/stores/pending-writes.js';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
 	import type { MapRegion, ProvenanceResult } from './types.js';
@@ -245,6 +247,14 @@
 		menu = { kind: 'snapshot', x, y, stageX: local.x, stageY: local.y };
 	}
 
+	function snapshotMoment(t: number): string {
+		if (t === 0) return 'the story start';
+		const acts = getActs($entities);
+		if (t >= acts.length) return `story time ${t}`;
+		const label = getSpotlightLabel(t, acts, getScenesByActId($entities));
+		return `${label} (t=${t.toFixed(2)})`;
+	}
+
 	async function snapshotWorldState() {
 		if (!mapId) {
 			actionError = 'No active map';
@@ -259,10 +269,13 @@
 			return;
 		}
 		actionError = null;
+		actionInfo = null;
 		// With the playhead off, the picture may be from later in the story.
-		// Only the baseline or pre-story history belongs at the start.
 		const t = renderedState?.tPosition ?? 0;
 		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
+		const moment = snapshotMoment(tPosition);
+		const snapshotMapId = mapId;
+		const conflict = `A snapshot already exists for ${moment}. Choose a different moment on the Timeline to save another.`;
 		try {
 			const renderedRegionMap = new Map<string, string | null>();
 			if (renderedState) {
@@ -302,23 +315,33 @@
 				// forward. Capture the projected strokes as rendered right now.
 				strokes: renderedState?.strokes ?? []
 			};
-			await mapAnchorsStore.create(mapId, { tPosition, stateJsonb });
-			// Snapshot doesn't visually change anything (it just records
-			// current state). Toast so the user knows the POST succeeded
-			// and what got captured.
+			// Automatic checkpoints can be replaced. Avoid a failed write for an
+			// authored snapshot, even when Postgres returned the keys in a new order.
+			const existing = get(mapAnchorsStore).find((row) =>
+				row.worldMapId === snapshotMapId && row.tPosition === tPosition &&
+				!('isSynthetic' in row && row.isSynthetic)
+			);
+			if (existing) {
+				if (writeRetryKey('snapshot', existing.stateJsonb) === writeRetryKey('snapshot', stateJsonb)) {
+					flashInfo(`This picture is already saved for ${moment}. Nothing new to save.`);
+				} else {
+					actionError = conflict;
+				}
+				return;
+			}
+			await mapAnchorsStore.create(snapshotMapId, { tPosition, stateJsonb });
+			if (mapId !== snapshotMapId) return;
+			const count = stateJsonb.regions.length;
 			flashInfo(
-				`Snapshot saved at T=${tPosition.toFixed(2)} — ${regions.length} region${regions.length === 1 ? '' : 's'}, ${ownedRegionCount} owned`
+				`Snapshot saved for ${moment} — ${count} region${count === 1 ? '' : 's'}, ${ownedRegionCount} owned`
 			);
 		} catch (err) {
+			if (mapId !== snapshotMapId) return;
 			const raw = err instanceof Error ? err.message : String(err);
-			// (world_map_id, t_position) is UNIQUE — two snapshots at the
-			// same playhead T collide. Surface a friendlier message so the
-			// user knows they need to scrub to a different T first.
-			if (/already exists|unique|duplicate key|conflict/i.test(raw)) {
-				actionError = `An anchor already exists at T=${tPosition.toFixed(2)} — scrub to a different position before snapshotting again.`;
-			} else {
-				actionError = raw;
-			}
+			// Another tab may have saved at this moment since the map loaded.
+			actionError = /already exists|unique|duplicate key|conflict/i.test(raw)
+				? conflict
+				: `Couldn't save the snapshot for ${moment}. Try again. ${raw}`;
 		}
 	}
 
