@@ -85,7 +85,7 @@ export const DELETE: RequestHandler = async (event) => {
 			const current = await preview(tx, id, storyId);
 			if (JSON.stringify(current) !== JSON.stringify(expected)) error(409, 'Folder contents changed');
 		}
-		const [removed] = await tx.delete(entities).where(isFolderFilter(id, storyId)).returning({ id: entities.id });
+		const [removed] = await tx.delete(entities).where(isFolderFilter(id, storyId)).returning();
 		if (!removed) error(404, 'Folder not found');
 	});
 	return json({ ok: true });
