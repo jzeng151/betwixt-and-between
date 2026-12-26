@@ -8,15 +8,12 @@
 -->
 
 <script lang="ts">
-	import { guardTimeline } from './range-edits.js';
-	import { storyFetch } from '$lib/story-fetch.js';
-	import { errorMessage } from '$lib/util/api-error-message.js';
+	import { guardTimeline, orderWarning, unchecked, writeOrder } from './range-edits.js';
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 	import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onMount, tick } from 'svelte';
-	import { entities } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { refreshTimelineStores, showSavedChange } from '$lib/features/timeline/loaders.js';
 	import type { Entity } from '$lib/stores/entities.js';
@@ -82,29 +79,14 @@
 
 	// A dropped reply is not proof that the batch rolled back. No client IDs
 	// identify these rows, so show what exists instead of guessing by name.
-	let checkScenesOnly = $state(false);
 	let uncertainBatch = $state(false);
-
-	async function checkScenes(actId: string) {
-		try {
-			await entities.refreshAfterMutation();
-			await tick();
-		} catch {
-			checkScenesOnly = true;
-			return 'Could not check whether the scenes were saved. Reconnect and check scenes before retrying.';
-		}
-		const found = scenesByActId.get(actId) ?? [];
-		checkScenesOnly = found.length > 0;
-		if (found.length) {
-			void loadRanges().catch(() => { needsRefresh = true; });
-			return `This act now contains: ${found.map((scene) => scene.name).join(', ')}. Compare the list with your draft before closing it.`;
-		} else {
-			return 'No scenes found yet. The save may still be in progress. Check the names before trying again.';
-		}
-	}
+	const found = $derived(scenesByActId.get(expandingActId ?? '') ?? []);
+	const checkScenesOnly = $derived(uncertainBatch && (unchecked.has('order') || found.length > 0));
+	const sceneCheck = $derived(!uncertainBatch || unchecked.has('order') ? '' : found.length
+		? `This act now contains: ${found.map(scene => scene.name).join(', ')}. Compare the list with your draft before closing it.`
+		: 'No scenes found yet. The save may still be in progress. Check the names before trying again.');
 
 	function openSceneForm(actId: string) {
-		checkScenesOnly = false;
 		uncertainBatch = false;
 		expandingActId = actId;
 		sceneNamesInput = '';
@@ -138,19 +120,16 @@
 		try {
 			if (uncertainBatch) {
 				const checking = checkScenesOnly;
-				const message = await checkScenes(actId);
-				if (checking || checkScenesOnly) {
-					sceneError = message;
-					return;
-				}
+				await refreshTimelineStores(loadRanges);
+				await tick();
+				if (checking || checkScenesOnly) return;
 			}
-			const created = await entities.createEntities(names.map((name, position) => ({
+			await writeOrder('POST', '/batch', { entities: names.map((name, position) => ({
 				type: 'Scene', name, parentId: actId, position
-			})));
-			if (created.length !== names.length) throw new Error('Incomplete batch reply');
-		} catch {
-			uncertainBatch = true;
-			sceneError = await checkScenes(actId);
+			})) }, `scenes:${actId}`);
+		} catch (error) {
+			uncertainBatch = error instanceof Error && !error.cause;
+			sceneError = uncertainBatch ? orderWarning : 'Could not save the scenes. Check the names and try again.';
 			return;
 		} finally {
 			savingScenes = false;
@@ -289,18 +268,16 @@
 		deletingInProgress = true;
 		deleteError = null;
 		try {
-			const res = await storyFetch(`/api/entities/${id}?${query}`, { method: 'DELETE' }, {
-				retryKey: `delete-act:${id}`
-			});
-			if (res.status === 409) {
-				deleteError = await errorMessage(res) || 'Nothing was deleted. Review the act and try again.';
+			await writeOrder('DELETE', `/${id}?${query}`, undefined, `delete-act:${id}`);
+		} catch (error) {
+			if (error instanceof Error && error.cause === 409) {
+				deleteError = error.message || 'Nothing was deleted. Review the act and try again.';
 				clearDeleteFailure(id);
 				await refreshDeletePrompt();
-				return;
-			}
-			if (!res.ok) throw new Error();
-		} catch {
-			deleteError = 'Could not delete the act. Check the timeline and try again.';
+			} else if (error instanceof Error && !error.cause) {
+				reorderError = orderWarning;
+				deletingActId = null;
+			} else deleteError = 'Could not delete the act. Check the timeline and try again.';
 			return;
 		} finally {
 			deletingInProgress = false;
@@ -337,11 +314,12 @@
 		insertError = null;
 		const position = insertingAtIdx;
 		try {
-			const created = await entities.createEntity('Act', name, { position });
+			const created = await writeOrder('POST', '', { type: 'Act', name, position });
+			if (!created) return;
 			showSavedChange({ kind: 'act', id: created.id, position });
 			cancelInsert();
-		} catch {
-			insertError = 'Could not confirm the insert. Check the act list before trying again.';
+		} catch (error) {
+			insertError = error instanceof Error && !error.cause ? orderWarning : 'Could not confirm the insert. Check the act list before trying again.';
 			return;
 		} finally {
 			savingInsert = false;
@@ -386,29 +364,19 @@
 	const saveMove = guardTimeline('order', async (id: string, move: { position: number; parentId?: string }) => {
 		reorderError = null;
 		const kind = move.parentId === undefined ? 'act' : 'scene';
-		let message = `Could not move the ${kind}. Check the order and try again.`;
 		try {
-			const res = await storyFetch(`/api/entities/${id}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(move)
-			});
-			if (res.status === 409) {
-				const detail = (await res.json())?.message;
-				if (typeof detail === 'string' && detail.trim()) {
-					if (detail.includes('world-map variants')) {
-						message = 'This move would make two maps of the same location overlap in time. Try a different order.';
-					} else if (detail.includes('duplicate temporal bounds')) {
-						message = 'This move would create duplicate time ranges. Try a different order.';
-					} else {
-						// The overlap warning names the entry and both ranges to fix.
-						message = detail;
-					}
-				}
-			}
-			if (!res.ok) throw new Error(message);
+			await writeOrder('PATCH', `/${id}`, move);
 		} catch (err) {
-			reorderError = message;
+			const detail = err instanceof Error && err.cause === 409 ? err.message.trim() : '';
+			if (err instanceof Error && !err.cause) {
+				reorderError = orderWarning;
+			} else if (detail.includes('world-map variants')) {
+				reorderError = 'This move would make two maps of the same location overlap in time. Try a different order.';
+			} else if (detail.includes('duplicate temporal bounds')) {
+				reorderError = 'This move would create duplicate time ranges. Try a different order.';
+			} else {
+				reorderError = detail || `Could not move the ${kind}. Check the order and try again.`;
+			}
 			throw err;
 		}
 		showSavedChange(move.parentId === undefined
@@ -947,7 +915,7 @@
 						rows="3"
 						disabled={savingScenes}
 					></textarea>
-					{#if sceneError}<div class="scene-error" role="alert">{sceneError}</div>{/if}
+					{#if sceneError || sceneCheck}<div class="scene-error" role="alert">{sceneError ?? ''} {sceneCheck}</div>{/if}
 					<div class="scene-form-btns">
 						<button class="btn-save" onclick={saveScenes} disabled={savingScenes}>
 							{savingScenes ? 'Working…' : checkScenesOnly ? 'Check scenes' : 'Save scenes'}

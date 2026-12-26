@@ -16,7 +16,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
 	import { workspaceClosing } from '$lib/workspace-session.js';
-	import { checkAgain, deleteWarning, flushDrafts, guardTimeline, rangeWarning, rulerKey, uncertain, unchecked } from './range-edits.js';
+	import { checkAgain, deleteWarning, flushDrafts, guardTimeline, orderWarning, rangeWarning, rulerKey, uncertain, unchecked, writeOrder } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -373,9 +373,8 @@
 		if (savingAct) return;
 		savingAct = true;
 		try {
-			const created = await entities.createEntity('Act', `Act ${acts.length + 1}`, {
-				position: acts.length
-			});
+			const created = await writeOrder('POST', '', { type: 'Act', name: `Act ${acts.length + 1}`, position: acts.length });
+			if (!created) return;
 			// Land in edit mode so the user can rename the default `Act N` name
 			// without an extra Edit click. EntityDetail consumes on mount.
 			pendingEditMode.add(created.id);
@@ -705,8 +704,8 @@
 		<!-- Error toast -->
 		{#if unchecked.size}
 			<div class="error-toast" role="alert">
-				{uncertain}
-				<button style:pointer-events="auto" onclick={() => void checkAgain()}>Check again</button>
+				{unchecked.has('order') ? orderWarning : uncertain}
+				<button style:pointer-events="auto" onclick={() => void checkAgain(loadRanges)}>Check again</button>
 			</div>
 		{:else if errorMsg}
 			<div class="error-toast" role="alert">{errorMsg}</div>

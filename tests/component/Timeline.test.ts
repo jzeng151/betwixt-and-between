@@ -231,7 +231,7 @@ it('keeps a failed delete until Cancel, then clears only that failed write', asy
 	failedWrites.set([other]);
 	const view = await openTimeline();
 	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
-	vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Failed to fetch')));
+	vi.stubGlobal('fetch', vi.fn(async () => new Response('Refused', { status: 400 })));
 	await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
 	expect(await view.findByRole('alert')).toHaveTextContent(/could not delete/i);
 	expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
@@ -400,8 +400,10 @@ it.each(['lost reply', 'truncated reply', 'offline read'])('checks the scene lis
 	const input = view.getByPlaceholderText('One scene name per line');
 	await fireEvent.input(input, { target: { value: 'Clue\nClue\nReveal' } });
 	await fireEvent.click(view.getByText('Save scenes'));
-	await view.findByRole('alert');
+	await waitFor(() => expect(view.container).toHaveTextContent("Couldn't confirm the move"));
 	offline = false;
+	if (failure === 'offline read') await fireEvent.click(view.getByRole('button', { name: 'Check again' }));
+	await waitFor(() => expect(view.container).toHaveTextContent('Clue, Clue, Reveal'));
 	await fireEvent.click(view.getByRole('button', { name: /Save scenes|Check scenes/ }));
 	expect(saved.map((row) => row.name)).toEqual(['Clue', 'Clue', 'Reveal']);
 	await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('Clue, Clue, Reveal'));
@@ -426,7 +428,7 @@ it('focuses the adjacent act after deletion and Add act after the final deletion
 		confirm.focus();
 		await fireEvent.click(confirm);
 		await waitFor(() => expect(confirm).not.toBeInTheDocument());
-		expect(view.getByRole('button', { name: target })).toHaveFocus();
+		await waitFor(() => expect(view.getByRole('button', { name: target })).toHaveFocus());
 	}
 });
 

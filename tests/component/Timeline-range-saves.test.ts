@@ -3,6 +3,7 @@ import { Blob } from 'node:buffer';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { entities as entityStore } from '$lib/stores/entities.js';
+import { intervals as intervalStore } from '$lib/features/timeline/intervals-store.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { drainPendingCommit } from '$lib/util/pending-commit.js';
 import { workspaceClosing } from '$lib/workspace-session.js';
@@ -109,7 +110,7 @@ async function ellieRanges(scenario = '') {
 		{ storyId, name: 'Ellie', type: 'Character' },
 		...(stale || scenario === 'reorder' ? [{ storyId, name: stale ? 'Return' : 'Setup', type: 'Act' as const, position: 1 }] : [])
 	]).returning();
-	if (scenario === 'split' || scenario === 'reorder') await db.insert(entities).values(['Clue', 'Reveal', 'C', 'D'].map((name, position) => ({
+	if (['split', 'reorder', 'lost start'].includes(scenario)) await db.insert(entities).values(['Clue', 'Reveal', 'C', 'D'].map((name, position) => ({
 		storyId, name, position, parentId: act.id, type: 'Scene' as const
 	})));
 	const base = { storyId, entityId: ellie.id, startActId: act.id, endActId: act.id };
@@ -136,6 +137,7 @@ async function ellieRanges(scenario = '') {
 		if (path === `${url.pathname}/split`) { started.release(); await first.wait; return split(event(init)); }
 		expect(path).toBe(url.pathname);
 		if (init?.method === 'DELETE') { started.release(); await first.wait; return remove(event(init)); }
+		if (scenario === 'both lost' || scenario === 'lost start') throw new TypeError('Offline');
 		if (writes.length === 1) {
 			if (scenario === '502') { started.release(); await first.wait; return new Response(null, { status: 502 }); }
 			const reply = refuse ? new Response('Dates refused', { status: 409 }) : scenario === 'not stored' ? null : await resize(event(init));
@@ -154,7 +156,7 @@ async function ellieRanges(scenario = '') {
 		startPosition: 1, endPosition: 2 });
 	return { view, end, writes, first, started,
 		rows: () => db.select().from(intervals).orderBy(intervals.startPosition),
-		external: (startPosition = 0.2) => resize(event({ method: 'PATCH', body: JSON.stringify({ startPosition }) })) };
+		external: (startPosition = 0.2, endPosition?: number) => resize(event({ method: 'PATCH', body: JSON.stringify({ startPosition, endPosition }) })) };
 }
 
 async function drag(edge: Element, clientX: number) {
@@ -246,6 +248,78 @@ it.each(['move', 'resize'])('ends a %s when a merge removes its bar', async kind
 	expect((await rows())[0].endPosition).toBeCloseTo(0.8);
 }, 30_000);
 
+it.each(['lost', '502', 'late', 'offline', 'ranges offline'])('rechecks the order before splitting after a %s reply', async kind => {
+	vi.stubGlobal('Blob', Blob);
+	const db = await createTestDb();
+	const user = await seedTestUser(db);
+	const storyId = user.id;
+	const [setup, act, last, ellie] = await db.insert(entities).values([
+		{ storyId, name: 'Setup', type: 'Act', position: 0 },
+		{ storyId, name: 'Return', type: 'Act', position: 1 },
+		{ storyId, name: 'Final', type: 'Act', position: 2 },
+		{ storyId, name: 'Ellie', type: 'Character' }
+	]).returning();
+	await db.insert(entities).values(['Clue', 'Reveal'].map((name, position) => ({
+		storyId, name, position, parentId: act.id, type: 'Scene' as const
+	})));
+	const [row] = await db.insert(intervals).values({ storyId, entityId: ellie.id, startActId: setup.id,
+		endActId: last.id, startPosition: 0, endPosition: 3 }).returning();
+	let offline = false, moves = 0;
+	const held = gate(), stored = gate(), points: number[] = [];
+	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+		const url = new URL(path, 'http://localhost');
+		const event = { url, locals: { user, db }, params: { id: init?.method === 'PATCH' ? setup.id : row.id },
+			request: new Request(url, init) } as never;
+		if (offline && path === (kind === 'offline' ? '/api/entities' : '/api/intervals')) throw new TypeError('Offline');
+		if (path === '/api/entities') return listEntities(event);
+		if (path === '/api/intervals') return listRanges(event);
+		if (path.endsWith('/split')) { points.push(JSON.parse(String(init?.body)).atPosition); return split(event); }
+		moves++;
+		const reply = await moveAct(event);
+		offline = kind.endsWith('offline');
+		stored.release();
+		if (kind === 'late') { await held.wait; return reply; }
+		if (kind === '502') return new Response(null, { status: 502 });
+		throw new TypeError('Offline');
+	});
+	const view = render(Timeline);
+	const reorder = () => view.getByRole('slider', { name: /Reorder Setup/ });
+	await view.findByRole('slider', { name: /Interval end: Ellie/ });
+	const clock = vi.spyOn(globalThis, 'setTimeout');
+	await key(reorder());
+	await stored.wait;
+	const deadlines = clock.mock.calls.filter(([, ms]) => ms === 30_000);
+	clock.mockRestore();
+	if (kind === 'late') for (const [fn] of deadlines) if (typeof fn === 'function') fn();
+	const hairline = () => view.container.querySelector('.hairline-hit')!;
+	try {
+		if (offline) {
+			const retry = await view.findByRole('button', { name: 'Check again' });
+			await key(reorder());
+			if (kind === 'offline') await fireEvent.click(hairline());
+			else expect(hairline()).toBeNull();
+			expect(points).toEqual([]);
+			offline = false;
+			await fireEvent.click(retry);
+		}
+		await waitFor(() => expect(view.container.textContent).toContain("Couldn't confirm the move. Check the order."));
+		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+		await waitFor(() => expect(view.container.querySelector('.bar-wrapper')?.getAttribute('aria-disabled')).toBe('false'));
+		expect(view.getAllByRole('slider', { name: /Reorder/ })[0]).toHaveAccessibleName(/Return/);
+		// Ellie follows Setup to column two. The old Clue/Reveal split at 1.5
+		// is no longer inside Return; only the Setup/Final boundary remains.
+		expect(view.container.querySelectorAll('.hairline-hit')).toHaveLength(1);
+		failedWrites.set([]);
+		await fireEvent.click(hairline());
+		await flushPendingWrites();
+		expect(points).toEqual([2]);
+		expect(moves).toBe(1);
+		expect(await db.select().from(intervals).orderBy(intervals.startPosition)).toMatchObject([
+			{ startActId: setup.id, startPosition: 1, endPosition: 2 }, { startActId: last.id, startPosition: 2 }
+		]);
+	} finally { held.release(); }
+}, 30_000);
+
 it('blocks a split on the old ruler while a reorder reply is pending', async () => {
 	const { view, end, writes, first, started, rows } = await ellieRanges('reorder');
 	await key(view.getByRole('slider', { name: /Reorder Return/ }));
@@ -257,6 +331,50 @@ it('blocks a split on the old ruler while a reorder reply is pending', async () 
 	} finally { first.release(); await flushPendingWrites().catch(() => {}); }
 	await waitFor(() => expect(view.getAllByRole('slider', { name: /Reorder/ })[0]).toHaveAccessibleName(/Setup/));
 	expect(await rows()).toHaveLength(2);
+}, 30_000);
+
+it.each(['not stored', '502'])('keeps an unconfirmed end after saving the start: %s', async kind => {
+	const { end, first, rows, writes } = await ellieRanges(kind);
+	first.release();
+	await key(end, 'ArrowLeft');
+	await fireEvent.blur(end);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	await drag(end.parentElement!.querySelector('.resize-handle--left')!, 60);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	expect(get(failedWrites)).toHaveLength(1);
+	expect((await rows())[0]).toMatchObject({ startPosition: 0.1, endPosition: 0.4 });
+	expect(writes).toEqual(['PATCH', 'PATCH']);
+	if (kind === '502') await confirmDelete(end.parentElement!, '10–40%');
+	else await drag(end, 180);
+	await flushPendingWrites();
+	expect(get(failedWrites)).toEqual([]);
+}, 30_000);
+
+it('keeps one notice until reads confirm both lost ends', async () => {
+	const { end, external, writes } = await ellieRanges('both lost');
+	await drag(end, 180);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	await drag(end.parentElement!.querySelector('.resize-handle--left')!, 60);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	expect(get(failedWrites)).toHaveLength(1);
+	expect((await external(0.1)).ok).toBe(true);
+	await intervalStore.load();
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	expect((await external(0.1, 0.3)).ok).toBe(true);
+	await intervalStore.load();
+	await flushPendingWrites();
+	expect(writes).toEqual(['PATCH', 'PATCH']);
+}, 30_000);
+
+it('does not acknowledge the lost start when splitting', async () => {
+	const { end, first, writes, rows } = await ellieRanges('lost start');
+	first.release();
+	await drag(end.parentElement!.querySelector('.resize-handle--left')!, 60);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	await fireEvent.click(end.parentElement!.querySelector('.hairline-hit')!);
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	expect(writes).toEqual(['PATCH', 'POST']);
+	expect(await rows()).toHaveLength(3);
 }, 30_000);
 
 it('does not clear an earlier end failure when only the start saves', async () => {

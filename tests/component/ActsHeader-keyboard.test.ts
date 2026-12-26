@@ -363,7 +363,8 @@ describe('ActsHeader keyboard controls', () => {
 			.mockResolvedValueOnce(Response.json({
 				message: 'The reorder would make two world-map variants for a Location overlap in story-time'
 			}, { status: 409 }))
-			.mockRejectedValueOnce(new Error('NetworkError'));
+			.mockRejectedValueOnce(new Error('NetworkError'))
+			.mockImplementation(async () => Response.json([]));
 		const view = render(ActsHeader, {
 			props: { acts, scenesByActId: new Map([['act-1', [scene]], ['act-2', []]]) }
 		});
@@ -371,7 +372,7 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder One/ }), { key: 'ArrowRight' });
 		expect((await view.findByRole('alert')).textContent).toBe('This move would make two maps of the same location overlap in time. Try a different order.');
 		await fireEvent.keyDown(view.getByRole('button', { name: /Select Opening/ }), { key: 'ArrowDown', altKey: true });
-		await waitFor(() => expect(view.getByRole('alert').textContent).toBe('Could not move the scene. Check the order and try again.'));
+		await waitFor(() => expect(view.getByRole('alert').textContent).toBe("Couldn't confirm the move. Check the order."));
 	});
 
 	it('cancels queued act and scene moves after a failed request', async () => {
@@ -384,7 +385,7 @@ describe('ActsHeader keyboard controls', () => {
 		const fetchMock = vi.fn()
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveAct = resolve; }))
 			.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveScene = resolve; }))
-			.mockResolvedValue({ ok: false, text: async () => 'rejected' });
+			.mockImplementation(async () => Response.json([]));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
 		const view = render(ActsHeader, {
 			props: {
@@ -407,8 +408,9 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(sceneCell, { key: 'ArrowUp', altKey: true });
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		resolveScene(Response.json({ message: 'Internal Error' }, { status: 500 }));
-		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('Could not move the scene. Check the order and try again.'));
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent("Couldn't confirm the move. Check the order."));
+		expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(2);
+		expect(fetchMock.mock.calls.slice(2).map(([path]) => path).sort()).toEqual(['/api/entities', '/api/intervals']);
 	});
 
 	it('resolves pointer drop targets against the optimistic act order', async () => {
