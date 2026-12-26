@@ -213,6 +213,7 @@
 	let deleteError = $state<string | null>(null);
 	let saving = $state(false);
 	let saveError = $state('');
+	let savedCharacterId = $state<string>();
 	async function finishEdit() {
 		if (!draft) {
 			mode = mode === 'view' ? 'edit' : 'view';
@@ -223,12 +224,19 @@
 		if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 		saving = true;
 		saveError = '';
+		savedCharacterId = undefined;
 		onDraftSaving?.(true);
 		try {
 			const created = await draft.save();
 			onDraftSaved?.(created.id);
-		} catch {
-			saveError = "Couldn't save character. Your draft is still here. Try Done again.";
+		} catch (error) {
+			if (error instanceof Error && error.name === 'CharacterDraftConflict' &&
+				'characterId' in error && error.characterId === draft.id) {
+				saveError = error.message;
+				savedCharacterId = draft.id;
+			} else {
+				saveError = "Couldn't save character. Your draft is still here. Try Done again.";
+			}
 		} finally {
 			saving = false;
 			onDraftSaving?.(false);
@@ -312,6 +320,9 @@
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
+			{#if savedCharacterId && onDraftSaved}
+				<button type="button" onclick={() => savedCharacterId && onDraftSaved?.(savedCharacterId)}>Open saved character</button>
+			{/if}
 			<div class="entity-detail-title">
 				{#if mode === 'edit' && title}
 					<InlineEdit value={entity.name} editor={title} forceEditing />

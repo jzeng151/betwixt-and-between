@@ -713,3 +713,30 @@ it('updates a comparison when Notes saves again before Use saved text', async ()
   expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Third');
   expect(patch).toHaveBeenCalledOnce();
 });
+
+it('on a conflicting Done retry shows the server message and opens only the saved character', async () => {
+  const onDraftSaved = vi.fn();
+  const message = 'This character was already saved and has changed since. Open the saved character to review your changes.';
+  let savedId: string | undefined;
+  const create = vi.spyOn(entities, 'createEntity').mockRejectedValueOnce(new Error('Lost response'))
+    .mockImplementationOnce(async (_, __, options) => {
+      savedId = options?.draftId;
+      throw Object.assign(new Error(message), { name: 'CharacterDraftConflict', characterId: savedId });
+    });
+  try {
+    const ui = render(EntityDetail, { entityId: null, characterDraft: true, onDraftSaved });
+    const done = ui.getByRole('button', { name: 'Done editing' });
+    await fireEvent.click(done);
+    expect(await ui.findByRole('alert')).toHaveTextContent('Try Done again');
+    expect(ui.queryByRole('button', { name: 'Open saved character' })).toBeNull();
+    await fireEvent.click(done);
+    expect(ui.getByRole('alert')).toHaveTextContent(message);
+    expect(onDraftSaved).not.toHaveBeenCalled();
+    await fireEvent.click(ui.getByRole('button', { name: 'Open saved character' }));
+    expect(savedId).toBeTruthy();
+    expect(onDraftSaved).toHaveBeenCalledExactlyOnceWith(savedId);
+    expect(create).toHaveBeenCalledTimes(2);
+  } finally {
+    create.mockRestore();
+  }
+});
