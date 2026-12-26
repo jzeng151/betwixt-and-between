@@ -2,23 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { RequestHandler } from '@sveltejs/kit';
 import type { TestDb } from '../helpers/test-db.js';
 import { mkUnauthedEvent } from '../helpers/authed-request.js';
-
-// Better Auth handles its own sessions. Image files and terrain art are public.
-const publicHandlers = [
-	'GET auth/[...all]',
-	'POST auth/[...all]',
-	'GET maps/file/[filename]',
-	'GET sprites/[...path]'
-];
-const routes = import.meta.glob<Record<string, RequestHandler>>(
-	'../../src/routes/api/**/+server.{ts,js}', { eager: true }
-);
-const handlers = Object.entries(routes).flatMap(([file, route]) => {
-	const path = file.split('/api/')[1].split('/+server.')[0];
-	return Object.entries(route)
-		.filter(([method]) => /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|fallback)$/.test(method))
-		.map(([method, handle]) => ({ name: `${method} ${path}`, method, handle }));
-});
+import { handlers, publicHandlers } from './api-handlers.js';
 
 describe('signed-out API requests', () => {
 	it('keeps the public exceptions tied to real handlers', () => {

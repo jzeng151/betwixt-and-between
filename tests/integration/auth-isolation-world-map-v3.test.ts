@@ -262,6 +262,9 @@ describe('auth isolation: World Map v3 endpoints', () => {
 			.values({ storyId: userB, type: 'Event', name: 'B coronation' })
 			.returning();
 
+		const savedRows = () => Promise.all([entities, mapEvents, mapAnchors, worldMaps, factions]
+			.map(table => currentDb.select().from(table)));
+		const before = await savedRows();
 		await expect(
 			eventsRoute.POST(
 				mkEvent(userA, {
@@ -275,6 +278,7 @@ describe('auth isolation: World Map v3 endpoints', () => {
 				})
 			)
 		).rejects.toMatchObject({ status: 400, body: { message: /Entity not found/ } });
+		expect(await savedRows()).toEqual(before);
 	});
 
 	// ── Happy path for User A (sanity) ──────────────────────────────────────

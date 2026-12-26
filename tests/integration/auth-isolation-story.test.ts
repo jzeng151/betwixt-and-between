@@ -9,8 +9,8 @@ import {
 import { writeInterval } from '../../src/lib/server/intervals.js';
 import { getActivePreferences } from '../../src/lib/server/user-preferences.js';
 import { emptyDocument } from '../../src/lib/features/whiteboard/model.js';
+import { handlers, publicHandlers, routes } from './api-handlers.js';
 
-const routes = import.meta.glob<Record<string, RequestHandler>>('../../src/routes/api/**/+server.ts', { eager: true });
 const polygon = [[0, 0], [1, 0], [1, 1]] as [number, number][];
 const windowId = 'graph';
 let db: TestDb;
@@ -27,12 +27,19 @@ async function seed() {
 		{ storyId: other.id, type: 'Character', name: 'C' },
 		{ storyId, type: 'Event', name: 'Cause' }
 	]).returning();
+	const [folder] = await db.insert(entities).values({
+		storyId, type: 'Note', name: 'Folder', data: { isFolder: true }
+	}).returning();
+	const [entry] = await db.insert(entities).values({
+		storyId, type: 'Note', parentId: folder.id, name: 'Private', data: { body: 'Draft' }
+	}).returning();
 	const [alias] = await db.insert(entityAliases).values({ primaryEntityId: a.id, aliasEntityId: b.id }).returning();
 	await db.insert(canvasPositions).values({ storyId, entityId: a.id });
 	await db.insert(windowCanvasState).values({ storyId, windowId, entityId: a.id, x: 1, y: 2 });
 	const [rel] = await db.insert(relationships).values({ storyId, fromId: a.id, toId: b.id, type: 'allied_with' }).returning();
 	const interval = await writeInterval(db, { entityId: a.id, startActId: acts.act0, endActId: acts.act2 }, storyId);
 	const [map] = await db.insert(worldMaps).values({ storyId, name: 'Map' }).returning();
+	await db.insert(worldMapLayerPrefs).values({ storyId, worldMapId: map.id, layerKey: 'grid' });
 	const region = await seedRegionWithAnchorBackfill(db, { mapId: map.id, polygon });
 	const [faction] = await db.insert(factions).values({ storyId, name: 'Red', color: '#aa0000' }).returning();
 	const [anchor] = await db.insert(mapAnchors).values({
@@ -47,11 +54,11 @@ async function seed() {
 	}).returning();
 	const [board] = await db.insert(whiteboards).values({ storyId, name: 'Board' }).returning();
 	await getActivePreferences(db, storyId);
-	await getActivePreferences(db, other.id);
+	const active = await getActivePreferences(db, other.id);
 	const [profile] = await db.insert(userPreferences).values({ storyId, name: 'Second', isActive: 0 }).returning();
 	const [preset] = await db.insert(appearancePresets).values({ storyId, name: 'Preset' }).returning();
 	return { storyId, other, a, b, location, own, acts, ownActs, alias, rel, interval, map,
-		region, faction, anchor, event, placement, board, profile, preset };
+		region, faction, anchor, event, placement, board, profile, preset, active, folder, entry };
 }
 
 // Compare complete tables: even a failed batch must leave no extra rows.
@@ -83,11 +90,24 @@ type Call = {
 const cases: [string, number | 'empty' | 'unchanged' | RegExp, () => Call][] = [
 	['PATCH stories/[id]', 404, () => ({ id: data.storyId, body: { name: 'New' } })],
 	['POST stories', 409, () => ({ body: { id: data.storyId, name: 'New' } })],
+	['GET entities selected', 404, () => ({ query: { story: data.storyId } })],
 	['GET entities/[id]', 404, () => ({ id: data.a.id })],
 	['PATCH entities/[id]', 404, () => ({ id: data.a.id, body: { name: 'New' } })],
 	['DELETE entities/[id]', 404, () => ({ id: data.a.id })],
 	['POST entities', 400, () => ({ body: scene() })],
 	['POST entities/batch', 400, () => ({ body: { entities: [scene()] } })],
+	['GET notes/entries', 'empty', () => ({})],
+	['GET notes/entries filtered', 'empty', () => ({ query: { folderId: data.folder.id } })],
+	['POST notes/entries', 400, () => ({ body: { name: 'New', parentId: data.folder.id } })],
+	['GET notes/entries/[id]', 404, () => ({ id: data.entry.id })],
+	['PATCH notes/entries/[id]', 404, () => ({ id: data.entry.id, body: { body: 'New' } })],
+	['DELETE notes/entries/[id]', 404, () => ({ id: data.entry.id })],
+	['GET notes/folders', 'empty', () => ({})],
+	['POST notes/folders', 400, () => ({ body: { name: 'New', parentId: data.folder.id } })],
+	['PATCH notes/folders/[id]', 404, () => ({ id: data.folder.id, body: { name: 'New' } })],
+	['DELETE notes/folders/[id]', 404, () => ({ id: data.folder.id })],
+	['GET maps', 'empty', () => ({})],
+	['GET whiteboards', 'empty', () => ({})],
 	['GET entity-aliases', 'empty', () => ({})],
 	['GET entity-aliases filtered', 'empty', () => ({ query: { primaryEntityId: data.a.id } })],
 	['POST entity-aliases primary', 400, () => ({ body: { primaryEntityId: data.a.id, aliasEntityId: data.own.id } })],
@@ -100,6 +120,7 @@ const cases: [string, number | 'empty' | 'unchanged' | RegExp, () => Call][] = [
 	['DELETE canvas-positions/window/[windowId]', 'unchanged', () => ({ params: { windowId } })],
 	['POST canvas-positions/window/[windowId]/batch', 400, () => ({ params: { windowId }, body: [point(data.own.id), point(data.a.id)] })],
 	['GET relationships', 'empty', () => ({ query: { fromId: data.a.id, toId: data.b.id } })],
+	['POST relationships both', 400, () => ({ body: link(data.a.id, data.b.id) })],
 	['POST relationships from', 400, () => ({ body: link(data.a.id, data.own.id) })],
 	['POST relationships to', 400, () => ({ body: link(data.own.id, data.b.id) })],
 	['PATCH relationships/[id]', 404, () => ({ id: data.rel.id, body: { label: 'New' } })],
@@ -152,6 +173,44 @@ const cases: [string, number | 'empty' | 'unchanged' | RegExp, () => Call][] = [
 	['POST preferences/profiles/[id]/activate', 404, profile]
 ];
 
+// Also exercise the folder deletion preview when the Notes routes include it.
+if ('GET' in routes['../../src/routes/api/notes/folders/[id]/+server.ts']) {
+	cases.push(['GET notes/folders/[id]', 404, () => ({ id: data.folder.id })]);
+}
+
+const ownStory = () => expect.objectContaining({ id: data.other.id, userId: data.other.id });
+const ownEntities = () => [data.own.id, ...Object.values(data.ownActs)]
+	.map(id => expect.objectContaining({ id, storyId: data.other.id }));
+const collections: [string, () => unknown][] = [
+	['GET stories', () => [ownStory()]],
+	['GET entities', () => expect.arrayContaining(ownEntities())],
+	['GET factions', () => ({ rows: [], next_cursor: null })],
+	['GET preferences', () => ({
+		userId: data.other.id, storyId: data.other.id, profileId: data.active.profileId,
+		data: data.active.data, version: data.active.version, initialized: data.active.initialized
+	})],
+	['GET preferences/presets', () => ({ builtins: expect.any(Array), user: [] })],
+	['GET preferences/profiles', () => ({ profiles: [expect.objectContaining({ profileId: data.active.profileId })] })],
+	['GET export', () => expect.objectContaining({ tables: {
+		stories: [ownStory()], entities: expect.arrayContaining(ownEntities()),
+		userPreferences: [expect.objectContaining({ storyId: data.other.id, profileId: data.active.profileId })],
+		whiteboards: [], relationships: [], intervals: [], entityAliases: [], canvasPositions: [],
+		windowCanvasState: [], worldMaps: [], mapPlacements: [], mapAnchors: [], mapEvents: [],
+		factions: [], worldMapLayerPrefs: [], appearancePresets: []
+	} })]
+];
+const factionCreate = 'POST factions';
+const settingsCreates = ['profiles', 'presets'];
+
+it('covers every private handler with a second account', () => {
+	const covered = new Set(cases.map(([name]) => name.split(' ', 2).join(' ')));
+	for (const [name] of collections) covered.add(name);
+	covered.add(factionCreate);
+	for (const kind of settingsCreates) covered.add(`POST preferences/${kind}`);
+	const required = handlers.map(h => h.name).filter(name => !publicHandlers.includes(name));
+	expect([...covered].sort()).toEqual(required.sort());
+});
+
 function map() { return { id: data.map.id }; }
 function region() { return { ...map(), params: { rid: data.region.id } }; }
 function anchor() { return { ...map(), params: { anchorId: data.anchor.id } }; }
@@ -187,8 +246,41 @@ it.each(cases)('another account: %s leaves saved rows alone', async (name, expec
 	expect(await snapshot()).toEqual(before);
 });
 
+it.each(collections)('another account: %s returns only its own data', async (name, expected) => {
+	const { handle } = handlers.find(h => h.name === name)!;
+	const url = new URL(`http://localhost/api/${name.split(' ')[1]}`);
+	const response = await handle({
+		url, request: new Request(url), locals: { db, user: data.other }
+	} as unknown as Parameters<RequestHandler>[0]);
+	expect(response.status).toBe(200);
+	const body = await response.json();
+	expect(body).toEqual(expected());
+	if (name === 'GET entities' || name === 'GET export') {
+		expect(body.tables?.entities ?? body).toHaveLength(ownEntities().length);
+	}
+	expect(await snapshot()).toEqual(before);
+});
+
+it(`${factionCreate} creates a separate faction for the other writer`, async () => {
+	const db = await createTestDb();
+	const owner = await seedTestUser(db);
+	const user = await seedTestUser(db);
+	const [original] = await db.insert(factions).values({ storyId: owner.id, name: 'Red', color: '#aa0000' }).returning();
+	const body = { storyId: owner.id, name: 'Red', color: '#bb0000' };
+	const { handle } = handlers.find(h => h.name === factionCreate)!;
+	const response = await handle({
+		locals: { db, user }, request: new Request('http://localhost/api/factions', { method: 'POST', body: JSON.stringify(body) })
+	} as unknown as Parameters<RequestHandler>[0]);
+	expect(response.status).toBe(201);
+	const created = await response.json();
+	expect(created).toMatchObject({ storyId: user.id, name: body.name, color: body.color });
+	const saved = await db.select().from(factions);
+	expect(saved).toHaveLength(2);
+	expect(saved).toEqual(expect.arrayContaining([original, expect.objectContaining({ id: created.id, storyId: user.id })]));
+});
+
 // Unlike story and board IDs, these creation IDs are unique only within a story.
-it.each(['profiles', 'presets'])('POST preferences/%s creates a separate copy for the other writer', async kind => {
+it.each(settingsCreates)('POST preferences/%s creates a separate copy for the other writer', async kind => {
 	const db = await createTestDb();
 	const { id: storyId } = await seedTestUser(db);
 	const user = await seedTestUser(db);
