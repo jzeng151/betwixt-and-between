@@ -660,6 +660,90 @@ it.each(['Wiki first', 'popout first'].flatMap(order => ['Retry', 'Cancel', 'clo
 	}
 );
 
+async function withHeldSave(run: (sender: ReturnType<typeof open>, answer: () => Promise<void>) => Promise<void>) {
+	const sender = open();
+	const stored = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, body) => {
+		const response = await PATCH(event(body, key));
+		stored.resolve();
+		await reply.promise;
+		return response;
+	});
+	async function answer() {
+		reply.resolve();
+		await flushPendingWrites();
+	}
+	try {
+		await type(sender.getByLabelText('Motivation'), 'First');
+		await stored.promise;
+		expect((await saved()).data.motivation).toBe('First');
+		await run(sender, answer);
+	} finally {
+		cleanup();
+		await answer().finally(() => entities.refreshAfterMutation());
+	}
+}
+
+it.each(['minimize', 'Done and Edit', 'close and open Wiki'].flatMap(action => ['before', 'after'].map(when => ({ action, when }))))(
+	'the adopter undoes a held save after $action: Cancel $when the answer', async ({ action, when }) => {
+		await withHeldSave(async (sender, answer) => {
+			let editor = within(sender.container);
+			if (action === 'minimize') {
+				await sender.rerender({ entityId: id, minimized: true });
+				expect(sender.queryByLabelText('Motivation')).toBeNull();
+				await sender.rerender({ entityId: id, minimized: false });
+			} else {
+				if (action === 'Done and Edit') await fireEvent.click(sender.getByText('Done'));
+				else {
+					sender.unmount();
+					editor = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+				}
+				await fireEvent.click(await editor.findByText('Edit'));
+			}
+			expect(editor.getByLabelText('Motivation')).toHaveValue('First');
+			if (when === 'after') await answer();
+			await fireEvent.click(editor.getByText('Cancel'));
+			if (when === 'before') await answer();
+			await editor.findByText('Edit');
+			expect((await saved()).data.motivation).toBe('Home');
+			expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'First' } } });
+			expect(requireSavedEntryDrafts).not.toThrow();
+		});
+	}
+);
+
+it.each(['typing', 'saved'])('an open sender keeps its held save when a second window owns newer text: %s', async state => {
+	await withHeldSave(async (sender, answer) => {
+		const other = open();
+		const input = other.getByLabelText('Motivation');
+		await fireEvent.input(input, { target: { value: 'Second' } });
+		if (state === 'saved') await fireEvent.blur(input);
+		await answer();
+		expect(input).toHaveValue('Second');
+		expect((await saved()).data.motivation).toBe(state === 'saved' ? 'Second' : 'First');
+		await fireEvent.click(other.getByText('Cancel'));
+		await other.findByText('Edit');
+		expect((await saved()).data.motivation).toBe('First');
+		await fireEvent.click(sender.getByText('Cancel'));
+		await sender.findByText('Edit');
+		expect((await saved()).data.motivation).toBe('Home');
+	});
+});
+
+it('a held save finishes without an adopter and a later editor cannot undo it', async () => {
+	await withHeldSave(async (sender, answer) => {
+		sender.unmount();
+		await answer();
+		expect(requireSavedEntryDrafts).not.toThrow();
+		const later = open();
+		expect(later.getByLabelText('Motivation')).toHaveValue('First');
+		await fireEvent.click(later.getByText('Cancel'));
+		await later.findByText('Edit');
+		expect(patch).toHaveBeenCalledOnce();
+		expect((await saved()).data.motivation).toBe('First');
+	});
+});
+
 it.each(['minimize', 'Done and Edit', 'switch entries'])('the remounted popout owns its failed draft after %s', async action => {
 	const dave = await (await POST(event({ type: 'Character', name: 'Dave' }))).json();
 	await entities.load();
