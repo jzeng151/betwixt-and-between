@@ -38,6 +38,9 @@ export const POST: RequestHandler = async (event) => {
 	if (!RelationshipType.includes(type)) {
 		error(400, 'Invalid relationship type');
 	}
+	if (revealedAtPosition != null && !Number.isFinite(revealedAtPosition)) {
+		error(400, 'Use a number for the reveal position or leave it blank.');
+	}
 	if (!isUuid(fromId) || !isUuid(toId)) {
 		error(400, 'Choose two valid items to link.');
 	}

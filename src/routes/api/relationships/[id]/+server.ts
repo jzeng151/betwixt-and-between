@@ -13,6 +13,7 @@ import type { RequestHandler } from './$types';
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid relationship ID.');
 	const [rel] = await db
 		.select()
 		.from(relationships)
@@ -30,6 +31,9 @@ export const PATCH: RequestHandler = async (event) => {
 		revealedAtPosition
 	} = body;
 
+	if (revealedAtPosition != null && !Number.isFinite(revealedAtPosition)) {
+		error(400, 'Use a number for the reveal position or leave it blank.');
+	}
 	if (type !== undefined && !RelationshipType.includes(type)) {
 		error(400, 'Choose a valid relationship type.');
 	}
@@ -142,6 +146,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'Invalid relationship ID.');
 	const [deleted] = await db
 		.delete(relationships)
 		.where(and(eq(relationships.id, event.params.id), eq(relationships.storyId, storyId)))

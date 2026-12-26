@@ -58,7 +58,8 @@ describe('/api/relationships POST (non-hijack)', () => {
 
 	it.each([
 		['type', 'unknown'], ['type', null], ['startActId', 'bad'], ['endActId', 4],
-		['startSceneId', 'bad'], ['endSceneId', false]
+		['startSceneId', 'bad'], ['endSceneId', false],
+		['revealedAtPosition', '1.5'], ['revealedAtPosition', false], ['revealedAtPosition', Infinity]
 	] as const)('PATCH returns a plain 400 for invalid %s (%s) without changing the link', async (field, value) => {
 		const acts = await seedActs(currentDb, userId);
 		const [rel] = await currentDb.insert(relationships).values({
@@ -71,11 +72,26 @@ describe('/api/relationships POST (non-hijack)', () => {
 		expect(await currentDb.select().from(relationships)).toEqual([rel]);
 	});
 
-	it.each(['fromId', 'toId', 'startActId', 'endActId'])('POST returns 400 for malformed %s', async field => {
+	it.each(['fromId', 'toId', 'startActId', 'endActId', 'revealedAtPosition'])('POST returns 400 for malformed %s', async field => {
 		const { act0, act1 } = await seedActs(currentDb, userId);
 		const body = { fromId: alice, toId: bob, type: 'rivals', startActId: act0, endActId: act1, [field]: 'bad' };
 		await expect(relRoute.POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
 		expect(await currentDb.select().from(relationships)).toEqual([]);
+	});
+
+	it.each(['PATCH', 'DELETE'] as const)('%s rejects malformed relationship IDs', async method => {
+		await expect(relIdRoute[method](mkEvent({ params: { id: 'bad' }, body: { label: 'New' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: 'Invalid relationship ID.' } });
+	});
+
+	it('saves a zero reveal position, moves it, and clears it', async () => {
+		const body = { fromId: alice, toId: bob, type: 'rivals', revealedAtPosition: 0 };
+		const created = await readJson(await relRoute.POST(mkEvent({ body })));
+		expect(created.revealedAtPosition).toBe(0);
+		for (const revealedAtPosition of [1.5, null]) {
+			await relIdRoute.PATCH(mkEvent({ params: { id: created.id }, body: { revealedAtPosition } }));
+			expect(await currentDb.select().from(relationships)).toMatchObject([{ revealedAtPosition }]);
+		}
 	});
 
 	it('rejects an empty PATCH body without changing the link', async () => {
