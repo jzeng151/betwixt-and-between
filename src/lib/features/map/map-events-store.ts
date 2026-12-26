@@ -240,39 +240,39 @@ function createMapEventsStore() {
 		// is hammered past the start of history). The Undo button + Ctrl+Z both
 		// no-op cleanly. Serialization above means `current` already reflects
 		// every prior undo in the queue.
-		if (lastLoadedMapId === mapId && current.length === 0) return null;
-		const latestLocal = current.length ? current[current.length - 1] : null;
-		let predicted: MapEvent[] = [];
-		if (latestLocal && lastLoadedMapId === mapId) {
-			const gid = latestLocal.commandId ?? null;
-			predicted = gid ? current.filter((r) => (r.commandId ?? null) === gid) : [latestLocal];
-			const ids = new Set(predicted.map((r) => r.id));
-			store.update((rows) => rows.filter((r) => !ids.has(r.id)));
-		}
+		if (lastLoadedMapId !== mapId || !current.length) return null;
+		// Projection order is story time, not commit order. A retroactive edit
+		// can be the newest gesture even when it is first in the projection.
+		const latestLocal = current.reduce((a, b) => {
+			const diff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+			return diff > 0 || (diff === 0 && a.id > b.id) ? a : b;
+		});
+		const commandIdToUndo = latestLocal.commandId;
+		const target = commandIdToUndo ? { commandId: commandIdToUndo } : { eventId: latestLocal.id };
+		const predicted = commandIdToUndo ? current.filter((r) => r.commandId === commandIdToUndo) : [latestLocal];
+		const ids = new Set(predicted.map((r) => r.id));
+		store.update((rows) => rows.filter((r) => !ids.has(r.id)));
 		const rollback = () => {
-			if (lastLoadedMapId === mapId && predicted.length) {
-				store.update((rows) => [...rows, ...predicted].sort(compareEvents));
+			if (lastLoadedMapId === mapId) {
+				store.update((rows) => [...rows.filter((r) => !ids.has(r.id)), ...predicted].sort(compareEvents));
 			}
 		};
 
-		let res: Response;
+		let undone: MapEvent[];
 		try {
-			res = await storyFetch(`/api/maps/${mapId}/events/undo`, { method: 'POST' });
+			const res = await mapWrite(`/api/maps/${mapId}/events/undo`, {
+				method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target)
+			}, `map-undo:${mapId}:${JSON.stringify(target)}`);
+			if (res.status === 422) {
+				rollback();
+				return null;
+			}
+			if (!res.ok) throw new Error(`Failed to undo: ${await errorMessage(res)}`);
+			undone = await res.json();
 		} catch (err) {
 			rollback();
 			throw err;
 		}
-		if (res.status === 422) {
-			rollback();
-			return null;
-		}
-		if (!res.ok) {
-			rollback();
-			throw new Error(`Failed to undo: ${await errorMessage(res)}`);
-		}
-		// Slice 3 B5: server returns an array. Length 1 for standalone events;
-		// length N for chunked brush strokes that share a command_id.
-		const undone = (await res.json()) as MapEvent[];
 		if (undone.length === 0) {
 			rollback();
 			return null;

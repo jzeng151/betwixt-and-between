@@ -2708,6 +2708,29 @@ describe('Slice 2 D3 — undo endpoint (T7)', () => {
 		return currentDb.insert(mapEvents).values(rows).returning();
 	}
 
+	it.each([true, false])('repeats a targeted undo without touching the previous stroke (grouped %s)', async (grouped) => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const params = { id };
+		const paint = async (x: number, commandId?: string) => readJson(await CREATE_EVENT(mkEvent({ params, body: {
+			kind: 'paint_cells', commandId, tPosition: 3 - x, payloadJsonb: { cells: [{ x, y: 0, biome: 'Grass' }] }
+		} })));
+		const first = await paint(0);
+		const commandId = grouped ? crypto.randomUUID() : undefined;
+		if (grouped) await paint(1, commandId);
+		const last = await paint(2, commandId);
+		const undo = (body: object) => UNDO_EVENT({
+			...mkEvent({ params }),
+			request: new Request('http://localhost/undo', { method: 'POST', body: JSON.stringify(body) })
+		});
+		const target = grouped ? { commandId } : { eventId: last.id };
+		const popped = await readJson(await undo(target));
+		expect(popped).toHaveLength(grouped ? 2 : 1);
+		expect(await readJson(await undo(target))).toEqual(popped);
+		await expect(undo({ commandId: crypto.randomUUID() })).rejects.toMatchObject({ status: 409 });
+		await expect(undo({ commandId: 'bad' })).rejects.toMatchObject({ status: 400 });
+		expect((await readJson(await LIST_EVENTS(mkEvent({ params })))).rows).toMatchObject([{ id: first.id }]);
+	});
+
 	it('pops by (created_at DESC, id DESC), not by t_position', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		// Event A: t=10, created earlier. Event B: t=1, created later.

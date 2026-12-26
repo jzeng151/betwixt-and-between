@@ -1660,9 +1660,14 @@ export async function deleteMapEvent(
 export async function undoLatestMapEvent(
 	db: Db,
 	storyId: string,
-	worldMapId: string
+	worldMapId: string,
+	target: { commandId?: unknown; eventId?: unknown } = {}
 ): Promise<(typeof mapEvents.$inferSelect)[]> {
 	await assertMapOwnership(db, storyId, worldMapId);
+	const { commandId, eventId } = target;
+	if (commandId !== undefined) assertUuid(commandId, 'commandId');
+	if (eventId !== undefined) assertUuid(eventId, 'eventId');
+	if (commandId && eventId) error(400, 'Choose one undo target.');
 
 	// /review adversarial #1 — wrap the 4-statement undo sequence in a
 	// transaction with SELECT FOR UPDATE on world_maps. Mirrors the
@@ -1675,6 +1680,18 @@ export async function undoLatestMapEvent(
 	//     paint POST just wrote.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+
+		async function withGrid(all: (typeof mapEvents.$inferSelect)[]) {
+			// Redo must use the geometry the cells had when undone, including
+			// legacy paints and live terrain resized since its original gesture.
+			if (all.some((row) => row.kind === 'paint_cells')) {
+				const [map] = await tx.select({ gridType: worldMaps.gridType, x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
+				for (const row of all) {
+					if (row.kind === 'paint_cells') row.payloadJsonb = { ...(row.payloadJsonb as PaintCellsPayload), grid_type: map.gridType, grid_cells_x: map.x, grid_cells_y: map.y };
+				}
+			}
+			return all;
+		}
 
 		// Retry loop: two concurrent undo requests both SELECT the same
 		// latest event. One UPDATE wins (undoneAt=now); the other's
@@ -1701,6 +1718,20 @@ export async function undoLatestMapEvent(
 				)
 				.orderBy(desc(mapEvents.createdAt), desc(mapEvents.id))
 				.limit(1);
+			// A retry can arrive after this gesture was already undone. Never
+			// substitute the next live gesture, even if nothing is left to undo.
+			if ((commandId && latest?.commandId !== commandId.toLowerCase()) ||
+				(eventId && (latest?.id !== eventId.toLowerCase() || latest.commandId))) {
+				const previous = await tx.select().from(mapEvents).where(and(
+					eq(mapEvents.worldMapId, worldMapId),
+					commandId ? eq(mapEvents.commandId, commandId) : eq(mapEvents.id, eventId!),
+					sql`${mapEvents.undoneAt} IS NOT NULL`
+				)).orderBy(desc(mapEvents.createdAt), desc(mapEvents.id));
+				if (!previous.length || (eventId && previous[0].commandId)) {
+					error(409, 'Map history changed. Reload before undoing this edit.');
+				}
+				return withGrid(previous);
+			}
 			if (!latest) error(422, 'No events to undo');
 
 			// Race-tolerant single-event UPDATE first. If the latest event
@@ -1760,16 +1791,7 @@ export async function undoLatestMapEvent(
 			if (earliestUndone) {
 				await invalidateSyntheticAnchorsFrom(tx, worldMapId, earliestUndone.id);
 			}
-			// Redo must use the geometry the cells had when undone, including
-			// legacy paints and live terrain resized since its original gesture.
-			if (all.some((row) => row.kind === 'paint_cells')) {
-				const [map] = await tx.select({ gridType: worldMaps.gridType, x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-				for (const row of all) {
-					if (row.kind === 'paint_cells') row.payloadJsonb = { ...(row.payloadJsonb as PaintCellsPayload), grid_type: map.gridType, grid_cells_x: map.x, grid_cells_y: map.y };
-				}
-			}
-
-			return all;
+			return withGrid(all);
 		}
 		// Pathological contention — surface 422 rather than a 500 so the
 		// client can retry the user action.

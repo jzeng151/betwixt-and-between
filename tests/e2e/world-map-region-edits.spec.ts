@@ -393,3 +393,33 @@ test('retry after a lost region reply saves only one polygon', async ({ page, re
 	const map = await (await request.get(`/api/maps/${id}`)).json();
 	expect(map.regions.map((r: { polygon: number[][] }) => r.polygon)).toEqual([draft.polygon]);
 });
+
+test('retry after a lost undo reply leaves the previous gesture alone', async ({ page, request }) => {
+	await clearAll(request);
+	const id = await seedMap(request, 'Strait');
+	const url = `/api/maps/${id}/events`;
+	const ids = [];
+	for (const x of [0, 1]) {
+		const saved = await request.post(url, { data: {
+			tPosition: 1 - x, kind: 'paint_cells', commandId: crypto.randomUUID(),
+			payloadJsonb: { cells: [{ x, y: 0, biome: 'water_grass' }] }
+		} });
+		expect(saved.ok()).toBe(true);
+		ids.push((await saved.json()).id);
+	}
+	const win = await openMap(page);
+	const button = win.locator('.history-button', { hasText: 'Undo' });
+	await page.route(`**${url}/undo`, async (route) => {
+		expect((await route.fetch()).ok()).toBe(true);
+		await route.abort();
+	}, { times: 1 });
+	await button.click();
+	await expect(win.getByRole('alert')).toContainText(/undo.*try again/i);
+	const retry = page.waitForResponse(`**${url}/undo`);
+	await button.click();
+	expect((await retry).ok()).toBe(true);
+	await expect(win.getByRole('alert')).toBeHidden();
+	const { rows } = await (await request.get(url)).json();
+	expect(rows.map((row: { id: string }) => row.id)).toEqual([ids[0]]);
+	await expect(button).toBeEnabled();
+});

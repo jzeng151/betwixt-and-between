@@ -13,6 +13,7 @@
 //   Redo is client-side (re-POST via the existing /events endpoint);
 //   grouped strokes redo with a fresh command_id assigned by the client.
 
+import { readJson } from '$lib/server/read-json.js';
 import { json } from '@sveltejs/kit';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { undoLatestMapEvent } from '$lib/server/world-map-v3.js';
@@ -21,6 +22,8 @@ import type { RequestHandler } from './$types';
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const undone = await undoLatestMapEvent(db, storyId, event.params.id);
+	// Older clients send a bodyless POST to pop the latest gesture.
+	const target = event.request.body == null ? {} : await readJson(event);
+	const undone = await undoLatestMapEvent(db, storyId, event.params.id, target);
 	return json(undone);
 };
