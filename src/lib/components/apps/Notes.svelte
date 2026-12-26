@@ -32,6 +32,14 @@
   let deletingEntry = $state(false);
   let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
+  const deleteCount = $derived.by(() => {
+    if (!confirmDeleteFolderId) return 0;
+    const inside = new Set([confirmDeleteFolderId]);
+    for (const id of inside) {
+      for (const folder of $noteFolders) if (folder.parentId === id) inside.add(folder.id);
+    }
+    return $noteEntries.filter(entry => entry.folderId && inside.has(entry.folderId)).length;
+  });
 
   // Tweak 4: Inline rename
   let renamingFolderId = $state<string | null>(null);
@@ -284,7 +292,7 @@
         </div>
         {#if confirmDeleteFolderId === folder.id}
           <div class="confirm-delete-bar">
-            <span>Delete "{folder.name}"?</span>
+            <span>Delete "{folder.name}" and the {deleteCount} {deleteCount === 1 ? 'note' : 'notes'} inside?</span>
             <div class="confirm-delete-actions">
               <button class="confirm-btn cancel" onclick={() => (confirmDeleteFolderId = null)}>Cancel</button>
               <button class="confirm-btn delete" onclick={() => removeFolder(folder.id)}>Delete</button>

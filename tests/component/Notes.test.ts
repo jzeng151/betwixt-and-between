@@ -573,3 +573,14 @@ it('does not steal focus when a delayed new note opens', async () => {
     elsewhere.remove();
   }
 });
+
+it.each([1, 2])('warns before deleting the folder and its %i notes', async (count) => {
+  const notes = Array.from({ length: count }, (_, i) => ({ ...saved, id: `draft-${i}` }));
+  vi.mocked(fetch).mockImplementation(async (url) => Response.json(String(url).includes('/folders')
+    ? folders : [...notes, { ...saved, parentId: 'research' }]));
+  const ui = render(Notes);
+  await waitFor(() => expect(get(notesStore.entries)).toHaveLength(count + 1));
+  await fireEvent.contextMenu(await ui.findByText('Drafts'));
+  await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
+  expect(ui.getByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
+});
