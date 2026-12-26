@@ -155,9 +155,13 @@ it('waits for a running save and requires fresh confirmation for a newer rival r
   } finally { vi.useRealTimers(); }
 });
 
-it.each(['offline', 'timeout', 'rival save'])('includes the visible unsaved draft when checking again after %s', async mode => {
+it.each(['offline', 'timeout', 'rival save', 'lost save reply'])('includes the visible unsaved draft when checking again after %s', async mode => {
   const request = await openSavedBoard();
-  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  if (mode === 'lost save reply') fetcher.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+    expect((await request(url, init)).status).toBe(200);
+    throw new Error('Offline');
+  });
+  else fetcher.mockRejectedValueOnce(new Error('Offline'));
   await fireEvent.change(screen.getByLabelText('Board name'), { target: { value: 'Local story' } });
   await fireEvent.click(button('Duplicate element'));
   await screen.findByText('Not saved');
@@ -183,8 +187,11 @@ it.each(['offline', 'timeout', 'rival save'])('includes the visible unsaved draf
   await fireEvent.click(await screen.findByRole('button', { name: 'Check again' }));
   const confirm = await screen.findByRole('button', { name: 'Confirm delete' });
   expect(confirm.parentElement).toHaveTextContent(warning);
-  if (mode === 'rival save') expect(confirm.parentElement).toHaveTextContent('The board changed elsewhere: it is saved as “Clues” with 1 element.');
-  else expect(confirm.parentElement).not.toHaveTextContent('changed elsewhere');
+  // A higher revision may be this tab's own save whose reply was lost.
+  expect(confirm.parentElement).not.toHaveTextContent('changed elsewhere');
+  if (mode === 'rival save') expect(confirm.parentElement).toHaveTextContent('A newer version is saved as “Clues” with 1 element.');
+  else if (mode === 'lost save reply') expect(confirm.parentElement).toHaveTextContent('A newer version is saved as “Local story” with 2 elements.');
+  else expect(confirm.parentElement).not.toHaveTextContent('A newer version');
   expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, name: 'Local story' });
   expect(get(boardDrafts)[a.id].document.elements).toHaveLength(2);
   expect((await request()).status).toBe(200);
@@ -211,7 +218,7 @@ it('rechecks a failed conflict read without deleting or clearing failed drafts o
   await fireEvent.click(button('Check again'));
   const question = (await screen.findByRole('button', { name: 'Confirm delete' })).parentElement;
   expect(question).toHaveTextContent('Delete “Clues” and its 1 element? This includes unsaved changes.');
-  expect(question).toHaveTextContent('The board changed elsewhere: it is saved as “Final outline” with 2 elements.');
+  expect(question).toHaveTextContent('A newer version is saved as “Final outline” with 2 elements.');
   expect(deletes()).toHaveLength(1);
   await fireEvent.click(button('Cancel'));
   expect(get(failedWrites)).toEqual(failures);

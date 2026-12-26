@@ -440,7 +440,7 @@
         {/if}
         Delete “{showSaved ? confirmation.name : board.name}” and its {count} element{count === 1 ? '' : 's'}?
         {#if board.dirty}This includes unsaved changes.
-          {#if changed}The board changed elsewhere: it is saved as “{confirmation.name}” with {confirmation.count} element{confirmation.count === 1 ? '' : 's'}.{/if}
+          {#if changed}A newer version is saved as “{confirmation.name}” with {confirmation.count} element{confirmation.count === 1 ? '' : 's'}.{/if}
         {/if}
       {:else}Discard your draft of “{confirmation.name}” and reload the saved board?{/if}
       <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>{confirmation.retry === 'unknown' ? 'Close' : 'Cancel'}</button>
