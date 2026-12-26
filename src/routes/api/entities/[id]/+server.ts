@@ -37,7 +37,7 @@ export const GET: RequestHandler = async (event) => {
 };
 
 /**
- * Patch an entity. Accepts `name`, `data`, `parentId`, `position`.
+ * Patch an entity. Accepts `name`, `data`, `parentId`, `position` and optional text `expected`.
  * For Acts/Scenes, position changes cascade siblings server-side
  * (locked D18/Issue 12A) and recompute intervals. parentId changes for
  * Scenes trigger a cross-act move via the moveSceneToAct primitive
@@ -63,6 +63,48 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 	validateFields(body);
 
+	// Text editors name exactly what they edited. Unchecked callers still
+	// replace data as a whole, including non-text fields.
+	const record = (value: unknown): value is Record<string, unknown> =>
+		!!value && typeof value === 'object' && !Array.isArray(value);
+	const text = (value: unknown) => typeof value === 'string' && !value.includes('\0');
+	const checks: ReturnType<typeof sql>[] = [];
+	let merged: ReturnType<typeof sql> | undefined;
+	const { expected } = body;
+	if (expected !== undefined) {
+		if (!record(expected) || Object.keys(expected).some(k => k !== 'name' && k !== 'data') ||
+			parentId !== undefined || position !== undefined || (name === undefined && data === undefined) ||
+			(name === undefined) !== (expected.name === undefined) || (data === undefined) !== (expected.data === undefined)) {
+			error(400, 'Send the starting text for each edited field, separately from moves.');
+		}
+		if (name !== undefined) {
+			if (!text(expected.name)) error(400, 'Expected name must be text.');
+			checks.push(sql`${entities.name} in (${expected.name}, ${name.trim()})`);
+		}
+		if (data !== undefined) {
+			if (!record(data) || !record(expected.data) || !Object.keys(expected.data).length) {
+				error(400, 'Choose at least one data field to compare.');
+			}
+			const changes = Object.create(null);
+			for (const [key, prior] of Object.entries(expected.data)) {
+				if (!key || !text(key) || (prior !== null && !text(prior))) error(400, 'Expected text or null.');
+				if (!Object.hasOwn(data, key)) continue;
+				if (data[key] !== null && !text(data[key])) error(400, 'Only text fields can be compared.');
+				changes[key] = data[key];
+			}
+			const prior = sql`${JSON.stringify(expected.data)}::jsonb`;
+			const next = sql`${JSON.stringify(changes)}::jsonb`;
+			checks.push(sql`not exists (
+				select 1 from jsonb_each_text(${prior}) as old(key, value)
+				where coalesce(${entities.data}->>old.key, '') not in
+					(coalesce(old.value, ''), coalesce(${next}->>old.key, ''))
+			)`);
+			// A named key omitted from the replacement is a removal (form Cancel).
+			merged = sql`(${entities.data} - array(select jsonb_object_keys(${prior}))) || ${next}`;
+		}
+	}
+
+	let conflict = false;
 	const updated = await db.transaction(async (tx) => {
 		if (parentId !== undefined || position !== undefined) await lockStory(tx, storyId);
 		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId));
@@ -71,11 +113,14 @@ export const PATCH: RequestHandler = async (event) => {
 
 		const updates: Record<string, unknown> = {};
 		if (name !== undefined) updates.name = name.trim();
+		function validate(value: unknown) {
+			validateStyleInData(value, 'entity.data');
+			if (entity.type === 'Note') validateNoteDataSize(value, 'entity.data');
+			else validateEntityDataSize(value, 'entity.data');
+		}
 		if (data !== undefined) {
-			validateStyleInData(data, 'entity.data');
-			if (entity.type === 'Note') validateNoteDataSize(data, 'entity.data');
-			else validateEntityDataSize(data, 'entity.data');
-			updates.data = data;
+			if (!merged) validate(data);
+			updates.data = merged ?? data;
 		}
 
 		if (parentId !== undefined && (parentId?.toLowerCase() ?? null) !== entity.parentId) {
@@ -104,7 +149,15 @@ export const PATCH: RequestHandler = async (event) => {
 			updates.position = position;
 		}
 		if (!Object.keys(updates).length) return entity;
-		const [row] = await tx.update(entities).set(updates).where(where).returning();
+		const [row] = await tx.update(entities).set(updates).where(and(where, ...checks)).returning();
+		if (!row && expected !== undefined) {
+			const [current] = await tx.select().from(entities).where(where);
+			if (!current) error(404, 'Entity not found');
+			conflict = true;
+			return current;
+		}
+		// Validate the actual result before committing, including concurrent sibling edits.
+		if (merged) validate(row.data);
 		if (snapshot) await recomputeAllIntervals(tx, storyId, snapshot);
 		else if (reorder && entity.parentId) await recomputeIntervalsForAct(tx, entity.parentId, storyId);
 		return row;
@@ -119,7 +172,7 @@ export const PATCH: RequestHandler = async (event) => {
 		throw err;
 	});
 
-	return json(updated);
+	return json(updated, { status: conflict ? 409 : 200 });
 };
 
 /**
