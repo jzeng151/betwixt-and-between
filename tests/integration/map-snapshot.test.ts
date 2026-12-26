@@ -3,10 +3,12 @@ import { get } from 'svelte/store';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
 import { mapEventsStore, type MapEvent } from '$lib/features/map/map-events-store.js';
+import { worldMapStore } from '$lib/features/map/store.js';
 import { projectState } from '$lib/features/map/projection.js';
 import { entities, mapAnchors, stories } from '$lib/server/db/schema.js';
 import { POST as faction } from '../../src/routes/api/factions/+server.js';
 import { POST as createMap } from '../../src/routes/api/maps/+server.js';
+import { GET as geometry } from '../../src/routes/api/maps/[id]/+server.js';
 import { GET as anchors, POST as snapshot } from '../../src/routes/api/maps/[id]/anchors/+server.js';
 import { GET as events, POST as paint } from '../../src/routes/api/maps/[id]/events/+server.js';
 import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server.js';
@@ -157,14 +159,35 @@ it.each([[true, null], [false, null], [true, 3], [false, 3]] as const)(
 		const rows = await mapEventsStore.prefetch(b);
 		if (getFirst) mapEventsStore.applyPrefetched(b, rows);
 		release.resolve();
-		await post;
-		if (!getFirst) mapEventsStore.applyPrefetched(b, rows);
+		const committed = await post;
+		// Replay the old window’s append even on clients that now deduplicate replies.
+		expect(rows.some((row) => row.id === committed.id)).toBe(getFirst);
+		mapEventsStore.applyPrefetched(b, getFirst ? [...rows, committed] : rows);
 		const frame = shown(t);
 		expect(frame.strokes).toHaveLength(getFirst ? 3 : 1);
 		const saved = await mapAnchorsStore.create(b, { tPosition: frame.tPosition });
 		expect(saved.stateJsonb.strokes).toEqual([fillStroke(), fillStroke({ brushSize: 0.1 })]);
 	}
 );
+
+it('stores paint on another map while a geometry response is stalled', async () => {
+	const a = await newMap(), b = await newMap();
+	const held = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url !== `/api/maps/${a}`) return dispatch(url, init);
+		const response = await geometry(request(a));
+		await held.promise;
+		return response;
+	});
+	const loading = worldMapStore.loadMapRegions(a);
+	try {
+		const row = await mapEventsStore.create(b, stroke(1));
+		expect((await history(b)).e.map((event) => event.id)).toEqual([row.id]);
+	} finally {
+		held.resolve();
+		await loading;
+	}
+});
 
 it('uses a second tab’s paint, undo, region edits and intervening snapshot', async () => {
 	const { id, region, owner } = await coast();
