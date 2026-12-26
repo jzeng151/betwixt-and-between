@@ -35,6 +35,7 @@ vi.mock('../../src/lib/stores/entities.js', async () => {
 			subscribe: store.subscribe,
 			set: store.set,
 			update: store.update,
+			confirmed: (id: string) => get(store).find(e => e.id === id),
 			updateEntity: updateEntityMock
 		}
 	};

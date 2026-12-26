@@ -33,7 +33,7 @@ afterEach(() => {
 });
 
 function open() {
-	const form = entityForm(entities, id, get(entities)[0].data);
+	const form = entityForm(entities, id);
 	for (const key of ['motivation', 'affiliation', 'role']) form.field(key);
 	return form;
 }
@@ -141,4 +141,81 @@ it('Cancel after a link drain also undoes this editor’s saved text', async () 
 	expect(saved.motivation).toBe('Away');
 	await first.cancel();
 	expect(saved.motivation).toBe('Home');
+});
+
+function holdOtherEdit(text: string) {
+	const gate = Promise.withResolvers<boolean>();
+	answer.mockReturnValueOnce(gate.promise);
+	const request = entities.updateEntity(id, { data: { ...saved, motivation: text } }, 'other', ['motivation']);
+	return async () => {
+		gate.resolve(false);
+		await request.catch(() => {});
+	};
+}
+
+it('typing the optimistic value is not clean; a refused edit cannot become the Cancel baseline', async () => {
+	const release = holdOtherEdit('Pending');
+	const form = open();
+	form.edit('motivation', 'Pending');
+	expect.soft(form.field('motivation').draft?.value).toBe('Pending');
+	await release();
+	form.edit('motivation', 'Mine');
+	await form.save();
+	await form.cancel();
+	expect(saved.motivation).toBe('Home');
+});
+
+it('compares and chooses the confirmed version, not an overlay, even when the comparison changes', async () => {
+	const form = open();
+	form.edit('motivation', 'Mine');
+	saved = { ...saved, motivation: 'Another' };
+	await entities.load();
+	const release = holdOtherEdit('Pending');
+	await form.save();
+	const field = form.field('motivation');
+	const old = field.conflict!;
+	expect.soft(old.saved).toBe('Another');
+	saved = { ...saved, motivation: 'Latest' };
+	await entities.applyNoteMutation({ saved: { ...entities.confirmed(id)!, data: saved } });
+	old.useSaved();
+	expect.soft(field.conflict?.saved).toBe('Latest');
+	field.conflict?.useSaved();
+	await release();
+	expect(field.draft).toBeUndefined();
+	expect(changes).toHaveLength(1);
+	expect(saved.motivation).toBe('Latest');
+});
+
+it('Cancel never restores across a different confirmed value hidden by a pending save', async () => {
+	const form = open();
+	form.edit('motivation', 'Mine');
+	await form.save();
+	saved = { ...saved, motivation: 'Theirs' };
+	await entities.load();
+	const release = holdOtherEdit('Mine');
+	const restore = vi.spyOn(entities, 'updateEntity');
+	let message: string | void = undefined;
+	const cancelled = form.cancel().then(value => { message = value; });
+	await vi.waitFor(() => expect(message || restore.mock.calls.length).toBeTruthy());
+	restore.mockRestore();
+	await release();
+	await cancelled;
+	expect(message).toMatch(/changed elsewhere/);
+	expect(saved.motivation).toBe('Theirs');
+});
+
+it('form Cancel keeps an outside version observed during a pending save instead of restoring the original', async () => {
+	const form = open();
+	const gate = Promise.withResolvers<boolean>();
+	answer.mockReturnValueOnce(gate.promise);
+	form.edit('motivation', 'Mine');
+	const done = form.save();
+	await vi.waitFor(() => expect(changes).toHaveLength(1));
+	saved = { ...saved, motivation: 'Theirs' };
+	await entities.applyNoteMutation({ saved: { ...entities.confirmed(id)!, data: saved } });
+	gate.resolve(true);
+	await done;
+	expect(form.field('motivation').conflict?.saved).toBe('Theirs');
+	expect.soft(await form.cancel()).toMatch(/changed elsewhere/);
+	expect(saved.motivation).toBe('Theirs');
 });

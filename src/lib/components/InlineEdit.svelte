@@ -85,9 +85,9 @@
   <input
     bind:this={inputEl}
     class="inline-edit-input {cls}"
-    value={editor ? editor.draft?.value ?? value : draft}
+    value={editor ? editor.value : draft}
     oninput={(event) => {
-      if (editor) editor.edit(event.currentTarget.value, value);
+      if (editor) editor.edit(event.currentTarget.value);
       else draft = event.currentTarget.value;
     }}
     onblur={commit}

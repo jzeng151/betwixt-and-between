@@ -745,3 +745,42 @@ it('on a conflicting Done retry shows the server message and opens only the save
     create.mockRestore();
   }
 });
+
+it('keeps both outside versions when a title and a body change underneath queued edits', async () => {
+  const ui = openAlpha();
+  const first = Promise.withResolvers<Response>();
+  const saved = { ...get(entities)[0], name: 'Their title', data: { ...alpha.data, body: 'Their body' } };
+  patch.mockReturnValueOnce(first.promise).mockImplementation(async (_, change) =>
+    Response.json({ ...entities.confirmed('a'), ...change }));
+  await type(ui.title(), 'My title');
+  await type(ui.body(), 'My body');
+  ui.body().blur();
+  await waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await entities.applyNoteMutation({ saved });
+  expect(get(entities)[0]).toMatchObject({ name: 'My title', data: { body: 'My body' } });
+  const switching = drainPendingCommit(true);
+  first.resolve(Response.json({ ...alpha, name: 'My title' }));
+  await expect(switching).rejects.toThrow(/changed elsewhere/);
+  expect(ui.getAllByLabelText('Saved text').map(el => (el as HTMLInputElement).value))
+    .toEqual(['Their title', 'Their body']);
+  await fireEvent.click(ui.getAllByRole('button', { name: 'Use saved text' })[0]);
+  await flushPendingWrites();
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
+  await drainPendingCommit(true);
+  expect(entities.confirmed('a')).toMatchObject(saved);
+});
+
+it.each(['title', 'body'] as const)('Escape shows the confirmed %s rather than another editor’s unconfirmed change', async key => {
+  const ui = openAlpha();
+  const held = Promise.withResolvers<Response>();
+  patch.mockReturnValueOnce(held.promise);
+  const request = entities.updateEntity('a', { name: 'Pending', data: { ...alpha.data, body: 'Pending' } });
+  await type(ui[key](), 'Undo');
+  await fireEvent.keyDown(ui[key](), { key: 'Escape' });
+  expect.soft(ui[key]()).toHaveValue(key === 'title' ? alpha.name : alpha.data.body);
+  expect(get(entities)[0].name).toBe('Pending');
+  held.resolve(failure());
+  await expect(request).rejects.toThrow();
+  await drainPendingCommit(true);
+  expect(patch).toHaveBeenCalledOnce();
+});

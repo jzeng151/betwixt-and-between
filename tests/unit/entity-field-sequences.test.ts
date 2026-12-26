@@ -38,9 +38,8 @@ it.each([31, 117, 593, 1823])('keeps the latest intended text through random fie
 		const event = events[pick(events.length)];
 		switch (event) {
 			case 'type': {
-				const current = String(get(entities)[0].data.body);
 				intended = pick(4) ? `Edit ${step}` : pending?.sent ?? saved;
-				editor.edit(intended, current);
+				editor.edit(intended);
 				break;
 			}
 			case 'save': {
@@ -92,8 +91,10 @@ it.each([31, 117, 593, 1823])('keeps the latest intended text through random fie
 
 // The store serializes requests for one row. Resolve the oldest submitted
 // write at arbitrary points between the two windows' inputs and Escapes.
-it.each(Array.from({ length: 8 }, (_, i) => i * 100))('overlapping field saves and cancellations (seeds %i through +99)', async start => {
-	const badCancel: number[] = [], falseConflict: number[] = [], lost: number[] = [];
+const batches = Array.from({ length: 8 }, (_, i) => i * 100);
+it.each(batches.flatMap(start => [false, true].map(incoming => ({ start, incoming }))))(
+	'overlapping edits and Escape (100 seeds from $start; outside writes: $incoming)', async ({ start, incoming }) => {
+	const badCancel: number[] = [], falseConflict: number[] = [], lost: number[] = [], missed: number[] = [];
 	for (let seed = start; seed < start + 100; seed++) {
 		let random = seed + 1;
 		function pick(n: number) {
@@ -107,8 +108,9 @@ it.each(Array.from({ length: 8 }, (_, i) => i * 100))('overlapping field saves a
 		const entry = () => ({ id, type: 'Location', name: 'A', data: { ...saved } });
 		const windows = [0, 1].map(() => ({ body: entityField(entities, id, 'body'), synopsis: entityField(entities, id, 'synopsis') }));
 		const queue: { key: Key; value: string; done: Promise<void>; receipt: PromiseWithResolvers<Response> }[] = [];
-		const dispatch = [...queue];
+		const dispatch: typeof queue = [];
 		const intended = { ...saved };
+		let outside: Key | undefined;
 		vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
 			if (init?.method !== 'PATCH') return Promise.resolve(Response.json([entry()]));
 			const next = dispatch.shift()!;
@@ -129,19 +131,19 @@ it.each(Array.from({ length: 8 }, (_, i) => i * 100))('overlapping field saves a
 		function check() {
 			for (const k of keys) {
 				const f = windows[0][k];
-				if (f.conflict) falseConflict.push(seed);
+				if (f.conflict && outside !== k) falseConflict.push(seed);
 				if (f.draft?.value !== intended[k] && saved[k] !== intended[k]) lost.push(seed);
 				if (!f.draft && get(entities)[0].data[k] !== saved[k]) badCancel.push(seed);
 			}
 		}
-		for (let i = 0; i < 10; i++) {
+		for (let i = 0; i < 10 || (i === 10 && incoming && !queue.length); i++) {
 			const key = keys[pick(2)];
 			const field = windows[pick(2)][key];
-			const action = pick(5);
+			const action = i === 10 ? 0 : pick(5);
 			if (action < 3) {
 				const value = `${key} ${i}`;
 				intended[key] = value;
-				field.edit(value, String(get(entities)[0].data[key]));
+				field.edit(value);
 				field.save();
 				const state = field.draft?.state;
 				if (state?.kind === 'saving') {
@@ -156,11 +158,19 @@ it.each(Array.from({ length: 8 }, (_, i) => i * 100))('overlapping field saves a
 			} else await settle();
 			check();
 		}
+		// Deliver an outside change beneath a randomly selected pending edit.
+		// Its version must remain available even if our queued writes succeed.
+		if (incoming) {
+			outside = queue[pick(queue.length)].key;
+			saved[outside] = 'From elsewhere';
+			await entities.applyNoteMutation({ saved: { ...entities.confirmed(id)!, data: { ...saved } } });
+		}
 		while (queue.length) { await settle(); check(); }
+		if (outside && windows[0][outside].conflict?.saved !== 'From elsewhere') missed.push(seed);
 		for (const key of keys) windows[pick(2)][key].cancel();
 		if (keys.some(k => get(entities)[0].data[k] !== saved[k])) badCancel.push(seed);
 		retireEntryDrafts(entities, id);
 	}
-	expect({ wrongValue: [...new Set(badCancel)], falseConflict: [...new Set(falseConflict)], lost: [...new Set(lost)] })
-		.toEqual({ wrongValue: [], falseConflict: [], lost: [] });
+	expect({ wrongValue: [...new Set(badCancel)], falseConflict: [...new Set(falseConflict)], lost: [...new Set(lost)], missed })
+		.toEqual({ wrongValue: [], falseConflict: [], lost: [], missed: [] });
 });

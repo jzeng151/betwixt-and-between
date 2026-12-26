@@ -107,7 +107,7 @@
 	);
 
 	const editor = $derived(entityField(entities, entityId, field));
-	const draft = $derived(editor.draft?.value ?? currentValue);
+	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);
 
 	// Firefox can remove a focused input without firing blur (e.g. Ctrl+W).
@@ -190,7 +190,7 @@
 
 	// Picklist / swatches: commit on change.
 	function commitValue(value: string) {
-		editor.edit(value, currentValue);
+		editor.edit(value);
 		editor.save();
 	}
 
@@ -289,7 +289,7 @@
 			placeholder={placeholder}
 			rows={rows}
 			value={draft}
-			oninput={(e) => editor.edit(e.currentTarget.value, currentValue)}
+			oninput={(e) => editor.edit(e.currentTarget.value)}
 			onblur={onTextBlur}
 			onkeydown={(e) => onTextKeydown(e, false)}
 		></textarea>
@@ -314,7 +314,7 @@
 			class="field-input"
 			placeholder={placeholder}
 			value={draft}
-			oninput={(e) => editor.edit(e.currentTarget.value, currentValue)}
+			oninput={(e) => editor.edit(e.currentTarget.value)}
 			onblur={onTextBlur}
 			onkeydown={(e) => onTextKeydown(e, true)}
 		/>

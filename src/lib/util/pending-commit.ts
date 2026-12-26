@@ -2,7 +2,8 @@
  * Story switching requires every commit to succeed before leaving the document. */
 
 import { SvelteMap } from 'svelte/reactivity';
-import { fromStore, get } from 'svelte/store';
+import { fromStore } from 'svelte/store';
+import { untrack } from 'svelte';
 import { storyFetch } from '$lib/story-fetch.js';
 import { notesStore } from '$lib/stores/notes.js';
 import type { Entity } from '$lib/stores/entities.js';
@@ -40,7 +41,7 @@ interface Draft {
 	base: string;
 	state:
 		| { kind: 'typing' }
-		| { kind: 'saving'; sent: string; done: Promise<void> }
+		| { kind: 'saving'; sent: string; done: Promise<void>; queue: SaveQueue }
 		| { kind: 'failed'; sent: string }
 		| { kind: 'conflict'; saved: string; submitted?: string };
 }
@@ -52,17 +53,13 @@ function warnAboutDrafts(event: BeforeUnloadEvent) {
 }
 
 function setDraft(key: string, next: Draft) {
-	const previous = drafts.get(key);
-	if (previous) unregisterDirtyField(previous.owner);
 	drafts.set(key, next);
-	registerDirtyField(next.owner);
 	if (typeof window !== 'undefined') window.addEventListener('beforeunload', warnAboutDrafts);
 }
 
 function dropDraft(key: string) {
 	const draft = drafts.get(key);
 	if (!draft) return;
-	unregisterDirtyField(draft.owner);
 	drafts.delete(key);
 	if (!drafts.size && typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 	clearFailure(draft.owner);
@@ -130,21 +127,28 @@ function isNoteBody(entry: Entity | undefined, field?: string) {
 		!/^[ \t\n\v\f\r]*(?:t|tr|tru|true|y|ye|yes|on|1)[ \t\n\v\f\r]*$/i.test(String(entry.data.isFolder ?? ''));
 }
 
+// The new-character store has no network queue: its local rows are authoritative.
+function confirmedRow(entities: EntityStore, id: string) {
+	if (!('id' in entities)) return () => entities.confirmed(id);
+	const local = fromStore(entities);
+	return () => local.current.find(e => e.id === id);
+}
+
+type SaveQueue = { ours: Set<string>; outside?: string; stop?: () => void };
 type SubmitField = (key: string, value: string) => Promise<void>;
 
 export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (value: string) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', commitNow, cancel, compare };
-	const view = fromStore(entities);
-	const textOf = (entry: Entity) => field === undefined ? entry.name : String(entry.data[field] ?? '');
-	const row = () => get(entities).find(entry => entry.id === id);
+	const textOf = (entry?: Entity) => field === undefined ? entry?.name ?? '' : String(entry?.data[field] ?? '');
+	const row = confirmedRow(entities, id);
 
-	async function write(value: string, base: string, pending?: string, submit?: SubmitField) {
+	async function write(value: string, base: string, submit?: SubmitField) {
 		const before = row();
 		if (!before) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 		const saved = textOf(before);
-		if (saved !== base && saved !== value && saved !== pending) throw new DraftConflict(saved);
+		if (saved !== base && saved !== value) throw new DraftConflict(saved);
 		if (isNoteBody(before, field) && 'applyNoteMutation' in entities) {
 			const response = await storyFetch(`/api/notes/entries/${id}`, {
 				method: 'PATCH',
@@ -159,27 +163,9 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			if (!response.ok) throw new DraftConflict(String(note.data.body ?? ''));
 			return;
 		}
-		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
-		const request = submit && field ? submit(field, value)
-			: entities.updateEntity(id, patch, retryKey, field === undefined ? undefined : [field]);
-		// An incoming snapshot can be replaced by the queued PATCH response.
-		// Keep that version for comparison, excluding our own optimistic edits.
-		let elsewhere: string | undefined;
-		const unsubscribe = pending === undefined ? undefined : entities.subscribe(rows => {
-			const entry = rows.find(entry => entry.id === id);
-			if (!entry) return;
-			const text = textOf(entry);
-			if (text !== base && text !== pending && text !== value) elsewhere = text;
-		});
-		try {
-			await request;
-		} catch (error) {
-			if (elsewhere !== undefined && elsewhere !== drafts.get(key)?.base) throw new DraftConflict(elsewhere);
-			throw error;
-		} finally {
-			unsubscribe?.();
-		}
-		return elsewhere;
+		if (field === undefined) await entities.updateEntity(id, { name: value }, retryKey);
+		else if (submit) await submit(field, value);
+		else await entities.updateEntity(id, { data: { ...before.data, [field]: value } }, retryKey, [field]);
 	}
 
 	async function commitNow(submit?: SubmitField): Promise<void> {
@@ -188,60 +174,61 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		const { state, value } = draft;
 		if (state.kind === 'conflict') throw new DraftConflict(state.saved);
 		const sent = field === undefined ? value.trim() : value;
-		let pending: string | undefined;
-		if (state.kind === 'saving') {
-			if (!submit && state.sent === value) return state.done;
-			// The Notes endpoint needs the previous response for expectedBody.
-			// Other fields go straight to the store: it updates the list now and
-			// serializes the PATCHes (including reading their response bodies).
-			if (isNoteBody(row(), field) && 'applyNoteMutation' in entities) {
-				await state.done.catch(() => {});
-				if (drafts.get(key)?.value === value) await commitNow();
-				return;
-			}
-			pending = field === undefined ? state.sent.trim() : state.sent;
-		}
+		const pending = state.kind === 'saving' ? state : undefined;
 		if (field === undefined && !sent) {
 			cancel();
-			if (state.kind === 'saving') return state.done;
+			return pending?.done;
+		}
+		if (pending && !submit && pending.sent === value) return pending.done;
+		// Only the Notes endpoint needs the previous response for expectedBody.
+		if (pending && 'applyNoteMutation' in entities && isNoteBody(row(), field)) {
+			await pending.done.catch(() => {});
+			if (drafts.get(key)?.value === value) return commitNow();
 			return;
 		}
-		const done = write(sent, draft.base, pending, submit).then(elsewhere => {
-			onSaved?.(sent);
-			const current = drafts.get(key);
-			if (current?.state.kind !== 'saving') return;
-			if (current.state !== attempt) {
-				// A queued edit can still fail. Its retry must compare with the
-				// last acknowledged value, not with the start of the queue.
-				setDraft(key, { ...current, base: sent });
-				return;
-			}
-			if (elsewhere !== undefined && elsewhere !== current.base) {
-				setDraft(key, { ...current, base: sent, state: { kind: 'conflict', saved: elsewhere, submitted: sent } });
-				throw new DraftConflict(elsewhere);
-			}
-			if (current.value === value) dropDraft(key);
-			else setDraft(key, { ...current, base: sent, state: { kind: 'typing' } });
-		}, error => {
-			const current = drafts.get(key);
-			if (!current) return clearFailure(owner); // Deleted while saving.
-			if (current.state === attempt) {
-				const state = error instanceof DraftConflict
-					? { kind: 'conflict' as const, saved: error.saved }
-					: { kind: 'failed' as const, sent: value };
-				setDraft(key, { ...current, state });
-			}
-			throw error;
+		// A receipt can replace a newer snapshot. Remember outside text across
+		// the whole queue, but never report one of our own receipts as a conflict.
+		const queue: SaveQueue = pending?.queue ?? { ours: new Set([draft.base]) };
+		queue.ours.add(sent);
+		queue.stop ??= entities.subscribe(() => {
+			const entry = row();
+			if (entry && !queue.ours.has(textOf(entry))) queue.outside = textOf(entry);
 		});
-		const attempt = { kind: 'saving' as const, sent: value, done };
+		const done = write(sent, draft.base, submit).then(() => finish(true), error => finish(false, error));
+		const attempt = { kind: 'saving' as const, sent: value, done, queue };
 		setDraft(key, { ...draft, owner, state: attempt });
 		return done;
+
+		function finish(ok: boolean, error?: unknown) {
+			if (ok) onSaved?.(sent);
+			const current = drafts.get(key);
+			if (current?.state.kind === 'saving' && current.state !== attempt) {
+				if (ok) setDraft(key, { ...current, base: sent });
+				return;
+			}
+			queue.stop?.();
+			if (!current) return clearFailure(owner);
+			if (current.state !== attempt) return;
+			const base = ok ? sent : current.base;
+			const saved = error instanceof DraftConflict ? error.saved : queue.outside;
+			if (saved !== undefined) {
+				const submitted = ok || base !== draft?.base ? base : undefined;
+				setDraft(key, { ...current, base, state: { kind: 'conflict', saved, submitted } });
+				throw new DraftConflict(saved);
+			}
+			if (!ok) {
+				setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
+				throw error;
+			}
+			if (current.value === value) dropDraft(key);
+			else setDraft(key, { ...current, base, state: { kind: 'typing' } });
+		}
 	}
 
 	function compare() {
 		const draft = drafts.get(key);
 		if (draft?.state.kind !== 'conflict') return;
-		const entry = view.current.find(e => e.id === id);
+		const entry = row();
 		const current = entry && textOf(entry);
 		// A queued save may already have replaced the version we observed.
 		const saved = current === draft.state.submitted ? draft.state.saved : current ?? draft.state.saved;
@@ -257,10 +244,9 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 
 	function cancel() {
 		const draft = drafts.get(key);
-		if (draft?.state.kind === 'saving') {
-			// Escape cancels only typing after submission, not the request.
-			setDraft(key, { ...draft, value: draft.state.sent });
-		} else dropDraft(key);
+		// Escape cancels typing, not a submitted request.
+		if (draft?.state.kind === 'saving') setDraft(key, { ...draft, value: draft.state.sent });
+		else dropDraft(key);
 	}
 
 	function failed(draft?: Draft) {
@@ -269,6 +255,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 
 	return {
 		get draft() { return drafts.get(key); },
+		get value() { return drafts.get(key)?.value ?? textOf(row()); },
 		get owned() { return drafts.get(key)?.owner === owner; },
 		get changed() {
 			const d = drafts.get(key);
@@ -277,9 +264,11 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		submit: commitNow,
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
-		edit(value: string, current: string) {
+		edit(value: string) {
 			const draft = drafts.get(key);
-			owner.name ||= row()?.name ?? '';
+			const entry = row();
+			owner.name ||= entry?.name ?? '';
+			const current = textOf(entry);
 			const base = draft?.base ?? current;
 			if (value === base && value === current && draft?.state.kind !== 'saving') return cancel();
 			setDraft(key, { owner, value, base, state: draft?.state ?? { kind: 'typing' } });
@@ -295,16 +284,14 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 
 // One edit session per window. Text belongs to the shared field, not to
 // this session. Only the list of fields this window can undo is local.
-export function entityForm(entities: EntityStore, id: string, original: Entity['data']) {
+export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
 	const written = new Map<string, string>();
-	const row = () => get(entities).find(entry => entry.id === id);
+	const row = confirmedRow(entities, id);
+	const original = untrack(() => ({ ...row()?.data }));
 	function field(key: string) {
 		if (!fields.has(key)) fields.set(key, entityField(entities, id, key, text => written.set(key, text)));
 		return fields.get(key)!;
-	}
-	function edit(key: string, text: string) {
-		field(key).edit(text, String(row()?.data[key] ?? ''));
 	}
 
 	function save(retry = false) {
@@ -324,11 +311,17 @@ export function entityForm(entities: EntityStore, id: string, original: Entity['
 	}
 
 	async function restore() {
-		for (const f of fields.values()) {
-			if (!f.owned) continue;
+		let changed = false;
+		for (const [key, f] of fields) {
 			const state = f.draft?.state;
-			if (state?.kind === 'saving') await state.done.catch(() => {});
-			if (f.owned) f.cancel();
+			if (f.owned && state?.kind === 'saving') await state.done.catch(() => {});
+			if (!f.owned) continue;
+			// Our queued PATCH may have overwritten this incoming version.
+			if (f.conflict) {
+				changed = true;
+				original[key] = f.conflict.saved;
+			}
+			f.cancel();
 		}
 		if (!written.size || !('refreshAfterMutation' in entities)) return;
 		await entities.refreshAfterMutation();
@@ -344,20 +337,19 @@ export function entityForm(entities: EntityStore, id: string, original: Entity['
 		if (keys.length) await entities.updateEntity(id, { data }, `entity:${id}:restore`, keys);
 		const skipped = keys.length < written.size;
 		written.clear();
-		if (skipped) return 'Some fields changed elsewhere. We kept the newer text.';
+		if (changed || skipped) return 'Some fields changed elsewhere. We kept the newer text.';
 	}
 	function cancel() {
 		const result = restore();
 		void trackWrite(result.catch(() => {}));
 		return result;
 	}
-	return { field, edit, save, cancel };
+	return { field, edit: (key: string, text: string) => field(key).edit(text), save, cancel };
 }
 
 /** Entity-link navigation tolerates failures; story switching requires success. */
 export async function drainPendingCommit(requireSuccess = false): Promise<void> {
-	if (REGISTRY.size === 0) return;
-	const handles = [...REGISTRY];
+	const handles = [...REGISTRY, ...Array.from(drafts.values(), d => d.owner)];
 	const results = await Promise.allSettled(handles.map((h) => h.commitNow()));
 	if (requireSuccess) {
 		const failed = results.find((result) => result.status === 'rejected');
@@ -374,5 +366,5 @@ export function _resetPendingCommitRegistry(): void {
 
 /** Test helper: how many handles are currently registered. */
 export function _pendingCommitSize(): number {
-	return REGISTRY.size;
+	return REGISTRY.size + drafts.size;
 }
