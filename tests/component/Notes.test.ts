@@ -35,6 +35,7 @@ beforeEach(() => {
       return Response.json(saved);
     }
     if (url === '/api/notes/entries/note') return Response.json(saved);
+    if (url === '/api/notes/folders/drafts') return Response.json({ notes: [saved.id], folders: [], others: [] });
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
   }));
 });
@@ -579,13 +580,15 @@ it('does not steal focus when a delayed new note opens', async () => {
 
 it.each([1, 2])('warns before deleting the folder and its %i notes', async (count) => {
   const notes = Array.from({ length: count }, (_, i) => ({ ...saved, id: `draft-${i}` }));
-  vi.mocked(fetch).mockImplementation(async (url) => Response.json(String(url).includes('/folders')
-    ? folders : [...notes, { ...saved, parentId: 'research' }]));
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (String(url).endsWith('/folders/drafts')) return Response.json({ notes: notes.map(n => n.id), folders: [], others: [] });
+    return Response.json(String(url).includes('/folders') ? folders : [...notes, { ...saved, parentId: 'research' }]);
+  });
   const ui = render(Notes);
   await waitFor(() => expect(get(notesStore.entries)).toHaveLength(count + 1));
   await fireEvent.contextMenu(await ui.findByText('Drafts'));
   await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
-  expect(ui.getByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
+  expect(await ui.findByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
 });
 
 it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
@@ -700,4 +703,68 @@ it('keeps Drafts when the first full read finishes after selecting empty Researc
   await fireEvent.contextMenu(ui.getByText('Drafts'));
   await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
   expect(await ui.findByText('Delete "Drafts" and the 1 note inside?')).toBeVisible();
+});
+
+async function promptDelete(ui: Awaited<ReturnType<typeof openNote>>) {
+  await fireEvent.contextMenu(ui.getByText('Drafts'));
+  await fireEvent.click(ui.getByRole('menuitem', { name: 'Delete' }));
+  return ui.getByRole('button', { name: 'Delete' });
+}
+
+it('counts again on opening, disables deletion while counting and retries a failed count', async () => {
+  const ui = await openNote();
+  let release!: (r: Response) => void;
+  const held = new Promise<Response>(resolve => { release = resolve; });
+  vi.mocked(fetch).mockReturnValueOnce(held);
+  const remove = await promptDelete(ui);
+  expect.soft(remove).toBeDisabled();
+  expect.soft(ui.queryByText(/1 note inside/)).toBeNull();
+  expect.soft(ui.queryByText(/Counting notes/)).toBeVisible();
+  release(new Response('', { status: 503 }));
+  expect(await ui.findByText(/Couldn't count/)).toBeVisible();
+  expect(remove).toBeDisabled();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ notes: ['note', 'new'], folders: [], others: [] }));
+  await fireEvent.click(ui.getByText('Try again'));
+  expect(await ui.findByText(/2 notes inside/)).toBeVisible();
+  expect(remove).toBeEnabled();
+});
+
+it('counts notes beneath notes and removes every deleted descendant from the sidebar and store', async () => {
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const preview = { notes: ['note', 'child', 'deep'], folders: ['nested'], others: [] };
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (String(url).endsWith('/folders/drafts')) return Response.json(init?.method === 'DELETE' ? { ok: true } : preview);
+    if (String(url).endsWith('/folders')) return Response.json([...folders, { ...folders[0], name: 'Nested', id: 'nested', parentId: 'drafts' }]);
+    if (String(url).endsWith('/entries')) return Response.json([saved,
+      { ...saved, id: 'child', parentId: 'note' }, { ...saved, id: 'deep', parentId: 'nested' },
+      { ...saved, id: 'keep', parentId: 'research' }]);
+    return normal(url, init);
+  });
+  const ui = render(Notes);
+  await ui.findByText('Nested');
+  await waitFor(() => expect(get(notesStore.entries)).toHaveLength(4));
+  const remove = await promptDelete(ui);
+  await waitFor(() => expect(remove).toBeEnabled());
+  expect.soft(ui.queryByText(/3 notes inside/)).toBeVisible();
+  await fireEvent.click(remove);
+  await waitFor(() => expect(ui.queryByText('Drafts')).toBeNull());
+  expect.soft(ui.queryByText('Nested')).toBeNull();
+  expect(get(notesStore.entries).map(row => row.id)).toEqual(['keep']);
+});
+
+it('requires a fresh confirmation if the folder changes after counting', async () => {
+  failedWrites.set([]);
+  const ui = await openNote();
+  const remove = await promptDelete(ui);
+  await ui.findByText(/1 note inside/);
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 409 }));
+  await fireEvent.click(remove);
+  await ui.findByText(/Folder contents changed/);
+  expect(remove).toBeDisabled();
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Original');
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ notes: ['note', 'new'], folders: [], others: [] }));
+  await fireEvent.click(ui.getByText('Try again'));
+  await ui.findByText(/2 notes inside/);
+  expect(remove).toBeEnabled();
 });

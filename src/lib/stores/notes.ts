@@ -2,7 +2,9 @@ import { storyFetch } from '$lib/story-fetch.js';
 import { SvelteMap } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
-import { failedWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+
+export type FolderPreview = { notes: string[]; folders: string[]; others: string[] };
 
 type NoteFolder = {
 	id: string;
@@ -34,6 +36,7 @@ function createNotesStore() {
 	const saveErrors = new Set<string>();
 	const entryVersions = new Map<string, number>();
 	let version = 0;
+	let folderLoadRequest = 0;
 	let entryLoadRequest = 0;
 	let fullLoad = 0;
 	const folderLoads = new Map<string, number>();
@@ -219,7 +222,9 @@ function createNotesStore() {
 	}
 
 	async function loadFolders(): Promise<void> {
+		const request = ++folderLoadRequest;
 		const mapped = await fetchFolders();
+		if (request !== folderLoadRequest) return;
 		const draftFolders = new Set(get(entries).filter((entry) => drafts.has(entry.id)).map((entry) => entry.folderId));
 		mapped.push(...get(folders).filter((folder) => draftFolders.has(folder.id) && !mapped.some((row) => row.id === folder.id)));
 		folders.set(mapped);
@@ -312,21 +317,40 @@ function createNotesStore() {
 		await entities.refreshAfterMutation().catch(() => {});
 	}
 
-	async function deleteFolder(id: string): Promise<void> {
-		const entryIds = get(entries).filter((entry) => entry.folderId === id).map((entry) => entry.id);
+	async function previewFolder(id: string): Promise<FolderPreview> {
+		const res = await storyFetch(`/api/notes/folders/${id}`, { cache: 'no-store' });
+		if (!res.ok) throw new Error('Failed to count notes');
+		const preview = await res.json();
+		if (![preview.notes, preview.folders, preview.others].every(Array.isArray)) throw new Error('Incomplete count');
+		return preview;
+	}
+
+	async function deleteFolder(id: string, preview?: FolderPreview): Promise<boolean> {
+		const entryIds = preview?.notes ?? get(entries).filter((entry) => entry.folderId === id).map((entry) => entry.id);
 		await Promise.all(entryIds.map((entryId) => flushDrafts(entryId)));
-		const res = await storyFetch(`/api/notes/folders/${id}`, { method: 'DELETE' });
-		if (!res.ok && res.status !== 404) throw new Error('Failed to delete folder');
+		// A changed preview needs a new confirmation, not a failed-write warning.
+		const deletion = storyFetch(`/api/notes/folders/${id}`, {
+			method: 'DELETE',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(preview)
+		}, { required: false }).then((res) => {
+			if (res.status === 409) return false;
+			if (!res.ok && res.status !== 404) throw new Error('Failed to delete folder');
+			return true;
+		});
+		if (!await trackWrite(deletion, `delete-folder:${id}`)) return false;
+		const removed = new Set([id, ...entryIds, ...(preview?.folders ?? [])]);
 		for (const entryId of entryIds) {
 			clearDraft(entryId);
 			entryVersions.set(entryId, ++version);
 		}
-		updateSaveState();
-		folders.update((all) => all.filter((f) => f.id !== id));
-		entries.update((all) => all.filter((e) => e.folderId !== id));
+		++folderLoadRequest;
+		folders.update((all) => all.filter((f) => !removed.has(f.id)));
+		entries.update((all) => all.filter((e) => !removed.has(e.id)));
 		await entities.applyNoteMutation({ deletedId: id });
 		// A failed reference refresh must not turn a successful note write into an unsaved draft.
 		await entities.refreshAfterMutation().catch(() => {});
+		return true;
 	}
 
 	async function createEntry(name: string, folderId: string | null, body = '', retryKey?: string): Promise<NoteEntry> {
@@ -424,6 +448,7 @@ function createNotesStore() {
 		loadEntries,
 		createFolder,
 		renameFolder,
+		previewFolder,
 		deleteFolder,
 		createEntry,
 		updateEntry,

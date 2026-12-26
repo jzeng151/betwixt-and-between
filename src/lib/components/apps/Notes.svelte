@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { notesStore, noteFolders, noteEntries, type NoteEntry } from '$lib/stores/notes.js';
+  import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
   import { focusTrap } from '$lib/actions/focus-trap.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -32,14 +32,10 @@
   let deletingEntry = $state(false);
   let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
-  const deleteCount = $derived.by(() => {
-    if (!confirmDeleteFolderId) return 0;
-    const inside = new Set([confirmDeleteFolderId]);
-    for (const id of inside) {
-      for (const folder of $noteFolders) if (folder.parentId === id) inside.add(folder.id);
-    }
-    return $noteEntries.filter(entry => entry.folderId && inside.has(entry.folderId)).length;
-  });
+  let preview = $state.raw<FolderPreview | null>(null);
+  let countError = $state('');
+  let countRequest = 0;
+  let deletingFolder = $state(false);
 
   // Tweak 4: Inline rename
   let renamingFolderId = $state<string | null>(null);
@@ -123,7 +119,7 @@
           }
         }
       },
-      { label: 'Delete', onSelect: () => { confirmDeleteFolderId = id; } }
+      { label: 'Delete', onSelect: () => countFolder(id) }
     ];
   });
 
@@ -238,12 +234,39 @@
     }
   }
 
+  async function countFolder(id: string) {
+    if (deletingFolder) return;
+    const request = ++countRequest;
+    confirmDeleteFolderId = id;
+    preview = null;
+    countError = '';
+    try {
+      const result = await notesStore.previewFolder(id);
+      if (request === countRequest) preview = result;
+    } catch {
+      if (request === countRequest) countError = "Couldn't count the notes.";
+    }
+  }
+
   async function removeFolder(id: string) {
-    await notesStore.deleteFolder(id);
-    confirmDeleteFolderId = null;
-    if (selectedFolderId === id) {
-      selectedFolderId = null;
-      selectedEntryId = null;
+    if (!preview || deletingFolder || confirmDeleteFolderId !== id) return;
+    deletingFolder = true;
+    try {
+      if (!await notesStore.deleteFolder(id, preview)) {
+        countError = 'Folder contents changed. Check the count again.';
+        preview = null;
+        return;
+      }
+      confirmDeleteFolderId = null;
+      if (selectedFolderId === id || (selectedFolderId && preview.folders.includes(selectedFolderId))) {
+        selectedFolderId = null;
+        selectedEntryId = null;
+      } else if (selectedEntryId && preview.notes.includes(selectedEntryId)) selectedEntryId = null;
+    } catch {
+      countError = "Couldn't delete the folder. Check the count before trying again.";
+      preview = null;
+    } finally {
+      deletingFolder = false;
     }
   }
 
@@ -318,10 +341,18 @@
         </div>
         {#if confirmDeleteFolderId === folder.id}
           <div class="confirm-delete-bar">
-            <span>Delete "{folder.name}" and the {deleteCount} {deleteCount === 1 ? 'note' : 'notes'} inside?</span>
+            <div role="status">
+              {#if countError}
+                <span>{countError}</span> <button onclick={() => countFolder(folder.id)}>Try again</button>
+              {:else if preview}
+                <span>Delete "{folder.name}" and the {preview.notes.length} {preview.notes.length === 1 ? 'note' : 'notes'} inside?</span>
+                {#if preview.folders.length}Subfolders also deleted: {preview.folders.length}.{/if}
+                {#if preview.others.length}Other items also deleted: {preview.others.length}.{/if}
+              {:else}Counting notes…{/if}
+            </div>
             <div class="confirm-delete-actions">
-              <button class="confirm-btn cancel" onclick={() => (confirmDeleteFolderId = null)}>Cancel</button>
-              <button class="confirm-btn delete" onclick={() => removeFolder(folder.id)}>Delete</button>
+              <button class="confirm-btn cancel" disabled={deletingFolder} onclick={() => (confirmDeleteFolderId = null)}>Cancel</button>
+              <button class="confirm-btn delete" disabled={!preview || deletingFolder} onclick={() => removeFolder(folder.id)}>Delete</button>
             </div>
           </div>
         {/if}
