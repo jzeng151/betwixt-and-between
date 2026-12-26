@@ -15,6 +15,7 @@
 
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { E2E_USER_HEADERS } from './pglite-config.js';
+import { fillStroke } from '../helpers/map-test-harness.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
@@ -100,6 +101,48 @@ test('right-click → Snapshot world state here creates a new anchor', async ({
 	// With only a baseline and no playhead, the picture belongs at the story start.
 	const newAnchor = after.find((a) => !before.some((b) => b.id === a.id));
 	expect(newAnchor?.tPosition).toBe(0);
+});
+
+test('Redo explains a refused edit and retries the next stroke after losing the connection', async ({ page, request }) => {
+	await clearAll(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	const map = await (await request.post('/api/maps', { data: { name: 'History' } })).json();
+	const path = `/api/maps/${map.id}`;
+	await request.patch(path, { data: { baseImageUrl: 'about:blank', width: 640, height: 480 } });
+	for (const data of [
+		{ tPosition: 0, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 1, y: 1, biome: 'Grass' }] } },
+		{ tPosition: 3.5, kind: 'paint_stroke', payloadJsonb: fillStroke() }
+	]) expect((await request.post(`${path}/events`, { data })).status()).toBe(201);
+	await page.goto('/app');
+	await page.click('button[title="World Map"]');
+	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	await win.getByRole('button', { name: 'Maximize', exact: true }).click();
+	await expect(win.locator('.pixi-stage canvas')).toBeVisible();
+	await expect(win.locator('.map-loading-overlay')).toBeHidden();
+	const button = (name: string) => win.getByTestId('map-tool-selector').locator('.history-button', { hasText: name });
+	const alert = win.locator('.placement-error[role="alert"]');
+	await page.route(`**${path}/events/undo`, (route) => route.abort(), { times: 1 });
+	await button('Undo').click();
+	await expect(alert).toContainText(/undo failed/i);
+	await alert.getByRole('button').click();
+	for (let i = 0; i < 2; i++) {
+		const response = page.waitForResponse((r) => new URL(r.url()).pathname === `${path}/events/undo`);
+		await button('Undo').click();
+		expect((await response).ok()).toBe(true);
+	}
+	expect((await request.post(`${path}/anchors`, { data: { tPosition: 0 } })).status()).toBe(201);
+	await button('Redo').click();
+	await expect(alert).toContainText(/redo failed:.*snapshot.*Timeline/i);
+	await alert.getByRole('button').click();
+	await page.route(`**${path}/events`, (route) => route.abort(), { times: 1 });
+	await button('Redo').click();
+	await expect(alert).toContainText(/redo failed.*try again/i);
+	await button('Redo').click();
+	await expect(alert).toBeHidden();
+	await expect(button('Redo')).toBeDisabled();
+	expect((await (await request.get(`${path}/events`)).json()).rows).toMatchObject([
+		{ kind: 'paint_stroke', tPosition: 3.5 }
+	]);
 });
 
 test('a story-start snapshot explains how to retry a duplicate, ownership change and stroke', async ({ page, request }) => {

@@ -1,3 +1,4 @@
+import { isHttpError } from '@sveltejs/kit';
 import { eq } from 'drizzle-orm';
 import { get } from 'svelte/store';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
@@ -55,7 +56,11 @@ async function open(id: string) {
 
 // Exercise the real stores and handlers, including background anchor resyncs.
 function dispatch(url: string, init?: RequestInit) {
-	const response = handle(url, init);
+	// SvelteKit turns a thrown HTTP error into a response, not a lost connection.
+	const response = handle(url, init).catch((err: unknown) => {
+		if (!isHttpError(err)) throw err;
+		return Response.json(err.body, { status: err.status });
+	});
 	pending.push(response);
 	return response;
 }
@@ -243,6 +248,100 @@ it('uses a second tab’s paint, undo, region edits and intervening snapshot', a
 		{ region_id: extra.id, polygon }
 	]);
 	expect(saved.stateJsonb.regions?.some((r) => r.faction_id === owner.id)).toBe(false);
+});
+
+const grid = { tPosition: 0, kind: 'paint_cells' as const, payloadJsonb: { cells: [grass] } };
+
+async function checkReload(id: string, picture = () => shown(null)) {
+	const screen = picture(), rows = get(mapEventsStore);
+	await open(id);
+	expect(get(mapEventsStore)).toEqual(rows);
+	expect(picture()).toEqual(screen);
+}
+
+it.each(['grid', 'ownership'])('replays %s saved in a snapshot and the later stroke twice', async (kind) => {
+	const id = await newMap();
+	const region = await (await draw(request(id, { polygon }))).json();
+	const owner = await (await faction(mkEvent(ctx, { body: { name: id, color: '#0000ff' } }))).json();
+	const [cause] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Event', name: 'Treaty' }).returning();
+	const edit = kind === 'grid' ? grid : {
+		tPosition: 2.25, kind: 'transfer_region' as const, sourceEventId: cause.id,
+		payloadJsonb: { region_id: region.id, new_faction_id: owner.id }
+	};
+	const context = { allowedRegions: new Set([region.id]), allowedFactions: new Map([[owner.id, owner]]) };
+	const picture = () => projectState(3.5, get(mapAnchorsStore), get(mapEventsStore), context);
+	await open(id);
+	await mapEventsStore.create(id, edit);
+	await mapAnchorsStore.create(id, { tPosition: edit.tPosition });
+	await mapEventsStore.create(id, stroke(3.5));
+	const original = picture();
+	if (kind === 'grid') expect(original.cells).toEqual([grass]);
+	else expect(original.regions[0].factionId).toBe(owner.id);
+	expect(original.strokes).toEqual([fillStroke()]);
+	for (let round = 0; round < 2; round++) {
+		expect((await mapEventsStore.undo(id))?.kind).toBe('paint_stroke');
+		expect((await mapEventsStore.undo(id))?.kind).toBe(edit.kind);
+		await expect(paint(request(id, kind === 'grid'
+			? { ...grid, payloadJsonb: { cells: [{ ...grass, x: 2 }] } }
+			: { ...edit, sourceEventId: null }))).rejects.toMatchObject({ status: 409 });
+		expect(await mapEventsStore.redo(id)).toMatchObject(edit);
+		expect(await mapEventsStore.redo(id)).toMatchObject(stroke(3.5));
+		expect(picture()).toEqual(original);
+		await checkReload(id, picture);
+	}
+});
+
+it('skips paint undone before a snapshot without blocking the next Redo', async () => {
+	const id = await newMap();
+	await open(id);
+	await mapEventsStore.create(id, grid);
+	await mapEventsStore.create(id, stroke(3.5));
+	await mapEventsStore.undo(id);
+	await mapEventsStore.undo(id);
+	await mapAnchorsStore.create(id, { tPosition: 0 });
+	await expect(paint(request(id, grid))).rejects.toMatchObject({ status: 409 });
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/snapshot.*Timeline/i);
+	expect(get(mapEventsStore.redoStack)).toMatchObject([stroke(3.5)]);
+	expect(get(mapEventsStore)).toEqual([]);
+	expect(await mapEventsStore.redo(id)).toMatchObject(stroke(3.5));
+	expect(shown(null)).toMatchObject({ cells: [], strokes: [fillStroke()] });
+	await checkReload(id);
+});
+
+it('replays every chunk of a grid stroke that was saved in a snapshot', async () => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	const chunks = [1, 2, 3].map((x) => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 3 } }));
+	await open(id);
+	await mapEventsStore.createCommand(id, chunks);
+	await mapAnchorsStore.create(id, { tPosition: 0 });
+	await mapEventsStore.undo(id);
+	expect(get(mapEventsStore)).toEqual([]);
+	for (const chunk of chunks) expect((await mapEventsStore.redo(id))?.payloadJsonb).toMatchObject(chunk.payloadJsonb);
+	expect(shown(null).cells).toEqual(chunks.flatMap((c) => c.payloadJsonb.cells));
+	await checkReload(id);
+});
+
+it.each(['offline', 503, 400] as const)('rolls back failed Redo (%s) and only keeps retryable entries', async (failure) => {
+	const id = await newMap();
+	await open(id);
+	await mapEventsStore.create(id, stroke(1));
+	await mapEventsStore.undo(id);
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST') return dispatch(url, init);
+		if (failure === 'offline') throw new TypeError('offline');
+		return Response.json({ message: 'Cannot use this brush.' }, { status: failure });
+	});
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(failure === 400 ? /Cannot use this brush/ : /try again/i);
+	expect(get(mapEventsStore)).toEqual([]);
+	vi.stubGlobal('fetch', dispatch);
+	await checkReload(id);
+	if (failure === 400) expect(await mapEventsStore.redo(id)).toBeNull();
+	else {
+		expect(await mapEventsStore.redo(id)).toMatchObject(stroke(1));
+		expect(shown(null).strokes).toEqual([fillStroke()]);
+		await checkReload(id);
+	}
 });
 
 it('includes late paint B missing from the client after C is undone and redone', async () => {
