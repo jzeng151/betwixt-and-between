@@ -163,7 +163,8 @@
 		saveError = '';
 		submitted = attempt;
 		try {
-			await entities.updateEntity(entityId, { data }, `entity:${entityId}:character-form`);
+			await entities.updateEntity(entityId, { data }, `entity:${entityId}:character-form`,
+				Object.keys(action === 'restore' ? (restoreValues ?? {}) : attempt));
 			if (submitted !== attempt) return;
 			submitted = undefined;
 			// An acknowledgement only covers the values sent, not subsequent typing.

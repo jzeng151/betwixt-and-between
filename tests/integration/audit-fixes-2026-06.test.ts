@@ -26,11 +26,12 @@
  *        intervals/[id] PATCH tx wrap prevents).
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { and, asc, eq } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals, mapPlacements, relationships, windowCanvasState, worldMaps } from '../../src/lib/server/db/schema.js';
-import { writeInterval, moveSceneToAct, updateInterval } from '../../src/lib/server/intervals.js';
+import * as timeline from '../../src/lib/server/intervals.js';
+import { writeInterval, moveSceneToAct } from '../../src/lib/server/intervals.js';
 import { recomputeWorldMapVariantsAll } from '../../src/lib/server/world-maps.js';
 
 let db: Awaited<ReturnType<typeof createTestDb>>;
@@ -49,6 +50,7 @@ function mkEvent(overrides: { url?: URL; params?: Record<string, string>; body?:
 	};
 }
 
+const { PATCH: patchInterval } = await import('../../src/routes/api/intervals/[id]/+server.js');
 const { POST: POST_ENTITY } = await import('../../src/routes/api/entities/+server.js');
 const { PATCH: PATCH_ENTITY, DELETE: DELETE_ENTITY } = await import(
 	'../../src/routes/api/entities/[id]/+server.js'
@@ -145,10 +147,11 @@ describe('B1b — swap-normalization that would overlap a sibling rolls back', (
 });
 
 describe('B2 — DELETE act with moveScenesTo follows the scenes', () => {
-	it('an interval [scene-in-deleted → end-of-deleted] lands in the target act', async () => {
+	it.each([1, 2])('a span from a scene to the end of an act with %i scene(s) follows the move', async count => {
 		const acts = await seedActs(db, userId);
 		const ellie = await seedCharacter('Ellie');
 		const scene = await seedScene(acts.act1, 'S', 0);
+		if (count === 2) await seedScene(acts.act1, 'T', 1);
 		const created = await writeInterval(
 			db,
 			{ entityId: ellie, startActId: acts.act1, startSceneId: scene, endActId: acts.act1 },
@@ -173,7 +176,8 @@ describe('B2 — DELETE act with moveScenesTo follows the scenes', () => {
 		expect(row.startActId).toBe(acts.act2);
 		expect(row.startSceneId).toBe(scene);
 		expect(row.endActId).toBe(acts.act2);
-		expect(row.endSceneId).toBeNull();
+		// A one-scene span follows S at both ends. A longer span retains its act boundary.
+		expect(row.endSceneId).toBe(count === 1 ? scene : null);
 		// act2's post-delete index is 1: the interval covers [scene start, end-of-act2).
 		expect(row.startPosition).toBe(1);
 		expect(row.endPosition).toBe(2);
@@ -450,6 +454,16 @@ describe('WM — moveSceneToAct reanchors scene-anchored world_map variants (cod
 });
 
 describe('MRG — updateInterval overlap-merge is transactional', () => {
+	it('keeps the edited interval when merging through an uppercase ID', async () => {
+		const { act0, act1 } = await seedActs(db, userId);
+		const entityId = await seedCharacter('Ellie');
+		const a = await writeInterval(db, { entityId, startActId: act0, endActId: act0 }, userId);
+		const b = await writeInterval(db, { entityId, startActId: act1, endActId: act1 }, userId);
+		const res = await patchInterval(mkEvent({ params: { id: a.id.toUpperCase() }, body: { endActId: act1 } }));
+		expect(await res.json()).toMatchObject({ id: a.id, absorbed: [b.id] });
+		expect(await db.select().from(intervals)).toMatchObject([{ id: a.id, startPosition: 0, endPosition: 2 }]);
+	});
+
 	it('a failure after the absorbed-sibling DELETE rolls it back instead of silently dropping it', async () => {
 		const acts = await seedActs(db, userId);
 		const ellie = await seedCharacter('Ellie');
@@ -459,37 +473,34 @@ describe('MRG — updateInterval overlap-merge is transactional', () => {
 			{ entityId: ellie, startActId: acts.act0, endActId: acts.act0 },
 			userId
 		);
-		const b = await writeInterval(
+		await writeInterval(
 			db,
 			{ entityId: ellie, startActId: acts.act2, endActId: acts.act2 },
 			userId
 		);
 
-		// Extend A across act2 → derived [0, 3) overlaps B [2, 3): updateInterval
-		// DELETEs B (absorbed) then UPDATEs A to the union. Inject a failure right
-		// after the merge completes inside the tx; the route wraps updateInterval
-		// in db.transaction for exactly this reason. Pre-fix (raw-pool autocommit)
-		// B's delete would have committed → silent data loss.
-		let absorbedGoneMidTx = false;
-		await expect(
-			db.transaction(async (tx) => {
-				await updateInterval(tx, a.id, { startActId: acts.act0, endActId: acts.act2 }, userId);
-				// The tx sees its own write: B is already deleted, A is the union.
-				const midB = await tx.select().from(intervals).where(eq(intervals.id, b.id));
-				absorbedGoneMidTx = midB.length === 0;
-				throw new Error('injected post-merge failure');
-			})
-		).rejects.toThrow('injected post-merge failure');
-
-		// The merge really did delete B inside the tx (otherwise rollback is vacuous).
-		expect(absorbedGoneMidTx).toBe(true);
-
-		// After rollback: B is back at its original range and A keeps [0, 1).
-		const [rowB] = await db.select().from(intervals).where(eq(intervals.id, b.id));
-		expect(rowB).toBeDefined();
-		expect([rowB.startPosition, rowB.endPosition]).toEqual([2, 3]);
-		const [rowA] = await db.select().from(intervals).where(eq(intervals.id, a.id));
-		expect([rowA.startPosition, rowA.endPosition]).toEqual([0, 1]);
+		const snapshot = () => Promise.all([
+			db.select().from(entities).orderBy(entities.id),
+			db.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.updateInterval;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'updateInterval').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows.length === 1 && rows[0].id === a.id && rows[0].endPosition === 3;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(
+				patchInterval(mkEvent({ params: { id: a.id }, body: { endActId: acts.act2 } }))
+			).rejects.toMatchObject({ status: 400, body: { message: 'after writes' } });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 });
 

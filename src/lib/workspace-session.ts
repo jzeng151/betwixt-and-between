@@ -1,3 +1,4 @@
+import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
 import { get, writable } from 'svelte/store';
 import { windowStore } from '$lib/os/windows-store.js';
@@ -54,6 +55,7 @@ async function saveWorkspace(id: string) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}
+	requireSavedEntryDrafts();
 	if (active && attempt === id) {
 		localStorage.setItem(workspaceId, id);
 		release?.();
