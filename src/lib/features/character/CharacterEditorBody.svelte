@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { entityForm } from '$lib/util/pending-commit.js';
 	import { editorEntities, getCharacterDraft } from './character-draft.js';
 	const entities = editorEntities();
@@ -50,7 +51,6 @@
 		cancelButton = cancel ?? null;
 		notice = saveError = '';
 		undoFailed = cancelling = iconPickerOpen = false;
-		original = {};
 		let finished = false;
 		async function undo(event: Event) {
 			if (finished) return;
@@ -61,9 +61,6 @@
 			try {
 				const message = await current.cancel();
 				if (current !== form) return;
-				if (Object.keys(original).length) await saveAppearance(original);
-				if (current !== form) return;
-				retry = undefined;
 				notice = message ?? '';
 				if (keys.some(key => current.field(key).owned)) return;
 				finished = true;
@@ -103,23 +100,21 @@
 	const data = $derived(entity?.data ?? {});
 	const color = $derived(typeof data.color === 'string' && HEX_COLOR_RE.test(data.color) ? data.color : null);
 	const timelineLabel = $derived((data.timelineLabel ?? { mode: 'name-and-note' }) as TimelineLabelMode);
-	let original: Record<string, unknown> = {};
-	let retry = $state<{ id: string; save: () => void }>();
-	async function saveAppearance(change: Record<string, unknown>) {
-		const next = { ...data, ...change };
-		const keys = Object.keys(change);
-		for (const key of keys) {
-			if (!(key in original)) original[key] = data[key];
-			if (!next[key]) delete next[key];
-		}
-		await entities.updateEntity(entityId, { data: next }, `entity:${entityId}:appearance`, keys);
-	}
+	const appearance = new SvelteMap<string, { id: string; retry?: () => void }>();
 	async function changeAppearance(change: Record<string, unknown>) {
 		iconPickerOpen = false;
-		retry = undefined;
-		const target = id;
-		try { await saveAppearance(change); }
-		catch { retry = { id: target, save: () => changeAppearance(change) }; }
+		const keys = Object.keys(change);
+		const key = `entity:${id}:data:${'icon' in change ? 'icon' : keys[0]}`;
+		const attempt = { id };
+		appearance.set(key, attempt);
+		const next = { ...data, ...change };
+		for (const k of keys) if (!next[k]) delete next[k];
+		try {
+			await entities.updateEntity(id, { data: next }, key, keys);
+			if (appearance.get(key) === attempt) appearance.delete(key);
+		} catch {
+			if (appearance.get(key) === attempt) appearance.set(key, { ...attempt, retry: () => changeAppearance(change) });
+		}
 	}
 </script>
 
@@ -152,9 +147,11 @@
 				<button type="button" onclick={() => cancelButton?.click()}>Retry restore</button>
 			</p>
 		{:else if notice}<p role="status">{notice}</p>{/if}
-		{#if retry?.id === id}
-			<p class="save-error" role="alert">Couldn't save the appearance. <button type="button" onclick={retry.save}>Retry</button></p>
-		{/if}
+		{#each appearance.values() as attempt}
+			{#if attempt.id === id && attempt.retry}
+				<p class="save-error" role="alert">Couldn't save the appearance. <button type="button" onclick={attempt.retry}>Retry</button></p>
+			{/if}
+		{/each}
 		{#if failed}
 			<p class="save-error" role="alert">Couldn't save these character details. Your edits are still here.
 				<button type="button" onclick={() => form.save(true)}>Retry</button>

@@ -281,7 +281,7 @@ function createEntityStore() {
 		const controller = expected && new AbortController();
 		const run = enqueue(id, async () => {
 			const base = expected && await expected;
-			const body = { ...edit.body(), expected: base };
+			const body = { ...edit.body(), expected: base, fields: expected ? undefined : dataKeys };
 			const request = storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },

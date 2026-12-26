@@ -291,5 +291,73 @@ it('changing color alone does not submit text before blur', async () => {
 	expect(input).toHaveValue('Still typing');
 	await fireEvent.click(view.getByText('Cancel'));
 	await flushPendingWrites();
-	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home', color: '#c8942a' });
+});
+
+it('a color picked in a stale window changes only color, including on Retry', async () => {
+	const view = open();
+	const other = { motivation: 'Lost town', notes: 'New snippet' };
+	await PATCH(event({ data: other }));
+	await fireEvent.click(view.getByTestId('char-color-#2dd4bf'));
+	await flushPendingWrites();
+	expect.soft((await saved()).data).toEqual({ ...other, color: '#2dd4bf' });
+	offline();
+	await fireEvent.click(view.getByTestId('char-color-#818cf8'));
+	await view.findByText('Retry');
+	await PATCH(event({ data: { ...other, notes: 'Rewritten' } }));
+	await fireEvent.click(view.getByText('Retry'));
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ ...other, notes: 'Rewritten', color: '#818cf8' });
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ fields: ['color'] });
+});
+
+it('Cancel leaves the second window’s color, Motivation and snippet alone', async () => {
+	const a = open(), b = open();
+	await fireEvent.click(a.getByTestId('char-color-#2dd4bf'));
+	await flushPendingWrites();
+	await type(b.getByLabelText('Motivation'), 'Lost town');
+	await type(b.getByLabelText('Timeline snippet'), 'New snippet');
+	await fireEvent.click(b.getByTestId('char-color-#818cf8'));
+	await flushPendingWrites();
+	const count = patch.mock.calls.length;
+	await fireEvent.click(a.getByText('Cancel'));
+	await a.findByText('Edit');
+	await flushPendingWrites();
+	expect((await saved()).data).toMatchObject({ motivation: 'Lost town', notes: 'New snippet', color: '#818cf8' });
+	expect(patch).toHaveBeenCalledTimes(count);
+});
+
+it('keeps a failed color retry across a label change but retires it on a new color', async () => {
+	const view = open();
+	offline();
+	await fireEvent.click(view.getByTestId('char-color-#2dd4bf'));
+	await view.findByText('Retry');
+	await fireEvent.click(view.getByTestId('char-tl-name-only'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(view.queryByText('Retry')).not.toBeNull();
+	await fireEvent.click(view.getByTestId('char-color-#818cf8'));
+	await flushPendingWrites();
+	expect(view.queryByText('Retry')).toBeNull();
+	expect((await saved()).data).toMatchObject({ color: '#818cf8', timelineLabel: { mode: 'name-only' } });
+});
+
+it('named keys merge and remove, while older callers still replace all data', async () => {
+	await PATCH(event({ fields: ['color', 'affiliation'], data: { color: '#2dd4bf', motivation: 'Stale' } }));
+	expect((await saved()).data).toEqual({ motivation: 'Home', color: '#2dd4bf' });
+	await PATCH(event({ data: { motivation: 'Start again' } }));
+	expect((await saved()).data).toEqual({ motivation: 'Start again' });
+});
+
+it('rejects malformed field lists and validates the merged data before committing', async () => {
+	await PATCH(event({ data: { notes: 'x'.repeat(16000) } }));
+	const before = await saved();
+	for (const body of [
+		...[null, {}, [], [''], [1], ['a\0b']].map(fields => ({ fields, data: {} })),
+		{ fields: ['x'] }, { fields: ['x'], data: [] }, { fields: ['x'], data: {}, expected: { data: { x: '' } } },
+		{ fields: ['x'], data: {}, position: 2 }, { fields: ['style'], data: { style: { color: 'invalid' } } },
+		{ fields: ['extra'], data: { extra: 'x'.repeat(400) } }
+	]) {
+		await expect(PATCH(event(body))).rejects.toMatchObject({ status: 400 });
+		expect(await saved()).toEqual(before);
+	}
 });

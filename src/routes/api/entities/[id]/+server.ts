@@ -37,7 +37,7 @@ export const GET: RequestHandler = async (event) => {
 };
 
 /**
- * Patch an entity. Accepts `name`, `data`, `parentId`, `position` and optional text `expected`.
+ * Patch an entity. Accepts `name`, `data`, `parentId`, `position` and optional `expected` (text comparison) or `fields` (data keys to update).
  * For Acts/Scenes, position changes cascade siblings server-side
  * (locked D18/Issue 12A) and recompute intervals. parentId changes for
  * Scenes trigger a cross-act move via the moveSceneToAct primitive
@@ -63,15 +63,23 @@ export const PATCH: RequestHandler = async (event) => {
 	}
 	validateFields(body);
 
-	// Text editors name exactly what they edited. Unchecked callers still
-	// replace data as a whole, including non-text fields.
+	// Older clients without fields or a comparison still replace data as a whole.
 	const record = (value: unknown): value is Record<string, unknown> =>
 		!!value && typeof value === 'object' && !Array.isArray(value);
 	const text = (value: unknown) => typeof value === 'string' && !value.includes('\0');
 	const checks: ReturnType<typeof sql>[] = [];
 	let merged: ReturnType<typeof sql> | undefined;
-	const { expected } = body;
-	if (expected !== undefined) {
+	const { expected, fields } = body;
+	if (fields !== undefined) {
+		if (expected !== undefined || parentId !== undefined || position !== undefined || !record(data) ||
+			!Array.isArray(fields) || !fields.length || fields.some(key => !key || !text(key))) {
+			error(400, 'Name the data fields to change separately from comparisons and moves.');
+		}
+		// Merge into the row at UPDATE, not the earlier read. An omitted key is a removal.
+		const changes = Object.fromEntries(fields.filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]]));
+		merged = sql`(${entities.data} - array(select jsonb_array_elements_text(${JSON.stringify(fields)}::jsonb)))
+			|| ${JSON.stringify(changes)}::jsonb`;
+	} else if (expected !== undefined) {
 		if (!record(expected) || Object.keys(expected).some(k => k !== 'name' && k !== 'data') ||
 			parentId !== undefined || position !== undefined || (name === undefined && data === undefined) ||
 			(name === undefined) !== (expected.name === undefined) || (data === undefined) !== (expected.data === undefined)) {
