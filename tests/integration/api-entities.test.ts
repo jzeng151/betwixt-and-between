@@ -165,7 +165,27 @@ describe('/api/entities POST', () => {
 		}
 	});
 
-	it.each(['add', 'remove', 'edit'])('applies a changed draft once on retry (%s a note)', async action => {
+	it.each(['Kate', 'Renamed'])('never restores a deleted note on a draft retry as %s', async name => {
+		const body = {
+			draftId: crypto.randomUUID(), type: 'Character', name: 'Kate',
+			notes: [{ name: 'Clue', body: 'East' }, { name: 'Other', body: 'West' }]
+		};
+		await POST(mkEvent({ body }));
+		const [clue] = await currentDb.select().from(entities).where(eq(entities.name, 'Clue'));
+		expect((await idRoute.DELETE(mkEvent({ params: { id: clue.id } }))).status).toBe(204);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(relationships).orderBy(relationships.fromId)
+		]);
+		const before = await snapshot();
+		expect(before[1]).toHaveLength(1);
+		await expect(POST(mkEvent({ body: { ...body, name } }))).rejects.toMatchObject({
+			status: 409, body: { message: expect.stringMatching(/already saved.*changed/i) }
+		});
+		expect(await snapshot()).toEqual(before);
+	});
+
+	it('applies safe character edits once but refuses ambiguous note changes on retry', async () => {
 		const note = { name: ' Clue ', body: 'East' };
 		const other = { name: 'Other', body: 'West' };
 		const body = {
@@ -182,7 +202,11 @@ describe('/api/entities POST', () => {
 		expect((await save({ data: { age: 24, bio: 'Writer' }, notes: [other, note, note] })).status).toBe(200);
 		expect(await snapshot()).toEqual(before);
 		const changed = { name: 'Lead', body: 'North' };
-		const notes = action === 'add' ? [...body.notes, changed] : action === 'remove' ? [note, other] : [note, changed, other];
+		for (const notes of [[...body.notes, changed], [note, other], [note, changed, other]]) {
+			await expect(save({ notes })).rejects.toMatchObject({ status: 409 });
+			expect(await snapshot()).toEqual(before);
+		}
+		const notes = body.notes;
 		const retry = { name: 'Jo', data: { bio: 'Pilot', age: 24 }, notes };
 		const result = await save(retry);
 		expect(result.status).toBe(200);
