@@ -164,6 +164,37 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		expect(globalThis.fetch).toHaveBeenCalledOnce();
 	});
 
+	it.each(['paint', 'redo'])('leaving waits for both %s chunks including their response bodies', async (operation) => {
+		failedWrites.set([]);
+		const chunks = [0, 1].map((x) => ({
+			...event(`row-${x}`, 'A'), kind: 'paint_cells' as const, commandId: 'drag',
+			payloadJsonb: { cells: [{ x, y: 0, biome: 'Grass' }], command_complete: x === 1 }
+		}));
+		mapEventsStore.applyPrefetched('A', operation === 'redo' ? chunks : []);
+		let release!: () => void;
+		const hold = new Promise<void>((resolve) => { release = resolve; });
+		let reading!: () => void;
+		const started = new Promise<void>((resolve) => { reading = resolve; });
+		let sent = 0;
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/undo')) return resp([...chunks].reverse());
+			if (init?.method !== 'POST') return resp({ rows: [], next_cursor: null });
+			const index = sent++;
+			const res = resp(chunks[index]);
+			if (!index) res.json = async () => { reading(); await hold; return chunks[index]; };
+			return res;
+		}) as typeof fetch;
+		if (operation === 'redo') await mapEventsStore.undo('A');
+		const saving = operation === 'redo' ? mapEventsStore.redo('A') : mapEventsStore.createCommand('A', chunks);
+		await started;
+		const leaving = flushPendingWrites().then(() => sent);
+		// Drain the microtasks queued on receipt of the headers, before the body is readable.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		release();
+		await saving;
+		expect(await leaving).toBe(2);
+	});
+
 	it.each([false, true])('one redo restores a whole grid drag under a fresh command (retry: %s)', async (failLast) => {
 		const chunks = [256, 1].map((length, i) => ({
 			...event(`chunk-${i}`, 'A'), kind: 'paint_cells', commandId: 'original',

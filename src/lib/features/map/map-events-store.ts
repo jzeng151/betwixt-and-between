@@ -1,4 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
+import { trackWrite } from '$lib/stores/pending-writes.js';
 import { mapWrite } from './map-write.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
@@ -83,6 +84,15 @@ function createMapEventsStore() {
 		return result;
 	}
 
+	// Keep story changes and sign-out behind the whole queued gesture, including
+	// response bodies and gaps between chunks. The individual requests already
+	// record retryable failures; this barrier must not add a second failure.
+	function gesture<T>(task: () => Promise<T>): Promise<T> {
+		const result = enqueue(task);
+		void trackWrite(opChain);
+		return result;
+	}
+
 	// Pages through /api/maps/[id]/events until next_cursor is null. See
 	// map-anchors-store.ts for the lastLoadedMapId rationale (Codex P1 on
 	// PR #55).
@@ -127,10 +137,10 @@ function createMapEventsStore() {
 	// stayed. Serializing also keeps optimism instant: with the chain idle the
 	// task runs on the next microtask, so the optimistic insert is immediate.
 	function create(mapId: string, input: EventInput): Promise<MapEvent> {
-		return enqueue(() => createImpl(mapId, input));
+		return gesture(() => createImpl(mapId, input));
 	}
 	function createCommand(mapId: string, inputs: EventInput[]): Promise<void> {
-		return enqueue(async () => {
+		return gesture(async () => {
 			for (const input of inputs) await createImpl(mapId, input);
 		});
 	}
@@ -215,7 +225,7 @@ function createMapEventsStore() {
 	// onto the redo stack. Surfaces 422 ("No events to undo") to callers
 	// unchanged so the UI can disable the undo button on empty stack.
 	function undo(mapId: string): Promise<MapEvent | null> {
-		return enqueue(() => undoImpl(mapId));
+		return gesture(() => undoImpl(mapId));
 	}
 	async function undoImpl(mapId: string): Promise<MapEvent | null> {
 		const gridGeneration = gridRedoGeneration;
@@ -313,7 +323,7 @@ function createMapEventsStore() {
 
 	// Re-post one command, oldest chunk first so the completion marker lands last.
 	function redo(mapId: string): Promise<MapEvent | null> {
-		return enqueue(() => redoImpl(mapId));
+		return gesture(() => redoImpl(mapId));
 	}
 	async function redoImpl(mapId: string): Promise<MapEvent | null> {
 		const gridGeneration = gridRedoGeneration;
