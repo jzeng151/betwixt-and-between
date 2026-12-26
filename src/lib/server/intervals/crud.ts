@@ -429,7 +429,8 @@ export async function reserveTimelineSlot(
  * Reject a new overlap or a new tie rather than lose either span. Leave
  * unrelated historical overlaps alone, including those in sibling scenes.
  */
-export async function watchSceneOverlaps(db: Db, storyId: string, actIds: string[]) {
+export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]) {
+	for (const actId of actIds) await anchorSingleSceneSpans(db, storyId, actId);
 	const other = alias(intervals, 'other');
 	const collisions = () => db.select({ range: intervals, sibling: other }).from(intervals)
 		.innerJoin(other, and(
@@ -466,21 +467,24 @@ export async function watchSceneOverlaps(db: Db, storyId: string, actIds: string
 	};
 }
 
-/** At the first/last scene the timeline stores the outer edge as an act
- * boundary. If the span is exactly that scene, both edges must travel with it.
- * Leave longer spans and free fractional endpoints alone. */
-export async function anchorSingleScene(db: Db, storyId: string, sceneId: string, actId: string) {
-	const { sceneIndex, sceneCount } = await sceneIndexOf(db, sceneId, storyId);
-	if (sceneIndex !== 0 && sceneIndex !== sceneCount - 1) return;
+/** A span on the first or last scene can use the act boundary for its
+ * outer edge. Pin that edge before changing either list, including when a
+ * different scene moves past it. Leave free fractions and longer spans alone. */
+async function anchorSingleSceneSpans(db: Db, storyId: string, actId: string) {
+	const scenes = await db.select({ id: entities.id }).from(entities)
+		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Scene'), eq(entities.parentId, actId)))
+		.orderBy(entities.position, entities.createdAt);
+	if (!scenes.length) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
-	await db.update(intervals).set({ startSceneId: sceneId, endSceneId: sceneId }).where(and(
-		sameAct, or(
-			sceneIndex === 0 ? and(eq(intervals.endSceneId, sceneId), isNull(intervals.startSceneId),
-				sql`${intervals.startPosition} = floor(${intervals.startPosition})`) : undefined,
-			sceneIndex === sceneCount - 1 ? and(eq(intervals.startSceneId, sceneId), isNull(intervals.endSceneId),
-				sql`${intervals.endPosition} = ceil(${intervals.endPosition})`) : undefined
-		)
-	));
+	await db.update(intervals).set({
+		startSceneId: sql`coalesce(${intervals.startSceneId}, ${intervals.endSceneId})`,
+		endSceneId: sql`coalesce(${intervals.endSceneId}, ${intervals.startSceneId})`
+	}).where(and(sameAct, or(
+		and(eq(intervals.endSceneId, scenes[0].id), isNull(intervals.startSceneId),
+			sql`${intervals.startPosition} = floor(${intervals.startPosition})`),
+		and(eq(intervals.startSceneId, scenes[scenes.length - 1].id), isNull(intervals.endSceneId),
+			sql`${intervals.endPosition} = ceil(${intervals.endPosition})`)
+	)));
 }
 
 /** Reparent a scene and refresh both acts in the caller's transaction. */
@@ -508,8 +512,7 @@ export async function moveSceneToAct(
 
 	const oldActId = scene.parentId;
 	newActId = target.id;
-	const resolveOverlaps = await watchSceneOverlaps(db, storyId, [oldActId, newActId]);
-	await anchorSingleScene(db, storyId, scene.id, oldActId);
+	const resolveOverlaps = await prepareSceneEdit(db, storyId, [oldActId, newActId]);
 	const { position } = await reserveTimelineSlot(db, storyId, newActId, newPosition, scene.id);
 	await db.update(entities).set({ parentId: newActId, position })
 		.where(and(eq(entities.id, scene.id), eq(entities.storyId, storyId)));

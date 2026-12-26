@@ -238,6 +238,45 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		});
 	});
 
+	it.each([false, true])('keeps the first reparented scene separate from earlier scenes (U occupied: %s)', async occupied => {
+		const u = await scene(acts.act0, 'U', 0);
+		await scene(acts.act0, 'V', 1);
+		const s = await scene(acts.act1, 'S', 0);
+		await scene(acts.act1, 'T', 1);
+		if (occupied) await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act0, endSceneId: u
+		}, userId);
+		const moved = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act1, endActId: acts.act1, endSceneId: s
+		}, userId);
+		const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
+		expect((await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))).status).toBe(204);
+		const rows = await currentDb.select().from(intervals).orderBy(intervals.startPosition);
+		expect(rows).toHaveLength(occupied ? 2 : 1);
+		expect(rows.at(-1)).toMatchObject({
+			id: moved.id, startSceneId: s, endSceneId: s, startPosition: 0.5, endPosition: 0.75
+		});
+		if (occupied) expect(rows[0]).toMatchObject({ startPosition: 0, endPosition: 0.25 });
+	});
+
+	it.each(['reorder', 'move', 'reparent'])('keeps a destination edge span on its own scene during %s', async action => {
+		const first = await scene(acts.act0, 'First', 0);
+		const last = await scene(acts.act0, 'Last', 1);
+		const moving = await scene(acts.act1, 'Incoming', 0);
+		await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act0, startSceneId: last
+		}, userId);
+		if (action === 'reparent') {
+			const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
+			await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }));
+		} else {
+			const id = action === 'move' ? moving : first;
+			await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: acts.act0, position: 2 } }));
+		}
+		const [row] = await currentDb.select().from(intervals);
+		expect(row.endPosition).toBeCloseTo(action === 'reorder' ? 1 / 2 : 2 / 3);
+	});
+
 	it.each(['earlier', 'later'])('moves a mixed scene and act range %s in the story', async direction => {
 		const earlier = direction === 'earlier';
 		const source = earlier ? acts.act2 : acts.act0;
@@ -258,7 +297,7 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		expect(scenes.map(s => [s.name, s.position])).toEqual([['Existing', 0], ['Moving', 1], ['Also moving', 2]]);
 		const [row] = await currentDb.select().from(intervals);
 		expect(row).toMatchObject({ id: iv.id, startActId: target, endActId: target, ...bounds });
-		expect(row.startPosition).toBeCloseTo(earlier ? 1 / 3 : 1);
+		expect(row.startPosition).toBeCloseTo(earlier ? 1 / 3 : 1 + 1 / 3);
 		expect(row.endPosition).toBeCloseTo(earlier ? 1 : 1 + 2 / 3);
 	});
 
