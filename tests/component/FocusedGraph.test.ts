@@ -92,7 +92,8 @@ it('does not retry a refused Wiki body over a newer Act window save on sign-out'
 		await fireEvent.blur(field);
 	}
 	await edit(wiki, 'old');
-	await screen.findByRole('button', { name: 'Retry' });
+	// Both windows offer Retry once they share one draft (#133).
+	await screen.findAllByRole('button', { name: 'Retry' });
 	await edit(own, 'new');
 	await flushPendingWrites();
 	expect(get(failedWrites)).toEqual([]);
