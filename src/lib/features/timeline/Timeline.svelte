@@ -247,7 +247,15 @@
 	});
 
 	// ── Per-bar render state ─────────────────────────────────────────────────
-	const names = $derived(new Map($entities.map(row => [row.id, row.name])));
+	const names = $derived.by(() => {
+		const labels = new Map($entities.map(row => [row.id, row.name]));
+		const counts = new Map<string, number>();
+		for (const { name } of acts) counts.set(name, (counts.get(name) ?? 0) + 1);
+		acts.forEach(({ id, name }, index) => {
+			if (counts.get(name)! > 1) labels.set(id, `${name} (Act ${index + 1})`);
+		});
+		return labels;
+	});
 	function rangeName(iv: Interval) {
 		// Positions supply fractions only. The anchors identify what a delete removes.
 		const start = names.get(iv.startActId) ?? 'Unknown act';

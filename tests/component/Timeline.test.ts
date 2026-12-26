@@ -611,3 +611,19 @@ it('times out a stalled range refresh at 30 seconds and lets a later conflict re
 		vi.useRealTimers();
 	}
 });
+
+it('numbers same-named acts on bars and their resize handles', async () => {
+	const list = entries.map(entry => entry.type === 'Act' ? { ...entry, name: 'Journey' } : entry);
+	vi.stubGlobal('fetch', vi.fn(async url => Response.json(url === '/api/entities' ? list : stormRanges)));
+	const view = await openTimeline();
+	for (const [index, range] of stormRanges.entries()) {
+		const bar = view.container.querySelector(`[data-interval-id="${range.id}"]`)!;
+		const name = `Storm · Journey (Act ${index + 1})`;
+		expect(bar.querySelector('.bar-activate')).toHaveAccessibleName(name);
+		const handles = bar.querySelectorAll('.resize-handle');
+		expect(handles).toHaveLength(2);
+		for (const handle of handles) {
+			expect(handle.getAttribute('aria-label')).toContain(name);
+		}
+	}
+});
