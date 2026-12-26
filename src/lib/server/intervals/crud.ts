@@ -423,6 +423,11 @@ export async function reserveTimelineSlot(
 	return { position, count, renumbered: changes.length > 0 };
 }
 
+function sameDates(a: typeof intervals.$inferSelect, b: typeof intervals.$inferSelect) {
+	return Math.abs(a.startPosition - b.startPosition) <= POSITION_EPSILON &&
+		Math.abs(a.endPosition - b.endPosition) <= POSITION_EPSILON;
+}
+
 /**
  * Only merge spans with the same dates AND the same anchors. A frozen
  * fraction and a scene can coincide today but separate on the next move.
@@ -446,17 +451,19 @@ export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]
 		)));
 	const before = new Map((await collisions()).map(({ range, sibling }) => [
 		`${range.id}:${sibling.id}`,
-		range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition
+		sameDates(range, sibling)
 	]));
 	return async () => {
 		const absorbed = new Set<string>();
 		for (const { range, sibling } of await collisions()) {
 			const wasEqual = before.get(`${range.id}:${sibling.id}`);
-			const equal = range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition;
+			const equal = sameDates(range, sibling);
 			// Deleting the last covered scene freezes its span. That can leave
 			// partial overlap, but must not create an indistinguishable pair.
 			if (deletingSceneId && !equal) continue;
-			if (equal && range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
+			// Rounding can hide a conflict, but is not permission to erase a distinct fraction.
+			if (range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition &&
+				range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
 				range.startSceneId === sibling.startSceneId && range.endSceneId === sibling.endSceneId) {
 				// The self-join can return both directions. Always keep the same row.
 				absorbed.add(range.id > sibling.id ? range.id : sibling.id);

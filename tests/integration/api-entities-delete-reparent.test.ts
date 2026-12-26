@@ -404,6 +404,50 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		});
 	}
 
+	it.each(['single', 'batch', 'move', 'delete'])('detects a rounded third after moving an act (%s)', async operation => {
+		const parentId = acts.act1;
+		const u = await scene(acts.act0, 'U', 0);
+		const s = await scene(parentId, 'S', 0);
+		const t = await scene(parentId, 'T', 1);
+		await scene(parentId, 'V', 2);
+		const range = await writeInterval(currentDb, {
+			entityId: ellie, startActId: parentId, endActId: parentId, startSceneId: s, endSceneId: t
+		}, userId);
+		await timeline.splitInterval(currentDb, range.id, 1 + 1 / 3, userId);
+		await idRoute.DELETE(mkEvent({ params: { id: s } }));
+		const reorder = (position: number) => idRoute.PATCH(mkEvent({ params: { id: parentId }, body: { position } }));
+		await reorder(0);
+		const body = { type: 'Scene', name: 'New', parentId, position: 1 };
+		const batch = (count: number) => batchPost(mkEvent({ body: { entities: Array(count).fill(body) } }));
+		const remove = operation === 'delete' ? (await (await batch(2)).json())[0].id : null;
+		const before = await snapshot();
+		const result = operation === 'delete' ? idRoute.DELETE(mkEvent({ params: { id: remove } }))
+			: operation === 'move' ? idRoute.PATCH(mkEvent({ params: { id: u }, body: { parentId, position: 1 } }))
+			: operation === 'batch' ? batch(1) : POST(mkEvent({ body }));
+		await expect(result).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(before);
+		await reorder(1);
+		const [, rows] = await snapshot();
+		expect(rows).toHaveLength(2);
+		expect(Math.abs(rows[0].endPosition - rows[1].endPosition)).toBeGreaterThan(timeline.POSITION_EPSILON);
+	});
+
+	it('preserves a distinct fractional edge just outside the rounding tolerance', async () => {
+		const parentId = acts.act0;
+		const first = await scene(parentId, 'First', 0);
+		await scene(parentId, 'Last', 1);
+		const span = await writeInterval(currentDb, {
+			entityId: ellie, startActId: parentId, endActId: parentId, startSceneId: first, endSceneId: first
+		}, userId);
+		const end = 1 / 3 + 2 * timeline.POSITION_EPSILON;
+		const [frozen] = await currentDb.insert(intervals).values({
+			...span, id: crypto.randomUUID(), startSceneId: null, endSceneId: null, endPosition: end
+		}).returning();
+		await POST(mkEvent({ body: { type: 'Scene', name: 'New', parentId } }));
+		const rows = await currentDb.select().from(intervals).orderBy(intervals.endPosition);
+		expect(rows).toMatchObject([{ id: span.id, endPosition: 1 / 3 }, { id: frozen.id, endPosition: end }]);
+	});
+
 	it('refuses a deletion that would put a scene exactly on a frozen span after a batch', async () => {
 		const parentId = acts.act0;
 		const s = await scene(parentId, 'S', 0);
