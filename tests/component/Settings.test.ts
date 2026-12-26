@@ -114,6 +114,40 @@ it('offers only discard for a deleted profile and reloads the active appearance'
   expect(ui.getByLabelText('Accent Color')).toBeEnabled();
 });
 
+it.each(['GET', 'body', 'profiles', 'PATCH', 'discard'])('unlocks Settings after a stalled %s recovery at 30 seconds', async (stage) => {
+  vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
+  let profileId = 'original';
+  let recovering = false;
+  const stuck = new Promise<Response>(() => {});
+  __setFetchForTesting(async (url, init) => {
+    if (init?.method === 'PATCH') return recovering ? stuck : Response.json({}, { status: 409 });
+    if (recovering) {
+      if (stage === 'GET' || stage === 'discard' || String(url).endsWith('/profiles')) return stuck;
+      if (stage === 'body') return Object.assign(Response.json({}), { json: () => stuck });
+    }
+    return Response.json({ data: {}, version: 1, profileId });
+  });
+  await hydratePreferences();
+  const ui = render(Settings);
+  applyPreferencePatch({ set: { graph: { showGhostTrails: true } } });
+  profileId = 'other';
+  await expect(flushPendingPreferences()).rejects.toThrow(/switched profiles/);
+  recovering = true;
+  if (stage !== 'profiles') profileId = 'original';
+  const button = (name: string) => ui.getByRole('button', { name });
+  vi.useFakeTimers();
+  try {
+    await fireEvent.click(button(stage === 'discard' ? 'Discard my change' : 'Retry save'));
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(button('Retry save')).toBeDisabled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ui.getByRole('alert')).toHaveTextContent(/ghost trails.*connection/i);
+    for (const name of ['Discard my change', 'Retry save', 'Account', 'Stories']) expect(button(name)).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('fetches profiles once per active ID, even when the list reflects another tab', async () => {
   let profileId = 'local';
   __setFetchForTesting(async () => Response.json({ data: {}, version: 1, profileId }));

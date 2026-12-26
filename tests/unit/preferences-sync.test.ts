@@ -802,8 +802,10 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 	});
 
 	it.each([
-		['GET', 'connection', /connection/i], ['GET', 'session', /sign in/i], ['GET', 'upgrade', /reload/i],
-		['PATCH', 'connection', /connection/i], ['PATCH', 'session', /sign in/i]
+		['GET', 'connection', /connection/i], ['GET', 'session', /sign in/i], ['GET', 'upgrade', /note.*lost.*reload/i],
+		['PATCH', 'connection', /connection/i], ['PATCH', 'session', /sign in/i],
+		['GET', 'unreadable', /read|connection/i], ['PATCH', 'unreadable', /read|connection/i],
+		['PATCH', 'refused', /rejected|refused|could not save/i]
 	] as const)('reports the %s retry failure (%s) instead of blaming the profile switch', async (stage, cause, reason) => {
 		let active = PROFILE_A;
 		let retry = false;
@@ -811,6 +813,8 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 			if (retry && method === stage) {
 				if (cause === 'connection') throw new Error('offline');
 				if (cause === 'session') return fakeRes(401, {});
+				if (cause === 'unreadable') return new Response('{');
+				if (cause === 'refused') return fakeRes(422, {});
 				return fakeRes(200, { data: { schemaVersion: 99 }, version: 3, profileId: active });
 			}
 			if (method === 'PATCH') return fakeRes(active === PROFILE_A ? 200 : 409, { version: 3 });

@@ -262,6 +262,23 @@ function startHydration(discard: boolean): Promise<void> {
 	return task;
 }
 
+// Bound both the request and the response body, including a stalled stream.
+async function requestSettings(url: string, init?: RequestInit) {
+	const controller = new AbortController();
+	const request = fetchImpl(url, { ...init, signal: controller.signal }).then(async (res) => {
+		const body = res.ok ? await res.json() : null;
+		if (res.ok && url === '/api/preferences' && (!Number.isInteger(body?.version) || (!init && !isPlainObject(body.data)))) {
+			throw new Error(connectionWarning);
+		}
+		return { res, body };
+	});
+	let timer: ReturnType<typeof setTimeout>;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => { controller.abort(); reject(new Error(connectionWarning)); }, 30_000);
+	});
+	return Promise.race([request, deadline]).finally(() => clearTimeout(timer));
+}
+
 async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	const waiting = get(profileConflict);
 	hydrating = true;
@@ -271,14 +288,22 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		clearTimeout(hydrateRetryTimer);
 		hydrateRetryTimer = null;
 	}
-	let res: Response;
+	let res: Response | undefined;
+	let body: {
+		data: unknown;
+		version: number;
+		initialized?: boolean;
+		userId?: string;
+		profileId?: string;
+	};
 	try {
-		res = await fetchImpl('/api/preferences');
+		({ res, body } = await requestSettings('/api/preferences'));
+		if (!res.ok && res.status !== 401) throw new Error(connectionWarning);
 	} catch {
 		// Transient network failure — retry with backoff so offline edits aren't
 		// stranded at serverVersion 0 until a manual reload (codex).
 		hydrating = false;
-		_status.set('offline');
+		_status.set(res ? 'error' : 'offline');
 		scheduleHydrateRetry();
 		return;
 	}
@@ -303,21 +328,6 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		_status.set('offline');
 		return;
 	}
-	if (!res.ok) {
-		// Transient server error (5xx etc.) — same stranding risk as a network
-		// failure; retry the hydrate with backoff (codex).
-		hydrating = false;
-		_status.set('error');
-		scheduleHydrateRetry();
-		return;
-	}
-	const body = (await res.json()) as {
-		data: unknown;
-		version: number;
-		initialized?: boolean;
-		userId?: string;
-		profileId?: string;
-	};
 	let merged: Preferences;
 	try {
 		merged = migrateAndMerge(body.data);
@@ -328,7 +338,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 			serverVersion = 0;
 			hydrating = false;
 			_status.set('stale-app');
-			if (get(profileConflict)) showConflict(e.message);
+			if (get(profileConflict)) showConflict(`Note your changes first. They will be lost on reload. ${e.message}`);
 			return;
 		}
 		throw e;
@@ -347,14 +357,12 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	} else if (serverProfileId && nextId !== serverProfileId && (hasPending() || activeFlush)) {
 		serverVersion = 0;
 		_profileId.set(null);
-		let deleted = false;
-		if (get(profileConflict)) {
-			const list = await fetchImpl('/api/preferences/profiles').then((r) => r.ok ? r.json() : null).catch(() => null);
-			deleted = Array.isArray(list?.profiles) && !list.profiles.some((p: ProfileSummary) => p.profileId === serverProfileId);
-		}
+		const list = waiting ? await requestSettings('/api/preferences/profiles').catch(() => null) : null;
 		hydrating = false;
 		_status.set('error');
-		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, deleted);
+		if (waiting && !Array.isArray(list?.body?.profiles)) return showConflict(list?.res.status === 401 ? signInWarning : connectionWarning);
+		const deleted = list && !list.body.profiles.some((p: ProfileSummary) => p.profileId === serverProfileId);
+		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, !!deleted);
 		return;
 	}
 	serverVersion = body.version;
@@ -750,9 +758,9 @@ async function flushNow(): Promise<'retry' | void> {
 	const patch = drainPending();
 	_status.set('syncing');
 
-	let res: Response;
+	let res: Response, body: { version: number };
 	try {
-		res = await fetchImpl('/api/preferences', {
+		({ res, body } = await requestSettings('/api/preferences', {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
@@ -764,7 +772,7 @@ async function flushNow(): Promise<'retry' | void> {
 				// the new profile. null (anonymous) is omitted by JSON.stringify.
 				profileId: serverProfileId ?? undefined
 			})
-		});
+		}));
 	} catch {
 		// Network failure — requeue and retry with backoff so the edit isn't
 		// stranded in localStorage until the user happens to edit again (codex).
@@ -791,6 +799,7 @@ async function flushNow(): Promise<'retry' | void> {
 			// retry automatically. Sign-out/profile changes must see the unsaved patch.
 			requeue(patch);
 			_status.set('error');
+			if (get(profileConflict)) showConflict('The server rejected these settings. Check your changes and try again.');
 			return;
 		}
 		// Transient: 5xx server error, 408/429 throttling, or 401 session-expired.
@@ -803,7 +812,6 @@ async function flushNow(): Promise<'retry' | void> {
 		return;
 	}
 
-	const body = (await res.json()) as { version: number };
 	serverVersion = body.version;
 	if (get(profileConflict) && hasPending()) return 'retry';
 	if (get(profileConflict)) showConflict();
