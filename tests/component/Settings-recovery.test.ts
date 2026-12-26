@@ -118,7 +118,7 @@ it.each(['Retry save', 'Discard my change'])('%s covers graph, window and preset
 const accountWarning = 'You are signed in with another account. Sign in again with the account that made this change, then retry.';
 
 it.each([
-	'retry', 'discard', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
+	'retry', 'discard', 'switch on discard', 'reopen', 'signed out', 'list changed writer', 'stale list', 'missing writer', 'deleted then restored'
 ])('keeps the waiting writer separate in the default workspace: %s', async (scenario) => {
 	vi.stubGlobal('Blob', Blob);
 	const db = await createTestDb();
@@ -134,6 +134,9 @@ it.each([
 		const { profileId, version } = await (await profiles.POST(event(who, { name: who === a ? 'First draft' : 'Second draft' }))).json();
 		await route.PATCH(event(who, { version, profileId, set: { schemaVersion: 5, appearance: { theme: 'dark', accentColor: who === a ? '#111111' : '#222222' } } }));
 	}
+	await presets.POST(event(a, { name: 'Orchid notes', appearance: { theme: 'dark', accentColor: '#aa00bb' } }));
+	await presets.POST(event(b, { name: 'Sea notes', appearance: { theme: 'dark', accentColor: '#00bbcc' } }));
+	const reads: string[] = [];
 	const original = await active(a);
 	const untouched = await active(b);
 	const changedList = scenario === 'list changed writer' || scenario === 'stale list';
@@ -141,6 +144,7 @@ it.each([
 	let omitWriter = false;
 	const request: typeof fetch = async (url, init) => {
 		try {
+			if (/\/(profiles|presets)$/.test(String(url))) reads.push(`${user?.id}:${url}`);
 			if (String(url).endsWith('/profiles')) {
 				if (switchOnList) user = b;
 				if (switchOnList && scenario === 'stale list') return await profiles.GET(event(b));
@@ -161,7 +165,9 @@ it.each([
 	await sync.hydratePreferences();
 	render(Settings);
 	await screen.findByText('Profile: First draft');
-	if (changedList || scenario === 'deleted then restored') {
+	await screen.findByText('Orchid notes');
+	reads.length = 0;
+	if (changedList || scenario === 'deleted then restored' || scenario === 'switch on discard') {
 		await profiles.POST(event(a, { name: 'Other' }));
 	} else user = b;
 	await fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
@@ -180,7 +186,8 @@ it.each([
 	} else {
 		switchOnList = changedList;
 		if (scenario === 'missing writer') { user = a; omitWriter = true; }
-		await click();
+		if (scenario === 'switch on discard') user = b;
+		await click(scenario === 'switch on discard' ? 'Discard my change' : 'Retry save');
 		if (changedList) expect(user).toBe(b);
 		expect(screen.getByRole('alert').textContent?.trim()).toBe(accountWarning);
 		expect(screen.queryByText(/First draft|Second draft/)).toBeNull();
@@ -192,22 +199,50 @@ it.each([
 			await click();
 			expect(screen.getByRole('alert')).toHaveTextContent(/sign in again/i);
 		}
-		if (changedList) await activate.POST({ ...event(a), params: { id: original.profileId } });
+		if (changedList || scenario === 'switch on discard') await activate.POST({ ...event(a), params: { id: original.profileId } });
 	}
 	sync.applyPreferencePatch({ set: { graph: { showGhostTrails: true } } });
 	if (scenario === 'discard') {
+		// A cancelled navigation leaves the same document alive, still locked to A.
+		const reload = vi.fn();
+		vi.stubGlobal('location', { href: location.href, reload });
 		await click('Discard my change');
+		expect(screen.queryByText('Orchid notes')).toBeNull();
+		expect(reload).toHaveBeenCalledOnce();
+		expect(screen.getByRole('alert')).toHaveTextContent(accountWarning);
+		await expect(sync.flushPendingPreferences()).rejects.toThrow(accountWarning);
 		expect(await active(a)).toEqual(original);
+		expect(await active(b)).toEqual(untouched);
+		await click('Discard my change');
+		expect(reload).toHaveBeenCalledTimes(2);
+		cleanup();
+		sync.__resetSyncForTesting();
+		await sync.hydratePreferences();
+		render(Settings);
+		await screen.findByText('Sea notes');
+		expect(screen.queryByText('Orchid notes')).toBeNull();
 		await screen.findByText('Profile: Second draft');
 		expect(screen.getByLabelText('Accent Color')).toHaveValue('#222222');
 		expect(screen.getByRole('radio', { name: 'Dark' })).toBeChecked();
 		expect(get(preferences).graph.showGhostTrails).toBe(false);
 	} else {
+		if (scenario === 'reopen') {
+			cleanup();
+			render(Settings);
+			expect(screen.getByRole('alert')).toHaveTextContent(accountWarning);
+			expect.soft(reads).toEqual([]);
+		}
 		user = a;
 		await click();
+		if (scenario === 'retry' || scenario === 'reopen') {
+			expect(screen.queryByText('Sea notes')).toBeNull();
+			expect(reads.sort()).toEqual([`${a.id}:/api/preferences/presets`, `${a.id}:/api/preferences/profiles`]);
+			await screen.findByText('Orchid notes');
+			await screen.findByText('Profile: First draft');
+		}
 		expect(await active(a)).toMatchObject({ profileId: original.profileId, data: { appearance: { theme: 'light' }, graph: { showGhostTrails: true } } });
 	}
 	expect(get(sync.profileConflict)).toBeNull();
-	expect(screen.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
+	if (scenario !== 'discard') expect(screen.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
 	expect(await active(b)).toEqual(untouched);
 }, 20_000);

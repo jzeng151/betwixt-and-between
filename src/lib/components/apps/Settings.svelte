@@ -264,14 +264,18 @@
     return false;
   });
 
+  let presetRequest = 0;
   async function loadPresets() {
+    if ($profileConflict?.otherAccount) return;
+    const request = ++presetRequest;
     try {
       const { builtins, user } = await fetchPresets();
+      if (request !== presetRequest) return;
       builtinPresets = builtins;
       userPresets = user;
       presetsError = null;
     } catch (e) {
-      presetsError = e instanceof Error ? e.message : 'failed to load presets';
+      if (request === presetRequest) presetsError = e instanceof Error ? e.message : 'failed to load presets';
     }
   }
 
@@ -324,15 +328,22 @@
     }
   }
 
-  onMount(() => {
-    getCacheError();
-    void loadPresets();
-  });
+  onMount(() => { getCacheError(); });
 
   // A list response can reflect another tab before this tab hydrates. Only
   // the local ID should trigger a refresh, never the response itself.
   let requestedProfile: string | null | undefined;
   $effect(() => {
+    if ($profileConflict?.otherAccount) {
+      ++profileRequest;
+      ++presetRequest;
+      requestedProfile = undefined;
+      profiles = [];
+      userPresets = [];
+      pendingApplyPreset = null;
+      return;
+    }
+    if (requestedProfile === undefined) void loadPresets();
     const pid = $preferencesProfileId;
     if (requestedProfile !== undefined && (!pid || pid === requestedProfile)) return;
     requestedProfile = pid;

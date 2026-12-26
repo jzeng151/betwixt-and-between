@@ -253,6 +253,8 @@ export function hydratePreferences(): Promise<void> {
 export async function discardProfileChange(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
+	// Let navigation discard the in-memory queue. Cancelling beforeunload must keep this tab paused.
+	if (get(profileConflict)?.otherAccount) return location.reload();
 	if (get(profileConflict)) await startHydration(true);
 }
 
@@ -337,7 +339,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	// Even a version-only conflict can cross a profile switch before this GET.
 	// Keep the original ID and optimistic values until that profile is active again.
 	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
-	if (!discard && serverProfileId && (!sameWriter || nextId !== serverProfileId) && (hasPending() || activeFlush)) {
+	if (serverProfileId && (!sameWriter || (!discard && nextId !== serverProfileId)) && (hasPending() || activeFlush)) {
 		serverVersion = 0;
 		_profileId.set(null);
 		// Pin the second read to the verified story. An account switch now returns 404, not someone else's list.
@@ -425,7 +427,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		accumulate({ set: { ...delta, schemaVersion: PREFERENCES_CODE_MAX_VERSION }, unset: [] });
 	}
 
-	if ((foreignCache || discard) && !sameWriter) {
+	if (foreignCache && !sameWriter) {
 		// Discard the other user's local store entirely, INCLUDING any pending edits
 		// the new user made before the GET resolved (Settings can render during that
 		// window, and a reset/swatch click there was computed against the foreign
