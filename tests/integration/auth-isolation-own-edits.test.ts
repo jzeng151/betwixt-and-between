@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { createTestDb, seedActs, seedRegionWithAnchorBackfill, seedTestUser, type TestDb } from '../helpers/test-db.js';
 import {
 	account, appearancePresets, canvasPositions, entities, entityAliases, factions, intervals,
@@ -7,6 +7,7 @@ import {
 	whiteboards, windowCanvasState, worldMapLayerPrefs, worldMaps
 } from '../../src/lib/server/db/schema.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
+import { emptyDocument } from '../../src/lib/features/whiteboard/model.js';
 import { handlers } from './api-handlers.js';
 
 const polygon = [[0, 0], [1, 0], [1, 1]];
@@ -372,9 +373,102 @@ edits([
 	]]
 ]);
 
+function saveBoard(entityId: string, mapId: string): Call {
+	const document = emptyDocument();
+	for (const kind of ['entity', 'map'] as const) {
+		document.elements.push({ id: crypto.randomUUID(), type: 'reference', x: 0, y: 0,
+			width: 200, height: 90, color: '#123456', target: { kind, id: kind === 'entity' ? entityId : mapId } });
+	}
+	return { route: 'PUT whiteboards/[id]', id: a.board.id, body: { revision: 0, name: 'Plan', document } };
+}
+
+const graph = { windowId: 'graph' };
+const point = (entityId: string) => ({ entityId, x: 12, y: 34, pinned: 1 });
+const appearance = { theme: 'dark', accentColor: '#abcdef' };
+const patch = { version: 1, set: { appearance } };
+
+edits([
+	['create a note in a folder', () => [
+		{ route: 'POST notes/entries', body: { parentId: a.folder.id, name: 'New note', body: 'Opening' } },
+		has('entities', { name: 'New note', parent_id: a.folder.id, data: { body: 'Opening' } })
+	]],
+	['move and edit a note', () => [
+		{ route: 'PATCH notes/entries/[id]', id: a.note.id, body: { folderId: a.target.id, body: 'Changed' } },
+		has('entities', { id: a.note.id, parent_id: a.target.id, data: { body: 'Changed' } })
+	]],
+	['delete a note', () => [
+		{ route: 'DELETE notes/entries/[id]', id: a.note.id }, removed('entities', { id: a.note.id })
+	]],
+	['create a nested folder', () => [
+		{ route: 'POST notes/folders', body: { name: 'Nested', parentId: a.folder.id } },
+		has('entities', { name: 'Nested', parent_id: a.folder.id, data: { isFolder: true } })
+	]],
+	// Folders accept a parent at creation; only entries can move between folders.
+	['rename a folder', () => [
+		{ route: 'PATCH notes/folders/[id]', id: a.folder.id, body: { name: 'Ideas' } },
+		has('entities', { id: a.folder.id, name: 'Ideas' })
+	]],
+	['delete a folder and its notes', () => [
+		{ route: 'DELETE notes/folders/[id]', id: a.folder.id },
+		removed('entities', { id: a.folder.id }), removed('entities', { id: a.note.id })
+	]],
+	['save canvas position', () => [
+		{ route: 'PUT canvas-positions', body: point(a.hero.id) },
+		has('canvasPositions', { entity_id: a.hero.id, x: 12, y: 34 })
+	]],
+	['pin a window position', () => [
+		{ route: 'PUT canvas-positions/window/[windowId]', params: graph, body: point(a.hero.id) },
+		has('windowCanvasState', { entity_id: a.hero.id, x: 12, y: 34, pinned: 1 })
+	]],
+	['save window positions together', () => [
+		{ route: 'POST canvas-positions/window/[windowId]/batch', params: graph, body: [point(a.hero.id), point(a.ally.id)] },
+		...[a.hero, a.ally].map(row => has('windowCanvasState', { entity_id: row.id, x: 12, y: 34, pinned: 1 }))
+	]],
+	['clear window positions', () => [
+		{ route: 'DELETE canvas-positions/window/[windowId]', params: graph },
+		removed('windowCanvasState', { window_id: graph.windowId })
+	]],
+	['save a whiteboard with entity and map references', () => [
+		saveBoard(a.hero.id, a.map.id), has('whiteboards', { id: a.board.id, name: 'Plan', revision: 1 })
+	]],
+	['save preferences', () => [
+		{ route: 'PATCH preferences', body: { ...patch, profileId } },
+		has('userPreferences', { profile_id: profileId, version: 2, data: { appearance } })
+	]],
+	['save preferences without a profile stamp when only one profile exists', () => [
+		{ route: 'PATCH preferences', body: patch }, has('userPreferences', { profile_id: profileId, version: 2 })
+	], async tx => {
+		await tx.delete(userPreferences).where(and(eq(userPreferences.storyId, a.story.id), eq(userPreferences.profileId, secondProfile)));
+	}],
+	['create a profile', () => [
+		{ route: 'POST preferences/profiles', body: { name: 'Writing' } }, has('userPreferences', { name: 'Writing' })
+	]],
+	['rename a profile', () => [
+		{ route: 'PATCH preferences/profiles/[id]', id: secondProfile, body: { name: 'Editing' } },
+		has('userPreferences', { profile_id: secondProfile, name: 'Editing' })
+	]],
+	['activate a profile', () => [
+		{ route: 'POST preferences/profiles/[id]/activate', id: secondProfile },
+		has('userPreferences', { profile_id: secondProfile, is_active: 1 }),
+		has('userPreferences', { profile_id: profileId, is_active: 0 })
+	]],
+	['delete an inactive profile', () => [
+		{ route: 'DELETE preferences/profiles/[id]', id: secondProfile }, removed('userPreferences', { profile_id: secondProfile })
+	]],
+	['create a preset', () => [
+		{ route: 'POST preferences/presets', body: { name: 'Night', appearance } },
+		has('appearancePresets', { name: 'Night', appearance })
+	]],
+	['delete a preset', () => [
+		{ route: 'DELETE preferences/presets/[id]', id: presetId }, removed('appearancePresets', { preset_id: presetId })
+	]]
+]);
+
 
 type Refusal = [string, () => Call, number, string?];
 const refused: Refusal[] = [
+	['save a foreign map on a board', () => saveBoard(a.hero.id, b.map.id), 400, 'References must belong to this story.'],
+	['save a foreign entity on a board', () => saveBoard(b.hero.id, a.map.id), 400, 'References must belong to this story.'],
 	['move a scene to a foreign act', () => ({ route: 'PATCH entities/[id]', id: a.middle.id,
 		body: { parentId: b.act1, position: 1, name: 'Moved' } }), 400],
 	['move scenes on act deletion to a foreign act', () => ({ route: 'DELETE entities/[id]', id: a.act1,
