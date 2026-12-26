@@ -1,5 +1,4 @@
-import { queuePositions } from '$lib/features/graph/position-queue.js';
-import { storyFetch } from '$lib/story-fetch.js';
+import { positionRequest, queuePositions } from '$lib/features/graph/position-queue.js';
 import { writable, get } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { APP_IDS, type AppId, persistsPosition } from './app-ids.js';
@@ -363,7 +362,7 @@ function createWindowStore() {
 		const w = get({ subscribe }).find((x) => x.id === id);
 		if (w?.draftSaving) return;
 		if (w?.appId === 'focused-graph' && typeof fetch !== 'undefined') {
-			void queuePositions(id, () => storyFetch(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }, { required: false }));
+			void queuePositions(id, () => positionRequest(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }));
 		}
 		update((all) => all.filter((w) => w.id !== id));
 	}

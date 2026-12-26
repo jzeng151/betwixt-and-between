@@ -2,9 +2,8 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-	import { storyFetch } from '$lib/story-fetch.js';
+  import { positionRequest, queuePositions } from './position-queue.js';
   import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
-  import { trackWrite } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
   import { Scan, Settings, RotateCcw } from 'lucide-svelte';
@@ -299,23 +298,22 @@
       }));
       // Equal-sized batches may describe different cards. Only a save of
       // the same set can clear a previous failure in Account.
-      await storyFetch('/api/canvas-positions', {
+      await positionRequest('/api/canvas-positions', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
-      }, { retryKey: `canvas:${rows.map(row => row.entityId).sort().join(',')}` }).catch(() => {});
+      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`).catch(() => {});
     }
   }
 
   function flushMoves() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
-    layoutLock = layoutLock.then(async () => {
+    return queuePositions('story', async () => {
       const moves = [...pendingMoves];
       pendingMoves.clear();
       await savePositions(moves);
     });
-    return layoutLock;
   }
 
   onMount(() => {
@@ -323,8 +321,7 @@
     registerDirtyField(handle);
     return () => {
       unregisterDirtyField(handle);
-      // storyFetch records request failures; track the queued work without duplicating them.
-      void trackWrite(handle.commitNow().catch(() => {}));
+      void handle.commitNow();
     };
   });
   function onNodePositionChange(id: string, p: NodePosition) {
@@ -338,7 +335,6 @@
   let settingsOpen = $state(false);
   let legendOpen = $state(true);
   let edgeLabelsVisible = $state(true);
-  let layoutLock = Promise.resolve();
   let layoutQueueDepth = $state(0);
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
@@ -347,7 +343,7 @@
     const requestedNodes = graphNodes;
     const requestedOrder = [...typeOrder];
     layoutQueueDepth++;
-    layoutLock = layoutLock.then(async () => {
+    return queuePositions('story', async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
         // Over-estimate per-node rendered width: name @ ~9px/char +

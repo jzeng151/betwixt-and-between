@@ -296,3 +296,23 @@ it('sends just the connected nodes to the whiteboard with the active filter in t
 		caption: expect.stringContaining('Connected only')
 	});
 });
+
+it('bounds a stalled Story Graph batch without dropping the next move', async () => {
+	const { release, bodies } = holdFirstWrite('/api/canvas-positions', 'PUT');
+	vi.useFakeTimers();
+	try {
+		await fireEvent.keyDown(button(/Open Ivo/), { key: 'ArrowRight' });
+		await vi.advanceTimersByTimeAsync(500);
+		expect(bodies).toHaveLength(1);
+		await fireEvent.keyDown(button(/Open Ivo/), { key: 'ArrowRight' });
+		const done = vi.fn();
+		const leaving = drainPendingCommit(true).then(done);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(bodies).toHaveLength(2);
+		expect(done).toHaveBeenCalledOnce();
+		await leaving;
+	} finally {
+		release();
+		vi.useRealTimers();
+	}
+});

@@ -187,3 +187,92 @@ it('deletes closed positions after the running save without holding up another g
 	expect(before).toEqual(['PUT', 'PUT']);
 	expect(writes).toEqual(['PUT', 'PUT', 'DELETE']);
 });
+
+it.each(['request', 'body'])('a stalled %s cannot hold a story switch past 30 seconds', async phase => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	vi.useFakeTimers();
+	const respond = fetch;
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	let signal: AbortSignal | null | undefined;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'PUT') return respond(url, init);
+		signal = init.signal;
+		if (phase === 'request') await held;
+		return new Response(new ReadableStream({ start(controller) {
+			void held.then(() => controller.close());
+		} }));
+	});
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	const leave = vi.fn();
+	const switching = drainPendingCommit(true).then(flushPendingWrites).then(leave);
+	try {
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(leave).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(leave).toHaveBeenCalledTimes(1);
+		expect(signal?.aborted).toBe(true);
+	} finally {
+		release();
+		await switching;
+	}
+});
+
+it('can leave after sign-out times out while the mounted graph save is stalled', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	const { release, sent } = holdFirstMove(windowId);
+	render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	vi.useFakeTimers();
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	const { stop, revoke } = workspace();
+	const finished = vi.fn();
+	const leaving = closeWorkspaces(revoke).then(finished, finished);
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sent).toEqual([328]);
+		await vi.advanceTimersByTimeAsync(30_001);
+		expect(finished).toHaveBeenCalledTimes(1);
+		if (!revoke.mock.calls.length) await closeWorkspaces(revoke);
+		expect(revoke).toHaveBeenCalledTimes(1);
+	} finally {
+		release();
+		await leaving;
+		stop();
+	}
+});
+
+it('keeps a new move of the same card when an old window delete is still running', async () => {
+	const old = windowStore.openFocusedGraph(['A']);
+	const first = render(FocusedGraph, { windowId: old });
+	await screen.findByRole('button', { name: /Open A/ });
+	const respond = fetch;
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	const saved = new Map<string, number>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') {
+			await held;
+			saved.delete(url);
+		}
+		if (init?.method === 'PUT') saved.set(url, JSON.parse(String(init.body)).x);
+		return respond(url, init);
+	});
+	windowStore.close(old);
+	first.unmount();
+	const windowId = windowStore.openFocusedGraph(['A']);
+	render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	const expected = Math.round(parseFloat(card.parentElement!.style.left));
+	await drainPendingCommit(true);
+	const path = `/api/canvas-positions/window/${windowId}`;
+	const during = saved.get(path);
+	release();
+	await flushPendingWrites();
+	expect(during).toBe(expected);
+	expect(saved.get(path)).toBe(expected);
+	expect(writes).toEqual(['PUT', 'DELETE']);
+});

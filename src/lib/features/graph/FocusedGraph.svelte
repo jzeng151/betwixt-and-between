@@ -2,8 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-	import { storyFetch } from '$lib/story-fetch.js';
-  import { queuePositions, positionsSaved } from './position-queue.js';
+  import { positionRequest, queuePositions, positionsSaved } from './position-queue.js';
   import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
@@ -323,14 +322,13 @@
       // canvas is much wider than an FG window and produced offscreen-
       // clipping or unreadably-zoomed-out fits.
       await positionsSaved(windowId);
-      const winRes = await storyFetch(`/api/canvas-positions/window/${windowId}`).catch(() => null);
       type WinRow = {
         entityId: string;
         x: number;
         y: number;
         pinned: number;
       };
-      const winRows: WinRow[] = winRes?.ok ? await winRes.json() : [];
+      const winRows: WinRow[] = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null) ?? [];
       const winMap = Object.fromEntries(
         winRows.map((r) => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }])
       );
@@ -395,7 +393,7 @@
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(windowId, () => storyFetch(`/api/canvas-positions/window/${windowId}`, {
+      return queuePositions(windowId, () => positionRequest(`/api/canvas-positions/window/${windowId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -408,7 +406,7 @@
           // node updates its position but should NOT unpin it.
           pinned: pinnedSet.has(id) ? 1 : 0
         })
-      }));
+      }, `${windowId}:${id}`));
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
@@ -435,7 +433,7 @@
 
     void queuePositions(windowId, async () => {
       try {
-        const res = await storyFetch(`/api/canvas-positions/window/${windowId}`, {
+        const res = await positionRequest(`/api/canvas-positions/window/${windowId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -446,8 +444,8 @@
             height: Math.round(p.h),
             pinned: newPinned ? 1 : 0
           })
-        });
-        if (!res.ok) throw new Error(`pin toggle failed: ${res.status}`);
+        }, `${windowId}:${id}`);
+        if (!res) throw new Error('Pin change timed out');
       } catch (err) {
         // Roll back the local pin state so the UI matches the server.
         const rollback = new Set(pinnedSet);
@@ -536,7 +534,7 @@
         optimisticApplied = true;
 
         // Atomic batch write via A3.
-        const res = await storyFetch(`/api/canvas-positions/window/${windowId}/batch`, {
+        const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(
@@ -549,19 +547,8 @@
               pinned: pinnedSet.has(np.id) ? 1 : 0
             }))
           )
-        });
-        if (!res.ok) {
-          // Roll back the optimistic update so the UI matches the server.
-          // reseed() pushes positionsBefore back into the canvas so the
-          // visual reverts too — without it the nodes would stay at the
-          // new positions even though the data layer reverted.
-          currentPositions = positionsBefore;
-          initialPositions = initialBefore;
-          canvas?.reseed(positionsBefore);
-          console.warn(
-            `FocusedGraph: layout-by-type batch write failed (${res.status}), rolled back`
-          );
-        }
+        }, `${windowId}:layout`);
+        if (!res) throw new Error('Layout save timed out');
       } catch (err) {
         if (optimisticApplied) {
           currentPositions = positionsBefore;
