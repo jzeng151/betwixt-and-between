@@ -10,6 +10,7 @@
 
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
+  const deletingNote = $derived(selectedEntryId !== null && notesStore.deletingNotes.has(selectedEntryId));
   const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
   let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
@@ -369,7 +370,9 @@
       <div role="alert">Couldn't create the note. Check the folder and try again.</div>
     {/if}
     <div class="save-status" role="status">
-      {#if draft?.deleted}
+      {#if deletingNote}
+        Deleting folder… This note is read-only.
+      {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
         This note changed elsewhere. Choose which version to keep for all changes shown.
@@ -400,7 +403,7 @@
       <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
-        readonly={draft?.copying}
+        readonly={deletingNote || draft?.copying}
         type="text"
         value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
         onblur={() => (typedTitle = null)}
@@ -426,7 +429,7 @@
       <textarea
         aria-label={conflict ? 'My draft' : 'Note body'}
         class="entry-body"
-        readonly={draft?.copying}
+        readonly={deletingNote || draft?.copying}
         bind:this={bodyInput}
         value={draft?.body ?? selectedEntry.body}
         oninput={(event) => editField('body', event.currentTarget.value)}

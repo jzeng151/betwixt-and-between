@@ -768,3 +768,30 @@ it('requires a fresh confirmation if the folder changes after counting', async (
   await ui.findByText(/2 notes inside/);
   expect(remove).toBeEnabled();
 });
+
+it.each([200, 503])('keeps title and body read-only until the folder DELETE settles (%i)', async (status) => {
+  const ui = await openNote();
+  const remove = await promptDelete(ui);
+  await waitFor(() => expect(remove).toBeEnabled());
+  let release!: (r: Response) => void;
+  vi.mocked(fetch).mockImplementationOnce((_url, init) => {
+    expect(init?.method).toBe('DELETE');
+    expect(JSON.parse(init!.body as string)).toEqual({ notes: ['note'], folders: [], others: [] });
+    return new Promise<Response>(resolve => { release = resolve; });
+  });
+  await fireEvent.click(remove);
+  await waitFor(() => expect(release).toBeDefined());
+  const body = ui.getByPlaceholderText('Start writing...');
+  const title = ui.getByPlaceholderText('Entry title');
+  expect.soft(body).toHaveAttribute('readonly');
+  expect.soft(title).toHaveAttribute('readonly');
+  expect.soft(ui.queryByText(/Deleting folder/)).toBeVisible();
+  release(new Response('', { status }));
+  if (status === 200) await waitFor(() => expect(body).not.toBeInTheDocument());
+  else {
+    await ui.findByText(/Couldn't delete the folder/);
+    expect(body).not.toHaveAttribute('readonly');
+    expect(title).not.toHaveAttribute('readonly');
+    expect(body).toHaveValue('Original');
+  }
+});

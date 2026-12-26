@@ -163,3 +163,42 @@ test('a conflicting retry keeps both versions until the writer chooses a body', 
     await request.delete(`/api/notes/folders/${folder.id}`);
   }
 });
+
+test('folder deletion counts nested notes and stops typing while the DELETE reply is held', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: 'Folder to remove' } })).json();
+  const url = `/api/notes/folders/${folder.id}`;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const note = await (await request.post('/api/notes/entries', {
+      data: { name: 'Open note', body: 'Original', parentId: folder.id }
+    })).json();
+    const child = await (await request.post('/api/notes/entries', { data: { name: 'Child', parentId: note.id } })).json();
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByRole('button', { name: 'Notes', exact: true }).click();
+    const notes = page.locator('.notes-app');
+    await notes.getByText(folder.name).click();
+    await notes.getByText(note.name).click();
+    await notes.getByText(folder.name).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    await expect(notes.getByText(/2 notes inside/)).toBeVisible();
+    await page.route(`**${url}`, async route => {
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response });
+    });
+    await notes.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect.poll(async () => (await request.get(`/api/notes/entries/${child.id}`)).status()).toBe(404);
+    const body = notes.getByPlaceholder('Start writing...');
+    await body.press('x');
+    await expect(body).toHaveValue('Original');
+    await expect(body).not.toBeEditable();
+    release();
+    await expect(body).toHaveCount(0);
+    await expect(notes.getByText(folder.name)).toHaveCount(0);
+  } finally {
+    release();
+    await request.delete(url);
+  }
+});

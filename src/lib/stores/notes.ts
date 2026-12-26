@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
@@ -32,6 +32,7 @@ function createNotesStore() {
 	const drafts = new SvelteMap<string, PendingDraft>();
 	const saveState = writable<'saved' | 'unsaved' | 'saving' | 'error'>('saved');
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
+	const deletingNotes = new SvelteSet<string>();
 	const saving = new Map<string, Promise<boolean>>();
 	const saveErrors = new Set<string>();
 	const entryVersions = new Map<string, number>();
@@ -327,6 +328,17 @@ function createNotesStore() {
 
 	async function deleteFolder(id: string, preview?: FolderPreview): Promise<boolean> {
 		const entryIds = preview?.notes ?? get(entries).filter((entry) => entry.folderId === id).map((entry) => entry.id);
+		// Stay read-only even if Notes is closed and reopened during the request.
+		if (entryIds.some((key) => deletingNotes.has(key))) return false;
+		for (const key of entryIds) deletingNotes.add(key);
+		try {
+			return await removeFolder(id, entryIds, preview);
+		} finally {
+			for (const key of entryIds) deletingNotes.delete(key);
+		}
+	}
+
+	async function removeFolder(id: string, entryIds: string[], preview?: FolderPreview) {
 		await Promise.all(entryIds.map((entryId) => flushDrafts(entryId)));
 		// A changed preview needs a new confirmation, not a failed-write warning.
 		const deletion = storyFetch(`/api/notes/folders/${id}`, {
@@ -448,6 +460,7 @@ function createNotesStore() {
 		loadEntries,
 		createFolder,
 		renameFolder,
+		deletingNotes,
 		previewFolder,
 		deleteFolder,
 		createEntry,
