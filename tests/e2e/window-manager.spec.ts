@@ -37,17 +37,68 @@ test.describe('Window Manager', () => {
 		const timeZ = await timelineWin.evaluate((el) => parseInt(getComputedStyle(el).zIndex));
 		expect(timeZ).toBeGreaterThan(charZ);
 
-		// Clicking the taskbar button for the visible+focused Characters window minimizes it
-		await page.click('button[title="Characters"]');
-		await expect(charactersWin).not.toBeVisible();
-
-		// Clicking again restores and focuses it
-		await page.click('button[title="Characters"]');
+		// Characters is still open but covered. The first click must raise it.
+		const button = page.getByTitle('Characters', { exact: true });
+		await button.click();
 		await expect(charactersWin).toBeVisible();
 		await expect(charactersWin).toBeFocused();
+		await expect(timelineWin).toBeVisible();
 		const charZ2 = await charactersWin.evaluate((el) => parseInt(getComputedStyle(el).zIndex));
 		const timeZ2 = await timelineWin.evaluate((el) => parseInt(getComputedStyle(el).zIndex));
 		expect(charZ2).toBeGreaterThan(timeZ2);
+
+		await button.click();
+		await expect(charactersWin).not.toBeVisible();
+		await button.press('Enter');
+		await expect(charactersWin).toBeVisible();
+		await expect(charactersWin).toBeFocused();
+	});
+
+	for (const width of [599, 600, 601, 1280]) {
+		test(`keyboard raises a covered window and minimizes only the front one at ${width}px`, async ({ page }) => {
+			await page.setViewportSize({ width, height: 800 });
+			if (width < 1280) await page.getByRole('button', { name: 'Continue at this size' }).click();
+			const wiki = page.locator('.window[aria-label="Wiki"]');
+			const notes = page.locator('.window[aria-label="Notes"]');
+			const button = page.getByTitle('Wiki', { exact: true });
+			await button.press('Enter');
+			await expect(wiki).toBeVisible();
+			await page.getByTitle('Notes', { exact: true }).press('Enter');
+			await expect(notes).toBeVisible();
+			await button.press('Space');
+			await expect(wiki).toBeVisible();
+			await expect(wiki).toBeFocused();
+			await button.press('Enter');
+			await expect(wiki).not.toBeVisible();
+			await expect(notes).toBeVisible();
+		});
+	}
+
+	test('a grouped dock picker raises the chosen window and restores a minimized one', async ({ page, request }) => {
+		await request.post('/api/entities', { data: { type: 'Character', name: 'Elara' } });
+		await page.reload();
+		await page.getByRole('button', { name: /Elara/ }).click();
+		const detail = page.locator('.window[aria-label="Elara"]');
+		await expect(detail).toBeVisible();
+		const button = page.getByTitle('Wiki', { exact: true });
+		await button.press('Enter');
+		const wiki = page.locator('.window[aria-label="Wiki"]');
+		await expect(wiki).toBeVisible();
+		await button.press('Enter');
+		const picker = page.locator('.window-picker');
+		await expect(picker.getByRole('button')).toHaveCount(2);
+		await page.keyboard.press('Tab');
+		const item = picker.getByRole('button', { name: /Elara/ });
+		await expect(item).toBeFocused();
+		await page.keyboard.press('Enter');
+		await expect(detail).toBeFocused();
+		await expect(wiki).toBeVisible();
+		await detail.getByRole('button', { name: 'Minimize', exact: true }).click();
+		await expect(detail).not.toBeVisible();
+		await button.hover();
+		await item.click();
+		await expect(detail).toBeFocused();
+		await expect(wiki).toBeVisible();
 	});
 
 	test('drag window → position updates', async ({ page }) => {
