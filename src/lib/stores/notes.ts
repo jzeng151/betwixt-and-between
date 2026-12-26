@@ -41,15 +41,16 @@ function createNotesStore() {
 	let version = 0;
 	let folderLoadRequest = 0;
 	let entryLoadRequest = 0;
-	let invalidated = 0;
-	const lastLoad = new Map<string, number>();
-	const rowOrder = new WeakMap<NoteEntry, { time: number; request: number }>();
+	let reading = 0;
+	let writing = 0;
+	let readVersion = 0;
+	let needsRefresh = false;
 	const entriesLoaded = writable(false);
 	const entryRevision = writable(0);
 
 	function invalidateEntries() {
 		entriesLoaded.set(false);
-		invalidated = ++entryLoadRequest;
+		++entryLoadRequest;
 		entryRevision.update((n) => n + 1);
 	}
 
@@ -203,6 +204,7 @@ function createNotesStore() {
 				} finally {
 					saving.delete(noteId);
 					updateSaveState();
+					await refreshWhenIdle().catch(() => entriesLoaded.set(false));
 				}
 			})();
 			saving.set(noteId, task);
@@ -233,59 +235,55 @@ function createNotesStore() {
 		folders.set(mapped);
 	}
 
-	function asEntry(row: Record<string, unknown>, request: number): NoteEntry {
-		const entry = {
+	function asEntry(row: Record<string, unknown>): NoteEntry {
+		return {
 			id: row.id as string, name: row.name as string,
 			body: ((row.data as Record<string, unknown>)?.body as string) ?? '',
 			folderId: row.parentId as string | null, position: row.position as number | null
 		};
-		rowOrder.set(entry, { request, time: new Date(row.updatedAt as string).getTime() });
-		return entry;
 	}
 
-	// The server stamps writes. Use request order only to break timestamp ties.
-	function newerRow(current: NoteEntry, incoming: NoteEntry) {
-		const a = rowOrder.get(current);
-		const b = rowOrder.get(incoming);
-		if (!a || !b) return incoming;
-		const delta = b.time - a.time;
-		return delta > 0 || (!delta && b.request >= a.request) ? incoming : current;
+	// Neither timestamps nor request order prove which snapshot the server read last.
+	// Coalesce overlaps into one full read after all the competing work settles.
+	async function refreshWhenIdle() {
+		if (!needsRefresh || reading || writing || saving.size) return;
+		needsRefresh = false;
+		await loadEntries();
 	}
 
 	async function loadEntries(folderId?: string): Promise<void> {
 		const request = ++entryLoadRequest;
-		await Promise.all(saving.values());
-		if (request < invalidated) return;
-		const startedVersion = version;
-		const url = folderId ? `/api/notes/entries?folderId=${folderId}` : '/api/notes/entries';
-		const res = await storyFetch(url);
-		if (!res.ok) throw new Error('Failed to load entries');
-		const data = await res.json();
-		if (request < invalidated) return;
-		const merged = new Map(get(entries).map(entry => [entry.id, entry]));
-		const loaded = new Set<string>();
-		const superseded = (folder: string | null) =>
-			Math.max(lastLoad.get('') ?? 0, lastLoad.get(folder ?? '') ?? 0) > request;
-		for (const row of data) {
-			if ((entryVersions.get(row.id) ?? 0) > startedVersion) continue;
-			const incoming = asEntry(row, request);
-			const current = merged.get(row.id);
-			// Match by id across all folders: a move replaces the old location too.
-			if (!current && superseded(incoming.folderId)) continue;
-			merged.set(row.id, current ? newerRow(current, incoming) : incoming);
-			loaded.add(row.id);
+		if (!reading) readVersion = version;
+		if (reading || writing || saving.size) needsRefresh = true;
+		reading++;
+		try {
+			await Promise.all(saving.values());
+			if (request !== entryLoadRequest) return;
+			const url = folderId ? `/api/notes/entries?folderId=${folderId}` : '/api/notes/entries';
+			const res = await storyFetch(url);
+			if (!res.ok) throw new Error('Failed to load entries');
+			const rows = await res.json();
+			if (request !== entryLoadRequest) return;
+			const keep = (id: string) => (entryVersions.get(id) ?? 0) > readVersion ||
+				(needsRefresh && drafts.has(id)) || deletingNotes.has(id) || uncertain(id);
+			const merged = new Map<string, NoteEntry>();
+			for (const row of rows) if (!keep(row.id)) merged.set(row.id, asEntry(row));
+			for (const entry of get(entries)) {
+				const { id } = entry;
+				// A move in a filtered list must replace the old location, not append a duplicate.
+				if (merged.has(id)) continue;
+				if (keep(id) || (folderId && entry.folderId !== folderId)) merged.set(id, entry);
+				else if (drafts.has(id)) {
+					merged.set(id, entry);
+					if (!folderId && !saving.has(id)) markDeleted(id);
+				}
+			}
+			entries.set([...merged.values()]);
+			if (!folderId) entriesLoaded.set(true);
+		} finally {
+			reading--;
+			await refreshWhenIdle();
 		}
-		for (const [id, entry] of merged) {
-			if (loaded.has(id) || (folderId && entry.folderId !== folderId) || superseded(entry.folderId)
-				|| (entryVersions.get(id) ?? 0) > startedVersion) continue;
-			if (deletingNotes.has(id) || uncertain(id)) continue;
-			if (!drafts.has(id)) merged.delete(id);
-			else if (!folderId && !saving.has(id)) markDeleted(id);
-		}
-		const scope = folderId ?? '';
-		lastLoad.set(scope, Math.max(request, lastLoad.get(scope) ?? 0));
-		entries.set([...merged.values()]);
-		if (!folderId) entriesLoaded.set(true);
 	}
 
 	async function createFolder(name: string): Promise<NoteFolder> {
@@ -344,13 +342,13 @@ function createNotesStore() {
 
 	// A missing folder doesn't imply a missing note: it may have moved since preview.
 	async function reconcileDeletion(id: string, preview: FolderPreview) {
-		const request = ++entryLoadRequest;
+		++entryLoadRequest;
 		const [currentFolders, rows] = await withDeadline(5_000, async (signal) => {
 			const options = { signal, cache: 'no-store' } as const;
 			const [list, response] = await Promise.all([fetchFolders(options), storyFetch('/api/notes/entries', options)]);
 			if (!response.ok) throw new Error('Could not check notes');
 			const data: Record<string, unknown>[] = await response.json();
-			return [list, data.map(row => asEntry(row, request))] as const;
+			return [list, data.map(asEntry)] as const;
 		});
 		const live = new Map(rows.map(row => [row.id, row]));
 		const remaining = new Set(currentFolders.map(folder => folder.id));
@@ -358,8 +356,7 @@ function createNotesStore() {
 		for (const key of preview.notes) {
 			entryVersions.set(key, ++version);
 			const row = live.get(key);
-			const old = merged.get(key);
-			if (row) merged.set(key, old ? newerRow(old, row) : row);
+			if (row) merged.set(key, row);
 			else if (uncertainDeletes.has(id) && drafts.has(key)) {
 				// Typing after a timeout wasn't part of the confirmed deletion.
 				markDeleted(key);
@@ -426,16 +423,27 @@ function createNotesStore() {
 		}, { retryKey });
 		if (!res.ok) throw new Error('Failed to create entry');
 		const data = await res.json();
-		const entry = asEntry(data, ++entryLoadRequest);
+		const entry = asEntry(data);
 		entryVersions.set(entry.id, ++version);
 		entries.update((all) => all.some(e => e.id === entry.id)
-			? all.map(e => e.id === entry.id ? newerRow(e, entry) : e) : [...all, entry]);
+			? all.map(e => e.id === entry.id ? entry : e) : [...all, entry]);
 		await entities.applyNoteMutation({ saved: data });
 		await entities.refreshAfterMutation().catch(() => {});
 		return entry;
 	}
 
 	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
+		if (reading) needsRefresh = true;
+		writing++;
+		try {
+			await saveEntry(id, updates, retryKey);
+		} finally {
+			writing--;
+			await refreshWhenIdle().catch(() => entriesLoaded.set(false));
+		}
+	}
+
+	async function saveEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
 		const payload: Record<string, unknown> = {};
 		if (updates.name !== undefined) {
 			payload.name = updates.name;
@@ -465,8 +473,8 @@ function createNotesStore() {
 			drafts.set(id, next);
 		}
 		entryVersions.set(id, ++version);
-		const saved = asEntry(data, ++entryLoadRequest);
-		entries.update((all) => all.map(e => e.id === id ? newerRow(e, saved) : e));
+		const saved = asEntry(data);
+		entries.update((all) => all.map(e => e.id === id ? saved : e));
 		if (!res.ok) throw new Error('The saved text changed');
 		await entities.applyNoteMutation({ saved: data });
 		await entities.refreshAfterMutation().catch(() => {});

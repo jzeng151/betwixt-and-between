@@ -435,39 +435,50 @@ it('tracks a failed folder creation once and a successful retry clears it', asyn
 	expect(get(failedWrites)).toHaveLength(0);
 });
 
-it('merges seeded overlapping full and folder reads by timestamp, then request order', async () => {
+it('merges seeded overlapping reads with independent request, server and delivery order', async () => {
 	let seed = 135;
 	const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2 ** 32;
+	const shuffle = () => {
+		const pending = [0, 1, 2];
+		return [0, 1, 2].map(() => pending.splice(Math.floor(random() * pending.length), 1)[0]);
+	};
 	for (let run = 0; run < 120; run++) {
 		noteEntries.set([]);
-		const releases: Array<() => void> = [];
-		const rows = ['drafts', 'research', 'drafts'].map((parentId, i) => ({
-			id: 'moving', name: `Name ${i}`, data: { body: `Text ${i}` }, parentId, updatedAt: Math.floor(random() * 3)
+		const folders = [undefined, 'drafts', 'research'];
+		const requests = shuffle(), server = shuffle(), delivery = shuffle();
+		const rows = folders.map((folder, i) => ({
+			id: 'moving', name: `Name ${i}`, data: { body: `Text ${i}` },
+			parentId: folder ?? 'drafts', updatedAt: run % 2 ? 0 : Math.floor(random() * 3)
 		}));
-		const full = Math.floor(random() * rows.length);
-		let next = 0;
-		globalThis.fetch = vi.fn(() => new Promise<Response>(resolve => {
-			const row = rows[next++];
-			releases.push(() => resolve(makeResponse([row])));
-		}));
+		const current = rows[server[2]];
+		const replies: Array<(r: Response) => void> = [];
 		const reads: Promise<void>[] = [];
-		for (const [i, row] of rows.entries()) {
-			reads.push(notesStore.loadEntries(i === full ? undefined : row.parentId));
+		let started = 0, fresh = 0;
+		globalThis.fetch = vi.fn((url) => {
+			if (started < 3) return new Promise<Response>(resolve => {
+				replies[requests[started++]] = resolve;
+			});
+			expect(url).toBe('/api/notes/entries');
+			fresh++;
+			return Promise.resolve(makeResponse([current]));
+		});
+		for (const i of requests) {
+			reads[i] = notesStore.loadEntries(folders[i]);
 			await Promise.resolve();
-			expect(releases).toHaveLength(i + 1);
+			expect(replies[i]).toBeDefined();
 		}
-		const pending = [0, 1, 2];
-		let winner = -1;
-		while (pending.length) {
-			const [i] = pending.splice(Math.floor(random() * pending.length), 1);
-			releases[i]();
+		const snapshots: Response[] = [];
+		for (const i of server) snapshots[i] = makeResponse([structuredClone(rows[i])]);
+		for (const i of delivery) {
+			expect(fresh).toBe(0);
+			replies[i](snapshots[i]);
 			await reads[i];
-			if (winner === -1 || rows[i].updatedAt > rows[winner].updatedAt ||
-				(rows[i].updatedAt === rows[winner].updatedAt && i > winner)) winner = i;
-			expect(get(noteEntries), `run ${run} after response ${i}`).toMatchObject([{
-				id: 'moving', name: rows[winner].name, body: rows[winner].data.body, folderId: rows[winner].parentId
-			}]);
+			expect(get(noteEntries).length).toBeLessThanOrEqual(1);
 		}
+		expect(get(noteEntries), `run ${run}: requests ${requests}; server ${server}; delivery ${delivery}`).toMatchObject([{
+			id: 'moving', name: current.name, body: current.data.body, folderId: current.parentId
+		}]);
+		expect.soft(fresh).toBe(1);
 	}
 });
 

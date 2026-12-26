@@ -691,13 +691,13 @@ it('keeps the draft if the saved choice cannot be verified or has changed again'
 it('keeps Drafts when the first full read finishes after selecting empty Research', async () => {
   const loads = vi.spyOn(notesStore, 'loadEntries');
   const normal = vi.mocked(fetch).getMockImplementation()!;
-  let release!: (r: Response) => void;
-  vi.mocked(fetch).mockImplementation((url, init) => String(url) === '/api/notes/entries'
+  let release: ((r: Response) => void) | undefined;
+  vi.mocked(fetch).mockImplementation((url, init) => String(url) === '/api/notes/entries' && !release
     ? new Promise<Response>(resolve => { release = resolve; }) : normal(url, init));
   const ui = render(Notes);
   await fireEvent.click(await ui.findByText('Research'));
   await loads.mock.results[1].value;
-  release(Response.json([saved]));
+  release!(Response.json([saved]));
   await loads.mock.results[0].value;
   expect.soft(get(notesStore.entries).map(row => row.id)).toEqual(['note']);
   await fireEvent.contextMenu(ui.getByText('Drafts'));
@@ -801,19 +801,22 @@ it.each(['full first', 'folder first'])('opens one moved note with its newest te
   const normal = vi.mocked(fetch).getMockImplementation()!;
   const old = { ...saved, updatedAt: 1 };
   const moved = { ...saved, parentId: 'research', name: 'Moved', data: { body: 'New text' }, updatedAt: 2 };
-  let full!: () => void;
+  let full: (() => void) | undefined;
   let folder!: () => void;
   vi.mocked(fetch).mockImplementation((url, init) => {
-    if (url === '/api/notes/entries') return new Promise<Response>(resolve => { full = () => resolve(Response.json([old])); });
+    if (url === '/api/notes/entries') {
+      if (full) return Promise.resolve(Response.json([moved]));
+      return new Promise<Response>(resolve => { full = () => resolve(Response.json([old])); });
+    }
     if (String(url).endsWith('folderId=research')) return new Promise<Response>(resolve => { folder = () => resolve(Response.json([moved])); });
     return normal(url, init);
   });
   const ui = render(Notes);
   await fireEvent.click(await ui.findByText('Research'));
   const first = order === 'full first' ? 0 : 1;
-  [full, folder][first]();
+  [full!, folder][first]();
   await loads.mock.results[first].value;
-  [full, folder][1 - first]();
+  [full!, folder][1 - first]();
   await loads.mock.results[1 - first].value;
   await fireEvent.click(await ui.findByText('Moved'));
   expect.soft(get(notesStore.entries).map(row => row.id)).toEqual(['note']);
@@ -898,4 +901,31 @@ it('unlocks after a timed-out deletion and checks again without deleting later t
   expect(deletes).toBe(1);
   await fireEvent.click(ui.getByText('Discard draft'));
   await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
+it('checks once after an overlapping save and keeps newer typing through the fresh read', async () => {
+  const ui = await openNote();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const stale = { ...saved, updatedAt: 99 };
+  const replies: Array<(r: Response) => void> = [];
+  vi.mocked(fetch).mockImplementation((url, init) => {
+    if (url === '/api/notes/entries') return new Promise<Response>(resolve => { replies.push(resolve); });
+    return normal(url, init);
+  });
+  const load = notesStore.loadEntries();
+  await waitFor(() => expect(replies).toHaveLength(1));
+  const editor = ui.getByPlaceholderText('Start writing...');
+  await fireEvent.input(editor, { target: { value: 'Just saved' } });
+  expect(await notesStore.flushDrafts()).toBe(true);
+  expect(replies).toHaveLength(1);
+  replies[0](Response.json([stale]));
+  await waitFor(() => expect(replies).toHaveLength(2));
+  expect(editor).toHaveValue('Just saved');
+  await fireEvent.input(editor, { target: { value: 'Still typing' } });
+  replies[1](Response.json([{ ...saved, name: 'New title', updatedAt: 1 }]));
+  await load;
+  await tick();
+  expect(editor).toHaveValue('Still typing');
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('New title');
+  expect(replies).toHaveLength(2);
 });
