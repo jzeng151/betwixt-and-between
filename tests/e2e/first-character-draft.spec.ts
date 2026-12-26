@@ -298,6 +298,31 @@ test('retry after a lost Done response returns the committed character without d
 	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of', fromId: note.id, toId: originalId! }]);
 });
 
+test('Done offers the saved character if it changed after a lost response', async ({ page, request }) => {
+	const { win, name } = await openDraft(page);
+	await name.fill('Original');
+	await page.route('**/api/entities', async route => {
+		const committed = await route.fetch();
+		expect(committed.status()).toBe(201);
+		await route.abort('connectionreset');
+	}, { times: 1 });
+	const done = win.getByRole('button', { name: 'Done editing' });
+	await done.click();
+	await expect(win.getByRole('alert')).toContainText('Try Done again');
+	const [original] = await (await request.get('/api/entities')).json();
+	const rename = await request.patch(`/api/entities/${original.id}`, { data: { name: 'Renamed elsewhere' } });
+	expect(rename.ok()).toBe(true);
+	await name.fill('My revision');
+	const replay = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/entities');
+	await done.click();
+	expect((await replay).status()).toBe(409);
+	await expect(win.getByRole('alert')).toContainText('already saved and has changed since');
+	await expect(name).toHaveValue('My revision');
+	await win.getByRole('button', { name: 'Open saved character' }).click();
+	await expect(win.locator('.entity-detail-title-text')).toHaveText('Renamed elsewhere');
+	expect(await (await request.get('/api/entities')).json()).toMatchObject([{ id: original.id, name: 'Renamed elsewhere' }]);
+});
+
 test('a refresh failure after Done is not a failed save', async ({ page, request }) => {
 	const { win, name, writes } = await openDraft(page);
 	await name.fill('Saved once');
