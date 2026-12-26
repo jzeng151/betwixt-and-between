@@ -285,7 +285,7 @@ export function entityForm(entities: EntityStore, id: string) {
 				replay.delete(key);
 				const last = written.get(key);
 				if (!receipt) written.delete(key);
-				else written.set(key, last?.text === receipt.prior ? { ...receipt, prior: last.prior } : receipt);
+				else written.set(key, last?.text === receipt.prior || last?.unconfirmedBase === receipt.prior ? { ...receipt, prior: last.prior } : receipt);
 			});
 			const draft = editor.draft;
 			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
