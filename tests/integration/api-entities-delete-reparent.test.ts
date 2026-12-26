@@ -261,6 +261,26 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		if (occupied) expect(rows[0]).toMatchObject({ startPosition: 0, endPosition: 0.25 });
 	});
 
+	it.each([1, 2])('moves an act-start span through scene %i without covering the target prefix', async end => {
+		const u = await scene(acts.act0, 'U', 0);
+		await scene(acts.act0, 'V', 1);
+		const s = await scene(acts.act1, 'S', 0);
+		const t = await scene(acts.act1, 'T', 1);
+		const v = await scene(acts.act1, 'Last', 2);
+		const earlier = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act0, endActId: acts.act0, endSceneId: u
+		}, userId);
+		const moved = await writeInterval(currentDb, {
+			entityId: ellie, startActId: acts.act1, endActId: acts.act1, endSceneId: [s, t, v][end]
+		}, userId);
+		const url = new URL(`http://localhost/api/entities/${acts.act1}?moveScenesTo=${acts.act0}`);
+		expect((await idRoute.DELETE(mkEvent({ params: { id: acts.act1 }, url }))).status).toBe(204);
+		expect(await currentDb.select().from(intervals).orderBy(intervals.startPosition)).toMatchObject([
+			{ id: earlier.id, startPosition: 0, endPosition: 1 / 5 },
+			{ id: moved.id, startSceneId: s, endSceneId: [s, t, v][end], startPosition: 2 / 5, endPosition: (3 + end) / 5 }
+		]);
+	});
+
 	it.each(['reorder', 'move', 'reparent'])('keeps a destination edge span on its own scene during %s', async action => {
 		const first = await scene(acts.act0, 'First', 0);
 		const last = await scene(acts.act0, 'Last', 1);

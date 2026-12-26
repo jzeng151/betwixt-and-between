@@ -434,11 +434,14 @@ function sameDates(a: typeof intervals.$inferSelect, b: typeof intervals.$inferS
  * Reject a new overlap or a new tie rather than lose either span. Leave
  * unrelated historical overlaps alone, including those in sibling scenes.
  */
-export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[], deletingSceneId?: string) {
+export async function prepareSceneEdit(
+	db: Db, storyId: string, actIds: string[],
+	edit: { kind: 'move' } | { kind: 'delete'; sceneId: string } | { kind: 'reparent'; sourceId: string } = { kind: 'move' }
+) {
 	for (const actId of actIds) {
 		const scenes = await orderedScenes(db, storyId, actId);
-		await anchorSingleSceneSpans(db, storyId, actId, scenes);
-		if (deletingSceneId) await shrinkSceneSpans(db, storyId, actId, scenes, deletingSceneId);
+		await anchorSceneEdges(db, storyId, actId, scenes, edit.kind === 'reparent' && edit.sourceId === actId);
+		if (edit.kind === 'delete') await shrinkSceneSpans(db, storyId, actId, scenes, edit.sceneId);
 	}
 	const other = alias(intervals, 'other');
 	const collisions = () => db.select({ range: intervals, sibling: other }).from(intervals)
@@ -460,7 +463,7 @@ export async function prepareSceneEdit(db: Db, storyId: string, actIds: string[]
 			const equal = sameDates(range, sibling);
 			// Deleting the last covered scene freezes its span. That can leave
 			// partial overlap, but must not create an indistinguishable pair.
-			if (deletingSceneId && !equal) continue;
+			if (edit.kind === 'delete' && !equal) continue;
 			// Rounding can hide a conflict, but is not permission to erase a distinct fraction.
 			if (range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition &&
 				range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
@@ -515,17 +518,19 @@ async function shrinkSceneSpans(
 	}
 }
 
-/** A span on the first or last scene can use the act boundary for its
- * outer edge. Pin that edge before changing either list, including when a
- * different scene moves past it. Leave free fractions and longer spans alone. */
-async function anchorSingleSceneSpans(db: Db, storyId: string, actId: string, scenes: { id: string }[]) {
+/** Pin the outer edge of a one-scene span. When the entire act disappears,
+ * its start means the first moved scene, never the start of the destination. */
+async function anchorSceneEdges(
+	db: Db, storyId: string, actId: string, scenes: { id: string }[], movingWholeAct: boolean
+) {
 	if (!scenes.length) return;
 	const sameAct = and(eq(intervals.storyId, storyId), eq(intervals.startActId, actId), eq(intervals.endActId, actId));
 	await db.update(intervals).set({
-		startSceneId: sql`coalesce(${intervals.startSceneId}, ${intervals.endSceneId})`,
+		startSceneId: sql`coalesce(${intervals.startSceneId}, ${scenes[0].id}::uuid)`,
 		endSceneId: sql`coalesce(${intervals.endSceneId}, ${intervals.startSceneId})`
 	}).where(and(sameAct, or(
-		and(eq(intervals.endSceneId, scenes[0].id), isNull(intervals.startSceneId),
+		and(movingWholeAct ? isNotNull(intervals.endSceneId) : eq(intervals.endSceneId, scenes[0].id),
+			isNull(intervals.startSceneId),
 			sql`${intervals.startPosition} = floor(${intervals.startPosition})`),
 		and(eq(intervals.startSceneId, scenes[scenes.length - 1].id), isNull(intervals.endSceneId),
 			sql`${intervals.endPosition} = ceil(${intervals.endPosition})`)

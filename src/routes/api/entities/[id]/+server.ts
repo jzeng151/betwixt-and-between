@@ -183,9 +183,9 @@ export const DELETE: RequestHandler = async (event) => {
 		const movedScenes = new Map<string, number>();
 		let resolveOverlaps: (() => Promise<void>) | undefined;
 		if (moveScenesTo && sourceScenes.length) {
-			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.id, moveScenesTo]);
+			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.id, moveScenesTo], { kind: 'reparent', sourceId: entity.id });
 		} else if (entity.type === 'Scene' && entity.parentId) {
-			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.parentId], entity.id);
+			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.parentId], { kind: 'delete', sceneId: entity.id });
 		}
 		let targetSceneCount = 0;
 
