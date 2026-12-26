@@ -242,7 +242,8 @@ function createEntityStore() {
 			parentId?: string | null;
 			position?: number;
 		},
-		retryKey?: string
+		retryKey?: string,
+		dataKeys?: readonly string[]
 	): Promise<Entity> {
 		const finish = list.begin(id);
 		const optimistic: Partial<Entity> = {
@@ -251,15 +252,15 @@ function createEntityStore() {
 			...(patch.parentId !== undefined ? { parentId: patch.parentId } : {}),
 			...(patch.position !== undefined ? { position: patch.position } : {})
 		};
-		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic);
-		update((all) => all.map((row) => row.id === id ? { ...row, ...optimistic } : row));
+		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic, dataKeys);
+		update((all) => all.map((row) => row.id === id ? { ...row, ...edit.optimistic } : row));
 
 		const run = enqueue(id, async () => {
 			const res = await storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(edit.body())
-			}, { retryKey });
+			}, { retryKey, fields: edit.fields });
 			if (!res.ok) throw new Error(await res.text());
 			return (await res.json()) as Entity;
 		});

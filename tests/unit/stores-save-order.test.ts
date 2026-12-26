@@ -4,7 +4,7 @@ import { entities, entityLoadStatus } from '../../src/lib/stores/entities.js';
 import { relationships } from '../../src/lib/stores/relationships.js';
 import { mapPlacements } from '../../src/lib/stores/map-placements.js';
 import { intervals } from '../../src/lib/features/timeline/intervals-store.js';
-import { failedWrites } from '../../src/lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites } from '../../src/lib/stores/pending-writes.js';
 
 const stores = [
 	{
@@ -32,6 +32,66 @@ const stores = [
 afterEach(() => {
 	vi.unstubAllGlobals();
 	failedWrites.set([]);
+});
+
+it.each([
+	{ area: 'Wiki', first: { role: 'Lead' }, next: { biography: 'Bio' } },
+	{ area: 'timeline', first: { timelineWeight: 2 }, next: { color: '#aabbcc' } },
+	{ area: 'style', first: { color: '#aabbcc' }, next: { opacity: 0.8 } },
+	{ area: 'map', first: { color: '#aabbcc' }, next: { opacity: 0.8 } }
+])('does not retry a refused $area field or forget it on a different save', async ({ area, first, next }) => {
+	const style = area === 'map' || area === 'style';
+	const wrap = (data: Record<string, unknown>) => style ? { style: data } : data;
+	const store = area === 'map' ? mapPlacements : entities;
+	const update = area === 'map' ? mapPlacements.update : entities.updateEntity;
+	for (const status of [503, 400, 0]) {
+		const row = { id: 'one', data: {} };
+		const bodies: unknown[] = [];
+		vi.stubGlobal('fetch', async (_path: string, init?: RequestInit) => {
+			if (!init?.method) return Response.json([row]);
+			const { data } = JSON.parse(String(init.body));
+			bodies.push(data);
+			if (bodies.length > 1) return Response.json({ ...row, data });
+			if (!status) throw new TypeError('offline');
+			return new Response('refused', { status });
+		});
+		await store.load();
+		const refused = update(row.id, { data: wrap(first) });
+		const other = update(row.id, { data: wrap({ ...first, ...next }) });
+		await expect(refused).rejects.toThrow();
+		await other;
+		expect(bodies).toEqual([wrap(first), wrap(next)]);
+		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+		expect(get(failedWrites)).toHaveLength(1);
+		await update(row.id, { data: wrap({ ...next, ...first }) });
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	}
+});
+
+it('keeps a shared form warning until all refused keys are retried or discarded', async () => {
+	const row = { id: 'person', data: { affiliation: 'Guild' } };
+	const key = 'entity:person:character-form';
+	let refuse = true;
+	vi.stubGlobal('fetch', async (_path: string, init?: RequestInit) => {
+		if (!init?.method) return Response.json([row]);
+		if (refuse) return new Response(null, { status: 503 });
+		return Response.json({ ...row, ...JSON.parse(String(init.body)) });
+	});
+	await entities.load();
+	const data = { affiliation: 'Rebels', motivation: 'Find brother' };
+	const submit = (...keys: string[]) => entities.updateEntity(row.id, { data }, key, keys);
+	await expect(submit('affiliation', 'motivation')).rejects.toThrow();
+	refuse = false;
+	await submit('motivation');
+	expect(get(entities)[0].data).toEqual({ affiliation: 'Guild', motivation: 'Find brother' });
+	await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+	await submit('affiliation');
+	await expect(flushPendingWrites()).resolves.toBeUndefined();
+	refuse = true;
+	await expect(submit('motivation')).rejects.toThrow();
+	await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+	failedWrites.update((errors) => errors.filter((error) => error.retryKey !== key));
+	await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
 it.each([true, false])('drops dependent rows after character deletion even with a pending POST (visible: %s)', async (visible) => {

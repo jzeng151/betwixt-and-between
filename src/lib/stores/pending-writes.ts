@@ -3,7 +3,7 @@ import { get, writable } from 'svelte/store';
 const pending = new Set<Promise<unknown>>();
 const latest = new Map<symbol | string, Promise<unknown>>();
 const creations = new Map<string, Promise<unknown>>();
-export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string }>>([]);
+export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string; fields?: string[] }>>([]);
 
 // Register the entire submission before its fetch starts. storyFetch owns
 // keyed failures, so a refusal unblocks the next save without double reporting.
@@ -142,15 +142,16 @@ type Data = Record<string, unknown>;
 
 // Editors submit whole JSON objects, including siblings copied from another
 // optimistic edit. Keep just this change, including explicit key removals.
-function dataEdit(before: Data, after: Data): (base: Data) => Data {
+function dataEdit(before: Data, after: Data, fields?: string[], named?: readonly string[], prefix = 'data.'): (base: Data) => Data {
 	const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-	const changes = [...keys].filter((key) => before[key] !== after[key] &&
+	const changes = named ?? [...keys].filter((key) => before[key] !== after[key] &&
 		JSON.stringify(before[key]) !== JSON.stringify(after[key]));
 	// The style picker edits individual keys inside the override object.
 	// Clearing the last setting omits `style`. That removes only the keys
 	// visible in the editor, not a setting introduced by a later refresh.
-	const style = changes.includes('style') && (after.style === undefined || typeof after.style === 'object')
-		? dataEdit((before.style ?? {}) as Data, (after.style ?? {}) as Data) : null;
+	const style = !named && changes.includes('style') && (after.style === undefined || typeof after.style === 'object')
+		? dataEdit((before.style ?? {}) as Data, (after.style ?? {}) as Data, fields, undefined, 'data.style.') : null;
+	for (const key of changes) if (!style || key !== 'style') fields?.push(prefix + key);
 	const values = Object.fromEntries(changes.map((key) => [key, after[key]]));
 	return (base) => {
 		const result = { ...base, ...values };
@@ -179,16 +180,19 @@ export function pendingRowEdits<T extends { id: string; data: Data }>() {
 		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };
 		return visible;
 	}
-	function queue(visible: T | undefined, patch: Partial<T>) {
-		if (!visible) return { queued: () => false, body: () => patch, finish: (saved?: T) => saved };
+	function queue(visible: T | undefined, patch: Partial<T>, dataKeys?: readonly string[]) {
+		if (!visible) return { fields: undefined, optimistic: patch, queued: () => false, body: () => patch, finish: (saved?: T) => saved };
 		const { id } = visible;
 		const pending = rows.get(id) ?? { saved: visible, edits: new Set<Edit>() };
-		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data) : null;
+		const fields = Object.keys(patch).filter((key) => key !== 'data');
+		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data, fields, dataKeys) : null;
 		const edit: Edit = (base) => data ? { ...patch, data: data(base.data ?? {}) } : patch;
 		pending.edits.add(edit);
 		let sent = pending.saved;
 		rows.set(id, pending);
 		return {
+			fields: patch.data ? fields : undefined,
+			optimistic: dataKeys ? edit(visible) : patch,
 			queued: () => pending.edits.size > 0,
 			body: () => {
 				sent = pending.saved;
@@ -228,7 +232,7 @@ export function trackCreation<T>(retryKey: string, create: (id: string) => Promi
 	return task;
 }
 
-export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, creationId?: string): Promise<T> {
+export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, creationId?: string, fields?: string[]): Promise<T> {
 	pending.add(task);
 	if (retryKey) latest.set(retryKey, task);
 	void task.then(
@@ -236,7 +240,12 @@ export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, crea
 			pending.delete(task);
 			if (retryKey && latest.get(retryKey) === task) {
 				latest.delete(retryKey);
-				failedWrites.update((errors) => errors.filter((failure) => failure.retryKey !== retryKey));
+				// A shared form may save only some of the fields that failed.
+				failedWrites.update((errors) => errors.flatMap((failure) => {
+					if (failure.retryKey !== retryKey) return [failure];
+					const remaining = failure.fields?.filter((field) => !fields?.includes(field));
+					return remaining?.length ? [{ ...failure, fields: remaining }] : [];
+				}));
 			}
 		},
 		(error) => {
@@ -245,10 +254,15 @@ export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, crea
 				if (latest.get(retryKey) !== task) return;
 				latest.delete(retryKey);
 			}
-			failedWrites.update((errors) => [
-				...(retryKey ? errors.filter((failure) => failure.retryKey !== retryKey) : errors),
-				{ message: error instanceof Error ? error.message : 'A change could not be saved', retryKey, ...(creationId ? { creationId } : {}) }
-			]);
+			failedWrites.update((errors) => {
+				const prior = retryKey && errors.find((failure) => failure.retryKey === retryKey);
+				const refused = new Set([...(prior && prior.fields || []), ...(fields ?? [])]);
+				return [
+					...errors.filter((failure) => !retryKey || failure.retryKey !== retryKey),
+					{ message: error instanceof Error ? error.message : 'A change could not be saved', retryKey,
+						...(creationId ? { creationId } : {}), ...(refused.size ? { fields: [...refused] } : {}) }
+				];
+			});
 		}
 	);
 	return task;

@@ -66,7 +66,7 @@ function createPlacementsStore() {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(edit.body())
-			}, { retryKey });
+			}, { retryKey, fields: edit.fields });
 			if (!res.ok) throw new Error(await errorMessage(res));
 			return (await res.json()) as MapPlacement;
 		});
