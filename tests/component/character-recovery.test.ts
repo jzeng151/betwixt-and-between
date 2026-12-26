@@ -1,3 +1,6 @@
+import { get } from 'svelte/store';
+import WindowManager from '$lib/os/WindowManager.svelte';
+import { windowStore } from '$lib/os/windows-store.js';
 import { Blob } from 'node:buffer';
 import { BroadcastChannel } from 'node:worker_threads';
 import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
@@ -359,5 +362,62 @@ it('rejects malformed field lists and validates the merged data before committin
 	]) {
 		await expect(PATCH(event(body))).rejects.toMatchObject({ status: 400 });
 		expect(await saved()).toEqual(before);
+	}
+});
+
+it('opens the saved Mira and note beside the revised draft after a lost Done response', async () => {
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	const fetchOther = fetch;
+	let creates = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST' || url !== '/api/entities') return fetchOther(url, init);
+		try {
+			const response = await POST(event(JSON.parse(String(init.body))));
+			if (++creates === 1) throw new TypeError('Lost response');
+			return response;
+		} catch (err: any) {
+			if (err.status) return Response.json(err.body, { status: err.status });
+			throw err;
+		}
+	});
+	windowStore.openCharacterDraft();
+	try {
+		const ui = render(WindowManager);
+		const draft = await ui.findByRole('dialog', { name: 'New Character' });
+		const name = await within(draft).findByDisplayValue('New Character');
+		await type(name, 'Mira');
+		await fireEvent.click(within(draft).getByText('+ Add note'));
+		const note = within(draft).getByPlaceholderText('Write the note…');
+		await type(note, 'First note');
+		const done = within(draft).getByText('Done');
+		await fireEvent.click(done);
+		await within(draft).findByText(/Try Done again/);
+		await type(name, 'Mira revised');
+		await type(note, 'Revised note');
+		await fireEvent.click(done);
+		await fireEvent.click(await within(draft).findByText('Open saved character'));
+		const original = await ui.findByRole('dialog', { name: 'Mira' });
+		expect(draft).toBeInTheDocument();
+		expect(name).toHaveValue('Mira revised');
+		expect(note).toHaveValue('Revised note');
+		await fireEvent.click(original.querySelector('.note-summary')!);
+		expect(within(original).getByText('First note')).toBeVisible();
+		expect(get(windowStore)).toHaveLength(2);
+		expect((await (await list(event())).json()).map((e: { name: string }) => e.name).sort()).toEqual(['Cass', 'Mira', 'Untitled Note']);
+	} finally {
+		for (const win of get(windowStore)) windowStore.close(win.id);
+	}
+});
+
+it('finishing a compared draft reuses its saved window rather than duplicating it', () => {
+	windowStore.openCharacterDraft();
+	const draft = get(windowStore).find(win => win.characterDraft)!;
+	const saved = windowStore.openForEntity(id, 'Character');
+	try {
+		windowStore.finishCharacterDraft(draft.id, id);
+		expect(get(windowStore).map(win => win.id)).toEqual([saved]);
+		expect(windowStore.focusedWindow()?.id).toBe(saved);
+	} finally {
+		for (const win of get(windowStore)) windowStore.close(win.id);
 	}
 });

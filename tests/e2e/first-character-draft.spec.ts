@@ -319,7 +319,14 @@ test('Done offers the saved character if it changed after a lost response', asyn
 	await expect(win.getByRole('alert')).toContainText('already saved and has changed since');
 	await expect(name).toHaveValue('My revision');
 	await win.getByRole('button', { name: 'Open saved character' }).click();
-	await expect(win.locator('.entity-detail-title-text')).toHaveText('Renamed elsewhere');
+	const saved = page.getByRole('dialog', { name: 'Renamed elsewhere', exact: true });
+	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Renamed elsewhere');
+	const draft = page.getByRole('dialog', { name: 'New Character', exact: true });
+	await expect(draft.locator('.entity-detail-title input')).toHaveValue('My revision');
+	await saved.getByRole('button', { name: 'Close', exact: true }).click();
+	await draft.getByRole('button', { name: 'Close', exact: true }).click();
+	await page.getByRole('alertdialog', { name: 'Discard this character draft?' }).getByRole('button', { name: 'Keep editing' }).click();
+	await expect(draft.locator('.entity-detail-title input')).toHaveValue('My revision');
 	expect(await (await request.get('/api/entities')).json()).toMatchObject([{ id: original.id, name: 'Renamed elsewhere' }]);
 });
 

@@ -41,6 +41,8 @@
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { onDestroy } from 'svelte';
 	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { openEntity } from '$lib/navigation.js';
+	import { relationships } from '$lib/stores/relationships.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
@@ -250,12 +252,12 @@
 		try {
 			// The original create response was lost, so the saved row may
 			// not be present in this window yet. Keep the draft on failure.
-			await persistedEntities.refreshAfterMutation();
+			await Promise.all([persistedEntities.refreshAfterMutation(), relationships.load()]);
 			if (!$persistedEntities.some(row => row.id === savedCharacterId && row.type === 'Character')) {
 				saveError = 'Could not find the saved character. Your draft is still here.';
 				return;
 			}
-			onDraftSaved?.(savedCharacterId);
+			openEntity(savedCharacterId);
 		} catch {
 			saveError = 'Could not load the saved character. Your draft is still here. Try opening it again.';
 		} finally {
@@ -341,7 +343,7 @@
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
-			{#if savedCharacterId && onDraftSaved}
+			{#if savedCharacterId}
 				<button type="button" disabled={saving} onclick={openSavedCharacter}>Open saved character</button>
 			{/if}
 			<div class="entity-detail-title">

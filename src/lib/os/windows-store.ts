@@ -297,8 +297,13 @@ function createWindowStore() {
 	}
 
 	function finishCharacterDraft(id: string, entityId: string) {
-		// Rekey to the ordinary detail window without losing size/position.
-		patchWindow(id, { id: `entity-detail-${entityId}`, entityId, characterDraft: false, draftSaving: false });
+		const saved = `entity-detail-${entityId}`;
+		if (get({ subscribe }).some(win => win.id === saved)) {
+			// The writer opened the saved version for comparison before retrying Done.
+			update(all => all.filter(win => win.id !== id));
+			return focus(saved);
+		}
+		patchWindow(id, { id: saved, entityId, characterDraft: false, draftSaving: false });
 	}
 
 	function openMap(id: string): string {
