@@ -63,8 +63,9 @@
 		};
 		return () => {
 			session.finish = undefined;
-			if (!cancelling) current.save();
-			for (const key of keys) current.field(key).mounted = false;
+			const release = () => { for (const key of keys) current.field(key).mounted = false; };
+			if (cancelling) void cancelling.then(release);
+			else { current.save(); release(); }
 		};
 	});
 
