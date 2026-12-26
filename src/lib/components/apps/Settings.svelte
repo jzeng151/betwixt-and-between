@@ -341,7 +341,7 @@
 </script>
 
 <div class="settings">
-  <nav class="sidebar">
+  <nav class="sidebar" hidden={$profileConflict?.otherAccount}>
     <button
       class="sidebar-item"
       class:active={activeSection === 'appearance'}
@@ -369,10 +369,11 @@
   </nav>
   <div class="panel" bind:this={panel}>
     {#if $profileConflict}
-      <p class="inline-error" role="alert">Unsaved {$profileConflict.change} for {profiles.find((p) => p.profileId === $profileConflict?.profileId)?.name ?? 'the original profile'}. {$profileConflict.message}</p>
-      {#if !$profileConflict.deleted}
-        <button type="button" disabled={busy} onclick={() => retryProfileSave()}>Retry save</button>
-      {/if}
+      <p class="inline-error" role="alert">
+        {#if !$profileConflict.otherAccount}Unsaved {$profileConflict.change} for {profiles.find((p) => p.profileId === $profileConflict?.profileId)?.name ?? 'the original profile'}. {/if}
+        {$profileConflict.message}
+      </p>
+      <button type="button" disabled={busy} onclick={() => retryProfileSave()}>Retry save</button>
       <button type="button" disabled={busy} onclick={() => retryProfileSave(true)}>Discard my change</button>
     {/if}
     {#if $versionError && !$profileConflict?.message.includes($versionError.message)}
@@ -380,7 +381,9 @@
     {:else if $storageWarning}
       <p class="inline-error" role="alert">{$storageWarning}</p>
     {/if}
-    {#if activeSection === 'account'}
+    {#if $profileConflict?.otherAccount}
+      <h2>Settings</h2>
+    {:else if activeSection === 'account'}
       <AccountSettings user={$page.data.user} />
     {:else if activeSection === 'stories'}
       <Stories />

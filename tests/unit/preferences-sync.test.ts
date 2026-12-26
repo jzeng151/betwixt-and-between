@@ -815,10 +815,10 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 				if (cause === 'session') return fakeRes(401, {});
 				if (cause === 'unreadable') return new Response('{');
 				if (cause === 'refused') return fakeRes(422, {});
-				return fakeRes(200, { data: { schemaVersion: 99 }, version: 3, profileId: active });
+				return fakeRes(200, { data: { schemaVersion: 99 }, version: 3, profileId: active, userId: 'writer' });
 			}
 			if (method === 'PATCH') return fakeRes(active === PROFILE_A ? 200 : 409, { version: 3 });
-			return fakeRes(200, { data: {}, version: 2, profileId: active });
+			return fakeRes(200, { data: {}, version: 2, profileId: active, userId: 'writer' });
 		});
 		await hydratePreferences();
 		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
@@ -903,7 +903,7 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 	it('holds a pending patch on a profile-change 409 instead of replaying it', async () => {
 		let activeProfile = PROFILE_A;
 		mockFetch((c) => {
-			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
+			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile, userId: 'writer' });
 			if (c.method === 'PATCH' && activeProfile !== PROFILE_A)
 				return fakeRes(409, { message: 'active profile changed; re-fetch and retry' });
 			return fakeRes(200, { version: 2 });
@@ -935,7 +935,7 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		const gate = new Promise<void>((r) => (releasePatch = r));
 		let activeProfile = PROFILE_A;
 		mockFetch(({ method, index }) => {
-			if (method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
+			if (method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile, userId: 'writer' });
 			if (index === 1) return gate.then(() => fakeRes(409, { message: 'active profile changed; re-fetch and retry' }));
 			return fakeRes(200, { version: 2 });
 		});

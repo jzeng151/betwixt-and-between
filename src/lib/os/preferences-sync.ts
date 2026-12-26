@@ -59,11 +59,12 @@ let serverVersion = 0; // 0 = not hydrated / anonymous (no server writes)
 // not hydrated.
 let serverProfileId: string | null = null;
 const profileWarning = 'Settings paused because another tab switched profiles. Your changes are kept in this tab. Switch back in the other tab, then retry here.';
-export const profileConflict = writable<{ profileId: string | null; change: string; message: string; deleted: boolean } | null>(null);
+export const profileConflict = writable<{ profileId: string | null; change: string; message: string; otherAccount: boolean } | null>(null);
 const retryKey = Symbol('profile change');
 const connectionWarning = 'Could not reach your settings. Check your connection and try again.';
 const signInWarning = 'Your session ended. Sign in again in another tab, then retry here.';
-function showConflict(message = '', deleted = get(profileConflict)?.deleted ?? false) {
+const accountWarning = 'You are signed in with another account. Sign in again with the account that made this change, then retry.';
+function showConflict(message = '', otherAccount = get(profileConflict)?.otherAccount ?? false) {
 	const paths = [...leafPaths(pending.set), ...pending.unset].filter((p) => p !== 'schemaVersion');
 	const fields = paths.map((p) => {
 		if (p === 'graph.hardFilter') return get(preferences).graph.hardFilter ? 'Hide edges' : 'Dim edges';
@@ -71,7 +72,7 @@ function showConflict(message = '', deleted = get(profileConflict)?.deleted ?? f
 		return p.replace(/^(appearance|graph)\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase();
 	});
 	const change = [...new Set(fields)].join(', ');
-	profileConflict.set(message ? { profileId: serverProfileId, change: change || 'settings', message, deleted } : null);
+	profileConflict.set(message ? { profileId: serverProfileId, change: change || 'settings', message, otherAccount } : null);
 	failedWrites.update((errors) => [...errors.filter((e) => e.retryKey !== retryKey), ...(message ? [{ message, retryKey }] : [])]);
 }
 let pending: PendingPatch = { set: {}, unset: [] };
@@ -294,6 +295,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		version: number;
 		initialized?: boolean;
 		userId?: string;
+		storyId?: string;
 		profileId?: string;
 	};
 	try {
@@ -328,6 +330,30 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		_status.set('offline');
 		return;
 	}
+	const currentUserId = typeof body.userId === 'string' ? body.userId : null;
+	// After hydration the in-memory edits belong to the signed-in writer,
+	// even if a newer browser copy still belongs to somebody else.
+	const sameWriter = !!currentUserId && get(_userId) === currentUserId;
+	// Even a version-only conflict can cross a profile switch before this GET.
+	// Keep the original ID and optimistic values until that profile is active again.
+	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
+	if (!discard && serverProfileId && (!sameWriter || nextId !== serverProfileId) && (hasPending() || activeFlush)) {
+		serverVersion = 0;
+		_profileId.set(null);
+		// Pin the second read to the verified story. An account switch now returns 404, not someone else's list.
+		const list = waiting && sameWriter && body.storyId ? await requestSettings('/api/preferences/profiles', {
+			headers: { 'x-story-id': body.storyId }
+		}).catch(() => null) : null;
+		hydrating = false;
+		_status.set('error');
+		if (!sameWriter || (waiting && !body.storyId) || list?.res.status === 404) return showConflict(accountWarning, true);
+		if (waiting && !Array.isArray(list?.body?.profiles)) return showConflict(list?.res.status === 401 ? signInWarning : connectionWarning);
+		const ids = list?.body.profiles.map((p: ProfileSummary) => p.profileId);
+		if (ids && !ids.includes(nextId)) return showConflict(accountWarning, true);
+		const deleted = ids && !ids.includes(serverProfileId);
+		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, false);
+		return;
+	}
 	let merged: Preferences;
 	try {
 		merged = migrateAndMerge(body.data);
@@ -343,9 +369,6 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		}
 		throw e;
 	}
-	// Even a version-only conflict can cross a profile switch before this GET.
-	// Keep the original ID and optimistic values until that profile is active again.
-	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
 	if (discard) {
 		if (waiting !== get(profileConflict)) {
 			hydrating = false;
@@ -354,16 +377,6 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		}
 		drainPending();
 		showConflict();
-	} else if (serverProfileId && nextId !== serverProfileId && (hasPending() || activeFlush)) {
-		serverVersion = 0;
-		_profileId.set(null);
-		const list = waiting ? await requestSettings('/api/preferences/profiles').catch(() => null) : null;
-		hydrating = false;
-		_status.set('error');
-		if (waiting && !Array.isArray(list?.body?.profiles)) return showConflict(list?.res.status === 401 ? signInWarning : connectionWarning);
-		const deleted = list && !list.body.profiles.some((p: ProfileSummary) => p.profileId === serverProfileId);
-		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, !!deleted);
-		return;
 	}
 	serverVersion = body.version;
 	serverProfileId = nextId;
@@ -379,10 +392,6 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	// someone else's — we must neither reconcile it into this account nor display
 	// it. Unknown ids (no userId in the response, e.g. deploy skew) fall back to
 	// the prior, un-scoped behavior rather than wrongly discarding.
-	const currentUserId = typeof body.userId === 'string' ? body.userId : null;
-	// After hydration the in-memory edits belong to the signed-in writer,
-	// even if a newer browser copy still belongs to somebody else.
-	const sameWriter = currentUserId !== null && get(_userId) === currentUserId;
 	_userId.set(currentUserId);
 	const storedOwner = getStoredOwner();
 	const foreignCache = currentUserId != null && storedOwner != null && storedOwner !== currentUserId;
@@ -416,7 +425,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		accumulate({ set: { ...delta, schemaVersion: PREFERENCES_CODE_MAX_VERSION }, unset: [] });
 	}
 
-	if (foreignCache && !sameWriter) {
+	if ((foreignCache || discard) && !sameWriter) {
 		// Discard the other user's local store entirely, INCLUDING any pending edits
 		// the new user made before the GET resolved (Settings can render during that
 		// window, and a reset/swatch click there was computed against the foreign
@@ -560,9 +569,10 @@ function requireHydrated(): void {
 export async function flushPendingPreferences(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
-	const conflict = get(profileConflict);
-	if (conflict?.deleted) throw new Error(conflict.message);
-	if (conflict && !serverVersion) await hydratePreferences();
+	if (get(profileConflict)) {
+		serverVersion = 0;
+		await hydratePreferences();
+	}
 	if (!get(_resolved) && get(_status) !== 'stale-app') {
 		throw new Error('Preferences are still loading; try again.');
 	}

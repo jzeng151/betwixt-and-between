@@ -58,7 +58,7 @@ it('explains a paused profile save and lets the writer retry it in Settings', as
   let profileId = 'original';
   const saved: unknown[] = [];
   __setFetchForTesting(async (_, init) => {
-    if (init?.method !== 'PATCH') return Response.json({ data: {}, version: 1, profileId });
+    if (init?.method !== 'PATCH') return Response.json({ data: {}, version: 1, profileId, userId: 'writer', storyId: 'story' });
     if (profileId !== 'original') return Response.json({ message: 'stale version' }, { status: 409 });
     saved.push(JSON.parse(String(init.body)));
     return Response.json({ version: 2 });
@@ -90,14 +90,14 @@ it('explains a paused profile save and lets the writer retry it in Settings', as
   expect(saved).toMatchObject([{ profileId: 'original', set: { appearance: { accentColor: '#abcdef' } } }]);
 });
 
-it('offers only discard for a deleted profile and reloads the active appearance', async () => {
+it('allows a fresh check for a deleted profile and reloads the active appearance', async () => {
   let profileId = 'original';
   const profiles = [{ profileId, name: 'Draft', isActive: true }];
   vi.stubGlobal('fetch', async () => Response.json({ profiles, builtins: [], user: [] }));
   __setFetchForTesting(async (url, init) => {
     if (String(url).endsWith('/profiles')) return Response.json({ profiles: [{ profileId, name: 'Other', isActive: true }] });
     if (init?.method === 'PATCH') return Response.json({}, { status: 409 });
-    return Response.json({ data: { appearance: { accentColor: '#123456' } }, version: 1, profileId });
+    return Response.json({ data: { appearance: { accentColor: '#123456' } }, version: 1, profileId, userId: 'writer', storyId: 'story' });
   });
   await hydratePreferences();
   const ui = render(Settings);
@@ -108,7 +108,7 @@ it('offers only discard for a deleted profile and reloads the active appearance'
   await fireEvent.click(ui.getByRole('button', { name: 'Retry save' }));
   await vi.waitFor(() => expect(ui.getByRole('alert')).toHaveTextContent(/deleted/i));
   expect(ui.getByRole('alert')).toHaveTextContent(/accent.*Draft/i);
-  expect(ui.queryByRole('button', { name: 'Retry save' })).toBeNull();
+  expect(ui.getByRole('button', { name: 'Retry save' })).toBeEnabled();
   await fireEvent.click(ui.getByRole('button', { name: 'Discard my change' }));
   await vi.waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
   expect(ui.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
@@ -127,7 +127,7 @@ it.each(['GET', 'body', 'profiles', 'PATCH', 'discard'])('unlocks Settings after
       if (stage === 'GET' || stage === 'discard' || String(url).endsWith('/profiles')) return stuck;
       if (stage === 'body') return Object.assign(Response.json({}), { json: () => stuck });
     }
-    return Response.json({ data: {}, version: 1, profileId });
+    return Response.json({ data: {}, version: 1, profileId, userId: 'writer', storyId: 'story' });
   });
   await hydratePreferences();
   const ui = render(Settings);
