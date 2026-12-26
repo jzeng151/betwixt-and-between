@@ -263,6 +263,27 @@ it('stops a save loop before sending the next edit when reload is confirmed', as
   expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT', 'GET']);
 });
 
+it('does not revive a discarded save when another board delays the flush with an upload', async () => {
+  const id = crypto.randomUUID(), other = crypto.randomUUID();
+  const board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const upload = Promise.withResolvers<Response>(), read = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockResolvedValueOnce(Response.json({ ...board, id: other }))
+    .mockReturnValueOnce(upload.promise).mockReturnValueOnce(read.promise).mockImplementation(async () => Response.json({ ...board, revision: 2 }));
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id); await loadBoard(other);
+  const adding = uploadBoardImage(other, new File(['png'], 'photo.png'), { x: 0, y: 0 });
+  editBoard(id, board.document, 'My draft');
+  const reload = loadBoard(id, true);
+  const leaving = flushBoards();
+  read.reject(new Error('Offline'));
+  await expect(reload).rejects.toThrow('Offline');
+  upload.resolve(Response.json({ url: `/api/maps/file/${crypto.randomUUID()}_1790395600000.png`, width: 40, height: 20 }));
+  await adding;
+  await expect.soft(leaving).rejects.toThrow(/whiteboard/i);
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url]) => url)).toEqual([`/api/whiteboards/${other}`]);
+  expect(get(boardDrafts)[id].dirty).toBe(true);
+});
+
 it('applies a confirmed reload after a pending retry fails without a new edit', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const retry = Promise.withResolvers<Response>();

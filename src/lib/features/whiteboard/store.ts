@@ -180,8 +180,11 @@ export function uploadBoardImage(id: string, file: File, position: Point, captio
   return task;
 }
 export async function flushBoards() {
+  // A discard that fails during another board's upload needs a fresh save decision.
+  const discarding = new Set([...loads.keys()].filter(reloadingBoard));
   const uploaded = await Promise.allSettled(uploads.keys());
-  const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(b => saveBoard(b.id)));
+  const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(({ id }) =>
+    discarding.has(id) && !reloadingBoard(id) ? false : saveBoard(id)));
   if (uploaded.some(result => result.status === 'rejected')) throw new Error('An image could not be uploaded. Retry the upload before leaving.');
   if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
   if (results.some(ok => !ok)) throw new Error('Save or download your whiteboard drafts before leaving.');
