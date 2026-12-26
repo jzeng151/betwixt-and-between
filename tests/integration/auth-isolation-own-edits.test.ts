@@ -224,7 +224,7 @@ function insert(type: 'Act' | 'Scene', batch: boolean): Edit {
 		const row = { type, name: 'Between', position: 1 };
 		const item = type === 'Scene' ? { ...row, parentId: a.act1 } : row;
 		return [batch ? { route: 'POST entities/batch', body: { entities: [item] } }
-			: { route: 'POST entities', body: item }, has('entities', row)];
+			: { route: 'POST entities', body: item }, has('entities', { ...row, parent_id: type === 'Scene' ? a.act1 : null })];
 	}];
 }
 
@@ -257,6 +257,7 @@ edits([
 	['delete an act and its scenes', () => [
 		{ route: 'DELETE entities/[id]', id: a.act1 },
 		removed('entities', { id: a.act1 }), removed('entities', { parent_id: a.act1 }),
+		...[a.first, a.middle, a.last].map(scene => removed('entities', { id: scene.id })),
 		has('worldMaps', { name: 'Tides', location_id: null, start_position: null }),
 		has('relationships', { from_id: a.hero.id, type: 'rivals', start_position: null })
 	]],
@@ -321,6 +322,13 @@ function transfer(factionId: string, causeId: string) {
 function move(placementId: string) {
 	return mapEvent('move_entity', { placement_id: placementId, position: { x: 0.5, y: 0.5 }, tween: 'linear' });
 }
+function checkRegions(check: (regions: unknown[]) => void): Check {
+	return state => {
+		const anchors = state.mapAnchors.filter(row => row.world_map_id === a.map.id);
+		expect(anchors).toHaveLength(2);
+		for (const anchor of anchors) check((anchor.state_jsonb as { regions: unknown[] }).regions);
+	};
+}
 function region() {
 	return { id: a.map.id, params: { rid: a.region.id } };
 }
@@ -329,15 +337,23 @@ edits([
 	['create a region linked to a location', () => [
 		{ route: 'POST maps/[id]/regions', id: a.map.id, body: { polygon, locationId: a.hill.id } },
 		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id }),
-		has('factions', { is_system: true })
+		has('factions', { is_system: true }),
+		checkRegions(rows => {
+			expect(rows).toHaveLength(2);
+			expect(rows).toContainEqual(expect.objectContaining({
+				region_id: expect.not.stringMatching(a.region.id), locationId: a.hill.id, polygon
+			}));
+		})
 	]],
 	['change the location of a region', () => [
 		{ route: 'PATCH maps/[id]/regions/[rid]', ...region(), body: { locationId: a.hill.id } },
 		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id }),
-		removed('relationships', { id: a.parent.id })
+		removed('relationships', { id: a.parent.id }),
+		checkRegions(rows => expect(rows).toContainEqual(expect.objectContaining({ region_id: a.region.id, locationId: a.hill.id })))
 	]],
 	['delete a linked region', () => [
-		{ route: 'DELETE maps/[id]/regions/[rid]', ...region() }, removed('relationships', { id: a.parent.id })
+		{ route: 'DELETE maps/[id]/regions/[rid]', ...region() }, removed('relationships', { id: a.parent.id }),
+		checkRegions(rows => expect(rows).not.toContainEqual(expect.objectContaining({ region_id: a.region.id })))
 	]],
 	['create a placement', () => [
 		{ route: 'POST map-placements', body: placement() },
@@ -367,11 +383,13 @@ edits([
 	]],
 	['paint map cells', () => [
 		mapEvent('paint_cells', { cells: [{ x: 1, y: 1, biome: 'forest' }] }),
-		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_cells' })
+		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_cells',
+			payload_jsonb: { cells: [{ x: 1, y: 1, biome: 'forest' }] } })
 	]],
 	['erase paint on a named layer', () => [
 		mapEvent('paint_stroke', { mode: 'erase', layerId: 'river', brushSize: 0.1, softness: 0, path: [{ x: 0.2, y: 0.4 }] }),
-		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_stroke' })
+		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_stroke',
+			payload_jsonb: expect.objectContaining({ mode: 'erase', layerId: 'river' }) })
 	]],
 	['undo a map event', () => [
 		{ route: 'POST maps/[id]/events/undo', id: a.map.id },
@@ -379,7 +397,8 @@ edits([
 	]],
 	['save a map snapshot', () => [
 		{ route: 'POST maps/[id]/anchors', id: a.map.id, body: { tPosition: 2, stateJsonb: a.snapshot.stateJsonb } },
-		has('mapAnchors', { world_map_id: a.map.id, t_position: 2 })
+		has('mapAnchors', { world_map_id: a.map.id, t_position: 2,
+			state_jsonb: expect.objectContaining({ regions: [expect.objectContaining({ region_id: a.region.id, faction_id: a.red.id })] }) })
 	]],
 	['change region ownership', () => [
 		transfer(a.red.id, a.cause.id),
@@ -387,7 +406,8 @@ edits([
 			payload_jsonb: { region_id: a.region.id, new_faction_id: a.red.id } })
 	]],
 	['record movement on a map', () => [
-		move(a.placement.id), has('mapEvents', { kind: 'move_entity', world_map_id: a.map.id })
+		move(a.placement.id), has('mapEvents', { kind: 'move_entity', world_map_id: a.map.id,
+			payload_jsonb: expect.objectContaining({ placement_id: a.placement.id, position: { x: 0.5, y: 0.5 } }) })
 	]],
 	['hide a map layer', () => [
 		{ route: 'PATCH world-map-layer-prefs', body: { worldMapId: a.map.id, layerKey: 'grid', visible: 0 } },
@@ -458,14 +478,20 @@ edits([
 		removed('windowCanvasState', { window_id: graph.windowId })
 	]],
 	['save a whiteboard with entity and map references', () => [
-		saveBoard(a.hero.id, a.map.id), has('whiteboards', { id: a.board.id, name: 'Plan', revision: 1 })
+		saveBoard(a.hero.id, a.map.id),
+		has('whiteboards', { id: a.board.id, name: 'Plan', revision: 1,
+			document: expect.objectContaining({ elements: [
+				expect.objectContaining({ target: { kind: 'entity', id: a.hero.id } }),
+				expect.objectContaining({ target: { kind: 'map', id: a.map.id } })
+			] }) })
 	]],
 	['save preferences', () => [
 		{ route: 'PATCH preferences', body: { ...patch, profileId } },
 		has('userPreferences', { profile_id: profileId, version: 2, data: { appearance } })
 	]],
 	['save preferences without a profile stamp when only one profile exists', () => [
-		{ route: 'PATCH preferences', body: patch }, has('userPreferences', { profile_id: profileId, version: 2 })
+		{ route: 'PATCH preferences', body: patch },
+		has('userPreferences', { profile_id: profileId, version: 2, data: { appearance } })
 	], async tx => {
 		await tx.delete(userPreferences).where(and(eq(userPreferences.storyId, a.story.id), eq(userPreferences.profileId, secondProfile)));
 	}],
@@ -558,7 +584,10 @@ it('stores an uploaded image only on the selected map', () => isolated(async tx 
 	try {
 		const response = await request(tx, { route: 'POST maps/[id]/upload-image', id: a.map.id });
 		expect(response.ok).toBe(true);
-		has('worldMaps', { id: a.map.id, base_image_url: image.url })(await saved(tx, a.writer.id));
+		const after = await saved(tx, a.writer.id);
+		has('worldMaps', { id: a.map.id, base_image_url: image.url })(after);
+		const otherMaps = (state: State) => state.worldMaps.filter(row => row.id !== a.map.id);
+		expect(otherMaps(after)).toEqual(otherMaps(originalA));
 	} finally {
 		upload.mockRestore();
 	}
@@ -609,12 +638,23 @@ it('keeps another story’s newer factions off page two', () => isolated(async t
 }));
 
 it('replays a saved preset only within the writer’s story', () => isolated(async tx => {
-	const body = { name: 'Night', presetId: crypto.randomUUID(), appearance };
+	// Both stories start with the same ID. Only the other writer keeps the original.
+	await tx.delete(appearancePresets).where(eq(appearancePresets.storyId, a.story.id));
+	expect(originalB.appearancePresets).toMatchObject([{ preset_id: presetId, name: 'Preset' }]);
+	const body = { name: 'Night', presetId, appearance };
 	const post = () => request(tx, { route: 'POST preferences/presets', body });
 	const created = await post();
 	expect(created.ok).toBe(true);
+	const answer = await created.json();
+	expect(answer).toEqual({ ...body, builtin: false });
 	const before = await saved(tx, a.writer.id);
-	expect(await (await post()).json()).toEqual(await created.json());
+	expect(before.appearancePresets).toMatchObject([
+		{ user_id: a.story.id, preset_id: presetId, name: 'Night', appearance }
+	]);
+	expect(await saved(tx, b.writer.id)).toEqual(originalB);
+	const replay = await post();
+	expect(replay.ok).toBe(true);
+	expect(await replay.json()).toEqual(answer);
 	expect(await saved(tx, a.writer.id)).toEqual(before);
 }));
 
