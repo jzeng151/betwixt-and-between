@@ -5,6 +5,7 @@ import { fillStroke, mkEvent } from '../helpers/map-test-harness.js';
 import { entities, mapAnchors, mapEvents, worldMaps } from '../../src/lib/server/db/schema.js';
 import { projectState, type ProjectionAnchor } from '../../src/lib/features/map/projection.js';
 import { createMapEvent, deleteMapAnchor, undoLatestMapEvent } from '../../src/lib/server/world-map-v3.js';
+import { GET as getAnchors } from '../../src/routes/api/maps/[id]/anchors/+server.js';
 import { POST } from '../../src/routes/api/entities/+server.js';
 import { DELETE, PATCH } from '../../src/routes/api/entities/[id]/+server.js';
 
@@ -54,6 +55,19 @@ async function addAct(position: number) {
 }
 
 describe('Map history across act changes', () => {
+	it('pages the baseline before negative snapshots without hiding them at zero', async () => {
+		await db.insert(mapAnchors).values({ worldMapId, tPosition: -2, stateJsonb: { cells: [cell(1)] } });
+		const first = await (await getAnchors(request(worldMapId, undefined, '?limit=1'))).json();
+		expect(first.next_cursor).toBeTruthy();
+		const second = await (await getAnchors(request(worldMapId, undefined, `?after=${first.next_cursor}`))).json();
+		const anchors = [...first.rows, ...second.rows];
+		expect(anchors.map((row) => row.tPosition)).toEqual([-Number.MAX_VALUE, -2]);
+		for (const at of [-2, 0]) {
+			expect(projectState(at, anchors, [], { allowedFactions: new Map(), allowedRegions: new Set() }).cells)
+				.toEqual([cell(1)]);
+		}
+	});
+
 	it('does not retime an unrelated opening when deleting the last act', async () => {
 		await db.insert(mapEvents).values([paint(0, 0), paint(1, 1)]);
 		const before = await history();
