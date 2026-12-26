@@ -1,4 +1,7 @@
 import { Blob } from 'node:buffer';
+import { tick } from 'svelte';
+import { notesStore } from '$lib/stores/notes.js';
+import { PATCH as notePatch } from '../../src/routes/api/notes/entries/[id]/+server.js';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
@@ -12,6 +15,8 @@ import { closeWorkspaces, startWorkspaceSession } from '$lib/workspace-session.j
 import { authClient } from '$lib/auth-client.js';
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryStoryPicker from './EntryStoryPicker.svelte';
+import EntryWindow from './EntryWindow.svelte';
+import EditableField from '$lib/components/EditableField.svelte';
 import { GET, PATCH, DELETE } from '../../src/routes/api/entities/[id]/+server.js';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
 import Account from '$lib/components/apps/AccountSettings.svelte';
@@ -41,6 +46,9 @@ beforeEach(async () => {
 	user = { ...await seedTestUser(db), emailVerified: true };
 	id = (await (await POST(event({ type: 'Location', name: 'Mill', data: { body: 'Stream' } }))).json()).id;
 	requests.mockReset().mockImplementation(async (url, init) => {
+		if (init?.method === 'PATCH' && url.startsWith('/api/notes/entries/')) {
+			return notePatch(event(JSON.parse(String(init.body)), url.split('/').at(-1)));
+		}
 		if (init?.method === 'PATCH') {
 			try { return await PATCH(event(JSON.parse(String(init.body)), url.split('/').at(-1))); }
 			catch (err: any) { if (err.status) return Response.json(err.body, { status: err.status }); throw err; }
@@ -85,6 +93,170 @@ it('shows unexpected stored objects as empty text and can replace one after a co
 });
 
 const patches = () => requests.mock.calls.filter(([, init]) => init?.method === 'PATCH');
+
+async function unfinished(input: HTMLTextAreaElement | HTMLInputElement, value: string) {
+	input.focus();
+	await fireEvent.input(input, { target: { value } });
+	const caret = Math.min(2, value.length);
+	input.setSelectionRange(caret, caret);
+	return () => {
+		expect(input).toHaveFocus();
+		expect(input).toHaveValue(value);
+		expect([input.selectionStart, input.selectionEnd]).toEqual([caret, caret]);
+	};
+}
+
+it('finishing a delayed synopsis PATCH cannot submit a focused, cleared body before Escape', async () => {
+	const ui = open();
+	const synopsis = ui.container.querySelector<HTMLTextAreaElement>('[data-field="synopsis"] textarea')!;
+	const reply = Promise.withResolvers<void>();
+	const committed = Promise.withResolvers<void>();
+	const send = requests.getMockImplementation()!;
+	requests.mockImplementationOnce(async (...args) => {
+		const response = await send(...args);
+		committed.resolve();
+		await reply.promise;
+		return response;
+	});
+	await unfinished(synopsis, 'An old mill');
+	ui.body.focus();
+	await committed.promise;
+	const check = await unfinished(ui.body, '');
+	reply.resolve();
+	await flushPendingWrites();
+	await tick();
+	check();
+	await fireEvent.keyDown(ui.body, { key: 'Escape' });
+	await flushPendingWrites();
+	expect.soft(patches()).toHaveLength(1);
+	expect.soft((await saved()).data).toMatchObject({ synopsis: 'An old mill', body: 'Stream' });
+	expect(ui.body).toHaveValue('Stream');
+});
+
+it('a delayed recovery GET cannot submit a focused correction to a refused edit', async () => {
+	const ui = open();
+	const recovery = Promise.withResolvers<Response>();
+	requests.mockResolvedValueOnce(new Response(null, { status: 503 })).mockReturnValueOnce(recovery.promise);
+	await type(ui.body, 'Refused');
+	await ui.findByRole('button', { name: 'Retry' });
+	const read = entities.load();
+	const check = await unfinished(ui.body, 'Correcting');
+	recovery.resolve(await list(event()));
+	await read;
+	await tick();
+	check();
+	await fireEvent.keyDown(ui.body, { key: 'Escape' });
+	await flushPendingWrites();
+	expect.soft(patches()).toHaveLength(1);
+	expect((await saved()).data.body).toBe('Stream');
+});
+
+it('a Notes save during story switching must not submit a focused Wiki draft', async () => {
+	await newStory(event({ name: 'Next' }));
+	const note = await (await POST(event({ type: 'Note', name: 'Sketch' }))).json();
+	const picker = render(EntryStoryPicker, { id: user.id });
+	const progress = picker.container.querySelector('dialog')!;
+	progress.showModal = vi.fn();
+	progress.close = vi.fn();
+	const next = await picker.findByRole('button', { name: 'Open Next' });
+	const ui = open();
+	const check = await unfinished(ui.body, 'Not ready');
+	notesStore.editDraft(note.id, { body: 'Saved by Notes' });
+	await fireEvent.click(next);
+	await waitFor(() => expect(next).toBeEnabled());
+	await waitFor(() => expect(entities.confirmed(note.id)?.data.body).toBe('Saved by Notes'));
+	await entities.load();
+	await tick();
+	check();
+	expect.soft(picker.container.querySelector('[role=alert]')?.textContent).toMatch(/Mill.*Wiki/);
+	await fireEvent.keyDown(ui.body, { key: 'Escape' });
+	await flushPendingWrites();
+	expect.soft(patches().map(([url]) => url)).toEqual([`/api/notes/entries/${note.id}`]);
+	expect((await saved()).data.body).toBe('Stream');
+});
+
+async function openField(field: string) {
+	let editedId = id;
+	if (field === 'Wiki note' || field === 'attached note') {
+		const note = await (await POST(event({ type: 'Note', name: 'Sketch', data: { body: 'Stream' } }))).json();
+		editedId = note.id;
+		if (field === 'attached note') await link(event({ type: 'note_of', fromId: note.id, toId: id }));
+		else id = note.id;
+		await Promise.all([entities.load(), relationships.load()]);
+	}
+	const ui = render(EntryWindow, { entityId: id });
+	if (field === 'attached note') await fireEvent.click(ui.container.querySelector('.note-summary')!);
+	const selector = field === 'title' ? '.entity-detail-title input'
+		: field === 'attached note' ? '.note-body textarea' : '[data-field="body"] textarea';
+	const input = ui.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+	const stored = async () => {
+		const row = await (await GET(event(undefined, editedId))).json();
+		return field === 'title' ? row.name : row.data.body;
+	};
+	return { ui, input, editedId, stored };
+}
+
+for (const field of ['body', 'title', 'Wiki note', 'attached note']) {
+	it(`refresh and outside rename leave the ${field} draft and caret alone until Escape`, async () => {
+		const { input, editedId, stored } = await openField(field);
+		const check = await unfinished(input, 'Unfinished');
+		await entities.load();
+		await tick();
+		check();
+		await PATCH(event({ name: 'Outside' }, editedId));
+		await entities.load();
+		await tick();
+		check();
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		await flushPendingWrites();
+		expect(patches()).toHaveLength(0);
+		expect(input).toHaveValue(field === 'title' ? 'Outside' : 'Stream');
+		expect(await stored()).toBe(input.value);
+	});
+
+	it(`deletion elsewhere keeps an unblurred ${field} draft reachable without a write`, async () => {
+		const { input, editedId } = await openField(field);
+		await unfinished(input, 'Unfinished');
+		await DELETE(event(undefined, editedId));
+		await entities.load();
+		await tick();
+		expect(input).not.toBeInTheDocument();
+		const wiki = render(Wiki, { entityId: null, windowId: 'wiki' });
+		expect(wiki.getByDisplayValue('Unfinished')).toBeVisible();
+		await fireEvent.click(wiki.getByRole('button', { name: 'Discard draft' }));
+		await flushPendingWrites();
+		expect(patches()).toHaveLength(0);
+	});
+
+	it.each(['switch', 'minimize', 'close'])(`%s saves the unblurred ${field} once on the original entry`, async action => {
+		const other = await (await POST(event({ type: 'Location', name: 'Bridge' }))).json();
+		await entities.load();
+		const { ui, input, editedId, stored } = await openField(field);
+		await unfinished(input, 'Last words');
+		if (action === 'close') ui.unmount();
+		else await ui.rerender({ entityId: action === 'switch' ? other.id : id, minimized: action === 'minimize' });
+		await flushPendingWrites();
+		expect(patches().map(([url]) => url)).toEqual([`/api/entities/${editedId}`]);
+		expect(await stored()).toBe('Last words');
+		const untouched = await (await GET(event(undefined, other.id))).json();
+		expect(untouched.name).toBe('Bridge');
+		expect(untouched.data.body).toBeUndefined();
+	});
+}
+
+it('changing the field key saves the old field, then Enter saves the new one once', async () => {
+	const ui = render(EditableField, { entityId: id, field: 'body', kind: 'single-line' });
+	const input = ui.container.querySelector('input')!;
+	await unfinished(input, 'Body');
+	await ui.rerender({ entityId: id, field: 'synopsis', kind: 'single-line' });
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ body: 'Body' });
+	await unfinished(input, 'Synopsis');
+	await fireEvent.keyDown(input, { key: 'Enter' });
+	await flushPendingWrites();
+	expect((await saved()).data).toEqual({ body: 'Body', synopsis: 'Synopsis' });
+	expect(patches()).toHaveLength(2);
+});
 
 it('does not submit unblurred text on switch; Wiki can save it explicitly', async () => {
 	await newStory(event({ name: 'Next' }));

@@ -106,7 +106,11 @@
 		typeof data[field] === 'string' ? (data[field] as string) : ''
 	);
 
-	const editor = $derived(entityField(entities, entityId, field));
+	// A fresh row can supply the same props. Only a new target should retire
+	// the editor and run its save-on-removal cleanup.
+	const editorId = $derived(entityId);
+	const editorField = $derived(field);
+	const editor = $derived(entityField(entities, editorId, editorField));
 	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);
 
