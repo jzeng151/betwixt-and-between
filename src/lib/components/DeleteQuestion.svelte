@@ -1,5 +1,13 @@
+<script module lang="ts">
+	// Match the folder route's accepted true spellings, not JS truthiness.
+	export function isFolder(value: unknown) {
+		return value === true || value === 1 || (typeof value === 'string' &&
+			['t', 'tr', 'tru', 'true', 'y', 'ye', 'yes', 'on', '1'].includes(value.replace(/^[ 	\n\v\f\r]+|[ 	\n\v\f\r]+$/g, '').toLowerCase()));
+	}
+</script>
+
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { notesStore, type FolderPreview } from '$lib/stores/notes.js';
 	import { get } from 'svelte/store';
 	import { focusTrap } from '$lib/actions/focus-trap.js';
@@ -13,11 +21,12 @@
 		entity: Entity; draft?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
-	let cancel: HTMLButtonElement;
+	let cancel = $state<HTMLButtonElement>();
+	let reviewing = $state(false);
 	let retry = $state(false);
 	let busy = $state(false);
 	let error = $state('');
-	const folder = $derived(entity.type === 'Note' && !!entity.data.isFolder);
+	const folder = $derived(entity.type === 'Note' && isFolder(entity.data.isFolder));
 	let preview = $state<FolderPreview>();
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
@@ -29,9 +38,8 @@
 	function count() {
 		if (folder) {
 			preview = undefined;
-			void notesStore.previewFolder(entity.id).then(result => preview = result)
+			return notesStore.previewFolder(entity.id).then(result => preview = result)
 				.catch(() => error = "Couldn't count the notes. Cancel and try again.");
-			return;
 		}
 		if (entity.type !== 'Act') return;
 		const rows = get(entities);
@@ -39,7 +47,7 @@
 		targets = rows.filter(e => e.type === 'Act' && e.id !== entity.id);
 		moveTo = scenes.length ? targets[0]?.id ?? '' : '';
 	}
-	onMount(count);
+	onMount(() => { void count(); });
 
 	async function remove() {
 		const { id, type } = entity;
@@ -62,7 +70,7 @@
 	}
 
 	async function confirm() {
-		if (busy || (folder && !preview)) return;
+		if (busy || reviewing || (folder && !preview)) return;
 		busy = true;
 		error = '';
 		// Bound the wait, not the request: even after Close a late success still counts.
@@ -76,7 +84,11 @@
 		if (result === 'changed') {
 			retry = false;
 			error = `${folder ? 'Folder contents' : 'The scenes'} changed. Nothing was deleted. Review the new count.`;
-			count();
+			reviewing = true;
+			await count();
+			await tick();
+			cancel?.focus();
+			setTimeout(() => reviewing = false, 1_000);
 		} else {
 			retry = true;
 			error = "Couldn't confirm the deletion. Check the story before trying again.";
@@ -85,20 +97,20 @@
 </script>
 
 <div class="shade">
-	<div role="dialog" aria-modal="true" aria-labelledby={title} tabindex="-1"
+	<div role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details" tabindex="-1"
 		use:focusTrap={{ onEscape: () => !busy && onCancel() }}>
 		<strong id={title}>Delete {folder ? 'folder ' : ''}{entity.name}?</strong>
 		{#if folder}
 			{#if preview}
-				<p>Also deleted: {preview.notes.length} note{preview.notes.length === 1 ? '' : 's'}.
+				<p id="{title}-details">Also deleted: {preview.notes.length} note{preview.notes.length === 1 ? '' : 's'}.
 					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
 					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
-			{:else if !error}<p>Counting notes…</p>{/if}
+			{:else if !error}<p id="{title}-details">Counting notes…</p>{/if}
 		{:else if entity.type === 'Note'}
-			<p>{draft ? 'This removes the note from this draft.' : 'This deletes the note from the notebook too.'}
+			<p id="{title}-details">{draft ? 'This removes the note from this draft.' : 'This deletes the note from the notebook too.'}
 				Cancel in the editor won’t restore it.</p>
 		{:else}
-			<p>This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
+			<p id="{title}-details">This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
 			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
 			{#if links}<p>Relationships removed: {links}.</p>{/if}
 			{#if scenes.length && targets.length}
@@ -111,7 +123,7 @@
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>
 			<button type="button" bind:this={cancel} disabled={busy} onclick={onCancel}>{retry ? 'Close' : 'Cancel'}</button>
-			<button type="button" disabled={busy || (folder && !preview)} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
+			<button type="button" disabled={busy || reviewing || (folder && !preview)} onclick={confirm}>{retry ? 'Try again' : 'Delete'}</button>
 		</div>
 	</div>
 </div>

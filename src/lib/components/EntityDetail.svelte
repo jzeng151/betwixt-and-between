@@ -44,7 +44,7 @@
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
-	import DeleteQuestion from './DeleteQuestion.svelte';
+	import DeleteQuestion, { isFolder } from './DeleteQuestion.svelte';
 	let questionFor = $state<string>();
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
@@ -396,7 +396,7 @@
 
 		{#if mode !== 'view' && !draft}
 		<div class="entity-detail-footer">
-			{#if entity.type === 'Act' || (entity.type === 'Note' && entity.data.isFolder)}
+			{#if entity.type === 'Act' || (entity.type === 'Note' && isFolder(entity.data.isFolder))}
 				<button type="button" class="btn-delete" onclick={() => questionFor = entity.id}>Delete {entity.type === 'Act' ? 'act' : 'folder'}</button>
 				{#if questionFor === entity.id}
 					<DeleteQuestion {entity} onCancel={() => questionFor = undefined} onDeleted={() => onClose?.()} />

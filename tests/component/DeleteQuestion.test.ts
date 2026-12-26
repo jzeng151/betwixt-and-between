@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { get } from 'svelte/store';
 import { afterEach, expect, it, vi } from 'vitest';
 import EntityDetail from '$lib/components/EntityDetail.svelte';
+import Wiki from '$lib/components/apps/Wiki.svelte';
 import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -11,6 +12,18 @@ const next = { ...act, id: 'b', name: 'Bridge' };
 const scene = (id: string) => ({ id, type: 'Scene', name: id, data: {}, parentId: act.id });
 const question = () => screen.getByRole('dialog');
 const confirm = () => fireEvent.click(within(question()).getByRole('button', { name: 'Delete' }));
+
+async function reviewChangedCount() {
+	const remove = within(question()).getByRole('button', { name: 'Delete' });
+	expect(remove).toBeDisabled();
+	expect(within(question()).getByText('Cancel')).toHaveFocus();
+	await vi.advanceTimersByTimeAsync(145);
+	await fireEvent.click(remove);
+	expect(remove).toBeDisabled();
+	await vi.advanceTimersByTimeAsync(900);
+	expect(remove).toBeEnabled();
+	vi.useRealTimers();
+}
 
 async function edit(id: string, label: RegExp) {
 	await entities.load();
@@ -71,8 +84,12 @@ it('asks again after a scene arrives elsewhere, without deleting on the stale an
 	rows.push(scene('Mirage'));
 	await entities.load();
 	expect(question()).toHaveTextContent('0 scenes');
+	vi.useFakeTimers();
 	await confirm();
-	await waitFor(() => expect(question()).toHaveTextContent('1 scene'));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(question()).toHaveTextContent('1 scene');
+	await reviewChangedCount();
+	expect(question()).toHaveAccessibleDescription(/1 scene/);
 	expect(question()).toHaveTextContent('Nothing was deleted');
 	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=']);
 	expect(onClose).not.toHaveBeenCalled();
@@ -155,6 +172,40 @@ it('moves the scenes locally on a late act deletion even if refresh fails', asyn
 const folder = { id: 'harbour', type: 'Note', name: 'Harbour', data: { isFolder: true } };
 const preview = { notes: ['Ships', 'Crews'], folders: ['Port'], others: [], revisions: ['1', '2'] };
 
+it.each([{ value: 'false' }, { value: 'unknown' }, { value: [1] }])('deletes a legacy note with isFolder $value as a note', async ({ value }) => {
+	const deletes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') deletes.push(url);
+		return Response.json(url === '/api/entities' ? [{ ...folder, data: { isFolder: value } }] : []);
+	});
+	await edit(folder.id, /Delete (note|folder)/);
+	expect(screen.queryByRole('dialog')).toBeNull();
+	await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+	expect(deletes).toEqual(['/api/entities/harbour']);
+});
+
+it('recognizes the same true values as the folder route', async () => {
+	vi.stubGlobal('fetch', async (url: string) => Response.json(url === '/api/entities'
+		? [{ ...folder, data: { isFolder: ' TRu ' } }] : preview));
+	await edit(folder.id, /Delete folder/);
+	await waitFor(() => expect(question()).toHaveAccessibleDescription(/2 notes/));
+});
+
+it.each([true, false])('returns focus after deleting an act in the Wiki (empty: %s)', async empty => {
+	let gone = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') gone = true;
+		return Response.json(url === '/api/entities' ? [...(gone ? [] : [act]), ...(empty ? [] : [next])] : []);
+	});
+	await entities.load();
+	render(Wiki, { windowId: 'wiki', entityId: act.id });
+	await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+	await fireEvent.click(screen.getByRole('button', { name: 'Delete act' }));
+	await confirm();
+	expect(screen.queryByRole('dialog')).toBeNull();
+	expect(empty ? screen.getByText('Create a character') : screen.getByRole('searchbox')).toHaveFocus();
+});
+
 it('names the folder from Home and rechecks its notes on a stale answer', async () => {
 	let current = preview;
 	const deleted: unknown[] = [];
@@ -174,8 +225,12 @@ it('names the folder from Home and rechecks its notes on a stale answer', async 
 	expect(question()).toHaveTextContent(/folder.*Harbour/i);
 	expect(question()).toHaveTextContent(/1 subfolder/);
 	current = { ...preview, notes: [...preview.notes, 'Wharf'], revisions: ['1', '2', '3'] };
+	vi.useFakeTimers();
 	await confirm();
-	await waitFor(() => expect(question()).toHaveTextContent('3 notes'));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(question()).toHaveTextContent('3 notes');
+	await reviewChangedCount();
+	expect(question()).toHaveAccessibleDescription(/3 notes/);
 	expect(question()).toHaveTextContent('Nothing was deleted');
 	expect(deleted).toEqual([preview]);
 	expect(gone).toBe(false);
