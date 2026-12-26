@@ -221,6 +221,27 @@ it('keeps edits made during a save, retries failed drafts, and allows saving aft
   expect(JSON.parse(fetcher.mock.calls[2][1].body).document.elements[0].text).toBe('Latest');
   undoBoard(id); expect(await saveBoard(id)).toBe(false); expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, error: 'Unavailable' });
   await flushBoards(); expect(get(boardDrafts)[id]).toMatchObject({ revision: 3, dirty: false });
+  expect(JSON.parse(fetcher.mock.calls[4][1].body)).toEqual({
+    revision: 2, name: 'Clues', document: { ...document, elements: [expect.objectContaining({ text: 'First' })] }
+  });
+});
+
+it('applies a confirmed reload after a pending retry fails without a new edit', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const retry = Promise.withResolvers<Response>();
+  const unavailable = () => Response.json({ message: 'Unavailable' }, { status: 503 });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(board)).mockResolvedValueOnce(unavailable())
+    .mockReturnValueOnce(retry.promise).mockResolvedValueOnce(Response.json(board)));
+  await loadBoard(id);
+  editBoard(id, board.document, 'Unsent');
+  expect(await saveBoard(id)).toBe(false);
+  const saving = saveBoard(id);
+  const reload = loadBoard(id, true);
+  retry.resolve(unavailable());
+  expect(await saving).toBe(false);
+  await reload;
+  expect(get(boardDrafts)[id]).toMatchObject({ ...board, dirty: false, error: '', undo: [] });
+  await flushPendingWrites();
 });
 
 it('blocks leaving without resending a conflicting draft until the writer reloads the saved board', async () => {

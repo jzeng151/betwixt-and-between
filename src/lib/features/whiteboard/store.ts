@@ -52,7 +52,8 @@ export async function loadBoard(id: string, discard = false) {
     if (saves.has(id)) await saves.get(id);
     const board: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`));
     // Even a confirmed discard applies only to the draft the writer saw.
-    if (get(boardDrafts)[id] !== draft) return;
+    const current = get(boardDrafts)[id];
+    if (current?.document !== draft?.document || current?.name !== draft?.name || current?.undo !== draft?.undo) return;
     patch(id, { ...board, dirty: false, saving: false, conflict: false, error: '', undo: [], redo: [] });
     if (discard) {
       boardList.update(all => all.map(b => b.id === id ? { id, name: board.name } : b));
