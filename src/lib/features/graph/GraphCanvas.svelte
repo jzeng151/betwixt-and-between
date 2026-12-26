@@ -241,7 +241,7 @@
 	// has to fan them out so they're visually distinguishable. Without
 	// fan-out the lines stack at the same coords and only the topmost edge
 	// renders meaningfully.
-	const PARALLEL_OFFSET_PX = 8;
+	const PARALLEL_OFFSET_PX = 20;
 	// Each projection tracks its own two position keys. Moving a card only
 	// invalidates its incident edges; pan and zoom still affect every line.
 	function projectEdge(edge: GraphEdge, offset: number) {
@@ -254,10 +254,13 @@
 			const x2 = panX + (to.x + (to.w || NODE_W) / 2) * zoom;
 			const y2 = panY + (to.y + (to.h || NODE_H) / 2) * zoom;
 			const length = offset ? Math.hypot(x2 - x1, y2 - y1) : 0;
-			if (length < 1) return { ...edge, x1, y1, x2, y2 };
+			// Labels stay horizontal even on a vertical line. Space their
+			// baselines by the full offset, not just its vertical component.
+			const labelY = (y1 + y2) / 2 + (x2 > x1 || (x1 === x2 && y2 > y1) ? offset : -offset);
+			if (length < 1) return { ...edge, x1, y1, x2, y2, labelY };
 			const dx = (y1 - y2) / length * offset;
 			const dy = (x2 - x1) / length * offset;
-			return { ...edge, x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy };
+			return { ...edge, labelY, x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy };
 		});
 		return () => geometry;
 	}
@@ -756,7 +759,6 @@
 						: '2 5'
 					: (edge.dasharray ?? undefined)}
 			{@const mx = (edge.x1 + edge.x2) / 2}
-			{@const my = (edge.y1 + edge.y2) / 2}
 			<line
 				data-graph-edge={edge.id}
 				x1={edge.x1}
@@ -794,7 +796,7 @@
 			{#if showEdgeLabels && !isMystery && !isGhost}
 				<text
 					x={mx}
-					y={my - 5}
+					y={edge.labelY - 5}
 					fill="var(--color-text)"
 						stroke="var(--color-desktop)" stroke-width="5" paint-order="stroke" stroke-linejoin="round"
 						font-size="13" font-weight="550" text-anchor="middle" pointer-events="none"

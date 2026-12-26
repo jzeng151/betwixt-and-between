@@ -68,6 +68,22 @@ function renderCanvas(
 }
 
 describe('GraphCanvas edge click gate', () => {
+	it.each([[200, 0], [0, 200], [150, 200]])('leaves space for both opposite labels at (%i, %i)', async (x, y) => {
+		const { container } = render(GraphCanvas, { props: {
+			nodes, dimmedNodes: new Set<string>(),
+			initialPositions: { ...initialPositions, effect: { ...initialPositions.effect, x, y } },
+			edges: [
+				{ id: 'a', fromId: 'cause', toId: 'effect', label: 'Knows', color: '#888', dimmed: false },
+				{ id: 'b', fromId: 'effect', toId: 'cause', label: 'Suspects', color: '#888', dimmed: false }
+			]
+		} });
+		await tick();
+		const labels = Array.from(container.querySelectorAll('svg text'));
+		expect(labels.map(el => el.textContent)).toEqual(['Knows', 'Suspects']);
+		const [a, b] = labels.map(el => Number(el.getAttribute('y')));
+		expect(Math.abs(a - b)).toBeGreaterThanOrEqual(18); // 13px type plus the 5px outline
+	});
+
 	it('separates opposite links and keeps each hit area on its own line', async () => {
 		const { container } = renderCanvas(vi.fn());
 		await tick();
