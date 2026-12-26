@@ -660,6 +660,80 @@ it.each(['Wiki first', 'popout first'].flatMap(order => ['Retry', 'Cancel', 'clo
 	}
 );
 
+it.each(['minimize', 'Done and Edit', 'switch entries'])('the remounted popout owns its failed draft after %s', async action => {
+	const dave = await (await POST(event({ type: 'Character', name: 'Dave' }))).json();
+	await entities.load();
+	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+	await fireEvent.click(wiki.getByText('Edit'));
+	const popout = open();
+	offline();
+	await type(popout.getByLabelText('Motivation'), 'Island draft');
+	await popout.findByText('Retry');
+	await entities.refreshAfterMutation();
+	if (action === 'minimize') {
+		await popout.rerender({ entityId: id, minimized: true });
+		expect(popout.queryByLabelText('Motivation')).toBeNull();
+		await popout.rerender({ entityId: id, minimized: false });
+	} else if (action === 'Done and Edit') {
+		await fireEvent.click(popout.getByText('Done'));
+		await fireEvent.click(await popout.findByText('Edit'));
+	} else {
+		await popout.rerender({ entityId: dave.id });
+		expect(popout.getByLabelText('Motivation')).toHaveValue('');
+		await popout.rerender({ entityId: id });
+	}
+	expect(popout.getByLabelText('Motivation')).toHaveValue('Island draft');
+	const affiliation = wiki.getByPlaceholderText('Affiliation');
+	await fireEvent.input(affiliation, { target: { value: 'Rebels' } });
+	await fireEvent.keyDown(affiliation, { key: 'Escape' });
+	await wiki.findByText('Edit');
+	expect(popout.getByLabelText('Motivation')).toHaveValue('Island draft');
+	expect(popout.getByText('Retry')).toBeVisible();
+	expect(requireSavedEntryDrafts).toThrow(/Cass.*motivation/);
+	await fireEvent.click(popout.getByText('Cancel'));
+	await popout.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect(patch).toHaveBeenCalledOnce();
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
+});
+
+it.each(['lost before storing', 'lost after storing'].flatMap(loss => ['during', 'after'].map(blur => ({ loss, blur }))))(
+	'second Cancel restores Home when Second was $loss and Later blurs $blur the read', async ({ loss, blur }) => {
+		const view = await firstEdit();
+		const input = view.getByLabelText('Motivation');
+		failUndo(loss).release();
+		await type(input, 'Second');
+		await view.findByText('Retry');
+		await entities.refreshAfterMutation();
+		const prior = loss === 'lost before storing' ? 'First' : 'Second';
+		expect((await saved()).data.motivation).toBe(prior);
+		const resume = Promise.withResolvers<void>();
+		const refresh = entities.refreshAfterMutation;
+		const check = vi.spyOn(entities, 'refreshAfterMutation').mockImplementationOnce(async () => {
+			await refresh();
+			await resume.promise;
+		});
+		try {
+			await fireEvent.click(view.getByText('Cancel'));
+			expect(check).toHaveBeenCalledOnce();
+			await fireEvent.input(input, { target: { value: 'Later' } });
+			if (blur === 'during') await fireEvent.blur(input);
+			resume.resolve();
+			await flushPendingWrites();
+			if (blur === 'after') await fireEvent.blur(input);
+			await flushPendingWrites();
+		} finally {
+			resume.resolve();
+			check.mockRestore();
+		}
+		expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: prior } } });
+		expect((await saved()).data.motivation).toBe('Later');
+		await fireEvent.click(view.getByText('Cancel'));
+		await view.findByText('Edit');
+		expect((await saved()).data.motivation).toBe('Home');
+	}
+);
+
 async function failedCancel(reason: string) {
 	const view = await firstEdit();
 	failUndo(reason).release();
