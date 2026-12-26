@@ -178,6 +178,41 @@ it('a form opened before a refusal can discard it without discarding later typin
 	expect((await saved()).data.motivation).toBe('Home');
 });
 
+it('Cancel keeps typing started while the refresh is still pending', async () => {
+	const form = entityForm(entities, id);
+	form.edit('role', 'Scout');
+	await form.save();
+	form.edit('motivation', 'Before Cancel');
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	beforeRead.mockImplementationOnce(() => { started.resolve(); return release.promise; });
+	const cancelling = form.cancel();
+	await started.promise;
+	form.edit('motivation', 'After Cancel');
+	release.resolve();
+	await cancelling;
+	expect((await saved()).data).toEqual(initial);
+	expect(form.field('motivation').value).toBe('After Cancel');
+	await form.save();
+	expect((await saved()).data.motivation).toBe('After Cancel');
+});
+
+it('Cancel cannot roll back a later save made during its refresh', async () => {
+	const form = entityForm(entities, id);
+	form.edit('role', 'Scout');
+	await form.save();
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	beforeRead.mockImplementationOnce(() => { started.resolve(); return release.promise; });
+	const cancelling = form.cancel();
+	await started.promise;
+	form.edit('role', 'After Cancel');
+	await form.save();
+	release.resolve();
+	await cancelling;
+	expect((await saved()).data.role).toBe('After Cancel');
+});
+
 it('a failed Cancel refresh keeps both texts until Cancel succeeds', async () => {
 	const form = entityForm(entities, id);
 	form.edit('role', 'Scout');
