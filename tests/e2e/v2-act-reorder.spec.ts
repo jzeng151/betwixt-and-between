@@ -156,6 +156,10 @@ test.describe('V2 Act drag-reorder (D18 / 12A)', () => {
 		});
 
 		const grip = headerC.locator('.act-grip');
+		const reads = new Set<string>();
+		page.on('response', response => {
+			if (response.ok() && response.request().method() === 'GET') reads.add(new URL(response.url()).pathname);
+		});
 		try {
 			await expect(grip).toHaveAttribute('aria-valuenow', '1');
 		} finally {
@@ -169,7 +173,8 @@ test.describe('V2 Act drag-reorder (D18 / 12A)', () => {
 			return box.top >= timeline.top && box.bottom <= timeline.bottom &&
 				box.left >= timeline.left && box.right <= timeline.right;
 		})).toBe(true);
-		await expect(alert).toHaveText('Could not move the act. Check the order and try again.');
+		await expect(alert).toHaveText("Couldn't confirm the move. Check the order.");
+		expect([...reads]).toEqual(expect.arrayContaining(['/api/entities', '/api/intervals']));
 		await win.getByRole('button', { name: 'Dismiss', exact: true }).click();
 		await expect(alert).toHaveCount(0);
 		await expect(grip).toHaveAttribute('aria-valuenow', '3');
