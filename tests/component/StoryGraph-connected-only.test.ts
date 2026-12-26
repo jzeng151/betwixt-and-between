@@ -9,7 +9,7 @@ import { boardImport } from '$lib/features/whiteboard/send-to-board.js';
 import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
-import { flushPendingWrites } from '$lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { drainPendingCommit } from '$lib/util/pending-commit.js';
 
 // jsdom has no canvas color conversion; keep the real capture and caption.
@@ -333,4 +333,49 @@ it('shows a refused batch in the graph and saves the next move', async () => {
 	expect(positions).toMatchObject([{ entityId: 'Ivo', x: Math.round(parseFloat(button(/Open Ivo/).parentElement!.style.left)) }]);
 	expect(warning).toMatch(/save graph positions/i);
 	expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it.each(['refused', 'stalled', 'saved'])('keeps manual moves around a %s Story Graph layout', async outcome => {
+	const card = button(/Open Ivo/);
+	const move = () => fireEvent.keyDown(card, { key: 'ArrowRight' });
+	const left = () => Math.round(parseFloat(card.parentElement!.style.left));
+	const before = left();
+	const other = button(/Open Nell/).parentElement!;
+	const original = other.style.left;
+	const { bodies, release } = holdFirstWrite('/api/canvas-positions', 'PUT');
+	const respond = fetch;
+	const batch = vi.fn();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/canvas-positions' && init?.method === 'PUT' && JSON.parse(String(init.body)).length > 1) {
+			batch();
+			if (outcome === 'refused') return new Response('Rejected', { status: 400 });
+			if (outcome === 'stalled') return new Promise<Response>(() => {});
+		}
+		return respond(url, init);
+	});
+	await fireEvent.click(button('Toggle layout settings'));
+	vi.useFakeTimers();
+	try {
+		await move();
+		await vi.advanceTimersByTimeAsync(outcome === 'saved' ? 640 : 160);
+		await fireEvent.click(button('Apply layout'));
+		if (outcome === 'saved') await move();
+		release();
+		await vi.waitFor(() => expect(batch).toHaveBeenCalledOnce());
+		if (outcome === 'stalled') {
+			await move();
+			await vi.advanceTimersByTimeAsync(30_000);
+		}
+		await drainPendingCommit(true);
+		const expected = before + (outcome === 'refused' ? 8 : 16);
+		expect(bodies[0]).toMatchObject([{ entityId: 'Ivo', x: before + 8 }]);
+		expect(positions.filter(row => row.entityId === 'Ivo').at(-1)).toMatchObject({ x: expected });
+		expect(left()).toBe(expected);
+		if (outcome !== 'saved') expect(other.style.left).toBe(original);
+		else expect(other.style.left).not.toBe(original);
+	} finally {
+		release();
+		failedWrites.set([]);
+		vi.useRealTimers();
+	}
 });

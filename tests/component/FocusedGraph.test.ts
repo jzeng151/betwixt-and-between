@@ -412,3 +412,58 @@ it('warns on timeout without forgiving an earlier refusal of this card', async (
 	expect(remaining).toEqual(refusal);
 	expect(warning).toBe("Couldn't save the last card positions. Move a card to try again.");
 });
+
+it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves around a %s layout, including after reopen', async outcome => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	const { sent, stored, release } = holdFirstMove(windowId);
+	const respond = fetch;
+	const posted: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.endsWith('/batch') && init?.method === 'POST') {
+			const rows = JSON.parse(String(init.body));
+			posted.push(...rows.map((r: { entityId: string }) => r.entityId));
+			if (outcome === 'refused') return new Response('Refused', { status: 400 });
+			if (outcome.includes('stalled')) return new Promise<Response>(() => {});
+			Object.assign(stored, rows.find((r: { entityId: string }) => r.entityId === 'A'));
+		}
+		return respond(url, init);
+	});
+	const view = render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	const button = (name: string | RegExp) => screen.getByRole('button', { name });
+	const other = button(/Open B/).parentElement!;
+	const before = other.style.left;
+	const move = () => fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await fireEvent.click(button('Toggle layout settings'));
+	vi.useFakeTimers();
+	await move();
+	await vi.advanceTimersByTimeAsync(outcome === 'saved' ? 640 : 160);
+	await fireEvent.click(button('Apply layout'));
+	if (outcome === 'saved') {
+		await move();
+		await vi.advanceTimersByTimeAsync(100);
+	}
+	release();
+	await vi.waitFor(() => expect(posted).toContain('B'));
+	if (outcome === 'moved while stalled') await move();
+	if (outcome.includes('stalled')) await vi.advanceTimersByTimeAsync(30_000);
+	await drainPendingCommit(true);
+	const left = card.parentElement!.style.left;
+	const otherLeft = other.style.left;
+	const warning = screen.queryByRole('alert')?.textContent;
+	if (outcome === 'refused') failedWrites.set([]); // Discard the reported failure in Account.
+	windowStore.minimize(windowId);
+	view.unmount();
+	windowStore.focus(windowId);
+	render(FocusedGraph, { windowId });
+	await vi.advanceTimersByTimeAsync(0);
+	const expected = outcome === 'saved' || outcome === 'moved while stalled' ? 336 : 328;
+	expect(stored.x).toBe(expected);
+	expect(sent).toEqual(expected === 336 ? [328, 336] : [328]);
+	expect(left).toBe(`${expected}px`);
+	expect(button(/Open A/).parentElement!.style.left).toBe(left);
+	if (outcome !== 'saved') {
+		expect(otherLeft).toBe(before);
+		expect(warning).toMatch(/save/i);
+	} else expect(otherLeft).not.toBe(before);
+});

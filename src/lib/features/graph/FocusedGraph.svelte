@@ -385,7 +385,9 @@
       }
     };
   });
+  const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    lastMove.set(id, p);
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
     currentPositions = { ...currentPositions, [id]: p };
     const existing = saveTimers.get(id);
@@ -469,14 +471,10 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    flushMoves();
+    const atClick = new Map(lastMove);
     layoutQueueDepth++;
     return queuePositions(windowId, async () => {
-      // Hoist snapshots so the catch can roll back. Hoist applied-flag so we
-      // don't restore on early-return paths (newPositions.length === 0).
-      const positionsBefore = currentPositions;
-      const initialBefore = initialPositions;
-      let optimisticApplied = false;
-
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
         const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
@@ -507,32 +505,6 @@
         });
 
         if (newPositions.length === 0) return;
-        // The layout replaces earlier drags, but not a later move during the POST.
-        for (const { id } of newPositions) {
-          clearTimeout(saveTimers.get(id)?.timer);
-          saveTimers.delete(id);
-        }
-
-        // Apply to local mirror so the UI updates immediately.
-        const updates: Record<string, NodePosition> = {};
-        for (const np of newPositions) {
-          updates[np.id] = {
-            x: np.x,
-            y: np.y,
-            w: NODE_W,
-            h: NODE_H
-          };
-        }
-        currentPositions = { ...currentPositions, ...updates };
-        initialPositions = { ...initialPositions, ...updates };
-        // Push the new positions THROUGH GraphCanvas so the visible nodes
-        // animate to their new spots immediately (rather than appearing
-        // only after a window remount). canvas.reseed() merges into
-        // GraphCanvas's internal nodePos and re-fits.
-        canvas?.reseed(updates);
-        optimisticApplied = true;
-
-        // Atomic batch write via A3.
         const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -547,14 +519,17 @@
             }))
           )
         }, `${windowId}:layout`);
-        if (!res) throw new Error('Layout save timed out');
-      } catch (err) {
-        if (optimisticApplied) {
-          currentPositions = positionsBefore;
-          initialPositions = initialBefore;
-          canvas?.reseed(positionsBefore);
+        if (!res) return;
+        // Show only saved positions, never over a move made since Apply.
+        const updates: Record<string, NodePosition> = {};
+        for (const { id, x, y } of newPositions) {
+          if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
         }
-        console.warn('FocusedGraph: layout-by-type failed, rolled back', err);
+        currentPositions = { ...currentPositions, ...updates };
+        initialPositions = { ...initialPositions, ...updates };
+        canvas?.reseed(updates);
+      } catch (err) {
+        console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {
         layoutQueueDepth--;
       }

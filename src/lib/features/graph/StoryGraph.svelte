@@ -291,29 +291,35 @@
   const pendingMoves = new Map<string, NodePosition>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function savePositions(entries: [string, NodePosition][]) {
+  async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
-      const rows = entries.slice(i, i + MAX_POSITION_BATCH).map(([entityId, p]) => ({
+      const batch = entries.slice(i, i + MAX_POSITION_BATCH);
+      const rows = batch.map(([entityId, p]) => ({
         entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
       // Equal-sized batches may describe different cards. Only a save of
       // the same set can clear a previous failure in Account.
-      await positionRequest('/api/canvas-positions', {
+      const saved = await positionRequest('/api/canvas-positions', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
-      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`).catch(() => {});
+      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`).catch(() => null);
+      if (saved && atClick) {
+        // Only this batch was confirmed. A newer drag still owns its card.
+        const updates = Object.fromEntries(batch.filter(([id]) => lastMove.get(id) === atClick.get(id)));
+        initialPositions = { ...initialPositions, ...updates };
+        canvas?.reseed(updates);
+      }
     }
   }
 
   function flushMoves() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
-    return queuePositions('story', async () => {
-      const moves = [...pendingMoves];
-      pendingMoves.clear();
-      await savePositions(moves);
-    });
+    if (!pendingMoves.size) return;
+    const moves = [...pendingMoves];
+    pendingMoves.clear();
+    return queuePositions('story', () => savePositions(moves));
   }
 
   onMount(() => {
@@ -323,7 +329,9 @@
       void flushMoves();
     };
   });
+  const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
@@ -338,6 +346,8 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    flushMoves();
+    const atClick = new Map(lastMove);
     // Each Apply owns its node list and order, even while a prior layout saves.
     const requestedNodes = graphNodes;
     const requestedOrder = [...typeOrder];
@@ -377,23 +387,7 @@
         });
         shiftClearOfOccupied(newPositions, occupied);
 
-        // Apply locally: update initialPositions + push through canvas
-        // so visible nodes animate to new spots.
-        const updates: Record<string, NodePosition> = {};
-        for (const np of newPositions) {
-          updates[np.id] = {
-            x: np.x,
-            y: np.y,
-            w: NODE_W,
-            h: NODE_H
-          };
-        }
-        initialPositions = { ...initialPositions, ...updates };
-        canvas?.reseed(updates);
-
-        // A layout supersedes older drags only for the cards it moved.
-        for (const id of movingIds) pendingMoves.delete(id);
-        await savePositions(Object.entries(updates));
+        await savePositions(newPositions.map(({ id, x, y }) => [id, { x, y, w: NODE_W, h: NODE_H }]), atClick);
       } catch (err) {
         console.warn('[StoryGraph] layoutByType failed', err);
       } finally {
