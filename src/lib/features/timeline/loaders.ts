@@ -23,28 +23,29 @@ type SavedChange =
 const pending = writable<SavedChange[]>([]);
 export const savedChanges = { subscribe: pending.subscribe };
 
+let stopWatching: (() => void) | undefined;
+function retire(saved: SavedChange[]) {
+	if (!saved.length) return;
+	pending.update(changes => changes.filter(edit => !saved.includes(edit)));
+	if (!get(pending).length) {
+		stopWatching?.();
+		stopWatching = undefined;
+	}
+}
+
 // Follow reads started by any window, including Story Player.
 export function showSavedChange(change: SavedChange) {
-	if (!get(pending).length) {
-		let readCount = 0;
-		let before = get(entities);
-		const stopStatus = entityLoadStatus.subscribe((status) => {
-			readCount = status === 'loading' ? get(pending).length : 0;
-			if (readCount) before = get(entities);
-		});
-		// A full entity list is published before related reads (such as links)
-		// report their own failures. Do not wait for the combined ready status.
-		const stopRows = entities.subscribe((rows) => {
-			if (!readCount) return;
-			// Optimistic edits to an unrelated row reuse the original objects.
-			const ids = new Set(get(pending).slice(0, readCount).map((edit) => edit.id));
-			if (rows.some(row => ids.has(row.id) && before.includes(row))) return;
-			pending.update((changes) => changes.slice(readCount));
-			readCount = 0;
-			if (!get(pending).length) {
-				stopStatus();
-				stopRows();
-			}
+	if (!stopWatching) {
+		stopWatching = entityLoadStatus.subscribe((status) => {
+			const saved = get(pending);
+			if (status !== 'loading' || !saved.length) return;
+			// The store announces loading just before it installs its shared promise.
+			// Join that read, not row notifications (also sent for optimistic edits)
+			// or the combined ready status (also reflects failures loading links).
+			queueMicrotask(() => {
+				if (get(entityLoadStatus) !== 'loading') return;
+				void entities.load().then(() => retire(saved), () => {});
+			});
 		});
 	}
 	pending.update((changes) => [...changes, change]);
@@ -60,7 +61,10 @@ let refreshTail: Promise<void> = Promise.resolve();
 /** Reload entities + intervals in mutation order. */
 export function refreshTimelineStores(loadRanges = intervalsStore.load): Promise<void> {
 	const request = refreshTail.then(async () => {
-		const results = await Promise.allSettled([entities.refreshAfterMutation(), loadRanges()]);
+		// A replacement read can start while the status is already loading.
+		const saved = get(pending);
+		const snapshot = entities.refreshAfterMutation().then(() => retire(saved));
+		const results = await Promise.allSettled([snapshot, loadRanges()]);
 		const failure = results.find((result) => result.status === 'rejected');
 		if (failure?.status === 'rejected') throw failure.reason;
 	});

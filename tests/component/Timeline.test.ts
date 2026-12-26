@@ -138,6 +138,40 @@ it('shows the saved act order before the read finishes and retries only the read
 	expect(writes).toEqual(['/api/entities/a']);
 });
 
+it('keeps the saved order for drops when Setup is renamed during a failed entity read', async () => {
+	const view = await openTimeline();
+	let rejectRead!: (error: Error) => void;
+	const read = new Promise<Response>((_, reject) => { rejectRead = reject; });
+	const readEntities = vi.fn(() => read);
+	let finishRename!: (response: Response) => void;
+	const rename = new Promise<Response>(resolve => { finishRename = resolve; });
+	const drops: string[] = [];
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') return JSON.parse(options.body).name
+			? rename : Response.json({ ...entries[0], position: 1 });
+		if (url === '/api/entities') return readEntities();
+		if (options?.method === 'POST') {
+			drops.push(JSON.parse(options.body).startActId);
+			return Response.json({ ...ranges[1], id: 'new', startActId: 'b', endActId: 'b' });
+		}
+		return Response.json([{ ...ranges[0], startPosition: 1, endPosition: 2 }]);
+	}));
+	await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Setup/ }), { key: 'ArrowRight' });
+	await waitFor(() => expect(readEntities).toHaveBeenCalledOnce());
+	const saving = entities.updateEntity('a', { name: 'Renamed' });
+	await view.findByRole('button', { name: 'Renamed' });
+	rejectRead(new Error('Offline'));
+	await view.findByRole('alert');
+	const order = actNames(view.container);
+	const drop = Object.assign(new MouseEvent('drop', { clientX: 10, bubbles: true }), {
+		dataTransfer: { types: ['application/x-betwixt-v2-entity'], getData: () => 'town' }
+	});
+	await fireEvent(view.getByRole('region', { name: 'Timeline track' }), drop);
+	finishRename(Response.json({ ...entries[0], name: 'Renamed', position: 1 }));
+	await saving;
+	expect({ order, drops }).toEqual({ order: ['Return', 'Renamed'], drops: ['b'] });
+});
+
 it('keeps a confirmed cross-act scene move if the entity read fails', async () => {
 	const view = await openTimeline();
 	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
@@ -308,7 +342,11 @@ it('uses the newer list in both windows when Story Player reloads after a failed
 	await view.findByRole('alert');
 	expect(actNames(view.container)).toEqual(['Return', 'Setup']);
 	playhead.scrubTo(1);
+	const load = vi.spyOn(entities, 'load');
 	const player = render(PlayerDock, { props: { winId: 'player', pinned: false } });
+	// Check both windows when the Player's shared read completes, not halfway through publication.
+	await load.mock.results[0].value;
+	expect(reads).toBe(2);
 	await waitFor(() => expect(actNames(view.container)).toHaveLength(3));
 	expect(actNames(view.container)).toEqual(['Prologue', 'Return', 'Setup']);
 	expect(player.container.querySelector('.player-label')).toHaveTextContent('Return');
