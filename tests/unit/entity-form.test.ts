@@ -17,9 +17,13 @@ beforeEach(async () => {
 	answer.mockReset().mockResolvedValue(true);
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method !== 'PATCH') return Response.json(url === '/api/entities' ? [row()] : row());
-		const { data } = JSON.parse(String(init.body));
+		const { data, expected } = JSON.parse(String(init.body));
 		changes.push(data);
 		if (!await answer()) return new Response(null, { status: 422 });
+		if (expected?.data && Object.keys(expected.data).some(k =>
+			(saved[k] ?? '') !== (expected.data[k] ?? '') && (saved[k] ?? '') !== (data[k] ?? ''))) {
+			return Response.json(row(), { status: 409 });
+		}
 		saved = data;
 		return Response.json(row());
 	});
@@ -218,4 +222,47 @@ it('form Cancel keeps an outside version observed during a pending save instead 
 	expect(form.field('motivation').conflict?.saved).toBe('Theirs');
 	expect.soft(await form.cancel()).toMatch(/changed elsewhere/);
 	expect(saved.motivation).toBe('Theirs');
+});
+
+it('a reopened form can deliberately discard the failed draft it inherited', async () => {
+	const first = open();
+	answer.mockResolvedValueOnce(false);
+	first.edit('motivation', 'Unsent');
+	await first.save();
+	const reopened = open();
+	expect(reopened.field('motivation').failed).toBe(true);
+	await reopened.cancel();
+	expect(first.field('motivation').draft).toBeUndefined();
+	await flushPendingWrites();
+	expect(saved).toEqual(initial);
+});
+
+it.each(['headers', 'response body'])('keeps a save with stalled %s retryable after 30 seconds', async stage => {
+	vi.useFakeTimers();
+	const pending = Promise.withResolvers<Response>();
+	const started = Promise.withResolvers<void>();
+	const online = fetch;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (!init?.method) return online(url, init);
+		if (stage === 'headers') { started.resolve(); return pending.promise; }
+		const response = Response.json(row());
+		response.json = () => { started.resolve(); return pending.promise; };
+		return Promise.resolve(response);
+	});
+	const form = open();
+	form.edit('motivation', 'Unanswered');
+	const done = form.save();
+	try {
+		await started.promise;
+		await vi.advanceTimersByTimeAsync(29999);
+		expect(form.field('motivation').failed).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(form.field('motivation').failed).toBe(true);
+		expect(form.field('motivation').value).toBe('Unanswered');
+		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	} finally {
+		pending.reject(new Error('Disconnected'));
+		await done;
+		vi.useRealTimers();
+	}
 });

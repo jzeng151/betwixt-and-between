@@ -240,6 +240,7 @@ function createEntityStore() {
 	 * `parentId` and `position` (D19/Issue 13A). Optimistic update applies
 	 * all fields immediately; rollback via load() on !res.ok.
 	 */
+	type Expected = { name?: string; data?: Record<string, string | null> };
 	async function updateEntity(
 		id: string,
 		patch: {
@@ -249,7 +250,8 @@ function createEntityStore() {
 			position?: number;
 		},
 		retryKey?: string,
-		dataKeys?: readonly string[]
+		dataKeys?: readonly string[],
+		expected?: Expected | Promise<Expected>
 	): Promise<Entity> {
 		const finish = list.begin(id);
 		const optimistic: Partial<Entity> = {
@@ -261,25 +263,42 @@ function createEntityStore() {
 		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic, dataKeys);
 		update((all) => all.map((row) => row.id === id ? { ...row, ...edit.optimistic } : row));
 
+		let conflict = false;
+		const controller = expected && new AbortController();
+		let timer: ReturnType<typeof setTimeout>;
 		const run = enqueue(id, async () => {
-			const res = await storyFetch(`/api/entities/${id}`, {
+			const base = expected && await expected;
+			const body = { ...edit.body(), expected: base };
+			const request = storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(edit.body())
-			}, { retryKey, fields: edit.fields });
-			if (!res.ok) throw new Error(await res.text());
-			return (await res.json()) as Entity;
+				body: JSON.stringify(body), signal: controller?.signal
+			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
+				conflict = !!expected && res.status === 409;
+				if (!res.ok && !conflict) throw new Error(await res.text());
+				return (await res.json()) as Entity;
+			});
+			// Text editors track the whole save per field, not just receipt of headers.
+			if (!controller) return request;
+			return Promise.race([request, new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error('Saving took too long. Retry your edit in Wiki.'));
+					controller.abort();
+				}, 30_000);
+			})]);
 		});
 
 		let updated: Entity | undefined;
 		try {
 			updated = await run;
 			if (updated.type === 'Note') notesStore.invalidateEntries();
+			if (conflict) throw Object.assign(new Error('This entry changed elsewhere.'), { current: updated });
 		} finally {
+			clearTimeout(timer!);
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
 			const recovery = finish(!updated && !edit.queued());
-			if (!updated) await recovery;
+			if (!updated && !controller?.signal.aborted) await recovery;
 		}
 		// A structural edit recomputes bars and scene-anchored links even
 		// when the writer immediately follows it with a rename.

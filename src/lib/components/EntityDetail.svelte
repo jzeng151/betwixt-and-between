@@ -352,7 +352,7 @@
 				{/if}
 			</div>
 			{#if title?.conflict}
-				<p role="alert">This title changed elsewhere. {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
+				<p role="alert">This title {title.conflict.changed ? 'changed again. Review the new saved title.' : 'changed elsewhere.'} {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
 				{#if mode === 'edit'}
 					<label>Saved text<input readonly value={title.conflict.saved} /></label>
 					<button type="button" onclick={title.conflict.useSaved}>Use saved text</button>

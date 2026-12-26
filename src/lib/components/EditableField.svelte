@@ -374,7 +374,7 @@
 
 	{#if editor.conflict}
 		<div class="field-error">
-			<p role="alert">This {entity?.type === 'Note' ? 'note' : 'entry'} changed elsewhere.
+			<p role="alert">This {entity?.type === 'Note' ? 'note' : 'entry'} {editor.conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'}
 				{readOnly ? 'Choose Edit to compare the texts.' : 'Compare the saved text with your draft and choose which to keep.'}</p>
 			{#if !readOnly}
 				<label>Saved text<textarea readonly value={editor.conflict.saved}></textarea></label>

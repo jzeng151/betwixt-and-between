@@ -55,7 +55,7 @@ it('drains the failed body to the original entry after switching to another entr
   await ui.rerender({ entityId: 'b', initialMode: 'view' });
   await drainPendingCommit(true);
   expect(patch).toHaveBeenCalledTimes(2);
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' } });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' }, expected: { data: { body: 'Mill' } } });
 });
 
 it('keeps a slow save out of the next entry and restores the failure on return', async () => {
@@ -75,7 +75,7 @@ it('keeps a slow save out of the next entry and restores the failure on return',
   expect(ui.body()).toHaveValue('Waterwheel');
   await fireEvent.click(await ui.retry());
   await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' } });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Waterwheel', synopsis: 'Upstream' }, expected: { data: { body: 'Mill' } } });
 });
 
 it('retains the second failed draft and retries its text after the first save succeeds', async () => {
@@ -97,7 +97,7 @@ it('retains the second failed draft and retries its text after the first save su
   expect.soft(ui.body()).toHaveValue('Second');
   await fireEvent.click(retry);
   await waitFor(() => expect(patch).toHaveBeenCalledTimes(3));
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Second', synopsis: 'Upstream' } });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Second', synopsis: 'Upstream' }, expected: { data: { body: 'First' } } });
 });
 
 it('restores failed text on remount and only offers Retry while editing', async () => {
@@ -187,7 +187,7 @@ it('keeps a focused title when the body save returns, then commits the trimmed r
   await fireEvent.keyDown(ui.title(), { key: 'Enter' });
   ui.title().blur();
   await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep' });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep', expected: { name: 'Alpha' } });
 });
 
 it('explains a failed rename after Done and retries the title only on its own entry', async () => {
@@ -206,7 +206,7 @@ it('explains a failed rename after Done and retries the title only on its own en
   expect(reopened.title()).toHaveValue('Alpha Keep');
   await fireEvent.click(await reopened.retry());
   await waitFor(() => expect(patch).toHaveBeenCalledTimes(2));
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep' });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { name: 'Alpha Keep', expected: { name: 'Alpha' } });
   await waitFor(() => expect(get(failedWrites)).toEqual([]));
   expect(reopened.queryByRole('alert')).toBeNull();
 });
@@ -233,7 +233,7 @@ it('isolates a new character from the saved editor with the same draftId', async
   await fireEvent.input(localTitle, { target: { value: 'Local only' } });
   expect.soft(savedTitle).toHaveValue('Mara North');
   await drainPendingCommit(true);
-  expect(patch).toHaveBeenCalledExactlyOnceWith(`/api/entities/${id}`, { name: 'Mara North' });
+  expect(patch).toHaveBeenCalledExactlyOnceWith(`/api/entities/${id}`, { name: 'Mara North', expected: { name: 'Mara' } });
   expect(localTitle).toHaveValue('Local only');
 });
 
@@ -258,7 +258,7 @@ it('keeps the failed value retryable when offline edits return to the optimistic
   vi.stubGlobal('fetch', online);
   await fireEvent.click(retry);
   await waitFor(() => expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', {
-    data: { body: 'New wheel', synopsis: 'Upstream' }
+    data: { body: 'New wheel', synopsis: 'Upstream' }, expected: { data: { body: 'Mill' } }
   }));
   await waitFor(() => expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true));
   expect(get(failedWrites)).toEqual([]);
@@ -377,7 +377,7 @@ it('Escape restores the saved value before a sibling field sends its data after 
   await type(synopsis, 'North');
   synopsis.blur();
   await drainPendingCommit(true);
-  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' } });
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' }, expected: { data: { synopsis: 'Upstream' } } });
 });
 
 it.each(['body', 'title'] as const)('keeps Retry for %s typed through a pending offline failure', async field => {
@@ -405,7 +405,8 @@ it.each(['body', 'title'] as const)('keeps Retry for %s typed through a pending 
   await fireEvent.click(retry);
   await flushPendingWrites();
   expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', field === 'title'
-    ? { name: 'Manuscript' } : { data: { ...alpha.data, body: 'Manuscript' } });
+    ? { name: 'Manuscript', expected: { name: 'Alpha' } }
+    : { data: { ...alpha.data, body: 'Manuscript' }, expected: { data: { body: 'Mill' } } });
   expect(get(failedWrites)).toHaveLength(0);
 });
 
@@ -466,7 +467,7 @@ it('lets the writer resolve an attached Note conflict from Wiki after deleting i
   patch.mockResolvedValueOnce(Response.json({ ...note, data: { body: 'First' } }));
   await fireEvent.click(wiki.getByRole('button', { name: 'Save my draft' }));
   await flushPendingWrites();
-  expect(patch).toHaveBeenLastCalledWith('/api/notes/entries/n', { body: 'First', expectedBody: 'Second' });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/n', { data: { body: 'First' }, expected: { data: { body: 'Second' } } });
   expect(get(entities).find(row => row.id === note.id)?.data.body).toBe('First');
   await drainPendingCommit(true);
 });
@@ -475,7 +476,7 @@ it('keeps both texts on a note precondition conflict and never drains over the s
   patch.mockResolvedValueOnce(Response.json({ ...note, data: { body: 'Second' } }, { status: 409 }));
   const ui = await attachedNote();
   await waitFor(() => expect(patch).toHaveBeenCalledOnce());
-  expect.soft(patch).toHaveBeenCalledWith('/api/notes/entries/n', { body: 'First', expectedBody: 'Original' });
+  expect.soft(patch).toHaveBeenCalledWith('/api/entities/n', { data: { body: 'First' }, expected: { data: { body: 'Original' } } });
   expect(await ui.findByLabelText('Saved text')).toHaveValue('Second');
   expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('First');
   await expect(drainPendingCommit(true)).rejects.toThrow(/changed elsewhere/);
@@ -586,7 +587,7 @@ it('clearing a pending title waits for the valid rename and retains it on refusa
   await expect(switching).rejects.toThrow();
   await ui.retry();
   expect(ui.title()).toHaveValue('First');
-  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { name: 'First' });
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/a', { name: 'First', expected: { name: 'Alpha' } });
 });
 
 it('reports a different saved title received while two renames are queued', async () => {
@@ -601,6 +602,7 @@ it('reports a different saved title received while two renames are queued', asyn
   expect(get(entities)[0].name).toBe('Second');
   await entities.applyNoteMutation({ saved: { ...get(entities)[0], name: 'Elsewhere' } });
   const switching = drainPendingCommit(true);
+  patch.mockResolvedValueOnce(Response.json({ ...alpha, name: 'Elsewhere' }, { status: 409 }));
   first.resolve(Response.json({ ...alpha, name: 'First' }));
   await expect(switching).rejects.toThrow(/changed elsewhere/);
   expect(ui.title()).toHaveValue('Second');
@@ -659,7 +661,7 @@ it.each([false, true])('Escape after a refusal never sends the cancelled body wi
   synopsis.blur();
   rename.resolve(Response.json(renamed));
   await drainPendingCommit(true);
-  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' } });
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' }, expected: { data: { synopsis: 'Upstream' } } });
 });
 
 it.each([true, ' TrU\t', ' Y ', 'ye', 'on', 1])('saves a note folder body as an entity (isFolder: %s)', async isFolder => {
@@ -675,7 +677,7 @@ it.each([true, ' TrU\t', ' Y ', 'ye', 'on', 1])('saves a note folder body as an 
   await type(body, 'Folder notes');
   body.blur();
   await flushPendingWrites().catch(() => {});
-  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/n', { data: { body: 'Folder notes', isFolder } });
+  expect(patch).toHaveBeenCalledExactlyOnceWith('/api/entities/n', { data: { body: 'Folder notes', isFolder }, expected: { data: { body: 'Original' } } });
   expect(get(entities)[0].data.body).toBe('Folder notes');
   expect(ui.queryByRole('button', { name: 'Retry' })).toBeNull();
 });
@@ -708,6 +710,7 @@ it('updates a comparison when Notes saves again before Use saved text', async ()
   const saved = { ...get(entities).find(e => e.id === 'n')!, data: { body: 'Third' } };
   await entities.applyNoteMutation({ saved });
   await waitFor(() => expect(ui.getByLabelText('Saved text')).toHaveValue('Third'));
+  expect(ui.getByRole('alert')).toHaveTextContent(/changed again/i);
   await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
   await drainPendingCommit(true);
   expect(ui.getByPlaceholderText('Write the note…')).toHaveValue('Third');
@@ -750,8 +753,7 @@ it('keeps both outside versions when a title and a body change underneath queued
   const ui = openAlpha();
   const first = Promise.withResolvers<Response>();
   const saved = { ...get(entities)[0], name: 'Their title', data: { ...alpha.data, body: 'Their body' } };
-  patch.mockReturnValueOnce(first.promise).mockImplementation(async (_, change) =>
-    Response.json({ ...entities.confirmed('a'), ...change }));
+  patch.mockReturnValueOnce(first.promise).mockImplementation(async () => Response.json(saved, { status: 409 }));
   await type(ui.title(), 'My title');
   await type(ui.body(), 'My body');
   ui.body().blur();
@@ -759,14 +761,16 @@ it('keeps both outside versions when a title and a body change underneath queued
   await entities.applyNoteMutation({ saved });
   expect(get(entities)[0]).toMatchObject({ name: 'My title', data: { body: 'My body' } });
   const switching = drainPendingCommit(true);
-  first.resolve(Response.json({ ...alpha, name: 'My title' }));
+  first.resolve(Response.json(saved, { status: 409 }));
   await expect(switching).rejects.toThrow(/changed elsewhere/);
   expect(ui.getAllByLabelText('Saved text').map(el => (el as HTMLInputElement).value))
     .toEqual(['Their title', 'Their body']);
   await fireEvent.click(ui.getAllByRole('button', { name: 'Use saved text' })[0]);
-  await flushPendingWrites();
+  await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+  expect(get(failedWrites)).toHaveLength(1);
   await fireEvent.click(ui.getByRole('button', { name: 'Use saved text' }));
   await drainPendingCommit(true);
+  await flushPendingWrites();
   expect(entities.confirmed('a')).toMatchObject(saved);
 });
 
