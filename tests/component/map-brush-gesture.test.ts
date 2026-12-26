@@ -70,6 +70,10 @@ describe.each([
 		await view.rerender(change === 'map' ? next : { active: false, activeMap: map });
 		expect(save).toHaveBeenCalledTimes(1);
 		expect(vi.mocked(save).mock.calls[0][0]).toBe('map-a');
+		if (Brush === GridBrush) {
+			const [, [chunk]] = vi.mocked(mapEventsStore.createCommand).mock.calls[0];
+			expect(chunk.payloadJsonb).toMatchObject({ cells: [{ x: 2, y: 2 }, { x: 6, y: 5 }] });
+		}
 		await view.rerender(next);
 		viewport.emit('pointerup', pointer);
 		expect(save).toHaveBeenCalledTimes(1);
