@@ -586,6 +586,29 @@ describe('entities.updateEntity', () => {
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
 	});
 
+	it.each([true, false])('clearing the last color preserves refreshed opacity (rename saved: %s)', async (saved) => {
+		const old = entity({ id: 'e1', name: 'Old', data: { style: { color: '#bad' } } });
+		const renamed = { ...old, name: 'New' };
+		const fresh = { ...(saved ? renamed : old), data: { style: { color: '#bad', opacity: 0.8 } } };
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(makeResponse([old])).mockReturnValueOnce(reply.promise)
+			.mockResolvedValueOnce(makeResponse([fresh]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...fresh, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		await entities.load();
+		const rename = entities.updateEntity('e1', { name: 'New' }).catch((error) => error);
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { interval: 1 });
+		const clear = entities.updateEntity('e1', { data: {} });
+		await entities.load();
+		const visible = get(entities)[0].data;
+		reply.resolve(saved ? makeResponse(renamed) : makeResponse('no', false, 503));
+		await Promise.all([rename, clear]);
+		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { style: { opacity: 0.8 } } });
+		expect(visible).toEqual({ style: { opacity: 0.8 } });
+	});
+
 	it('rebases a queued age edit without a refused role or superseded biography and style', async () => {
 		const initial = entity({ id: 'e1', name: 'Old', data: { biography: 'before', style: { color: 'red' } } });
 		const refreshed = { ...initial, data: { biography: 'after' } };

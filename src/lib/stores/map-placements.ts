@@ -25,9 +25,11 @@ function createPlacementsStore() {
 	// a quick locId → null → locId swap can't be resurrected by a stale fetch.
 	let loadToken = 0;
 	const pending = pendingRowEdits<MapPlacement>();
-	function install(data: MapPlacement[]) {
+	// Writes confirmed during a read win ties at millisecond precision.
+	let savedDuringLoad: Set<string> | null = null;
+	function install(data: MapPlacement[], saved?: Set<string>) {
 		const current = new Map(get(placements).map((row) => [row.id, row]));
-		placements.set(data.map((row) => pending.refresh(row, current.get(row.id))));
+		placements.set(data.map((row) => pending.refresh(row, current.get(row.id), !saved?.has(row.id))));
 	}
 	const enqueue = rowWriteQueue();
 	const removals = removalHistory();
@@ -37,6 +39,8 @@ function createPlacementsStore() {
 		placeableId?: string;
 		mapId?: string;
 	}): Promise<void> {
+		const saved = new Set<string>();
+		savedDuringLoad = saved;
 		const token = ++loadToken;
 		const params = new URLSearchParams();
 		if (filters?.locationId) params.set('locationId', filters.locationId);
@@ -48,7 +52,9 @@ function createPlacementsStore() {
 			if (!res.ok) throw new Error('Failed to load placements');
 			const data: MapPlacement[] = await res.json();
 			if (token !== loadToken) return;
-			install(data.filter((row) => !removed.has(row.id)));
+			install(data.filter((row) => !removed.has(row.id)), saved);
+		}).finally(() => {
+			if (savedDuringLoad === saved) savedDuringLoad = null;
 		});
 	}
 
@@ -87,6 +93,7 @@ function createPlacementsStore() {
 		let saved: MapPlacement | undefined;
 		try {
 			saved = await run;
+			savedDuringLoad?.add(id);
 			return saved;
 		} finally {
 			const visible = edit.finish(saved);

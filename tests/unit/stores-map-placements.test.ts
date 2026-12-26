@@ -91,6 +91,37 @@ describe('mapPlacements.update — optimistic', () => {
 		expect(row?.data).toEqual({}); // reverted to the pre-edit row
 	});
 
+	it('drops only the cleared color when a refresh supplies a new style key', async () => {
+		const old = placement({ id: 'p1', data: { style: { color: '#bad' } } });
+		const fresh = { ...old, data: { style: { color: '#bad', opacity: 0.8 } } };
+		mapPlacements.applyPrefetched([old]);
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(reply.promise).mockResolvedValueOnce(makeResponse([fresh]))
+			.mockImplementationOnce((_url: string, init: RequestInit) => Promise.resolve(
+				makeResponse({ ...fresh, ...JSON.parse(String(init.body)) })
+			));
+		globalThis.fetch = send;
+		const move = mapPlacements.update('p1', { x: 0.1 });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		const clear = mapPlacements.update('p1', { data: {} });
+		await mapPlacements.load();
+		reply.resolve(makeResponse({ ...old, x: 0.1 }));
+		await Promise.all([move, clear]);
+		expect(get(mapPlacements)[0].data).toEqual({ style: { opacity: 0.8 } });
+	});
+
+	it('keeps a move when an older read arrives with the same timestamp', async () => {
+		const old = get(mapPlacements)[0];
+		const moved = { ...old, x: 0.9 };
+		const read = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(read.promise).mockResolvedValueOnce(makeResponse(moved));
+		const loading = mapPlacements.load();
+		await mapPlacements.update('p1', { x: 0.9 });
+		read.resolve(makeResponse([old]));
+		await loading;
+		expect(get(mapPlacements)).toEqual([moved]);
+	});
+
 	it('rolls back to the refreshed placement when both edits fail', async () => {
 		const refreshed = placement({ id: 'p1', x: 0.6 });
 		mapPlacements.applyPrefetched([placement({ id: 'p1', x: 0.1 })]);

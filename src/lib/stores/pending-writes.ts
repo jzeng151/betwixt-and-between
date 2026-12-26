@@ -58,15 +58,21 @@ function dataEdit(before: Data, after: Data): (base: Data) => Data {
 	const changes = [...keys].filter((key) => before[key] !== after[key] &&
 		JSON.stringify(before[key]) !== JSON.stringify(after[key]));
 	// The style picker edits individual keys inside the override object.
-	const style = changes.includes('style') && after.style && typeof after.style === 'object'
-		? dataEdit((before.style ?? {}) as Data, after.style as Data) : null;
+	// Clearing the last setting omits `style`. That removes only the keys
+	// visible in the editor, not a setting introduced by a later refresh.
+	const style = changes.includes('style') && (after.style === undefined || typeof after.style === 'object')
+		? dataEdit((before.style ?? {}) as Data, (after.style ?? {}) as Data) : null;
 	const values = Object.fromEntries(changes.map((key) => [key, after[key]]));
 	return (base) => {
 		const result = { ...base, ...values };
 		for (const key of changes) {
 			if (!Object.hasOwn(after, key) || after[key] === undefined) delete result[key];
 		}
-		if (style) result.style = style((base.style ?? {}) as Data);
+		if (style) {
+			const next = style((base.style ?? {}) as Data);
+			if (Object.keys(next).length) result.style = next;
+			else delete result.style;
+		}
 		return result;
 	};
 }
@@ -76,10 +82,10 @@ function dataEdit(before: Data, after: Data): (base: Data) => Data {
 export function pendingRowEdits<T extends Versioned & { id: string; data: Data }>() {
 	type Edit = (base: T) => Partial<T>;
 	const rows = new Map<string, { saved: T; edits: Set<Edit> }>();
-	function refresh(row: T, previous?: T): T {
+	function refresh(row: T, previous?: T, preferIncoming = true): T {
 		const pending = rows.get(row.id);
-		if (!pending) return previous ? newerRow(previous, row) : row;
-		pending.saved = newerRow(pending.saved, row);
+		if (!pending) return previous ? newerRow(previous, row, preferIncoming) : row;
+		pending.saved = newerRow(pending.saved, row, preferIncoming);
 		let visible = pending.saved;
 		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };
 		return visible;
@@ -91,11 +97,20 @@ export function pendingRowEdits<T extends Versioned & { id: string; data: Data }
 		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data) : null;
 		const edit: Edit = (base) => data ? { ...patch, data: data(base.data ?? {}) } : patch;
 		pending.edits.add(edit);
+		let sent = pending.saved;
 		rows.set(id, pending);
 		return {
-			body: () => edit(pending.saved),
+			body: () => {
+				sent = pending.saved;
+				return edit(sent);
+			},
 			finish(saved?: T) {
 				pending.edits.delete(edit);
+				// A rename or move returns a copy of unrelated style settings.
+				// Keep any data refreshed since dispatch, applying only our keys.
+				if (saved && pending.saved !== sent) {
+					saved = { ...saved, data: data ? data(pending.saved.data) : pending.saved.data };
+				}
 				const result = refresh(saved ?? pending.saved);
 				if (!pending.edits.size) rows.delete(id);
 				return result;
