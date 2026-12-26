@@ -90,15 +90,12 @@ for (const edit of ['color only', 'uncheck scene']) {
 		const writes: string[] = [];
 		page.on('request', (req) => {
 			const path = new URL(req.url()).pathname;
-			if (path.startsWith('/api/intervals') && req.method() !== 'GET') writes.push(`${req.method()} ${path}`);
+			if ((path.startsWith('/api/intervals') || path === url) && req.method() !== 'GET') writes.push(`${req.method()} ${path}`);
 		});
 		if (edit === 'color only') await win.getByRole('dialog').getByLabel('Color #3b82f6').click();
 		else await check.uncheck();
-		const saved = page.waitForResponse((res) => res.url().includes(url) && res.request().method() === 'PATCH');
 		await win.getByRole('button', { name: 'Save Region' }).click();
-		const response = await saved;
-		expect(response.ok()).toBe(true);
-		if (edit === 'color only') expect(response.request().postDataJSON().color).toBe('#3b82f6');
+		if (edit === 'color only') await expect(win.getByText(/Region colors come from factions/)).toBeVisible();
 		await expect(check).toBeHidden();
 		expect(writes).toEqual(edit === 'color only' ? [] : [`DELETE /api/intervals/${range}`]);
 		const after = await rows();
@@ -126,6 +123,12 @@ test('clearing all scenes removes only the editable range', async ({ page, reque
 
 test('failed region edit keeps the draft and leaves the timeline alone', async ({ page, request }) => {
 	const { win, check, ids, range, whole, cross, url } = await openRegion(page, request);
+	const dialog = win.getByRole('dialog', { name: 'Edit Region' });
+	await dialog.getByRole('button', { name: 'New location' }).click();
+	await dialog.getByLabel('Name of new location').fill('Bay');
+	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+	await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText('Bay');
+	const bay = await dialog.getByRole('combobox').inputValue();
 	await page.route(`**${url}*`, (route) => route.fulfill({ status: 500 }), { times: 1 });
 	const second = win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox');
 	await second.check();
@@ -135,9 +138,10 @@ test('failed region edit keeps the draft and leaves the timeline alone', async (
 	expect(await ids()).toEqual([range, whole, cross]);
 	await win.getByRole('button', { name: 'Save Region' }).click();
 	await expect(check).toBeHidden();
-	const saved = await ids();
-	expect(saved).toHaveLength(4);
-	expect(saved).toEqual(expect.arrayContaining([range, whole, cross]));
+	expect(await ids()).toEqual([range, whole, cross]);
+	const stored = await (await request.get(url.split('/regions/')[0])).json();
+	expect(stored.regions).toMatchObject([{ locationId: bay }]);
+	expect(await (await request.get(`/api/intervals?entity_id=${bay}`)).json()).toMatchObject([{ entityId: bay }]);
 });
 
 test('retrying a split preserves both ends and the untouched ranges', async ({ page, request }) => {

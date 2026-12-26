@@ -210,7 +210,8 @@
 		historyError = '';
 		try {
 			const result = await mapEventsStore[action](mapId);
-			if (result === 'refreshed' && activeMapId === mapId) historyError = 'The map changed elsewhere. Check it, then undo again.';
+			if (result === 'refreshed' && activeMapId === mapId) historyError = canUndo
+				? 'The map changed elsewhere. Check it, then undo again.' : 'The map changed elsewhere.';
 		} catch {
 			if (!$uncertain) historyError = action === 'undo' ? 'Undo failed. Try again.' : 'Redo failed. Try again.';
 		} finally {
@@ -403,7 +404,8 @@
 	// The fields stay here while a Whiteboard link opens another map in this window.
 	let regionMap = $state.raw<{ id: string; name: string } | null>(null);
 	const showRegionForm = $derived(regionMap !== null && regionMap.id === activeMapId);
-	let parkedScenes: string | undefined;
+	let parkedScenes: Map<string, string> | undefined;
+	let originalLocationId = $state<string | null>(null);
 	let pendingPolygon: number[][] | null = $state(null);
 	let polygonDraftId: string | undefined;
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
@@ -511,11 +513,16 @@
 		sceneDraft = null;
 		parkedScenes = undefined;
 	});
-	const sceneVersion = $derived(JSON.stringify([
-		[...savedScenes].sort(), acts.map(a => [a.id, scenesByAct.get(a.id)?.map(s => s.id)])
-	]));
+	const sceneState = $derived(new Map(acts.flatMap(a => (scenesByAct.get(a.id) ?? [])
+		.map(s => [s.id, `${a.id}:${savedScenes.has(s.id)}`] as const))));
 	$effect(() => {
-		if (regionMap && !showRegionForm) parkedScenes ??= sceneVersion;
+		if (regionMap && !showRegionForm && sceneDraft) parkedScenes ??= sceneState;
+	});
+	const editedRegion = $derived(scopedRegions.find(r => r.id === editingRegionId));
+	$effect(() => {
+		if (!editedRegion || regionSaving || regionFormLocationId !== originalLocationId) return;
+		if (sceneDraft && originalLocationId !== editedRegion.locationId) regionError = 'The scenes changed. Check them, then save.';
+		originalLocationId = regionFormLocationId = editedRegion.locationId;
 	});
 	// ── Store loads ───────────────────────────────────────────────────────
 
@@ -1951,7 +1958,7 @@
 		// before Save sends this map's region id to a different map (Codex PR #72).
 		pinView();
 		editingRegionId = regionId;
-		regionFormLocationId = region.locationId;
+		originalLocationId = regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
 		regionMap = activeMap;
 	}
@@ -1982,7 +1989,7 @@
 		parkedScenes = undefined;
 		pendingPolygon = null;
 		polygonDraftId = undefined;
-		regionFormLocationId = null;
+		originalLocationId = regionFormLocationId = null;
 		regionFormColor = '#e8a838';
 		sceneDraft = null;
 		editingRegionId = null;
@@ -2263,15 +2270,30 @@
 		regionError = '';
 		let saved = false;
 		try {
-			if (parkedScenes !== undefined) await checkScenes();
+			const changed = draft ? [...new Set([...draft.before, ...draft.selected])]
+				.filter(id => draft.before.has(id) !== draft.selected.has(id)) : [];
+			// A scene-only edit no longer has a PATCH to check the region still exists.
+			if (editingRegionId && changed.length && locationId === originalLocationId) {
+				if ((await worldMapStore.loadMapRegions(mapId)).status !== 'loaded') throw new Error('Regions unavailable');
+				if (editedRegion && editedRegion.locationId !== locationId) return;
+			}
+			if (parkedScenes && changed.length) await checkScenes();
 			if (!showRegionForm || scenesUnavailable) return;
-			if ((editingRegionId && (!mapRegionsHealthy || !scopedRegions.some(r => r.id === editingRegionId))) ||
-				(parkedScenes !== undefined && parkedScenes !== sceneVersion)) {
-				regionError = 'The region or its scenes changed. Cancel and check the map before editing again.';
+			if (editingRegionId && !mapRegionsHealthy) throw new Error('Regions unavailable');
+			if (editingRegionId && !editedRegion) {
+				regionError = 'This region was deleted. Cancel to return to the map.';
+				return;
+			}
+			if (parkedScenes && changed.some(id => parkedScenes?.get(id) !== sceneState.get(id))) {
+				sceneDraft = null;
+				parkedScenes = undefined;
+				regionError = 'The scenes changed. Check them, then save.';
 				return;
 			}
 			parkedScenes = undefined;
-			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId);
+			const region = await saveRegion(mapId, editingRegionId, pendingPolygon, locationId, regionFormColor, polygonDraftId, originalLocationId);
+			if (editingRegionId && regionFormColor !== (editedRegion?.color ?? '#e8a838')) mapNotice = 'Region colors come from factions. This color was not saved.';
+			originalLocationId = locationId;
 			// Retry an interrupted scene save as an edit, never a second polygon.
 			editingRegionId = region.id;
 			saved = true;
@@ -2768,7 +2790,12 @@
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
 		{#if regionMap && !showRegionForm}
-			<div role="status" class="map-notice">Your unfinished region on “{regionMap.name}” is kept. Go back there to finish or cancel it before starting another.</div>
+			{@const owner = $worldMaps.find(m => m.id === regionMap?.id)}
+			<div role="status" class="map-notice">
+				{#if owner}Your unfinished region on “{owner.name}” is kept. Go back there to finish it.
+				{:else}The map with your unfinished region was deleted.{/if}
+				<button type="button" disabled={regionSaving || regionNewLocationBusy} onclick={resetRegionForm}>Discard it</button>
+			</div>
 		{/if}
 		{#if mapNotice}<div role="status" class="map-notice">{mapNotice}<button aria-label="Dismiss message" onclick={() => (mapNotice = '')}>✕</button></div>{/if}
 		{#if placementError}

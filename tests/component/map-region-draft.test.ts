@@ -39,12 +39,15 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-async function setup() {
+async function setup(withPlaces = true) {
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	const maps = ['A', 'B'].map(id => ({ id, name: id, width: 120, height: 120, locationId: null }));
 	const region = { id: 'r', mapId: 'A', locationId: 'port', polygon };
-	const data = { regions: [region], intervals: [] as object[] };
+	const places = withPlaces ? [{ id: 'port', type: 'Location', name: 'Port' }, { id: 'bay', type: 'Location', name: 'Bay' }] : [];
+	const story = [...places, { id: 'act', type: 'Act', name: 'Voyage' },
+		{ id: 's', type: 'Scene', name: 'Landing', parentId: 'act' }];
+	const data = { regions: withPlaces ? [region] : [], intervals: [] as object[], story, maps };
 	const writes: { url: string; body: object }[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method && init.method !== 'GET') {
@@ -52,10 +55,7 @@ async function setup() {
 			writes.push({ url, body });
 			return Response.json({ ...region, ...body });
 		}
-		if (url === '/api/entities') return Response.json([
-			{ id: 'port', type: 'Location', name: 'Port' }, { id: 'act', type: 'Act', name: 'Voyage' },
-			{ id: 's', type: 'Scene', name: 'Landing', parentId: 'act' }
-		]);
+		if (url === '/api/entities') return Response.json(story);
 		if (url === '/api/maps') return Response.json(maps);
 		if (url === '/api/maps/A') return Response.json({ ...maps[0], regions: data.regions });
 		if (url === '/api/maps/B') return Response.json({ ...maps[1], regions: [] });
@@ -117,9 +117,9 @@ it.each(['unchanged', 'deleted', 'scenes changed'])('restores a parked edit with
 	expect(form().getByLabelText('Landing')).toBeChecked();
 	await fireEvent.click(form().getByText('Save Region'));
 	if (reason === 'unchanged') {
-		await waitFor(() => expect(writes.map(w => w.url)).toEqual(['/api/maps/A/regions/r', '/api/intervals']));
+		await waitFor(() => expect(writes.map(w => w.url)).toEqual(['/api/intervals']));
 	} else {
-		await waitFor(() => expect(form().getByRole('alert')).toHaveTextContent(/changed|deleted/i));
+		await waitFor(() => expect(form().getByRole('alert')).toHaveTextContent(reason === 'deleted' ? /region was deleted/i : 'The scenes changed. Check them, then save.'));
 		expect(writes).toEqual([]);
 		await fireEvent.click(form().getByText('Cancel'));
 		await visit('B');
@@ -135,12 +135,17 @@ it.each([409, 422])('explains when Undo refreshes changed history (%i)', async s
 		payloadJsonb: { cells: [] }, sourceEventId: null, createdAt: '2026-01-01T00:00:00Z' }]);
 	const fetchRows = globalThis.fetch;
 	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url.endsWith('/events/undo')
-		? Response.json({ message: 'conflict' }, { status }) : fetchRows(url, init));
+		? Response.json({ message: 'conflict' }, { status })
+		: status === 409 && url.endsWith('/events') ? Response.json({ rows: [{ id: 'other', worldMapId: 'A' }] }) : fetchRows(url, init));
 	await tick();
 	const undo = view.getByRole('button', { name: 'Undo' });
 	await fireEvent.click(undo);
-	await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent('The map changed elsewhere. Check it, then undo again.'));
-	expect(undo).toBeDisabled();
+	await waitFor(() => expect(view.getByRole('alert')).toHaveTextContent(status === 409 ? 'The map changed elsewhere. Check it, then undo again.' : 'The map changed elsewhere.'));
+	if (status === 409) expect(undo).toBeEnabled();
+	else {
+		expect(undo).toBeDisabled();
+		expect(view.getByRole('alert')).not.toHaveTextContent('undo again');
+	}
 });
 
 it('explains the missing map link and range before making a copy', async () => {
@@ -148,4 +153,94 @@ it('explains the missing map link and range before making a copy', async () => {
 	const copy = view.getByRole('button', { name: /^Duplicate map/ });
 	expect(copy).toHaveAccessibleName(/not include.*location link.*time range/i);
 	expect(copy.title).toEqual(copy.getAttribute('aria-label'));
+});
+
+it.each([false, true])('keeps a drawing through unrelated Timeline changes (scene selected: %s)', async linked => {
+	const { view, visit, drawButton, data, writes } = await setup(linked);
+	await fireEvent.click(drawButton());
+	draw(polygon);
+	await tick();
+	const form = () => within(view.getByRole('dialog', { name: 'New Region' }));
+	if (linked) {
+		await fireEvent.change(form().getByRole('combobox'), { target: { value: 'port' } });
+		await fireEvent.click(form().getByLabelText('Landing'));
+	}
+	await visit('B');
+	data.story.push({ id: 'extra', type: 'Act', name: 'Afterwards' });
+	data.story.push({ id: 't', type: 'Scene', name: 'Elsewhere', parentId: 'act' });
+	await entities.load();
+	await visit('A');
+	await fireEvent.click(form().getByText('Save Region'));
+	await waitFor(() => expect(writes).toHaveLength(linked ? 2 : 1));
+	expect(writes[0]).toMatchObject({ url: '/api/maps/A/regions', body: { polygon, locationId: linked ? 'port' : null } });
+	if (linked) expect(writes[1].body).toMatchObject({ startSceneId: 's', endSceneId: 's' });
+});
+
+it('reloads conflicting scene choices without losing the new polygon or its fields', async () => {
+	const { view, visit, drawButton, data, writes } = await setup();
+	await fireEvent.click(drawButton());
+	draw(polygon);
+	await tick();
+	const form = () => within(view.getByRole('dialog', { name: 'New Region' }));
+	await fireEvent.change(form().getByRole('combobox'), { target: { value: 'port' } });
+	await fireEvent.click(form().getByLabelText('Landing'));
+	await fireEvent.click(form().getByLabelText('Color #3b82f6'));
+	await visit('B');
+	data.intervals = [{ id: 'i', entityId: 'port', startActId: 'act', endActId: 'act', startSceneId: 's', endSceneId: 's' }];
+	await visit('A');
+	await fireEvent.click(form().getByText('Save Region'));
+	await waitFor(() => expect(form().getByRole('alert')).toHaveTextContent('The scenes changed. Check them, then save.'));
+	expect(writes).toEqual([]);
+	expect(form().getByLabelText('Landing')).toBeChecked();
+	expect(form().getByRole('combobox')).toHaveValue('port');
+	await fireEvent.click(form().getByText('Save Region'));
+	await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+	expect(writes).toMatchObject([{ url: '/api/maps/A/regions', body: { polygon, locationId: 'port', color: '#3b82f6' } }]);
+});
+
+it.each([false, true])('sends only a deliberately edited link and never an old outline (link changed here: %s)', async relink => {
+	const { view, visit, data, writes } = await setup();
+	edit('r');
+	await tick();
+	const form = () => within(view.getByRole('dialog', { name: 'Edit Region' }));
+	if (relink) await fireEvent.change(form().getByRole('combobox'), { target: { value: 'bay' } });
+	else await fireEvent.click(form().getByLabelText('Color #3b82f6'));
+	await visit('B');
+	data.regions[0].polygon = [[0, 0], [0, 90], [90, 90]];
+	if (!relink) data.regions[0].locationId = 'bay';
+	await visit('A');
+	expect.soft(form().getByRole('combobox')).toHaveValue('bay');
+	await fireEvent.click(form().getByText('Save Region'));
+	await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+	expect(writes).toEqual(relink ? [{ url: '/api/maps/A/regions/r', body: { locationId: 'bay' } }] : []);
+});
+
+it.each(['renamed', 'deleted'])('can discard a parked draft when its map is %s', async change => {
+	const { view, visit, drawButton, data, writes } = await setup();
+	await fireEvent.click(drawButton());
+	draw(polygon);
+	await visit('B');
+	expect(drawButton()).toBeDisabled();
+	if (change === 'deleted') data.maps.splice(0, 1);
+	else data.maps[0].name = 'New Coast';
+	await worldMapStore.loadMaps();
+	await tick();
+	expect.soft(view.queryByText(change === 'deleted' ? /The map with your unfinished region was deleted\./ : /unfinished region on “New Coast”/)).not.toBeNull();
+	await fireEvent.click(view.getByRole('button', { name: 'Discard it' }));
+	await waitFor(() => expect(drawButton()).toBeEnabled());
+	expect(writes).toEqual([]);
+	if (change === 'renamed') await visit('A');
+	expect(view.queryByRole('dialog')).toBeNull();
+});
+
+it('rechecks a scene-only edit before writing ranges when the region has just been deleted', async () => {
+	const { view, data, writes } = await setup();
+	edit('r');
+	await tick();
+	const form = within(view.getByRole('dialog', { name: 'Edit Region' }));
+	await fireEvent.click(form.getByLabelText('Landing'));
+	data.regions = [];
+	await fireEvent.click(form.getByText('Save Region'));
+	await waitFor(() => expect(form.getByRole('alert')).toHaveTextContent(/region was deleted/i));
+	expect(writes).toEqual([]);
 });
