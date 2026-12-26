@@ -1,6 +1,6 @@
 import { storyFetch } from '$lib/story-fetch.js';
 import { missedReads, pendingRowEdits, rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
-import { get, writable } from 'svelte/store';
+import { fromStore, get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 import { relationships } from '$lib/stores/relationships.js';
@@ -29,6 +29,12 @@ function createEntityStore() {
 	const pending = pendingRowEdits<Entity>();
 	const list = sharedList<Entity>(replaceSnapshot, pending.refresh);
 	const { subscribe, set, update } = list;
+	const view = fromStore(list);
+	// An incoming list can change the saved title without changing the draft.
+	function confirmed(id: string): Readonly<Entity> | undefined {
+		const visible = view.current.find((row) => row.id === id);
+		return visible && structuredClone(pending.saved(id) ?? visible);
+	}
 	const deleting = new Set<string>();
 	const enqueue = rowWriteQueue();
 	let loadPromise: Promise<void> | null = null;
@@ -315,7 +321,7 @@ function createEntityStore() {
 		await refreshRelated();
 	}
 
-	return { subscribe, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
+	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
 }
 
 export const entities = createEntityStore();

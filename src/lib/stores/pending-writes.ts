@@ -227,7 +227,7 @@ export function pendingRowEdits<T extends { id: string; data: Data }>() {
 			}
 		};
 	}
-	return { queue, refresh };
+	return { queue, refresh, saved: (id: string) => rows.get(id)?.saved };
 }
 
 // Retry identity follows JSON values, independent of object insertion order.
