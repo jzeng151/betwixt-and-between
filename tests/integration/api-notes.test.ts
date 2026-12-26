@@ -129,3 +129,18 @@ it('rejects an outdated body at write time and permits a deliberate replacement'
 		name: 'Pending title', data: { body: 'My draft' }
 	});
 });
+
+it('uses the same whitespace as the PostgreSQL boolean cast for folder flags', async () => {
+	const flags = ['\u2003true\u2003', '\u3000t', 'yes\u2002', '\u00a0on', '\v\fY\t\r\n '];
+	const rows = await db.insert(entities).values(flags.map((isFolder, index) => ({
+		storyId: owner, type: 'Note' as const, name: `Flag ${index}`, data: { isFolder }
+	}))).returning();
+	const list = await (await folders.GET(event(owner))).json();
+	const ids = new Set(list.map((row: { id: string }) => row.id));
+	for (const row of rows) {
+		const result = await db.$client.query<{ valid: boolean }>(
+			`select pg_input_is_valid($1, 'boolean') as valid`, [row.data.isFolder]
+		);
+		expect.soft(ids.has(row.id), row.name).toBe(result.rows[0].valid);
+	}
+});
