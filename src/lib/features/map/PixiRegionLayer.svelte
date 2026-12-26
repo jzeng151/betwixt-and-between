@@ -37,7 +37,9 @@
 	import { mapAnchorsStore } from './map-anchors-store.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
-	import { entities } from '$lib/stores/entities.js';
+	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
+	import { entities, type Entity } from '$lib/stores/entities.js';
+	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
 	import type { MapRegion, ProvenanceResult } from './types.js';
@@ -72,11 +74,7 @@
 		// Slice 5 PR-E — the user's Events, for the "set cause" authoring picker.
 		// {id,name} only; WorldMap passes $entities filtered to type='Event'.
 		events?: { id: string; name: string }[];
-		// Codex P2 on PR #55 (commit d849ea0): true while anchors/events
-		// for this map are still loading. snapshotWorldState() reads
-		// renderedState ownership; if loads are in flight, that ownership
-		// is incomplete and a snapshot persists silently-wrong null
-		// faction_ids. Gate menu + function on this signal.
+		// Until the map has loaded, the displayed date may still be provisional.
 		dataLoading?: boolean;
 		// Cinematic Spotlight PR1 — prefers-reduced-motion: snap the tint/scope-dim
 		// to target (τ→0) instead of gliding (jump-cut).
@@ -245,83 +243,65 @@
 		menu = { kind: 'snapshot', x, y, stageX: local.x, stageY: local.y };
 	}
 
+	function snapshotMoment(t: number, acts: Entity[]): string {
+		if (t === 0) return 'the story start';
+		if (t === acts.length) return 'the story end';
+		if (t > acts.length) return `story time ${t}`;
+		const label = getSpotlightLabel(t, acts, getScenesByActId($entities));
+		return `${label} (t=${t.toFixed(2)})`;
+	}
+
+	let snapshotPending = false;
+	let destroyed = false;
 	async function snapshotWorldState() {
-		if (!mapId) {
-			actionError = 'No active map';
-			return;
-		}
-		if (dataLoading) {
-			// Defense-in-depth — the menu item is already disabled in this
-			// state, but a programmatic invocation could still slip through.
-			// A snapshot of "ownership not yet loaded" would silently persist
-			// faction_id: null where there should be real owners.
+		if (snapshotPending) return;
+		actionError = null;
+		actionInfo = null;
+		if (!mapId || dataLoading) {
 			actionError = 'Map data is still loading — try again in a moment.';
 			return;
 		}
-		actionError = null;
-		// State at the playhead's current value, baked into a new anchor.
-		// Captures faction ownership AS RENDERED right now — same shape
-		// as the baseline anchor commit 3a writes for new maps + migration
-		// 0012 backfilled for legacy maps.
-		// Hoisted out of the try so the catch's friendly UNIQUE-conflict
-		// message can reference tPosition.
-		const tPosition = get(playhead) ?? 0;
+		// With the playhead off, the picture may be from later in the story.
+		const t = renderedState?.tPosition ?? 0;
+		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
+		const acts = getActs($entities);
+		const moment = snapshotMoment(tPosition, acts);
+		const snapshotMapId = mapId;
+		const nextStep = acts.length
+			? 'Choose a different moment on the Timeline to save another.'
+			: 'Add an act to choose a different moment.';
+		const conflict = `A snapshot already exists for ${moment}. ${nextStep}`;
+		snapshotPending = true;
 		try {
-			const renderedRegionMap = new Map<string, string | null>();
-			if (renderedState) {
-				for (const r of renderedState.regions) {
-					renderedRegionMap.set(r.regionId, r.factionId);
-				}
+			// Both queues start on the next microtask when idle. A prior failed
+			// write is settled; a brush command between POSTs is still busy.
+			let brushIdle = false;
+			void mapEventsStore.enqueue(async () => { brushIdle = true; });
+			const pending = await Promise.race([flushPendingWrites(), true]).catch(() => false);
+			if (destroyed || mapId !== snapshotMapId) return;
+			if (pending || !brushIdle || dataLoading) {
+				actionError = 'Still saving your changes. Try again in a moment.';
+				return;
 			}
-			const ownedRegionCount = Array.from(renderedRegionMap.values()).filter(
-				(f) => f !== null
-			).length;
-			// codex review P1 #1: post-T4 anchor schema carries polygon +
-			// locationId. Post-T6 anchor JSON is canonical for region
-			// geometry — if a snapshot becomes the earliest anchor (e.g.,
-			// snapshotted at a t-position less than any other anchor's),
-			// readBaselineRegions returns whatever the snapshot stored.
-			// Snapshots that omit polygon would erase every region's
-			// geometry. Carry the full anchor entry shape.
-			const stateJsonb = {
-				regions: regions.map((r) => ({
-					region_id: r.id,
-					faction_id: renderedRegionMap.get(r.id) ?? null,
-					polygon: r.polygon,
-					locationId: r.locationId ?? null
-				})),
-				artifacts: [],
-				chains: [],
-				// codex P2: an anchor at T is the COMPLETE state at T and shadows
-				// events with t_position <= T, so a snapshot that omits cells
-				// (normalized server-side to []) would erase all terrain painted
-				// at/before this playhead from T forward. Capture the projected
-				// terrain as rendered right now.
-				cells: renderedState?.cells ?? [],
-				// WM3 Slice A: strokes obey the SAME shadowing rule as cells — an
-				// anchor at T excludes paint_stroke events with t_position <= T, so
-				// a snapshot that omits strokes (normalized server-side to []) would
-				// erase every freeform stroke painted at/before this playhead from T
-				// forward. Capture the projected strokes as rendered right now.
-				strokes: renderedState?.strokes ?? []
-			};
-			await mapAnchorsStore.create(mapId, { tPosition, stateJsonb });
-			// Snapshot doesn't visually change anything (it just records
-			// current state). Toast so the user knows the POST succeeded
-			// and what got captured.
+			const saved = await mapAnchorsStore.create(snapshotMapId, { tPosition });
+			if (destroyed || mapId !== snapshotMapId) return;
+			const savedRegions = saved.stateJsonb.regions ?? [];
+			const count = savedRegions.length;
+			const ownedRegionCount = savedRegions.filter((r) => r.faction_id != null).length;
 			flashInfo(
-				`Snapshot saved at T=${tPosition.toFixed(2)} — ${regions.length} region${regions.length === 1 ? '' : 's'}, ${ownedRegionCount} owned`
+				`Snapshot saved for ${moment} — ${count} region${count === 1 ? '' : 's'}, ${ownedRegionCount} owned`
 			);
 		} catch (err) {
-			const raw = err instanceof Error ? err.message : String(err);
-			// (world_map_id, t_position) is UNIQUE — two snapshots at the
-			// same playhead T collide. Surface a friendlier message so the
-			// user knows they need to scrub to a different T first.
-			if (/already exists|unique|duplicate key|conflict/i.test(raw)) {
-				actionError = `An anchor already exists at T=${tPosition.toFixed(2)} — scrub to a different position before snapshotting again.`;
+			if (destroyed || mapId !== snapshotMapId) return;
+			// Another tab may have saved at this moment since the map loaded.
+			if (err instanceof Error && err.message.includes('An anchor already exists at this t_position')) {
+				actionError = conflict;
 			} else {
-				actionError = raw;
+				console.error('Failed to save map snapshot:', err);
+				actionError = `Couldn't save the snapshot for ${moment}. Try again.`;
 			}
+		} finally {
+			snapshotPending = false;
 		}
 	}
 
@@ -781,6 +761,7 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		if (actionInfoTimer) {
 			clearTimeout(actionInfoTimer);
 			actionInfoTimer = null;

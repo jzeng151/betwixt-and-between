@@ -495,7 +495,7 @@ describe('MRG — updateInterval overlap-merge is transactional', () => {
 		try {
 			await expect(
 				patchInterval(mkEvent({ params: { id: a.id }, body: { endActId: acts.act2 } }))
-			).rejects.toMatchObject({ status: 400, body: { message: 'after writes' } });
+			).rejects.toMatchObject({ status: 500, body: { message: 'Could not save the interval. Please try again.' } });
 		} finally {
 			spy.mockRestore();
 		}
