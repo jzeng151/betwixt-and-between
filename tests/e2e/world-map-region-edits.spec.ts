@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
-import { E2E_USER_HEADERS } from './pglite-config.js';
+import postgres from 'postgres';
+import { E2E_USER_HEADERS, PGLITE_URL } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
@@ -27,7 +28,7 @@ async function openMap(page: Page) {
 	return win;
 }
 
-async function openRegion(page: Page, request: APIRequestContext, action = 'Edit region', split = false) {
+async function openRegion(page: Page, request: APIRequestContext, action = 'Edit region', ranges: 'single' | 'split' | 'coincident' = 'single') {
 	await clearAll(request);
 	const mapId = await seedMap(request, 'Estuary');
 	async function add(url: string, data: object) {
@@ -42,12 +43,22 @@ async function openRegion(page: Page, request: APIRequestContext, action = 'Edit
 	}
 	const scene = await add('/api/entities', { type: 'Scene', name: 'Landing', parentId: acts[0], position: 0 });
 	await add('/api/entities', { type: 'Scene', name: 'Sailing', parentId: acts[0], position: 1 });
-	const end = split ? await add('/api/entities', { type: 'Scene', name: 'Return', parentId: acts[0], position: 2 }) : scene;
+	const end = ranges === 'split' ? await add('/api/entities', { type: 'Scene', name: 'Return', parentId: acts[0], position: 2 }) : scene;
 	const range = await add('/api/intervals', {
 		entityId, startActId: acts[0], endActId: acts[0], startSceneId: scene, endSceneId: end
 	});
 	const whole = await add('/api/intervals', { entityId, startActId: acts[1], endActId: acts[1] });
-	const cross = await add('/api/intervals', { entityId, startActId: acts[2], endActId: acts[3] });
+	// Scene moves can leave an attached range on the exact dates of a fixed one.
+	if (ranges === 'coincident') {
+		const sql = postgres(PGLITE_URL, { max: 1, prepare: false });
+		try {
+			await sql`update intervals as fixed set start_act_id = attached.start_act_id,
+				end_act_id = attached.end_act_id, start_position = attached.start_position,
+				end_position = attached.end_position from intervals as attached
+				where fixed.id = ${whole} and attached.id = ${range}`;
+		} finally { await sql.end(); }
+	}
+	const cross = ranges === 'coincident' ? null : await add('/api/intervals', { entityId, startActId: acts[2], endActId: acts[3] });
 	const region = await add(`/api/maps/${mapId}/regions`, {
 		locationId: entityId, polygon: [[20, 20], [20, 620], [460, 620], [460, 20]]
 	});
@@ -61,6 +72,40 @@ async function openRegion(page: Page, request: APIRequestContext, action = 'Edit
 	const check = win.locator('.scene-check', { hasText: 'Landing' }).getByRole('checkbox');
 	if (action === 'Edit region') await expect(check).toBeChecked();
 	return { win, check, ids, range, whole, cross, scene, end, url: `/api/maps/${mapId}/regions/${region}` };
+}
+
+for (const edit of ['color only', 'uncheck scene']) {
+	test(`coinciding fixed and scene ranges: ${edit}`, async ({ page, request }) => {
+		const { win, check, range, whole, scene, url } = await openRegion(page, request, 'Edit region', 'coincident');
+		const rows = async () => (await request.get('/api/intervals')).json();
+		const before = await rows();
+		expect(before).toHaveLength(2);
+		const attached = before.find((iv: { id: string }) => iv.id === range);
+		const fixed = before.find((iv: { id: string }) => iv.id === whole);
+		expect(attached).toMatchObject({ startSceneId: scene, endSceneId: scene });
+		expect(fixed).toMatchObject({
+			entityId: attached.entityId, startSceneId: null, endSceneId: null,
+			startPosition: attached.startPosition, endPosition: attached.endPosition
+		});
+		const writes: string[] = [];
+		page.on('request', (req) => {
+			const path = new URL(req.url()).pathname;
+			if (path.startsWith('/api/intervals') && req.method() !== 'GET') writes.push(`${req.method()} ${path}`);
+		});
+		if (edit === 'color only') await win.getByRole('dialog').getByLabel('Color #3b82f6').click();
+		else await check.uncheck();
+		const saved = page.waitForResponse((res) => res.url().includes(url) && res.request().method() === 'PATCH');
+		await win.getByRole('button', { name: 'Save Region' }).click();
+		const response = await saved;
+		expect(response.ok()).toBe(true);
+		if (edit === 'color only') expect(response.request().postDataJSON().color).toBe('#3b82f6');
+		await expect(check).toBeHidden();
+		expect(writes).toEqual(edit === 'color only' ? [] : [`DELETE /api/intervals/${range}`]);
+		const after = await rows();
+		expect(after).toHaveLength(edit === 'color only' ? 2 : 1);
+		expect(after).toContainEqual(fixed);
+		if (edit === 'color only') expect(after).toContainEqual(attached);
+	});
 }
 
 test('changing only region color keeps every range intact', async ({ page, request }) => {
@@ -96,7 +141,7 @@ test('failed region edit keeps the draft and leaves the timeline alone', async (
 });
 
 test('retrying a split preserves both ends and the untouched ranges', async ({ page, request }) => {
-	const { win, ids, range, whole, cross, scene, end } = await openRegion(page, request, 'Edit region', true);
+	const { win, ids, range, whole, cross, scene, end } = await openRegion(page, request, 'Edit region', 'split');
 	const middle = win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox');
 	await expect(middle).toBeChecked();
 	await middle.uncheck();
@@ -333,7 +378,7 @@ for (const action of ['relink', 'delete']) {
 }
 
 test('cancel after an interrupted split keeps both untouched scenes', async ({ page, request }) => {
-	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', true);
+	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', 'split');
 	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
 	await page.route('**/api/intervals**', (route) => route.request().method() === 'POST'
 		? route.fulfill({ status: 500 }) : route.continue());
@@ -347,7 +392,7 @@ test('cancel after an interrupted split keeps both untouched scenes', async ({ p
 });
 
 test('cancel after a refused trim following a successful split keeps both untouched scenes', async ({ page, request }) => {
-	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', true);
+	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', 'split');
 	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
 	await page.route(`**/api/intervals/${range}`, (route) => route.request().method() === 'PATCH'
 		? route.fulfill({ status: 500 }) : route.continue());
@@ -468,7 +513,7 @@ test('region location retry never creates a second place or picks a namesake', a
 });
 
 test('recheck scenes after a split refresh fails, even across Cancel', async ({ page, request }) => {
-	const { win, ids, whole, cross } = await openRegion(page, request, 'Edit region', true);
+	const { win, ids, whole, cross } = await openRegion(page, request, 'Edit region', 'split');
 	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
 	await page.route('**/api/intervals', route => route.fulfill({ status: 503 }));
 	const split = page.waitForResponse('**/api/intervals/*/split');
