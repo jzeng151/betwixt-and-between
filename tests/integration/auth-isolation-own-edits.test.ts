@@ -1,0 +1,173 @@
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { eq, sql } from 'drizzle-orm';
+import { createTestDb, seedActs, seedRegionWithAnchorBackfill, seedTestUser, type TestDb } from '../helpers/test-db.js';
+import {
+	account, appearancePresets, canvasPositions, entities, entityAliases, factions, intervals,
+	mapAnchors, mapEvents, mapPlacements, relationships, session, stories, user, userPreferences,
+	whiteboards, windowCanvasState, worldMapLayerPrefs, worldMaps
+} from '../../src/lib/server/db/schema.js';
+import { writeInterval } from '../../src/lib/server/intervals.js';
+import { handlers } from './api-handlers.js';
+
+const polygon = [[0, 0], [1, 0], [1, 1]];
+// These IDs are unique within a story, not across accounts. Exercise real collisions.
+const profileId = crypto.randomUUID();
+const secondProfile = crypto.randomUUID();
+const presetId = crypto.randomUUID();
+let db: TestDb;
+
+async function seed() {
+	const writer = await seedTestUser(db);
+	const storyId = writer.id;
+	const [story] = await db.select().from(stories).where(eq(stories.id, storyId));
+	const { act0, act1, act2 } = await seedActs(db, storyId);
+	const scenes = await db.insert(entities).values([act0, act1, act2].flatMap(parentId =>
+		[0, 1, 2].map(position => ({ storyId, type: 'Scene' as const, name: `Scene ${position}`, parentId, position }))
+	)).returning();
+	const [first, middle, last] = scenes.filter(s => s.parentId === act1);
+	const [hero, ally, place, port, hill, cause, reason, folder, target] = await db.insert(entities).values([
+		{ storyId, type: 'Character', name: 'Hero' },
+		{ storyId, type: 'Character', name: 'Ally' },
+		{ storyId, type: 'Location', name: 'Island' },
+		{ storyId, type: 'Location', name: 'Port' },
+		{ storyId, type: 'Location', name: 'Hill' },
+		{ storyId, type: 'Event', name: 'Arrival' },
+		{ storyId, type: 'Event', name: 'Departure' },
+		{ storyId, type: 'Note', name: 'Folder', data: { isFolder: true } },
+		{ storyId, type: 'Note', name: 'Archive', data: { isFolder: true } }
+	]).returning();
+	const [note] = await db.insert(entities).values({
+		storyId, type: 'Note', name: 'Draft', parentId: folder.id, data: { body: 'Text' }
+	}).returning();
+	await db.insert(entityAliases).values({ primaryEntityId: hero.id, aliasEntityId: ally.id });
+	await db.insert(canvasPositions).values({ storyId, entityId: hero.id, x: 1, y: 2 });
+	await db.insert(windowCanvasState).values({ storyId, windowId: 'graph', entityId: hero.id, x: 1, y: 2 });
+	const span = await writeInterval(db, { entityId: hero.id, startActId: act0, endActId: act2 }, storyId);
+	const left = await writeInterval(db, { entityId: ally.id, startActId: act0, endActId: act0 }, storyId);
+	const right = await writeInterval(db, { entityId: ally.id, startActId: act2, endActId: act2 }, storyId);
+	const dates = { startActId: act1, startSceneId: first.id, endActId: act1, endSceneId: last.id };
+	await writeInterval(db, { entityId: cause.id, ...dates }, storyId);
+	const dated = { ...dates, startPosition: 1, endPosition: 2 };
+	const [link, parent] = await db.insert(relationships).values([
+		{ storyId, fromId: hero.id, toId: ally.id, type: 'allied_with', ...dated },
+		{ storyId, fromId: port.id, toId: place.id, type: 'part_of' },
+		{ storyId, fromId: cause.id, toId: reason.id, type: 'caused_by' }
+	]).returning();
+	const [map, variant] = await db.insert(worldMaps).values([
+		{ storyId, name: 'Island', locationId: place.id },
+		{ storyId, name: 'Earlier', locationId: place.id, ...dated }
+	]).returning();
+	const [red, blue, unused] = await db.insert(factions).values([
+		{ storyId, name: 'Red', color: '#aa0000' }, { storyId, name: 'Blue', color: '#0000aa' },
+		{ storyId, name: 'Unused', color: '#aaaaaa' }
+	]).returning();
+	const region = await seedRegionWithAnchorBackfill(db, {
+		mapId: map.id, polygon, locationId: port.id, factionId: red.id
+	});
+	const [baseline] = await db.select().from(mapAnchors).where(eq(mapAnchors.worldMapId, map.id));
+	const [snapshot] = await db.insert(mapAnchors).values([
+		{ worldMapId: map.id, tPosition: 1.25, stateJsonb: baseline.stateJsonb },
+		{ worldMapId: variant.id, tPosition: sql`'-Infinity'::float8`, stateJsonb: { regions: [], artifacts: [], chains: [] } }
+	]).returning();
+	const [transfer] = await db.insert(mapEvents).values({
+		worldMapId: map.id, tPosition: 1.5, kind: 'transfer_region', sourceEventId: cause.id,
+		payloadJsonb: { region_id: region.id, new_faction_id: blue.id }
+	}).returning();
+	const [placement] = await db.insert(mapPlacements).values({
+		storyId, placeableId: hero.id, locationId: place.id, mapId: map.id, x: 0.2, y: 0.5, ...dated
+	}).returning();
+	await db.insert(worldMapLayerPrefs).values({ storyId, worldMapId: map.id, layerKey: 'grid', visible: 1 });
+	const [board] = await db.insert(whiteboards).values({ storyId, name: 'Board' }).returning();
+	await db.insert(userPreferences).values([
+		{ storyId, profileId, name: 'Default' }, { storyId, profileId: secondProfile, name: 'Second', isActive: 0 }
+	]);
+	await db.insert(appearancePresets).values({ storyId, presetId, name: 'Preset' });
+	return { writer, story, act0, act1, act2, first, middle, last, hero, ally, place, port, hill, cause,
+		folder, target, note, span, left, right, dates, link, parent, map, variant, red, blue, unused,
+		region, snapshot, transfer, placement, board };
+}
+
+type Story = Awaited<ReturnType<typeof seed>>;
+type Tx = Parameters<Parameters<TestDb['transaction']>[0]>[0];
+
+// Read directly, not through the handlers or export. PostgreSQL JSON keeps timestamp
+// precision (including updated_at); stable ordering ignores physical row order.
+async function saved(tx: Pick<TestDb, 'execute'>, id: string) {
+	const owners = sql`select id from stories where user_id = ${id}`;
+	const ownMaps = sql`select id from world_maps where user_id in (${owners})`;
+	const ownEntities = sql`select id from entities where user_id in (${owners})`;
+	const tables = { entities, relationships, canvasPositions, windowCanvasState, intervals, worldMaps,
+		mapPlacements, factions, worldMapLayerPrefs, userPreferences, appearancePresets, whiteboards,
+		stories, user, session, account, mapAnchors, mapEvents, entityAliases };
+	const queries = Object.entries(tables).map(([key, table]) => {
+		let scope = sql`user_id in (${owners})`;
+		if (table === whiteboards) scope = sql`story_id in (${owners})`;
+		if (table === user) scope = sql`id = ${id}`;
+		if (table === stories || table === session || table === account) scope = sql`user_id = ${id}`;
+		if (table === mapAnchors || table === mapEvents) scope = sql`world_map_id in (${ownMaps})`;
+		if (table === entityAliases) scope = sql`primary_entity_id in (${ownEntities}) or alias_entity_id in (${ownEntities})`;
+		return sql`select ${key}::text as name, coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)), '[]') as data
+			from ${table} t where ${scope}`;
+	});
+	const result = await tx.execute(sql.join(queries, sql` union all `));
+	return Object.fromEntries(result.rows.map(row => [row.name, row.data])) as Record<keyof typeof tables, Record<string, unknown>[]>;
+}
+
+type State = Awaited<ReturnType<typeof saved>>;
+let a: Story, b: Story;
+let originalA: State, originalB: State;
+beforeAll(async () => {
+	db = await createTestDb();
+	a = await seed();
+	b = await seed();
+	originalA = await saved(db, a.writer.id);
+	originalB = await saved(db, b.writer.id);
+});
+afterAll(async () => { await db.$client.close(); });
+
+// The handler can use nested transactions. Check both accounts before rolling back
+// the outer transaction, so the next case starts with the very same two stories.
+async function isolated(test: (tx: Tx) => Promise<void>) {
+	const done = new Error('rollback fixture');
+	try {
+		await db.transaction(async tx => {
+			await test(tx);
+			expect(await saved(tx, b.writer.id)).toEqual(originalB);
+			throw done;
+		});
+	} catch (err) {
+		if (err !== done) throw err;
+	}
+}
+
+type Call = { route: string; id?: string; body?: unknown; params?: Record<string, string>; query?: Record<string, string> };
+async function request(tx: Tx, { route, id, body, params, query }: Call) {
+	const { handle, method } = handlers.find(h => h.name === route)!;
+	const url = new URL(`http://localhost/api/${route.split(' ')[1]}`);
+	url.search = new URLSearchParams(query).toString();
+	return handle({
+		url, request: new Request(url, { method, body: JSON.stringify(body) }),
+		params: { id, ...params }, locals: { db: tx, user: a.writer }
+	} as unknown as Parameters<typeof handle>[0]);
+}
+
+it('does not replay another account’s story even when the name matches exactly', () => isolated(async tx => {
+	const { id, name } = b.story;
+	const result = request(tx, { route: 'POST stories', body: { id, name } });
+	await expect(result).rejects.toHaveProperty('status', 409);
+	await expect(result).rejects.toHaveProperty('body', { message: 'Story id is unavailable.' });
+	expect(await saved(tx, a.writer.id)).toEqual(originalA);
+}));
+
+it.each(['stories', 'whiteboards'] as const)('counts only the writer’s own %s toward 100', kind => isolated(async tx => {
+	const extras = Array.from({ length: 98 }, (_, i) => ({ name: `Extra ${i}` }));
+	if (kind === 'stories') await tx.insert(stories).values(extras.map(row => ({ ...row, userId: a.writer.id })));
+	else await tx.insert(whiteboards).values(extras.map(row => ({ ...row, storyId: a.story.id })));
+	const post = (id: string) => request(tx, { route: `POST ${kind}`, body: { id, name: 'Last' } });
+	const id = crypto.randomUUID();
+	expect((await post(id)).status).toBe(201);
+	await expect(post(crypto.randomUUID())).rejects.toMatchObject({ status: kind === 'stories' ? 409 : 400 });
+	const rows = (await saved(tx, a.writer.id))[kind];
+	expect(rows).toHaveLength(100);
+	expect(rows).toContainEqual(expect.objectContaining({ id, name: 'Last' }));
+}));
