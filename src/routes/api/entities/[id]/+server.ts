@@ -96,8 +96,7 @@ export const PATCH: RequestHandler = async (event) => {
 
 		const reorder = position !== undefined && (entity.type === 'Act' || entity.type === 'Scene');
 		const snapshot = reorder && entity.type === 'Act' ? await snapshotActOrdering(tx, storyId) : undefined;
-		const resolveOverlaps = reorder && entity.type === 'Scene' && entity.parentId
-			? await prepareSceneEdit(tx, storyId, [entity.parentId]) : undefined;
+		if (reorder && entity.type === 'Scene' && entity.parentId) await prepareSceneEdit(tx, storyId, [entity.parentId]);
 		if (reorder) {
 			if (entity.type === 'Scene' && !entity.parentId) error(400, 'Choose an act for the scene.');
 			const slot = await reserveTimelineSlot(tx, storyId, entity.parentId, position, entity.id);
@@ -109,7 +108,6 @@ export const PATCH: RequestHandler = async (event) => {
 		const [row] = await tx.update(entities).set(updates).where(where).returning();
 		if (snapshot) await recomputeAllIntervals(tx, storyId, snapshot);
 		else if (reorder && entity.parentId) await recomputeIntervalsForAct(tx, entity.parentId, storyId);
-		await resolveOverlaps?.();
 		return row;
 	}).catch((err) => {
 		if ((err as { status?: number }).status) throw err;
@@ -181,11 +179,10 @@ export const DELETE: RequestHandler = async (event) => {
 		// lives in the TARGET act, so the other side should follow it there
 		// rather than rescope to prev/next).
 		const movedScenes = new Map<string, number>();
-		let resolveOverlaps: (() => Promise<void>) | undefined;
 		if (moveScenesTo && sourceScenes.length) {
-			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.id, moveScenesTo], { kind: 'reparent', sourceId: entity.id });
+			await prepareSceneEdit(tx, storyId, [entity.id, moveScenesTo], { kind: 'reparent', sourceId: entity.id });
 		} else if (entity.type === 'Scene' && entity.parentId) {
-			resolveOverlaps = await prepareSceneEdit(tx, storyId, [entity.parentId], { kind: 'delete', sceneId: entity.id });
+			await prepareSceneEdit(tx, storyId, [entity.parentId], { kind: 'delete', sceneId: entity.id });
 		}
 		let targetSceneCount = 0;
 
@@ -381,7 +378,6 @@ export const DELETE: RequestHandler = async (event) => {
 			await reserveTimelineSlot(tx, storyId, entity.parentId, null);
 			await recomputeIntervalsForAct(tx, entity.parentId, storyId);
 		}
-		await resolveOverlaps?.();
 	}).catch((err) => {
 		if ((err as { status?: number }).status) throw err;
 		if (isUniqueViolation(err)) {

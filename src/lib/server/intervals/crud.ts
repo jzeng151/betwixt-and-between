@@ -30,9 +30,8 @@
  *      both the old and new parent acts.
  */
 
-import { error } from '@sveltejs/kit';
 import { alias } from 'drizzle-orm/pg-core';
-import { sql, eq, and, isNull, ne, isNotNull, or, inArray, lt } from 'drizzle-orm';
+import { sql, eq, and, isNull, ne, isNotNull, or, inArray, lt, exists } from 'drizzle-orm';
 import { entities, intervals } from '../db/schema.js';
 import {
 	POSITION_EPSILON,
@@ -423,95 +422,33 @@ export async function reserveTimelineSlot(
 	return { position, count, renumbered: changes.length > 0 };
 }
 
-function sameDates(a: typeof intervals.$inferSelect, b: typeof intervals.$inferSelect) {
-	return Math.abs(a.startPosition - b.startPosition) <= POSITION_EPSILON &&
-		Math.abs(a.endPosition - b.endPosition) <= POSITION_EPSILON;
-}
 
-/** On insertion only, a frozen span can keep the exact parts of the old
- * scenes it covered, provided those scenes are still contiguous. */
-async function keepFrozenCoverage(
-	db: Db, storyId: string, span: typeof intervals.$inferSelect, oldScenes: { id: string }[] | undefined
-) {
-	if (span.startSceneId || span.endSceneId || span.startActId !== span.endActId || !oldScenes?.length) return false;
-	const act = Math.floor(span.startPosition);
-	const start = (span.startPosition - act) * oldScenes.length;
-	const end = (span.endPosition - act) * oldScenes.length;
-	const first = Math.floor(start);
-	const last = Math.ceil(end) - 1;
-	const scenes = await orderedScenes(db, storyId, span.startActId);
-	const offset = scenes.findIndex(s => s.id === oldScenes[first]?.id);
-	if (offset < 0 || last >= oldScenes.length) return false;
-	for (let i = first; i <= last; i++) {
-		if (scenes[offset + i - first]?.id !== oldScenes[i].id) return false;
-	}
-	const projected = {
-		...span,
-		startPosition: act + (offset + (start - first)) / scenes.length,
-		endPosition: act + (offset + (end - first)) / scenes.length
-	};
-	const others = await db.select().from(intervals).where(and(
-		eq(intervals.storyId, storyId), eq(intervals.entityId, span.entityId), ne(intervals.id, span.id)
-	));
-	if (projected.endPosition <= projected.startPosition || others.some(row => sameDates(row, projected))) return false;
-	await db.update(intervals).set({ startPosition: projected.startPosition, endPosition: projected.endPosition })
-		.where(and(eq(intervals.id, span.id), eq(intervals.storyId, storyId)));
-	return true;
-}
-
-/** Merge only identical dates and anchors. Never hide a distinct span: if
- * insertion can preserve its original scene coverage, do so; otherwise refuse. */
+/** Scene ends follow their scenes; free and frozen dates stay put within their act.
+ * Equal dates can be temporary: only discard a copy with identical anchors before the edit. */
 export async function prepareSceneEdit(
 	db: Db, storyId: string, actIds: string[],
-	edit: { kind: 'move' | 'insert' } | { kind: 'delete'; sceneId: string } | { kind: 'reparent'; sourceId: string } = { kind: 'move' }
+	edit?: { kind: 'delete'; sceneId: string } | { kind: 'reparent'; sourceId: string }
 ) {
-	const original = new Map<string, { id: string }[]>();
-	for (const actId of actIds) {
-		const scenes = await orderedScenes(db, storyId, actId);
-		if (edit.kind === 'insert') original.set(actId, scenes);
-		await anchorSceneEdges(db, storyId, actId, scenes, edit.kind === 'reparent' && edit.sourceId === actId);
-		if (edit.kind === 'delete') await shrinkSceneSpans(db, storyId, actId, scenes, edit.sceneId);
-	}
-	const other = alias(intervals, 'other');
-	const collisions = () => db.select({ range: intervals, sibling: other }).from(intervals)
-		.innerJoin(other, and(
-			eq(other.storyId, storyId), eq(other.entityId, intervals.entityId), ne(other.id, intervals.id),
-			lt(intervals.startPosition, other.endPosition), lt(other.startPosition, intervals.endPosition)
-		)).where(and(eq(intervals.storyId, storyId), or(
+	const copy = alias(intervals, 'copy');
+	await db.delete(intervals).where(and(
+		eq(intervals.storyId, storyId),
+		or(
 			and(inArray(intervals.startActId, actIds), isNotNull(intervals.startSceneId)),
 			and(inArray(intervals.endActId, actIds), isNotNull(intervals.endSceneId))
-		)));
-	const before = new Map((await collisions()).map(({ range, sibling }) => [
-		`${range.id}:${sibling.id}`,
-		sameDates(range, sibling)
-	]));
-	return async () => {
-		const absorbed = new Set<string>();
-		for (const { range, sibling } of await collisions()) {
-			const wasEqual = before.get(`${range.id}:${sibling.id}`);
-			const equal = sameDates(range, sibling);
-			// Changes in scene count can leave partial overlaps. Moving scenes
-			// must also preserve the existing check for new partial overlaps.
-			if (!equal && (edit.kind === 'delete' || edit.kind === 'insert')) continue;
-			// Rounding can hide a conflict, but is not permission to erase a distinct fraction.
-			if (range.startPosition === sibling.startPosition && range.endPosition === sibling.endPosition &&
-				range.startActId === sibling.startActId && range.endActId === sibling.endActId &&
-				range.startSceneId === sibling.startSceneId && range.endSceneId === sibling.endSceneId) {
-				// The self-join can return both directions. Always keep the same row.
-				absorbed.add(range.id > sibling.id ? range.id : sibling.id);
-				continue;
-			}
-			if (wasEqual !== undefined && (!equal || wasEqual)) continue;
-			if (edit.kind === 'insert' && await keepFrozenCoverage(db, storyId, sibling, original.get(sibling.startActId))) continue;
-			const [entity] = await db.select({ name: entities.name }).from(entities)
-				.where(and(eq(entities.storyId, storyId), eq(entities.id, range.entityId)));
-			error(409, `This change would give "${entity.name}" overlapping time spans. Nothing was saved. ` +
-				'Move or shorten one of the spans, then try again.');
-		}
-		for (const ids of chunked([...absorbed], BULK_UPDATE_CHUNK)) {
-			await db.delete(intervals).where(and(eq(intervals.storyId, storyId), inArray(intervals.id, ids)));
-		}
-	};
+		),
+		exists(db.select({ id: copy.id }).from(copy).where(and(
+			eq(copy.storyId, storyId), eq(copy.entityId, intervals.entityId), lt(copy.id, intervals.id),
+			eq(copy.startPosition, intervals.startPosition), eq(copy.endPosition, intervals.endPosition),
+			eq(copy.startActId, intervals.startActId), eq(copy.endActId, intervals.endActId),
+			sql`${copy.startSceneId} IS NOT DISTINCT FROM ${intervals.startSceneId}`,
+			sql`${copy.endSceneId} IS NOT DISTINCT FROM ${intervals.endSceneId}`
+		)))
+	));
+	for (const actId of actIds) {
+		const scenes = await orderedScenes(db, storyId, actId);
+		await anchorSceneEdges(db, storyId, actId, scenes, edit?.kind === 'reparent' && edit.sourceId === actId);
+		if (edit?.kind === 'delete') await shrinkSceneSpans(db, storyId, actId, scenes, edit.sceneId);
+	}
 }
 
 function orderedScenes(db: Db, storyId: string, actId: string) {
@@ -592,7 +529,7 @@ export async function moveSceneToAct(
 
 	const oldActId = scene.parentId;
 	newActId = target.id;
-	const resolveOverlaps = await prepareSceneEdit(db, storyId, [oldActId, newActId]);
+	await prepareSceneEdit(db, storyId, [oldActId, newActId]);
 	const { position } = await reserveTimelineSlot(db, storyId, newActId, newPosition, scene.id);
 	await db.update(entities).set({ parentId: newActId, position })
 		.where(and(eq(entities.id, scene.id), eq(entities.storyId, storyId)));
@@ -661,5 +598,4 @@ export async function moveSceneToAct(
 		await recomputeIntervalsForAct(db, oldActId, storyId);
 	}
 	await recomputeIntervalsForAct(db, newActId, storyId);
-	await resolveOverlaps();
 }

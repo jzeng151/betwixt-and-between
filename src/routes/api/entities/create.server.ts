@@ -33,7 +33,7 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 	const affectedActs = [...new Set(items.flatMap(item =>
 		item.type === 'Scene' && item.parentId ? [item.parentId.toLowerCase()] : []
 	))];
-	const resolveOverlaps = affectedActs.length ? await prepareSceneEdit(tx, storyId, affectedActs, { kind: 'insert' }) : undefined;
+	if (affectedActs.length) await prepareSceneEdit(tx, storyId, affectedActs);
 	const rows: (typeof entities.$inferSelect)[] = [];
 	let shiftedActs = false;
 	let refresh = false;
@@ -59,7 +59,6 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 	} else {
 		for (const actId of affectedActs) await recomputeIntervalsForAct(tx, actId, storyId);
 	}
-	await resolveOverlaps?.();
 	// Later insertions can shift earlier results. Keep the response in input order.
 	if (refresh) {
 		for (const group of chunked(rows, BULK_UPDATE_CHUNK)) {
