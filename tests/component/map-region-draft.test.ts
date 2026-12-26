@@ -8,6 +8,7 @@ import { PATCH, DELETE } from '../../src/routes/api/intervals/[id]/+server.js';
 import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { afterEach, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { tick } from 'svelte';
 import WorldMap from '$lib/features/map/WorldMap.svelte';
 import { entities } from '$lib/stores/entities.js';
@@ -302,7 +303,7 @@ async function openPort() {
 		expect(writes).toEqual([]);
 		return db.select().from(ranges);
 	}
-	return { map, visit, create, form, toggle, save, range, sailing, sent,
+	return { db, storyId, map, visit, create, form, toggle, save, range, landing, sailing, sent,
 		remove: () => request(`/api/intervals/${range.id}`, { method: 'DELETE' }),
 		extend: () => request(`/api/intervals/${range.id}`, { method: 'PATCH', body: JSON.stringify({ endSceneId: sailing.id }) }) };
 }
@@ -375,6 +376,31 @@ it('keeps the unsaved choice after a partial save and Check again', async () => 
 	expect(port.form().getByLabelText('Landing')).not.toBeChecked();
 	expect(port.form().getByLabelText('Sailing')).toBeChecked();
 	expect(await port.save()).toMatchObject([{ startSceneId: port.sailing.id, endSceneId: port.sailing.id }]);
+});
+
+it('keeps an unsaved removal when its scene moves before Check again', async () => {
+	const port = await openPort();
+	await port.toggle('Landing');
+	const request = globalThis.fetch;
+	let offline = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') offline = true;
+		if (offline) throw new TypeError('Failed to fetch');
+		return request(url, init);
+	});
+	await fireEvent.click(port.form().getByText('Save Region'));
+	const again = await port.form().findByText('Check again');
+	const [act] = await port.db.insert(rows).values({ storyId: port.storyId, type: 'Act', name: 'Harbour', position: 1 }).returning();
+	await port.db.update(rows).set({ parentId: act.id, position: 0 }).where(eq(rows.id, port.landing.id));
+	await port.db.update(ranges).set({ startActId: act.id, endActId: act.id, startPosition: 1, endPosition: 2 });
+	vi.stubGlobal('fetch', request);
+	await fireEvent.click(again);
+	await waitFor(() => expect(port.form().queryByText('Check again')).toBeNull());
+	await fireEvent.click(port.form().getByText('Save Region'));
+	await waitFor(() => expect(port.form().getByRole('alert')).toHaveTextContent('The scenes changed. Check them, then save.'));
+	expect(port.form().getByLabelText('Landing')).toBeChecked();
+	await port.toggle('Landing');
+	expect(await port.save()).toEqual([]);
 });
 
 it.each(['deleted', 'moved'])('rejects a choice when the scene was %s without a map switch', async reason => {

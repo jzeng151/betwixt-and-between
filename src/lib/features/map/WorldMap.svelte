@@ -2258,7 +2258,8 @@
 	let scenesUnavailable = $state(false);
 	async function checkScenes() {
 		try {
-			await bounded(() => intervalsStore.load());
+			// A moved scene looks unsaved until its new act is known too.
+			await bounded(() => Promise.all([intervalsStore.load(), sceneDraft.size ? entities.load({ fresh: true }) : null]));
 			scenesUnavailable = false;
 			// Retry only the changes that did not reach storage.
 			sceneDraft = new Map([...sceneDraft].filter(([id, choice]) => savedScenes.has(id) !== choice.checked));
