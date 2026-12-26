@@ -130,6 +130,21 @@ it('does not carry a pending rename or story picker to another board', async () 
   await saveBoard(b.id);
 });
 
+it('offers Download draft before autosave and while a conflict read is pending', async () => {
+  await open();
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Local' } });
+  const download = () => screen.queryByRole('button', { name: 'Download draft' });
+  expect.soft(download()).toBeEnabled();
+  const read = Promise.withResolvers<Response>();
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 409 })).mockReturnValueOnce(read.promise);
+  const saving = saveBoard(a.id);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
+  expect.soft(download()).toBeEnabled();
+  read.resolve(Response.json(a));
+  await saving;
+  expect(download()).toBeEnabled();
+});
+
 it('blocks editing during confirmed reload and unlocks on success', async () => {
   await open(); await conflict();
   const reload = Promise.withResolvers<Response>();

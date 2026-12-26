@@ -37,6 +37,20 @@ async function responseData(response: Response) {
   if (!response.ok) throw new Error(data.message ?? 'Could not save the board. Try again.');
   return data;
 }
+async function readBoard(id: string, timeoutMs: number): Promise<Board> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('The board took too long to load. Try reloading it again.'));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    const read = storyFetch(`/api/whiteboards/${id}`, { signal: controller.signal }).then(responseData);
+    return await Promise.race([read, timeout]);
+  } finally { clearTimeout(timer!); }
+}
 export async function loadBoards() {
   const boards: Array<{ id: string; name: string }> = await responseData(await storyFetch('/api/whiteboards'));
   // Keep unsaved drafts reachable even if another tab deleted their saved board.
@@ -116,7 +130,7 @@ export function saveBoard(id: string): Promise<boolean> {
         let saved: Board;
         if (response.status === 409) {
           // A previous save may have succeeded without its reply reaching us.
-          const latest: Board | null = await storyFetch(`/api/whiteboards/${id}`).then(responseData).catch(() => null);
+          const latest: Board | null = await readBoard(id, 10_000).catch(() => null);
           if (!latest || latest.id !== id || latest.revision <= submitted.revision || latest.name !== submitted.name ||
               writeRetryKey(id, latest.document) !== writeRetryKey(id, submitted.document)) {
             patch(id, { conflict: true, error: 'This board has a newer revision. Download your draft, then reload the saved board to continue.' });

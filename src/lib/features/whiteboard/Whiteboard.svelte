@@ -376,11 +376,12 @@
   <div class="board-bar">
     <label>Board <select bind:this={boardSelect} aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || busy} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
     <button onclick={() => { showCreate = !showCreate; }} disabled={busy}>New board</button>
+    {#if board?.dirty}<button onclick={download}>Download draft</button>{/if}
     {#if board}<span class="save-state" role="status">{uploading ? 'Uploading image…' : board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
   </div>
   {#if showCreate || (!loading && !$boardList.length)}<form class="create" onsubmit={e => { e.preventDefault(); void create(); }}><label>Name <input aria-label="New board name" bind:this={nameInput} bind:value={newName} maxlength="100" placeholder="Ideas for Act II" required disabled={busy} /></label><button disabled={busy || !newName.trim()}>Create board</button></form>{/if}
   {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}
-  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button disabled={busy} onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button onclick={download}>Download draft</button><button disabled={busy || uploading} onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
+  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button disabled={busy} onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button disabled={busy || uploading} onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
   <span class="announcement" role="status">{announcement}</span>
   {#if confirmation && confirmation.id === board?.id}
     <div class="message" role="alert">

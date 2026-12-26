@@ -310,6 +310,30 @@ it('keeps a conflict for the same name with a different document', async () => {
   expect(get(boardDrafts)[id]).toMatchObject({ document, revision: 1, dirty: true, conflict: true });
 });
 
+it('ends the save and blocks leaving after ten seconds without a conflict read', async () => {
+  vi.useFakeTimers();
+  try {
+    const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+    const read = Promise.withResolvers<Response>();
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board))
+      .mockResolvedValueOnce(Response.json({}, { status: 409 })).mockReturnValueOnce(read.promise);
+    vi.stubGlobal('fetch', fetcher);
+    await loadBoard(id); editBoard(id, board.document, 'Mine');
+    const saving = saveBoard(id);
+    const leaving = flushBoards().catch(error => error);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(get(boardDrafts)[id].saving).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get(boardDrafts)[id]).toMatchObject({ saving: false, dirty: true, conflict: true, name: 'Mine' });
+    expect(await saving).toBe(false);
+    expect(await leaving).toMatchObject({ message: expect.stringMatching(/download.*reload/i) });
+    read.resolve(Response.json({ ...board, name: 'Mine', revision: 2 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, conflict: true, revision: 1 });
+  } finally { vi.useRealTimers(); }
+});
+
 it('blocks leaving without resending a conflicting draft until the writer reloads the saved board', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const latest = { ...board, name: 'Other tab', revision: 2 };
