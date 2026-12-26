@@ -219,6 +219,35 @@ it('rechecks a failed conflict read without deleting or clearing failed drafts o
   expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, revision: 1 });
 });
 
+it.each(['refused', 'cancelled', 'unanswered', 'discarded'])('resumes only pending autosaves after deletion: %s', async mode => {
+  const request = await openSavedBoard();
+  vi.useFakeTimers();
+  try {
+    await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Pending' } });
+    if (mode === 'discarded') {
+      fetcher.mockRejectedValueOnce(new Error('Offline'));
+      await saveBoard(a.id);
+      await fireEvent.click(button('Reload saved board'));
+      fetcher.mockRejectedValueOnce(new Error('Offline'));
+      await fireEvent.click(button('Confirm reload'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(get(boardDrafts)[a.id].discarded).toBe(true);
+    }
+    if (mode === 'unanswered') fetcher.mockReturnValueOnce(new Promise<Response>(() => {}));
+    else if (mode === 'cancelled') fetcher.mockResolvedValueOnce(Response.json({}, { status: 409 })).mockRejectedValueOnce(new Error('Offline'));
+    else fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    await confirmDelete();
+    await vi.advanceTimersByTimeAsync(mode === 'unanswered' ? 30_000 : 0);
+    await fireEvent.click(button(mode === 'cancelled' ? 'Cancel' : 'Close'));
+    fetcher.mockClear();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(mode === 'discarded' ? 0 : 1);
+  } finally { vi.useRealTimers(); }
+  if (mode !== 'discarded') await screen.findByText('Saved');
+  const saved = await (await request()).json();
+  expect(saved.document.elements[0].text).toBe(mode === 'discarded' ? 'First' : 'Pending');
+}, 20_000);
+
 it('stops waiting after 30 seconds, checks without another delete and treats 404 as gone', async () => {
   await open();
   const late = Promise.withResolvers<Response>();

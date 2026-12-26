@@ -129,7 +129,7 @@ export function undoBoard(id: string, redo = false) {
   patch(id, { [redo ? 'redo' : 'undo']: from.slice(0, -1), [redo ? 'undo' : 'redo']: [...to, { name: current.name, document: current.document }] });
 }
 export function saveBoard(id: string, retry = false): Promise<boolean> {
-  clearTimeout(timers.get(id));
+  clearTimeout(timers.get(id)); timers.delete(id);
   const draft = get(boardDrafts)[id];
   if (draft?.discarded) {
     if (!retry || reloadingBoard(id)) return Promise.resolve(false);
@@ -220,6 +220,8 @@ export async function deleteBoard(id: string, revision = get(boardDrafts)[id].re
       clearTimeout(timers.get(id));
       return storyFetch(`${url}?revision=${Math.max(revision, current.revision)}`, { method: 'DELETE', signal }, { required: false });
     }).catch(() => null));
+    if (!response?.ok && response?.status !== 404 && timers.has(id) && get(boardDrafts)[id] === draft && needsSave(draft))
+      timers.set(id, setTimeout(() => { void saveBoard(id); }, 500));
     if (!response || (!response.ok && response.status !== 404 && response.status !== 409)) return 'unknown';
     checkOnly = response.status === 409;
   }
