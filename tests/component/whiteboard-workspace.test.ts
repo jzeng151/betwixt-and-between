@@ -1,0 +1,100 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { get } from 'svelte/store';
+import Whiteboard from '$lib/features/whiteboard/Whiteboard.svelte';
+import { activeBoardId, boardDrafts, boardList, editBoard, loadBoard, saveBoard } from '$lib/features/whiteboard/store.js';
+import { emptyDocument } from '$lib/features/whiteboard/model.js';
+import { failedWrites } from '$lib/stores/pending-writes.js';
+
+vi.mock('$lib/features/map/store.js', async () => ({
+  worldMaps: (await import('svelte/store')).writable([]), worldMapStore: { loadMaps: async () => {} }
+}));
+vi.mock('$lib/os/windows-store.js', () => ({ windowStore: { open: vi.fn() } }));
+
+const sticky = { id: crypto.randomUUID(), type: 'sticky' as const, text: 'First', color: '#123456', x: 0, y: 0, width: 200, height: 150 };
+const a = { id: crypto.randomUUID(), name: 'Clues', document: { ...emptyDocument(), elements: [sticky] }, revision: 1 };
+// Element ids need only be unique within a board.
+const b = { ...a, id: crypto.randomUUID(), name: 'Places' };
+const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+  if (init?.method === 'PUT') return Response.json({ ...JSON.parse(init.body as string), revision: 2 });
+  return Response.json(url.endsWith('/whiteboards') ? [a, b] : url.endsWith(a.id) ? a : b);
+});
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal('fetch', fetcher);
+  activeBoardId.set(a.id);
+});
+afterEach(() => {
+  cleanup(); boardDrafts.set({}); boardList.set([]); activeBoardId.set(null); failedWrites.set([]);
+  vi.unstubAllGlobals(); fetcher.mockReset();
+});
+const button = (name: string) => screen.getByRole('button', { name });
+const picker = () => screen.getByLabelText('Current board');
+async function open() {
+  render(Whiteboard);
+  await screen.findByLabelText('Whiteboard canvas');
+  await fireEvent.keyDown(button('sticky: First'), { key: 'Enter' });
+}
+async function conflict() {
+  await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'Local' } });
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+  await saveBoard(a.id);
+  await fireEvent.click(button('Reload saved board'));
+}
+async function sendToB() {
+  await loadBoard(b.id);
+  const target = { kind: 'entity' as const, id: crypto.randomUUID() };
+  editBoard(b.id, { ...b.document, elements: [sticky, { ...sticky, id: crypto.randomUUID(), type: 'reference', target }] });
+  activeBoardId.set(b.id);
+  await waitFor(() => expect(picker()).toHaveValue(b.id));
+}
+
+it.each(['delete', 'reload'])('closes the %s prompt and clears the selection when Send activates a different board', async action => {
+  await open();
+  if (action === 'reload') await conflict();
+  else await fireEvent.click(button('Delete board'));
+  const confirm = button(`Confirm ${action}`);
+  expect.soft(confirm.parentElement).toHaveTextContent(a.name);
+  await sendToB();
+  expect.soft(confirm).not.toBeInTheDocument();
+  await fireEvent.keyDown(screen.getByLabelText('Whiteboard canvas'), { key: 'Delete' });
+  expect(get(boardDrafts)[b.id].document.elements.map(e => e.type)).toEqual(['sticky', 'reference']);
+  if (action === 'reload') expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, conflict: true });
+  await saveBoard(b.id);
+});
+
+it('keeps the destination active when the initial board finishes loading late', async () => {
+  const late = Promise.withResolvers<Response>();
+  fetcher.mockResolvedValueOnce(Response.json([a, b])).mockReturnValueOnce(late.promise);
+  render(Whiteboard);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith(`/api/whiteboards/${a.id}`));
+  await sendToB();
+  late.resolve(Response.json(a));
+  await waitFor(() => expect(get(boardDrafts)[a.id]).toBeDefined());
+  await screen.findByLabelText('Whiteboard canvas');
+  expect(picker()).toHaveValue(b.id);
+  await saveBoard(b.id);
+});
+
+it('clears a failed reload message when the next reload succeeds', async () => {
+  await open(); await conflict();
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Offline' }, { status: 503 }));
+  await fireEvent.click(button('Confirm reload'));
+  await screen.findByText('Offline');
+  expect(screen.getByLabelText('Element text')).toBeEnabled();
+  await fireEvent.click(button('Confirm reload'));
+  await waitFor(() => expect(get(boardDrafts)[a.id].dirty).toBe(false));
+  expect(screen.queryByText('Offline')).not.toBeInTheDocument();
+});
+
+it('does not carry a pending rename or story picker to another board', async () => {
+  await open();
+  await fireEvent.click(button('Add from story'));
+  const name = screen.getByLabelText('Board name');
+  await fireEvent.input(name, { target: { value: 'Renamed' } });
+  await sendToB();
+  await fireEvent.change(name, { target: { value: 'Renamed' } });
+  expect.soft(get(boardDrafts)[b.id].name).toBe(b.name);
+  expect(button('Add from story')).toHaveAttribute('aria-pressed', 'false');
+  await saveBoard(b.id);
+});
