@@ -226,6 +226,43 @@ it('keeps edits made during a save, retries failed drafts, and allows saving aft
   });
 });
 
+it('does not retry a discarded draft on flush, and allows saving again if the reload fails', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const reload = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board))
+    .mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }))
+    .mockReturnValueOnce(reload.promise).mockImplementation(async () => Response.json({ ...board, revision: 2 }));
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id); editBoard(id, board.document, 'My draft');
+  expect(await saveBoard(id)).toBe(false);
+  const discarding = loadBoard(id, true);
+  const leaving = flushBoards();
+  const retry = saveBoard(id);
+  reload.reject(new Error('Offline'));
+  await expect(discarding).rejects.toThrow('Offline');
+  expect.soft(await retry).toBe(false);
+  await expect.soft(leaving).rejects.toThrow(/whiteboard/i);
+  expect.soft(fetcher).toHaveBeenCalledTimes(3);
+  expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, name: 'My draft', error: 'Unavailable' });
+  expect(await saveBoard(id)).toBe(true);
+  expect(JSON.parse(fetcher.mock.calls[3][1].body)).toMatchObject({ revision: 1, name: 'My draft' });
+});
+
+it('stops a save loop before sending the next edit when reload is confirmed', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const put = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockReturnValueOnce(put.promise)
+    .mockImplementation(async () => Response.json({ ...board, revision: 2 }));
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id); editBoard(id, board.document, 'First');
+  const saving = saveBoard(id);
+  editBoard(id, board.document, 'Discard me');
+  const reload = loadBoard(id, true);
+  put.resolve(Response.json({ ...board, revision: 2 }));
+  await Promise.all([saving, reload]);
+  expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT', 'GET']);
+});
+
 it('applies a confirmed reload after a pending retry fails without a new edit', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const retry = Promise.withResolvers<Response>();

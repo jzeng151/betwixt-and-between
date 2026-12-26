@@ -14,7 +14,7 @@ activeBoardId.subscribe(id => {
   if (id && typeof window !== 'undefined') try { sessionStorage.setItem(selectionKey(), id); } catch { /* Storage may be disabled. */ }
 });
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
-const loads = new Map<string, Promise<void>>();
+const loads = new Map<string, { task: Promise<void>; discard: boolean }>();
 const saves = new Map<string, Promise<boolean>>();
 const uploads = new SvelteMap<Promise<void>, string>();
 export function uploadingImage(id: string) {
@@ -48,7 +48,7 @@ export async function loadBoards() {
 }
 export async function loadBoard(id: string, discard = false) {
   const pending = loads.get(id);
-  if (pending) return pending;
+  if (pending) return pending.task;
   const draft = get(boardDrafts)[id];
   if (draft && !discard) return;
   clearTimeout(timers.get(id));
@@ -64,7 +64,7 @@ export async function loadBoard(id: string, discard = false) {
       failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
     }
   })().finally(() => loads.delete(id));
-  loads.set(id, task);
+  loads.set(id, { task, discard });
   return task;
 }
 export async function createBoard(name: string) {
@@ -99,6 +99,9 @@ export function undoBoard(id: string, redo = false) {
 }
 export function saveBoard(id: string): Promise<boolean> {
   clearTimeout(timers.get(id));
+  // Closing, switching stories and Retry must not write the draft being discarded.
+  const load = loads.get(id);
+  if (load?.discard) return load.task.then(() => !get(boardDrafts)[id]?.dirty, () => false);
   if (saves.has(id)) return saves.get(id)!;
   const draft = get(boardDrafts)[id];
   if (!draft?.dirty) return Promise.resolve(true);
@@ -107,6 +110,7 @@ export function saveBoard(id: string): Promise<boolean> {
     patch(id, { saving: true, error: '' });
     try {
       while (get(boardDrafts)[id]?.dirty) {
+        if (loads.get(id)?.discard) return false;
         const submitted = get(boardDrafts)[id];
         const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) });
         let saved: Board;

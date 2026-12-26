@@ -92,6 +92,21 @@ it('keeps Retry loading available when the list arrives after the map request fa
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
 
+it('closing during a confirmed reload never saves the discarded deletion', async () => {
+  await open();
+  await fireEvent.click(button('Delete element'));
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+  expect(await saveBoard(a.id)).toBe(false);
+  await fireEvent.click(button('Reload saved board'));
+  const reload = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(reload.promise);
+  await fireEvent.click(button('Confirm reload'));
+  cleanup();
+  reload.resolve(Response.json(a));
+  await waitFor(() => expect(get(boardDrafts)[a.id].document.elements).toEqual([sticky]));
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+});
+
 it('clears a failed reload message when the next reload succeeds', async () => {
   await open(); await conflict();
   fetcher.mockResolvedValueOnce(Response.json({ message: 'Offline' }, { status: 503 }));
