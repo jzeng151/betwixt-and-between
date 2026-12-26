@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { relationshipError } from '$lib/features/graph/relationship-error.js';
   import { focusTrap, isActiveFocusTrapTarget } from '$lib/actions/focus-trap.js';
   import type { Relationship, relationships } from '$lib/stores/relationships.js';
   import type { RelationshipType } from '$lib/server/db/schema.js';
@@ -100,7 +101,7 @@
     try {
       await onSave(fields);
     } catch (err) {
-      saveError = (err as Error)?.message ?? 'Save failed';
+      saveError = relationshipError(err, editType);
     } finally {
       saving = false;
     }

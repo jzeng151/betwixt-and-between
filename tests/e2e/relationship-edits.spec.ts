@@ -139,3 +139,51 @@ test('Apply leaves room for a filtered card between two pins, including after re
 	const other = (await cinder.boundingBox())!;
 	expect(brine.y).toBeGreaterThanOrEqual(other.y + other.height);
 });
+
+async function connect(graph: Locator) {
+	const source = graph.locator('.node-shell').filter({ hasText: 'Kestrel' });
+	await source.getByRole('button', { name: 'Open Kestrel Character' }).focus();
+	await source.getByRole('button', { name: 'Connect node' }).press('Space');
+	await graph.getByRole('button', { name: 'Open Brine Character' }).press('Enter');
+	return graph.getByRole('dialog', { name: 'Define relationship' });
+}
+
+for (const mode of ['create', 'edit']) {
+	test(`${mode} explains reversed dates, duplicates and offline saves without losing the draft`, async ({ page, request }) => {
+		const { fromId, toId, id, ebb, home } = await seed(request);
+		expect((await request.post('/api/relationships', { data: { fromId, toId, type: 'rivals' } })).ok()).toBe(true);
+		const editing = mode === 'edit';
+		const form = editing ? await openEdit(page) : await connect(await openGraph(page));
+		const url = editing ? `/api/relationships/${id}` : '/api/relationships';
+		const label = form.getByRole('textbox');
+		const type = form.getByRole('combobox').first();
+		const start = editing ? form.getByLabel('Starts') : form.getByRole('combobox').nth(1);
+		const end = editing ? form.getByLabel('Ends') : form.getByRole('combobox').nth(2);
+		const button = form.getByRole('button', { name: 'Save' });
+		const alert = form.getByRole('alert');
+		await label.fill('Glass promise');
+		await type.selectOption('allied_with');
+		await start.selectOption(home);
+		await end.selectOption(ebb);
+		const refusal = page.waitForResponse(url);
+		await button.click();
+		const response = await refusal;
+		expect(response.status()).toBe(400);
+		await expect.soft(alert).toHaveText((await response.json()).message);
+		await start.selectOption('');
+		await end.selectOption('');
+		await type.selectOption('rivals');
+		await button.click();
+		await expect.soft(alert).toHaveText('A relationship with these temporal bounds already exists');
+		await type.selectOption('allied_with');
+		await page.route(url, route => route.abort(), { times: 1 });
+		await button.click();
+		await expect.soft(alert).toHaveText("Couldn't reach the server. Your entries are still here; try Save again.");
+		await expect(label).toHaveValue('Glass promise');
+		await save(form);
+		expect(await (await request.get('/api/relationships')).json()).toContainEqual(expect.objectContaining({
+			...(editing ? { id } : {}), label: 'Glass promise', startActId: null, startSceneId: null,
+			endActId: null, endSceneId: null
+		}));
+	});
+}

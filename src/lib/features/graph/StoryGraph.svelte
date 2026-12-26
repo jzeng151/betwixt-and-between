@@ -36,6 +36,7 @@
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import EntityColorPopover from '$lib/components/EntityColorPopover.svelte';
+  import { relationshipError } from '$lib/features/graph/relationship-error.js';
   import EditRelationshipModal from '$lib/components/EditRelationshipModal.svelte';
   import {
     entityAliases,
@@ -474,14 +475,7 @@
       clearPending();
       await restoreGraphFocus(focusId);
     } catch (err) {
-      // Surface the failure (was previously silently swallowed). Most
-      // common cause: a relationship of this type between this pair
-      // already exists (UNIQUE violation surfaces as a 400 from the API).
-      // Show a short message and let the user pick a different type.
-      const msg = (err as Error)?.message ?? 'Save failed';
-      saveError = msg.includes('unique') || msg.includes('duplicate')
-        ? `A "${relType.replace(/_/g, ' ')}" relationship between these already exists.`
-        : 'Couldn\'t save — pick a different type or try again.';
+      saveError = relationshipError(err, relType);
     } finally {
       saving = false;
     }

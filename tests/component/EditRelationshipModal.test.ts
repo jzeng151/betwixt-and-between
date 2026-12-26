@@ -155,6 +155,17 @@ describe('EditRelationshipModal — scene scope (Slice 5 PR-B)', () => {
 		});
 	});
 
+	it.each([
+		['{"message":"duplicate relationship"}', 'A "caused by" relationship between these already exists.'],
+		['{"detail":"internal detail"}', "Couldn't save the relationship. Try Save again."]
+	])('shows a readable refusal for %s', async (body, message) => {
+		const { getByRole, getByText } = renderModal(makeRel(), vi.fn().mockRejectedValue(new Error(body)));
+		await fireEvent.input(getByRole('textbox'), { target: { value: 'Draft' } });
+		await fireEvent.click(getByText('Save'));
+		expect(getByRole('alert')).toHaveTextContent(message);
+		expect(getByRole('textbox')).toHaveValue('Draft');
+	});
+
 	it('sends only the new end and its cleared scene, not a stale label or start', async () => {
 		const { getByText, getByLabelText, onSave } = renderModal(
 			makeRel({ label: 'Pact', startActId: ACT0, endActId: ACT0, endSceneId: A0S1 })
