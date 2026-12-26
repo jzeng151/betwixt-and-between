@@ -730,6 +730,64 @@ it.each(['typing', 'saved'])('an open sender keeps its held save when a second w
 	});
 });
 
+it.each(['close', 'minimize'].flatMap(action => ['success', '503 then Cancel', '503 then Done'].map(outcome => ({ action, outcome }))))(
+	'Cancel handover keeps the held receipt through $action: $outcome', async ({ action, outcome }) => {
+		const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+		await withHeldSave(async (sender, answer) => {
+			await fireEvent.click(sender.getByText('Cancel'));
+			if (action === 'close') {
+				sender.unmount();
+				await fireEvent.click(wiki.getByText('Edit'));
+			} else {
+				await sender.rerender({ entityId: id, minimized: true });
+				expect(sender.queryByLabelText('Motivation')).toBeNull();
+				await sender.rerender({ entityId: id, minimized: false });
+			}
+			const editor = action === 'close' ? wiki : sender;
+			expect(editor.getByLabelText('Motivation')).toHaveValue('First');
+			if (outcome === 'success') {
+				await answer();
+				expect((await saved()).data.motivation).toBe('Home');
+				expect(editor.getByLabelText('Motivation')).toHaveValue('Home');
+			} else {
+				patch.mockResolvedValueOnce(new Response('Unavailable', { status: 503 }));
+				await expect(answer()).rejects.toThrow(/Account/);
+				await entities.refreshAfterMutation();
+				const account = render(AccountSettings, { user });
+				expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+				const later = open();
+				await fireEvent.click(later.getByText(outcome === '503 then Cancel' ? 'Cancel' : 'Done'));
+				await later.findByText('Edit');
+				await flushPendingWrites();
+				expect(get(failedWrites)).toEqual([]);
+				expect((await saved()).data.motivation).toBe('First');
+			}
+			expect(patch).toHaveBeenCalledTimes(2);
+		});
+	}
+);
+
+it('Cancel handover leaves newer typing for the first editor mounted after the undo', async () => {
+	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+	await withHeldSave(async (sender, answer) => {
+		await fireEvent.click(sender.getByText('Cancel'));
+		await fireEvent.input(sender.getByLabelText('Timeline snippet'), { target: { value: 'Later' } });
+		sender.unmount();
+		await fireEvent.click(wiki.getByText('Edit'));
+		await answer();
+		expect((await saved()).data.notes).toBeUndefined();
+		const later = open();
+		expect(later.getByLabelText('Timeline snippet')).toHaveValue('Later');
+		await fireEvent.click(wiki.getByText('Cancel'));
+		await wiki.findByText('Edit');
+		expect(later.getByLabelText('Timeline snippet')).toHaveValue('Later');
+		await fireEvent.click(later.getByText('Done'));
+		await later.findByText('Edit');
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		expect((await saved()).data).toMatchObject({ motivation: 'Home', notes: 'Later' });
+	});
+});
+
 it('a held save finishes without an adopter and a later editor cannot undo it', async () => {
 	await withHeldSave(async (sender, answer) => {
 		sender.unmount();
