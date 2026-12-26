@@ -635,6 +635,10 @@
 		overflow: hidden;
 	}
 
+	.tl2 :global(.palette-dot) {
+		outline: 1px solid var(--color-text);
+	}
+
 	.palette-toggle {
 		flex-shrink: 0;
 		width: 14px;
