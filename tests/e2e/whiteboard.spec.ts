@@ -140,6 +140,40 @@ test('uploads images, cancels deletion when switching boards, and hides boards i
   await expect(app.getByRole('option', { name: 'Image board', exact: true })).toHaveCount(0);
 });
 
+test('a second tab must confirm the renamed board and its new sticky count before deleting', async ({ page, context, request }) => {
+  const id = crypto.randomUUID(), url = `/api/whiteboards/${id}`;
+  expect((await request.post('/api/whiteboards', { data: { id, name: 'Scrap page' } })).ok()).toBe(true);
+  const writer = await open(page);
+  await writer.getByLabel('Current board').selectOption(id);
+  await expect(writer.getByLabel('Board name', { exact: true })).toHaveValue('Scrap page');
+  async function addSticky(x: number, text: string) {
+    await writer.getByRole('button', { name: 'Sticky note', exact: true }).click();
+    await writer.getByLabel('Whiteboard canvas').click({ position: { x, y: 110 } });
+    await writer.getByLabel('Element text').fill(text);
+    await expect(writer.locator('.save-state')).toHaveText('Saved');
+  }
+  await addSticky(60, 'First');
+  const second = await context.newPage();
+  const reader = await open(second);
+  await reader.getByLabel('Current board').selectOption(id);
+  await expect(reader.getByRole('button', { name: 'sticky: First' })).toBeAttached();
+  await reader.getByRole('button', { name: 'Delete board' }).click();
+  const question = reader.getByRole('alert');
+  await expect(question).toContainText('Delete “Scrap page” and its 1 element?');
+  await writer.getByLabel('Board name', { exact: true }).fill('Final outline');
+  await addSticky(360, 'Keep me');
+  const confirm = reader.getByRole('button', { name: 'Confirm delete' });
+  await confirm.click();
+  await expect(question).toContainText('The board changed elsewhere. Nothing was deleted.');
+  await expect(question).toContainText('Delete “Final outline” and its 2 elements?');
+  await expect(question.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  const saved = await (await request.get(url)).json();
+  expect(saved).toMatchObject({ name: 'Final outline', document: { elements: [{ text: 'First' }, { text: 'Keep me' }] } });
+  await confirm.click();
+  await expect(reader.getByRole('option', { name: 'Scrap page' })).toHaveCount(0);
+  expect((await request.get(url)).status()).toBe(404);
+});
+
 test('duplicating a framed note outside its frame leaves the copy independent', async ({ page, request }) => {
   const id = crypto.randomUUID(), frame = crypto.randomUUID(), note = crypto.randomUUID();
   await request.post('/api/whiteboards', { data: { id, name: 'Frame duplication' } });
