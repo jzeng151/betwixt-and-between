@@ -26,11 +26,10 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	}
 	await page.addInitScript(({ userId, locationId }) => {
 		localStorage.setItem('tutorial-dismissed', 'true');
-		const maps = locationId ? [null, locationId] : [null];
+		// Restore the location window first, then launch the desktop map after it loads.
 		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
-			...maps.map((entityId, i) => ({ id: entityId ? `world-map-${entityId}` : 'world-map',
-				appId: 'world-map', entityId, x: i * 1010, y: 10, width: 1000, height: 730,
-				minimized: false, maximized: false, zIndex: 100 + i })),
+			{ id: locationId ? `world-map-${locationId}` : 'world-map', appId: 'world-map', entityId: locationId,
+				x: locationId ? 1110 : 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 },
 			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
 				minimized: false, maximized: false, zIndex: 102 }
 		] }));
@@ -38,6 +37,8 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	await page.goto('/app');
 	const maps = page.getByRole('dialog', { name: 'World Map', exact: true });
 	const timeline = page.getByRole('dialog', { name: 'Timeline', exact: true });
+	await expect(maps.first().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	if (twoWindows) await page.click('button[title="World Map"]');
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
@@ -78,11 +79,13 @@ for (const action of ['delete', 'move', 'delete with two windows']) {
 			await expect(headers).toHaveCount(1);
 		}
 		const win = maps.last();
+		for (const window of await maps.all()) await expect(window.locator('.map-loading-overlay')).toBeHidden();
+		expect.soft(reads).toEqual(expect.arrayContaining([`${path}/anchors`, `${path}/events`]));
 		const snap = await snapshot(page, win, path);
 		expect.soft(snap.tPosition).toBe(action === 'move' ? 1.5 : 0.25);
 		expect.soft(snap.stateJsonb.cells.map((c: { x: number }) => c.x).sort()).toEqual([0, 1]);
-		expect.soft(reads).toContain(`${path}/events`);
-		for (const button of await redo.all()) expect.soft(await button.isDisabled()).toBe(true);
+		await expect(maps.getByRole('alert').filter({ hasText: /Redo cleared because the acts changed/ }).first()).toBeVisible();
+		for (const button of await redo.all()) await expect(button).toBeDisabled();
 		await page.keyboard.press('Control+y');
 		// A brush command goes through the same queue, so it also drains any accidental redo.
 		await timeline.locator('.scrub-toggle').click();
