@@ -309,7 +309,7 @@
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
-      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`).catch(() => null);
+      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`, !!atClick).catch(() => null);
       if (saved && atClick) {
         // Only this batch was confirmed. A newer drag still owns its card.
         const updates = Object.fromEntries(batch.filter(([id]) => lastMove.get(id) === atClick.get(id)));

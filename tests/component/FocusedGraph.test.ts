@@ -553,6 +553,41 @@ async function pendingLayout(graph: string, pinned = 0, stall = false) {
 	return { card, apply, release, layouts, stored, moves, view, windowId };
 }
 
+it.each([['focused', 'move'], ['focused', 'layout'], ['story', 'move'], ['story', 'layout']])(
+	'%s: keeps the warning until a %s saves the card that timed out', async (graph, retry) => {
+	const { card, apply, release, layouts } = await pendingLayout(graph);
+	release();
+	await flushPositions();
+	const other = graphButton(/Open B/);
+	const respond = fetch;
+	let stalled = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'PUT' && !stalled) {
+			stalled = true;
+			return new Promise<Response>(() => {});
+		}
+		return respond(url, init);
+	});
+	vi.useFakeTimers();
+	try {
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await vi.advanceTimersByTimeAsync(30_500);
+		expect(screen.getByRole('alert')).toHaveTextContent(/Move a card to try again/);
+		await fireEvent.keyDown(other, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(screen.queryByRole('alert')).not.toBeNull();
+		if (retry === 'move') await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		else {
+			await apply();
+			await vi.waitFor(() => expect(layouts).toHaveLength(2));
+		}
+		await flushPositions();
+		expect(screen.queryByRole('alert')).toBeNull();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 for (const graph of ['focused', 'story']) {
 	it.each(['before', 'pressed', 'during', 'after', 'two cards', 'second Apply', 'Escape', 'pointercancel', 'refused', 'timeout'])(
 		`${graph}: respects a drag across a layout reply (%s)`, async phase => {

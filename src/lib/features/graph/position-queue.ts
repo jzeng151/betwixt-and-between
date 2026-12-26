@@ -9,7 +9,7 @@ const moves = new Set<() => void>();
 const timedOut = new SvelteSet<string>();
 
 export function timeoutWarning(prefix: string) {
-	if (timedOut.has(prefix)) return "Couldn't save the last card positions. Move a card to try again.";
+	if ([...timedOut].some(key => key.startsWith(prefix))) return "Couldn't save the last card positions. Move a card to try again.";
 }
 
 // Story switching drains the navigation registry. Sign-out calls only
@@ -46,7 +46,7 @@ export function queuePositions(id: string, save: () => Promise<unknown>) {
 	});
 }
 
-export function positionRequest(url: string, init?: RequestInit, retryKey?: string) {
+export function positionRequest(url: string, init?: RequestInit, retryKey?: string, layout = false) {
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
@@ -61,9 +61,15 @@ export function positionRequest(url: string, init?: RequestInit, retryKey?: stri
 	// blocks leaving nor proves that an earlier failure was repaired.
 	if (!retryKey) return bounded;
 	return bounded.then(result => {
+		// A move stays unsaved until its own card is saved. A layout that timed
+		// out moved nothing on screen, so any later save settles its warning.
 		const graph = retryKey.slice(0, retryKey.lastIndexOf(':') + 1);
-		if (result === null) { timedOut.add(graph); return null; }
-		timedOut.delete(graph);
+		const cards: string[] = [JSON.parse(String(init?.body))].flat().map(row => graph + row.entityId);
+		if (result === null) {
+			for (const key of layout ? [`${graph}layout`] : cards) timedOut.add(key);
+			return null;
+		}
+		for (const key of [...cards, `${graph}layout`]) timedOut.delete(key);
 		return trackWrite(Promise.resolve(result), retryKey);
 	}, error => trackWrite(Promise.reject(error), retryKey));
 }

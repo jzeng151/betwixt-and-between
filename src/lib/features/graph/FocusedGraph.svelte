@@ -499,7 +499,7 @@
               pinned: pinnedSet.has(np.id) ? 1 : 0
             }))
           )
-        }, `${windowId}:layout`);
+        }, `${windowId}:layout`, true);
         if (!res) return;
         // Show only saved positions, never over a move made since Apply.
         const updates: Record<string, NodePosition> = {};
