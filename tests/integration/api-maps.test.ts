@@ -1078,6 +1078,20 @@ describe('region → implied part_of edge', () => {
 		}))).returning();
 	}
 
+	it('locks the story before the map when changing the location and grid together', async () => {
+		const [place] = await seedPlaces();
+		const params = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Map' } })));
+		const event = mkEvent({ params, body: { locationId: place.id, gridCellsX: 16 } });
+		const queries: string[] = [];
+		event.locals.db = drizzle(currentDb.$client, { logger: { logQuery: (q) => queries.push(q) } });
+		expect((await mapIdRoute.PATCH(event)).status).toBe(200);
+		const mapLock = queries.findIndex((q) => /from "?world_maps"?\s.*for update\b/i.test(q));
+		expect(mapLock).toBeGreaterThan(0);
+		expect(queries.slice(0, mapLock)).toContainEqual(
+			expect.stringMatching(/from "?stories"?\s.*for (no key )?update\b/i)
+		);
+	});
+
 	it('locks the story before adding a parent and rolls back a reverse link', async () => {
 		const [a, b] = await seedPlaces();
 		const west = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'West', locationId: a.id } })));

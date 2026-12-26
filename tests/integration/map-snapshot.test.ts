@@ -8,7 +8,7 @@ import { projectState } from '$lib/features/map/projection.js';
 import { entities, mapAnchors, stories } from '$lib/server/db/schema.js';
 import { POST as faction } from '../../src/routes/api/factions/+server.js';
 import { POST as createMap } from '../../src/routes/api/maps/+server.js';
-import { GET as geometry } from '../../src/routes/api/maps/[id]/+server.js';
+import { GET as geometry, PATCH as resize } from '../../src/routes/api/maps/[id]/+server.js';
 import { GET as anchors, POST as snapshot } from '../../src/routes/api/maps/[id]/anchors/+server.js';
 import { GET as events, POST as paint } from '../../src/routes/api/maps/[id]/events/+server.js';
 import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server.js';
@@ -54,7 +54,12 @@ async function open(id: string) {
 }
 
 // Exercise the real stores and handlers, including background anchor resyncs.
-async function dispatch(url: string, init?: RequestInit) {
+function dispatch(url: string, init?: RequestInit) {
+	const response = handle(url, init);
+	pending.push(response);
+	return response;
+}
+async function handle(url: string, init?: RequestInit) {
 	const [, , , id, part, action] = url.split('?')[0].split('/');
 	const event = request(id, init?.body ? JSON.parse(String(init.body)) : undefined);
 	const post = init?.method === 'POST';
@@ -62,8 +67,13 @@ async function dispatch(url: string, init?: RequestInit) {
 	if (action === 'undo') return undo(event);
 	return post ? paint(event) : events(event);
 }
+const pending: Promise<Response>[] = [];
 beforeEach(() => { vi.stubGlobal('fetch', dispatch); });
-afterEach(() => {
+afterEach(async () => {
+	// A successful write starts an anchor reload without awaiting it. Finish
+	// the queue and any resulting reads before resetting stores or closing PGlite.
+	await mapEventsStore.enqueue(async () => {});
+	while (pending.length) await Promise.allSettled(pending.splice(0));
 	mapEventsStore.reset();
 	mapAnchorsStore.reset();
 	vi.unstubAllGlobals();
@@ -81,6 +91,30 @@ async function coast() {
 		payloadJsonb: { region_id: region.id, new_faction_id: owner.id } }));
 	return { id, region, owner };
 }
+
+it.each([0, 2.25])('keeps the idle snapshot at %s through refused paint, reload and grid shrink', async (tPosition) => {
+	const id = await newMap();
+	const cells = [grass, { x: 24, y: 0, biome: 'unset' }];
+	await paint(request(id, { tPosition, kind: 'paint_cells', payloadJsonb: { cells } }));
+	await open(id);
+	const frame = shown(null);
+	expect(frame.tPosition).toBe(tPosition);
+	expect(frame.cells).toEqual(cells);
+	const saved = await mapAnchorsStore.create(id, { tPosition: frame.tPosition });
+	expect(saved.stateJsonb.cells).toEqual(cells);
+	const before = await history(id);
+	await expect(paint(request(id, stroke(tPosition)))).rejects.toMatchObject({ status: 409 });
+	await expect(paint(request(id, { tPosition, kind: 'paint_cells',
+		payloadJsonb: { cells: [{ ...grass, biome: 'unset' }] } }))).rejects.toMatchObject({ status: 409 });
+	await open(id);
+	expect(await history(id)).toEqual(before);
+	expect(shown(null)).toEqual(frame);
+	expect((await resize(request(id, { gridCellsX: 16 }))).status).toBe(200);
+	expect((await save(id, tPosition + 1)).stateJsonb.cells).toEqual([grass]);
+	await open(id);
+	expect(shown(tPosition)).toEqual(frame);
+	expect(shown(null).cells).toEqual([grass]);
+});
 
 it('preserves projectState before, at and after replacing a same-date checkpoint', async () => {
 	const { id, region, owner } = await coast();
