@@ -8,7 +8,7 @@
   import StoryPicker from './StoryPicker.svelte';
   import { whiteboardCommands, type WhiteboardCommand } from './commands.js';
   import { windowStore } from '$lib/os/windows-store.js';
-  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage } from './store.js';
+  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage, uploadingImage } from './store.js';
   import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
 
   const tools = [{ id: 'select', label: 'Select', icon: MousePointer2 }, { id: 'pan', label: 'Pan', icon: Hand }, { id: 'sticky', label: 'Sticky note', icon: StickyNote }, { id: 'text', label: 'Text', icon: Type }, { id: 'rectangle', label: 'Rectangle', icon: Square }, { id: 'ellipse', label: 'Ellipse', icon: Circle }, { id: 'arrow', label: 'Arrow', icon: ArrowUpRight }, { id: 'pen', label: 'Pen', icon: Pencil }, { id: 'frame', label: 'Frame', icon: Frame }];
@@ -39,6 +39,7 @@
   const lockOwners = $derived([...new Set(selection.flatMap(e => [e.locked ? e.id : '', e.frameId && document.elements.find(f => f.id === e.frameId)?.locked ? e.frameId : '']).filter(Boolean))]);
   const alignments = ['left', 'center', 'right', 'top', 'middle', 'bottom'] as const;
   const ordered = $derived([...document.elements.filter(e => e.type === 'frame'), ...document.elements.filter(e => e.type === 'connector'), ...document.elements.filter(e => e.type !== 'frame' && e.type !== 'connector')]);
+  const uploading = $derived(!!board && uploadingImage(board.id));
   const ready = $derived(!!board && !loading && !busy);
   const actions: WhiteboardCommand[] = $derived([
     { id: 'new-board', name: 'New board', disabled: loading || busy, run: () => { showCreate = true; void tick().then(() => nameInput?.focus()); } },
@@ -47,7 +48,7 @@
       run: () => { add(type, contextMenu?.position ?? center()); canvas.focus(); }
     })),
     { id: 'add-from-story', name: 'Add from story', disabled: !ready, run: () => { referencePosition = contextMenu?.position ?? center(); showReferences = true; void tick().then(() => picker?.focus()); } },
-    { id: 'upload-image', name: 'Upload image', disabled: !ready, run: () => fileInput.click() },
+    { id: 'upload-image', name: 'Upload image', disabled: !ready || uploading, run: () => fileInput.click() },
     { id: 'select', name: 'Select elements', disabled: !ready, run: () => { tool = 'select'; connectFrom = null; canvas.focus(); } },
     { id: 'select-all', name: 'Select all elements', disabled: !ready || !document.elements.length, run: () => { selected = document.elements.map(e => e.id); tool = 'select'; canvas.focus(); } },
     { id: 'pan', name: 'Pan canvas', disabled: !ready, run: () => { tool = 'pan'; canvas.focus(); } },
@@ -256,7 +257,15 @@
     if (canvas.hasPointerCapture(g.id)) canvas.releasePointerCapture(g.id);
     if (cancel) { selected = g.selection; return; }
     if (!next || g.mode === 'marquee') return;
-    if (board?.id !== g.boardId || board.document !== g.source) { error = 'The board changed during this gesture. Your other changes are kept; try the gesture again.'; return; }
+    if (board?.id !== g.boardId) return;
+    if (board.document !== g.source) {
+      // An upload can append an image without changing anything under the pointer.
+      const current = board.document;
+      if (current.viewport !== g.source.viewport || !g.source.elements.every((e, i) => e === current.elements[i])) {
+        error = 'The board changed during this gesture. Your other changes are kept; try the gesture again.'; return;
+      }
+      next = { ...next, elements: [...next.elements, ...current.elements.slice(g.source.elements.length)] };
+    }
     if (g.mode === 'pen') next = { ...next, elements: next.elements.map(e => {
       if (e.id !== g.element) return e;
       const points = e.points!, x = Math.min(...points.map(p => p.x)), y = Math.min(...points.map(p => p.y));
@@ -286,7 +295,7 @@
     commit({ ...document, viewport: { x: minX, y: minY, zoom: Math.max(0.1, Math.min(2, width / (maxX - minX), height / (maxY - minY))) } }, false);
   }
   function keydown(event: KeyboardEvent) {
-    if (confirmation && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelConfirmation(); return; }
+    if (!busy && confirmation && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelConfirmation(); return; }
     if (gesture) { finish(event.key === 'Escape'); if (event.key === 'Escape') { event.preventDefault(); return; } }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') contextMenu = null;
     if (busy || loading || (event.target as Element).closest('[role=menu]')) return;
@@ -316,12 +325,13 @@
     else if (target.kind === 'graph') { if ($entities.some(n => n.id === target.id)) windowStore.openFocusedGraph([target.id]); }
     else { const entity = $entities.find(n => n.id === target.id); if (entity) windowStore.openForEntity(entity.id, entity.type); }
   }
-  async function upload(file?: File) {
-    if (!file || !board || busy) return;
-    const id = board.id, position = center(); busy = true; error = '';
-    try {
-      await uploadBoardImage(id, file, position);
-    } catch (cause) { fail(cause); } finally { busy = false; if (fileInput) fileInput.value = ''; }
+  async function upload(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    if (!file || !board || input !== fileInput || busy || uploading) return;
+    const { id } = board;
+    input.value = ''; error = '';
+    try { await uploadBoardImage(id, file, center()); }
+    catch (cause) { if ($activeBoardId === id) fail(cause); }
   }
   function download() {
     if (!board) return;
@@ -338,8 +348,9 @@
     confirmation?.opener.focus(); confirmation = null;
   }
   async function confirm() {
-    if (!confirmation || confirmation.id !== board?.id || busy) return;
+    if (!confirmation || confirmation.id !== board?.id || busy || uploading) return;
     const { action, id, name } = confirmation;
+    finish(true);
     busy = true; error = '';
     try {
       if (action === 'delete') await deleteBoard(id);
@@ -347,7 +358,6 @@
       if ($activeBoardId === id || !$activeBoardId) {
         clearSelection();
         announcement = action === 'delete' ? `Deleted “${name}”.` : `Reloaded “${board?.name}”.`;
-        await tick();
       }
     } catch (cause) { if ($activeBoardId === id) fail(cause); }
     finally {
@@ -364,17 +374,17 @@
   <div class="board-bar">
     <label>Board <select bind:this={boardSelect} aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || busy} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
     <button onclick={() => { showCreate = !showCreate; }} disabled={busy}>New board</button>
-    {#if board}<span class="save-state" role="status">{board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
+    {#if board}<span class="save-state" role="status">{uploading ? 'Uploading image…' : board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
   </div>
   {#if showCreate || (!loading && !$boardList.length)}<form class="create" onsubmit={e => { e.preventDefault(); void create(); }}><label>Name <input aria-label="New board name" bind:this={nameInput} bind:value={newName} maxlength="100" placeholder="Ideas for Act II" required disabled={busy} /></label><button disabled={busy || !newName.trim()}>Create board</button></form>{/if}
   {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}
-  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button onclick={download}>Download draft</button><button onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
+  {#if board?.error}<div class="message" role="alert">{board.error} Your draft is kept in this session.{#if !board.conflict}<button disabled={busy} onclick={() => board && saveBoard(board.id)}>Retry save</button>{/if}<button onclick={download}>Download draft</button><button disabled={busy || uploading} onclick={e => ask('reload', e.currentTarget)}>Reload saved board</button></div>{/if}
   <span class="announcement" role="status">{announcement}</span>
   {#if confirmation && confirmation.id === board?.id}
     <div class="message" role="alert">
       {confirmation.action === 'delete' ? `Delete “${confirmation.name}” and all its elements?` : `Discard your draft of “${confirmation.name}” and reload the saved board?`}
       <button bind:this={cancelButton} onclick={cancelConfirmation} disabled={busy}>Cancel</button>
-      <button onclick={confirm} disabled={busy}>Confirm {confirmation.action}</button>
+      <button onclick={confirm} disabled={busy || uploading}>Confirm {confirmation.action}</button>
     </div>
   {/if}
   {#if loading}<p role="status">Loading boards…</p>{:else if board}
@@ -382,14 +392,14 @@
     <div class="tools" role="toolbar" aria-label="Drawing tools">
       {#each tools as item}<button title={item.label} aria-label={item.label} aria-pressed={tool === item.id} disabled={busy} onclick={() => { tool = item.id; selected = []; connectFrom = null; }}><item.icon size={17} /><span>{item.label}</span></button>{/each}
       <button title="Connect two elements" aria-label="Connector" aria-pressed={tool === 'connector'} disabled={busy} onclick={() => { tool = 'connector'; connectFrom = null; }}><Spline size={17} /><span>Connector</span></button>
-      <button title="Upload image" aria-label="Upload image" disabled={busy} onclick={() => fileInput.click()}><ImagePlus size={17} /></button><input class="file" bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/webp" onchange={e => upload(e.currentTarget.files?.[0])} />
+      <button title="Upload image" aria-label="Upload image" disabled={busy || uploading} onclick={() => fileInput.click()}><ImagePlus size={17} /></button><input class="file" bind:this={fileInput} type="file" accept="image/png,image/jpeg,image/webp" onchange={e => upload(e.currentTarget)} />
       <button title="Add from story" aria-label="Add from story" aria-pressed={showReferences} disabled={busy} onclick={() => { if (showReferences) closeReferences(); else { referencePosition = center(); showReferences = true; } }}><Link size={17} /><span>Add from story</span></button>
       <button aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled={!board.undo.length || busy} onclick={() => board && undoBoard(board.id)}><Undo2 size={17} /></button><button aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled={!board.redo.length || busy} onclick={() => board && undoBoard(board.id, true)}><Redo2 size={17} /></button>
       <button aria-label="Canvas actions" title="Canvas actions (Shift+F10)" disabled={busy} onclick={e => keyboardMenu(e.currentTarget)}><MoreHorizontal size={17} /></button>
     </div>
     {#if tool === 'connector'}<p class="tool-instruction" role="status">{connectFrom ? 'Choose the second element to connect. Escape cancels.' : 'Choose the first element, then the second. Tab and Enter work too.'}</p>{/if}
     {#if showReferences}<StoryPicker bind:this={picker} disabled={!ready} onAdd={addReferences} onClose={closeReferences} />{/if}
-    <div class="stage" bind:clientWidth={width} bind:clientHeight={height}>
+    <div class="stage" inert={busy} bind:clientWidth={width} bind:clientHeight={height}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (The application canvas supports keyboard drawing, selection, and movement.) -->
       <svg bind:this={canvas} role="application" aria-label="Whiteboard canvas" tabindex="0" viewBox={`${document.viewport.x} ${document.viewport.y} ${width / document.viewport.zoom} ${height / document.viewport.zoom}`} oncontextmenu={openMenu} onpointerdown={down} onpointermove={move} onpointerup={() => finish()} onpointercancel={() => finish(true)} onwheel={wheel}>
         <defs><pattern id="whiteboard-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="var(--color-border)" /></pattern><marker id="whiteboard-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse"><path d="M 0 0 L 8 4 L 0 8 z" fill="context-stroke" /></marker></defs>
@@ -439,7 +449,7 @@
         {#if selection.length !== editable.length}<small>{selection.length - editable.length} locked. Unlock to edit or move.</small>{/if}
         {#if editable.length}<button onclick={() => setLocked(true)}>Lock selection</button>{/if}
         {#if lockOwners.length}<button onclick={() => setLocked(false)}>Unlock selection</button>{/if}
-        {#if chosen}<fieldset disabled={locked}>
+        {#if chosen}<fieldset disabled={locked || busy}>
           {#if !['image', 'pen', 'arrow', 'reference'].includes(chosen.type)}<label>{chosen.type === 'connector' ? 'Label' : 'Text'}<textarea bind:this={textInput} aria-label="Element text" value={chosen.text ?? ''} maxlength="10000" oninput={e => updateElement({ text: e.currentTarget.value })}></textarea></label>{/if}
           <label>Color<input type="color" value={chosen.color} onchange={e => updateElement({ color: e.currentTarget.value })} /></label>
           {#if chosen.type === 'connector'}
@@ -456,7 +466,7 @@
         <div><button aria-label={chosen ? 'Duplicate element' : 'Duplicate selection'} title="Duplicate (Ctrl/Cmd+D)" onclick={duplicate}><Copy size={16} /></button><button aria-label={chosen ? chosen.type === 'reference' ? 'Remove from board' : 'Delete element' : 'Delete selection'} title={chosen?.type === 'reference' ? 'Remove from board' : 'Delete'} disabled={!editable.length} onclick={remove}><Trash2 size={16} /></button></div>
       </aside>{/if}
     </div>
-    <footer><label>Name <input aria-label="Board name" value={board.name} maxlength="100" onchange={e => { if (board && e.currentTarget.isConnected && e.currentTarget.value.trim()) editBoard(board.id, board.document, e.currentTarget.value.trim()); }} /></label><button aria-label="Delete board" title="Delete board" onclick={e => ask('delete', e.currentTarget)}><Trash2 size={15} /></button><span class="hint">Shift-click or drag to select · Scroll to pan · Ctrl/⌘ scroll to zoom</span><button aria-label="Zoom out" onclick={() => zoom(0.8)}><Minus size={16} /></button><output aria-label="Zoom">{Math.round(document.viewport.zoom * 100)}%</output><button aria-label="Zoom in" onclick={() => zoom(1.25)}><Plus size={16} /></button><button aria-label="Fit board" title="Fit board" onclick={fit}><Maximize size={16} /></button></footer>
+    <footer inert={busy}><label>Name <input aria-label="Board name" disabled={busy} value={board.name} maxlength="100" onchange={e => { if (board && e.currentTarget.isConnected && e.currentTarget.value.trim()) editBoard(board.id, board.document, e.currentTarget.value.trim()); }} /></label><button disabled={busy || uploading} aria-label="Delete board" title="Delete board" onclick={e => ask('delete', e.currentTarget)}><Trash2 size={15} /></button><span class="hint">Shift-click or drag to select · Scroll to pan · Ctrl/⌘ scroll to zoom</span><button aria-label="Zoom out" onclick={() => zoom(0.8)}><Minus size={16} /></button><output aria-label="Zoom">{Math.round(document.viewport.zoom * 100)}%</output><button aria-label="Zoom in" onclick={() => zoom(1.25)}><Plus size={16} /></button><button aria-label="Fit board" title="Fit board" onclick={fit}><Maximize size={16} /></button></footer>
     {/key}
   {:else if !showCreate && $boardList.length}<p>Select a board to keep working.</p>{/if}
   {#if contextMenu}<ContextMenu items={contextItems} x={contextMenu.x} y={contextMenu.y} onClose={() => { contextMenu = null; }} />{/if}

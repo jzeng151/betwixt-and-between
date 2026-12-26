@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { failedWrites, trackCreation, trackWrite, writeRetryKey } from '$lib/stores/pending-writes.js';
@@ -15,7 +16,10 @@ activeBoardId.subscribe(id => {
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const loads = new Map<string, Promise<void>>();
 const saves = new Map<string, Promise<boolean>>();
-const uploads = new Set<Promise<void>>();
+const uploads = new SvelteMap<Promise<void>, string>();
+export function uploadingImage(id: string) {
+  return [...uploads.values()].includes(id);
+}
 const key = (id: string) => `whiteboard:${id}`;
 function warn(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = ''; }
 function patch(id: string, values: Partial<Draft>) {
@@ -150,19 +154,19 @@ export function uploadBoardImage(id: string, file: File, position: Point, captio
         viewport: { x: position.x - 24, y: position.y - 24, zoom: Math.max(0.1, Math.min(1, 850 / (width + 96), 480 / (height + captionHeight + 128))) } });
     } else editBoard(id, { ...current.document, elements: assignFrame([...current.document.elements, element], element.id) });
   })(), boardImageRetryKey(id, file));
-  uploads.add(task); updateUnloadGuard();
+  uploads.set(task, id); updateUnloadGuard();
   void task.finally(() => { uploads.delete(task); updateUnloadGuard(); }).catch(() => {});
   return task;
 }
 export async function flushBoards() {
-  const uploaded = await Promise.allSettled([...uploads]);
+  const uploaded = await Promise.allSettled(uploads.keys());
   const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(b => saveBoard(b.id)));
   if (uploaded.some(result => result.status === 'rejected')) throw new Error('An image could not be uploaded. Retry the upload before leaving.');
   if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
   if (results.some(ok => !ok)) throw new Error('Save or download your whiteboard drafts before leaving.');
 }
 export async function deleteBoard(id: string) {
-  await Promise.allSettled([...uploads]);
+  await Promise.allSettled(uploads.keys());
   clearTimeout(timers.get(id));
   if (saves.has(id)) await saves.get(id);
   const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'DELETE' }, { retryKey: key(id) });

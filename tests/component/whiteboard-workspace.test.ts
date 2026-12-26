@@ -98,3 +98,63 @@ it('does not carry a pending rename or story picker to another board', async () 
   expect(button('Add from story')).toHaveAttribute('aria-pressed', 'false');
   await saveBoard(b.id);
 });
+
+it('blocks editing during confirmed reload and unlocks on success', async () => {
+  await open(); await conflict();
+  const reload = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(reload.promise);
+  await fireEvent.click(button('Confirm reload'));
+  expect.soft(screen.getByLabelText('Element text')).toBeDisabled();
+  expect.soft(screen.getByLabelText('Board name')).toBeDisabled();
+  expect.soft(button('Undo')).toBeDisabled();
+  expect.soft(button('Connector')).toBeDisabled();
+  expect.soft(screen.getByLabelText('Whiteboard canvas').parentElement?.inert).toBe(true);
+  reload.resolve(Response.json(a));
+  await screen.findByText('Reloaded “Clues”.');
+  expect(get(boardDrafts)[a.id].dirty).toBe(false);
+  await fireEvent.keyDown(button('sticky: First'), { key: 'Enter' });
+  expect(screen.getByLabelText('Element text')).toBeEnabled();
+});
+
+it('saves typing and canvas edits made while the image is uploading', async () => {
+  await open();
+  const upload = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(upload.promise);
+  await fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File(['png'], 'photo.png')] } });
+  expect.soft(screen.queryByText('Saved')).not.toBeInTheDocument();
+  const text = screen.getByLabelText('Element text');
+  expect(text).toBeEnabled();
+  await fireEvent.input(text, { target: { value: 'New paragraph' } });
+  expect.soft(button('Undo')).toBeEnabled();
+  expect.soft(button('Connector')).toBeEnabled();
+  const canvas = screen.getByLabelText('Whiteboard canvas');
+  await fireEvent.keyDown(canvas, { key: 'ArrowRight' });
+  await fireEvent.change(screen.getByLabelText('Element width'), { target: { value: '333' } });
+  upload.resolve(Response.json({ url: `/api/maps/file/${crypto.randomUUID()}_1790395600000.png`, width: 40, height: 20 }));
+  await screen.findByLabelText('image: photo.png');
+  await saveBoard(a.id);
+  await screen.findByText('Saved');
+  const put = fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)!;
+  expect(JSON.parse(put[1]!.body as string).document.elements).toMatchObject([
+    { type: 'sticky', text: 'New paragraph', x: 10, width: 333 }, { type: 'image' }
+  ]);
+});
+
+it.each(['drag', 'resize'])('keeps a %s that spans image arrival and undoes just the gesture', async mode => {
+  await open();
+  const upload = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(upload.promise);
+  await fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File(['png'], 'photo.png')] } });
+  const canvas = screen.getByLabelText('Whiteboard canvas');
+  Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+  const target = mode === 'drag' ? button('sticky: First') : canvas.querySelector('[data-resize]')!;
+  await fireEvent.pointerDown(target, { pointerId: 1, button: 0, clientX: 10, clientY: 10 });
+  await fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 50, clientY: 10 });
+  upload.resolve(Response.json({ url: `/api/maps/file/${crypto.randomUUID()}_1790395600000.png`, width: 40, height: 20 }));
+  await waitFor(() => expect(get(boardDrafts)[a.id].document.elements).toHaveLength(2));
+  await fireEvent.pointerUp(canvas, { pointerId: 1 });
+  expect(get(boardDrafts)[a.id].document.elements).toMatchObject([mode === 'drag' ? { x: 40 } : { width: 240 }, { type: 'image' }]);
+  await fireEvent.click(button('Undo'));
+  expect(get(boardDrafts)[a.id].document.elements).toMatchObject([sticky, { type: 'image' }]);
+  await saveBoard(a.id);
+});
