@@ -65,7 +65,11 @@ const connectionWarning = 'Could not reach your settings. Check your connection 
 const signInWarning = 'Your session ended. Sign in again in another tab, then retry here.';
 function showConflict(message = '', deleted = get(profileConflict)?.deleted ?? false) {
 	const paths = [...leafPaths(pending.set), ...pending.unset].filter((p) => p !== 'schemaVersion');
-	const fields = paths.map((p) => p.replace(/^appearance\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase());
+	const fields = paths.map((p) => {
+		if (p === 'graph.hardFilter') return get(preferences).graph.hardFilter ? 'Hide edges' : 'Dim edges';
+		if (p.startsWith('windows.defaults.')) return `${p.split('.')[2]} window size`;
+		return p.replace(/^(appearance|graph)\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase();
+	});
 	const change = [...new Set(fields)].join(', ');
 	profileConflict.set(message ? { profileId: serverProfileId, change: change || 'settings', message, deleted } : null);
 	failedWrites.update((errors) => [...errors.filter((e) => e.retryKey !== retryKey), ...(message ? [{ message, retryKey }] : [])]);
@@ -259,6 +263,7 @@ function startHydration(discard: boolean): Promise<void> {
 }
 
 async function hydratePreferencesNow(discard: boolean): Promise<void> {
+	const waiting = get(profileConflict);
 	hydrating = true;
 	_status.set('syncing');
 	// We are hydrating now — cancel any scheduled hydrate retry so it can't pile up.
@@ -332,6 +337,11 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	// Keep the original ID and optimistic values until that profile is active again.
 	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
 	if (discard) {
+		if (waiting !== get(profileConflict)) {
+			hydrating = false;
+			_status.set('error');
+			return showConflict('Another change arrived. Review the changes before discarding them.');
+		}
 		drainPending();
 		showConflict();
 	} else if (serverProfileId && nextId !== serverProfileId && (hasPending() || activeFlush)) {
@@ -450,7 +460,8 @@ export function applyPreferencePatch(patch: { set?: Record<string, unknown>; uns
 	// Either way the edit would break a preset's exact-replacement guarantee on the
 	// new profile. Anonymous / pre-first-hydrate (hasHydratedOnce false, not
 	// switching) is unaffected and keeps its local-only optimistic edits (codex).
-	if (switching || (hasHydratedOnce && serverVersion === 0)) return;
+	const waiting = get(profileConflict);
+	if (switching || (!waiting && hasHydratedOnce && serverVersion === 0)) return;
 	// Stamp schemaVersion so the server `data` blob stays version-stamped. Without
 	// this, a server blob that only ever received partial sets would lack
 	// schemaVersion, and a later hydrate's migrateAndMerge would run migrations
@@ -470,6 +481,7 @@ export function applyPreferencePatch(patch: { set?: Record<string, unknown>; uns
 	preferences.set(next);
 	// Queue for the server.
 	accumulate(norm);
+	if (waiting) return showConflict(waiting.message);
 	if (serverVersion !== 0 && !hydrating && !switching) scheduleFlush();
 }
 
@@ -793,6 +805,7 @@ async function flushNow(): Promise<'retry' | void> {
 
 	const body = (await res.json()) as { version: number };
 	serverVersion = body.version;
+	if (get(profileConflict) && hasPending()) return 'retry';
 	if (get(profileConflict)) showConflict();
 	retryBackoffMs = RETRY_BASE_MS; // recovered — reset backoff
 	if (hasPending()) {
