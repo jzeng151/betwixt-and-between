@@ -165,6 +165,7 @@ it('keeps the saved order for drops when Setup is renamed during a failed entity
 	await view.findByRole('button', { name: 'Renamed' });
 	rejectRead(new Error('Offline'));
 	await view.findByRole('alert');
+	await waitFor(() => expect(view.queryByText('Still saving the last change.')).toBeNull());
 	const order = actNames(view.container);
 	const drop = Object.assign(new MouseEvent('drop', { clientX: 10, bubbles: true }), {
 		dataTransfer: { types: ['application/x-betwixt-v2-entity'], getData: () => 'town' }
@@ -188,7 +189,7 @@ it('keeps a confirmed cross-act scene move if the entity read fails', async () =
 	await view.findByRole('alert');
 	const moved = view.container.querySelector('[data-act-id="b"] .scene-name');
 	expect(moved).toHaveTextContent('Opening');
-	expect(moved?.parentElement).toHaveFocus();
+	await waitFor(() => expect(moved?.parentElement).toHaveFocus());
 	expect(view.container.querySelector('[data-act-id="a"] .scene-name')).toHaveTextContent('Hook');
 });
 
@@ -400,7 +401,7 @@ it.each(['lost reply', 'truncated reply', 'offline read'])('checks the scene lis
 	const input = view.getByPlaceholderText('One scene name per line');
 	await fireEvent.input(input, { target: { value: 'Clue\nClue\nReveal' } });
 	await fireEvent.click(view.getByText('Save scenes'));
-	await waitFor(() => expect(view.container).toHaveTextContent("Couldn't confirm the move"));
+	await waitFor(() => expect(view.container).toHaveTextContent("Couldn't confirm the change. Check the acts and scenes."));
 	offline = false;
 	if (failure === 'offline read') await fireEvent.click(view.getByRole('button', { name: 'Check again' }));
 	await waitFor(() => expect(view.container).toHaveTextContent('Clue, Clue, Reveal'));
@@ -423,6 +424,7 @@ it('focuses the adjacent act after deletion and Add act after the final deletion
 		return Response.json(url === '/api/entities' ? rows : []);
 	}));
 	for (const [name, target] of [['Setup', 'Return'], ['Return', 'Add act']]) {
+		await waitFor(() => expect(view.getByRole('button', { name: `Delete ${name}` })).toBeEnabled());
 		await fireEvent.click(view.getByRole('button', { name: `Delete ${name}` }));
 		const confirm = view.getByRole('button', { name: 'Delete' });
 		confirm.focus();
@@ -470,7 +472,7 @@ it('releases a failed scene draft when its act is deleted', async () => {
 	await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
 	await waitFor(() => expect(actNames(view.container)).toEqual(['Return']));
 	const next = view.getByText('Break into scenes');
-	expect(next).toBeEnabled();
+	await waitFor(() => expect(next).toBeEnabled());
 	await fireEvent.click(next);
 	expect(view.getByRole('textbox')).toHaveValue('');
 });

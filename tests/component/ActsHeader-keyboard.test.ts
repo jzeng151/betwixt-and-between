@@ -62,7 +62,7 @@ describe('ActsHeader keyboard controls', () => {
 		expect(onSelectAct).toHaveBeenCalledWith('a');
 	});
 
-	it('serializes repeated act and scene moves from their requested positions', async () => {
+	it('accepts another movement only after the last order was applied', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
 		})) as Entity[];
@@ -83,19 +83,13 @@ describe('ActsHeader keyboard controls', () => {
 
 		const actGrip = view.getByRole('slider', { name: /Reorder One/ });
 		await fireEvent.keyDown(actGrip, { key: 'ArrowRight' });
-		await fireEvent.keyDown(actGrip, { key: 'ArrowRight' });
+		await waitFor(() => expect(actGrip).toHaveAttribute('aria-disabled', 'false'));
 		const sceneCell = view.getByRole('button', { name: /Select Opening/ });
 		await fireEvent.keyDown(sceneCell, { key: 'ArrowDown', altKey: true });
-		await fireEvent.keyDown(sceneCell, { key: 'ArrowDown', altKey: true });
-		expect(sceneCell).toHaveAccessibleName(/Three, scene 1 of 1/);
-
-		await waitFor(() => expect(patches).toHaveLength(4));
-		expect(patches.filter((patch) => !('parentId' in patch))).toEqual([
-			{ url: '/api/entities/act-1', position: 1 }, { url: '/api/entities/act-1', position: 2 }
-		]);
-		expect(patches.filter((patch) => 'parentId' in patch)).toEqual([
-			{ url: '/api/entities/scene-1', parentId: 'act-2', position: 0 },
-			{ url: '/api/entities/scene-1', parentId: 'act-3', position: 0 }
+		await waitFor(() => expect(sceneCell).toHaveAttribute('aria-disabled', 'false'));
+		expect(patches).toEqual([
+			{ url: '/api/entities/act-1', position: 1 },
+			{ url: '/api/entities/scene-1', parentId: 'act-2', position: 0 }
 		]);
 	});
 
@@ -174,7 +168,7 @@ describe('ActsHeader keyboard controls', () => {
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
-	it('derives queued keyboard moves from the optimistic act order', async () => {
+	it('previews only the pending act and never replays a sibling key', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
 		})) as Entity[];
@@ -200,15 +194,11 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Two/ }), { key: 'ArrowRight' });
 		await waitFor(() => expect(patchResolvers).toHaveLength(1));
 		patchResolvers[0]({ ok: true, json: async () => ({}) } as Response);
-		await waitFor(() => expect(patchResolvers).toHaveLength(2));
-		expect(patches).toEqual([
-			{ url: '/api/entities/act-1', position: 1 },
-			{ url: '/api/entities/act-2', position: 1 }
-		]);
-		patchResolvers[1]({ ok: true, json: async () => ({}) } as Response);
+		await waitFor(() => expect(view.getByRole('slider', { name: /Reorder Two/ })).toHaveAttribute('aria-disabled', 'false'));
+		expect(patches).toEqual([{ url: '/api/entities/act-1', position: 1 }]);
 	});
 
-	it('captures a queued scene move destination before act order changes', async () => {
+	it('does not replay a scene move after act order changes', async () => {
 		const acts = [
 			{ id: 'act-1', type: 'Act', name: 'One' },
 			{ id: 'act-2', type: 'Act', name: 'Two' }
@@ -234,12 +224,11 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder One/ }), { key: 'ArrowRight' });
 		await fireEvent.keyDown(view.getByRole('button', { name: /Select Opening/ }), { key: 'ArrowDown', altKey: true });
 		resolveFirst({ ok: true, json: async () => ({}) } as Response);
-		await waitFor(() => expect(patches).toHaveLength(2));
-
-		expect(patches[1]).toEqual({ url: '/api/entities/scene-1', body: { parentId: 'act-2', position: 0 } });
+		await waitFor(() => expect(view.getByRole('button', { name: /Select Opening/ })).toHaveAttribute('aria-disabled', 'false'));
+		expect(patches).toEqual([{ url: '/api/entities/act-1', body: { position: 1 } }]);
 	});
 
-	it('serializes sibling scene moves from one optimistic order', async () => {
+	it('does not queue a sibling scene move', async () => {
 		const acts = [{ id: 'act-1', type: 'Act', name: 'One' }] as Entity[];
 		const scenes = ['A', 'B', 'C'].map((name, index) => ({
 			id: `scene-${index + 1}`, type: 'Scene', name, parentId: 'act-1'
@@ -259,12 +248,8 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.keyDown(view.getByRole('button', { name: /Select B/ }), { key: 'ArrowRight', altKey: true });
 		await waitFor(() => expect(patchResolvers).toHaveLength(1));
 		patchResolvers[0]({ ok: true, json: async () => ({}) } as Response);
-		await waitFor(() => expect(patchResolvers).toHaveLength(2));
-		expect(patches).toEqual([
-			{ url: '/api/entities/scene-1', parentId: 'act-1', position: 1 },
-			{ url: '/api/entities/scene-2', parentId: 'act-1', position: 1 }
-		]);
-		patchResolvers[1]({ ok: true, json: async () => ({}) } as Response);
+		await waitFor(() => expect(view.getByRole('button', { name: /Select B/ })).toHaveAttribute('aria-disabled', 'false'));
+		expect(patches).toEqual([{ url: '/api/entities/scene-1', parentId: 'act-1', position: 1 }]);
 	});
 
 	it('lets an undersized act recover and keeps its ARIA value in range', async () => {
@@ -375,7 +360,7 @@ describe('ActsHeader keyboard controls', () => {
 		await waitFor(() => expect(view.getByRole('alert').textContent).toBe("Couldn't confirm the move. Check the order."));
 	});
 
-	it('cancels queued act and scene moves after a failed request', async () => {
+	it('never replays act and scene moves after a failed request', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
 		})) as Entity[];
@@ -413,7 +398,7 @@ describe('ActsHeader keyboard controls', () => {
 		expect(fetchMock.mock.calls.slice(2).map(([path]) => path).sort()).toEqual(['/api/entities', '/api/intervals']);
 	});
 
-	it('resolves pointer drop targets against the optimistic act order', async () => {
+	it('ignores a pointer drop during a keyboard move', async () => {
 		const acts = ['One', 'Two', 'Three'].map((name, index) => ({
 			id: `act-${index + 1}`, type: 'Act', name
 		})) as Entity[];
@@ -455,8 +440,8 @@ describe('ActsHeader keyboard controls', () => {
 		target.dispatchEvent(drop);
 		resolveFirst({ ok: true, json: async () => ({}) } as Response);
 
-		await waitFor(() => expect(patches).toHaveLength(2));
-		expect(patches[1]).toEqual({ url: '/api/entities/act-3', position: 0 });
+		await waitFor(() => expect(view.getByRole('slider', { name: /Reorder Three/ })).toHaveAttribute('aria-disabled', 'false'));
+		expect(patches).toEqual([{ url: '/api/entities/act-1', position: 1 }]);
 	});
 
 	it.each(['pointercancel', 'lostpointercapture', 'blur', 'Escape'])('cancels an act drag on %s and allows later edits', async (reason) => {

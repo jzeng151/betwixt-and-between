@@ -16,7 +16,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
 	import { workspaceClosing } from '$lib/workspace-session.js';
-	import { checkAgain, deleteWarning, flushDrafts, guardTimeline, orderWarning, rangeWarning, rulerKey, uncertain, unchecked, writeOrder } from './range-edits.js';
+	import { changingOrder, checkAgain, deleteWarning, flushDrafts, guardTimeline, orderWarning, rangeWarning, rulerKey, uncertain, unchecked, writeOrder } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -367,22 +367,16 @@
 
 	// ── Playhead (Phase 1.5 scrubber) ────────────────────────────────────────
 	// ── + Act control (creates immediately, opens editor) ───────────────
-	let savingAct = $state(false);
-
 	const addAct = guardTimeline('order', async () => {
-		if (savingAct) return;
-		savingAct = true;
 		try {
-			const created = await writeOrder('POST', '', { type: 'Act', name: `Act ${acts.length + 1}`, position: acts.length });
-			if (!created) return;
+			const created = await writeOrder(entities.createEntity('Act', `Act ${acts.length + 1}`, { position: acts.length }));
+			if (!$entities.some(row => row.id === created.id)) return;
 			// Land in edit mode so the user can rename the default `Act N` name
 			// without an extra Edit click. EntityDetail consumes on mount.
 			pendingEditMode.add(created.id);
 			selectFromTimeline(created.id);
 		} catch (err) {
-			showError((err as Error).message);
-		} finally {
-			savingAct = false;
+			showError(err instanceof Error && err.cause ? 'Could not add the act. Try again.' : orderWarning);
 		}
 	});
 
@@ -603,7 +597,7 @@
 				<button
 					class="act-add-btn"
 					aria-label="Add act"
-					disabled={savingAct}
+					aria-disabled={changingOrder.size > 0}
 					onclick={addAct}
 				>+ Act</button>
 			</div>
@@ -707,6 +701,8 @@
 				{unchecked.has('order') ? orderWarning : uncertain}
 				<button style:pointer-events="auto" onclick={() => void checkAgain(loadRanges)}>Check again</button>
 			</div>
+		{:else if changingOrder.size}
+			<div class="error-toast" role="status">Still saving the last change.</div>
 		{:else if errorMsg}
 			<div class="error-toast" role="alert">{errorMsg}</div>
 		{/if}
@@ -801,7 +797,7 @@
 		border-color: var(--color-accent, #c8942a);
 		background: rgba(200, 148, 42, 0.06);
 	}
-	.act-add-btn:disabled {
+	.act-add-btn[aria-disabled='true'] {
 		opacity: 0.5;
 		cursor: default;
 	}

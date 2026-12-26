@@ -47,7 +47,7 @@ const changingRanges = new Set<symbol>();
 export function guardTimeline<T extends unknown[]>(kind: 'order' | 'range', work: (...args: T) => Promise<void>) {
 	return async (...args: T) => {
 		if (kind === 'order') {
-			if (changingOrder.has(unknownOrder)) return;
+			if (changingOrder.size) return;
 			flushDrafts();
 			if (dragging.size || changingRanges.size) return rangeWarning.set('A range is being edited. Try again when it finishes.');
 		} else if (changingOrder.size) return;
@@ -99,7 +99,7 @@ intervals.subscribe(() => failedWrites.update(errors => errors.filter(error => {
 })));
 
 const unknownOrder = Symbol();
-export const orderWarning = "Couldn't confirm the move. Check the order.";
+export const orderWarning = "Couldn't confirm the change. Check the acts and scenes.";
 export async function checkAgain(loadRanges = intervals.load) {
 	const pending = [...unchecked];
 	unchecked.clear();
@@ -131,28 +131,22 @@ function refused(error: unknown) {
 	return error instanceof Error && Number(error.cause) >= 400 && Number(error.cause) < 500;
 }
 
-type OrderChange = { position: number; parentId?: string; type?: 'Act'; name?: string } | { entities: unknown[] };
-export function writeOrder(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: OrderChange,
-	key = method === 'POST' ? JSON.stringify(body) : `${method}:${path}`) {
-	const request = send(`/api/entities${path}`, method, body, method === 'POST').then(async result => {
-		if (method !== 'POST') return;
-		const batch = body && 'entities' in body ? body.entities : null;
-		const created: Entity[] = batch ? result : [result];
-		if (!Array.isArray(created) || created.length !== (batch?.length ?? 1) || created.some(row => !row?.id)) {
-			throw new Error('Incomplete reply');
-		}
-		// Use the store's receipt path: a failed list read must not hide a confirmed creation.
-		const missing = created.filter(row => !get(entities).some(current => current.id === row.id));
-		await withRefreshLimit(Promise.all(missing.map(saved => entities.applyNoteMutation({ saved }))));
-		return created[0];
-	});
-	return trackWrite(request.catch(async error => {
+// Creations are tracked and installed by the entity store, even after our deadline.
+export async function writeOrder<T>(request: Promise<T>, warning = orderWarning) {
+	try {
+		return await withRefreshLimit(request);
+	} catch (error) {
 		if (refused(error)) throw error;
 		changingOrder.add(unknownOrder);
 		unchecked.add('order');
 		await checkAgain();
-		throw new Error(orderWarning);
-	}), key);
+		throw new Error(warning);
+	}
+}
+
+export function changeOrder(method: 'PATCH' | 'DELETE', path: string, body?: unknown, key = `${method}:${path}`) {
+	const request = send(`/api/entities${path}`, method, body, false);
+	return trackWrite(writeOrder(request, method === 'PATCH' ? "Couldn't confirm the move. Check the order." : orderWarning), key);
 }
 
 // Hold only this range, including while checking an ambiguous response. Never replay a write.
