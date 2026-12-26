@@ -26,7 +26,8 @@ export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	const body = await event.request.json();
-	const { name, body: noteBody, expectedBody, folderId } = body as {
+	const { name, body: noteBody, expectedName, expectedBody, folderId } = body as {
+		expectedName?: string;
 		expectedBody?: string;
 		name?: string;
 		body?: string;
@@ -39,6 +40,7 @@ export const PATCH: RequestHandler = async (event) => {
 	const updates: Record<string, unknown> = {};
 	if (name !== undefined) {
 		if (typeof name !== 'string') error(400, 'Name must be text');
+		if (expectedName !== undefined && typeof expectedName !== 'string') error(400, 'Expected name must be text');
 		updates.name = name.trim();
 	}
 	if (noteBody !== undefined) {
@@ -62,6 +64,9 @@ export const PATCH: RequestHandler = async (event) => {
 		.where(and(
 			isEntryFilter(event.params.id, storyId),
 			// Compare at write time. A retry of text already saved is safe too.
+			name !== undefined && expectedName !== undefined
+				? sql`${entities.name} in (${expectedName}, ${name.trim()})`
+				: undefined,
 			noteBody !== undefined && expectedBody !== undefined
 				? sql`coalesce(${entities.data}->>'body', '') in (${expectedBody}, ${noteBody})`
 				: undefined

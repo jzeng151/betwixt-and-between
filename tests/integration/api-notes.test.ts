@@ -1,4 +1,5 @@
-import { beforeEach, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { entities } from '../../src/lib/server/db/schema.js';
 import * as entries from '../../src/routes/api/notes/entries/+server.js';
@@ -143,4 +144,36 @@ it('uses the same whitespace as the PostgreSQL boolean cast for folder flags', a
 		);
 		expect.soft(ids.has(row.id), row.name).toBe(result.rows[0].valid);
 	}
+});
+
+it.each(['name', 'body'])('compares the %s in the UPDATE, not the earlier read', async (field) => {
+	// Run another committed edit between the handler's SELECT and its UPDATE.
+	const update = db.update.bind(db);
+	let intervened = false;
+	const request = event(owner, entryId, {
+		name: 'Draft title', expectedName: 'Opening', body: 'Draft body', expectedBody: 'First line'
+	});
+	const client = db.$client;
+	const query = client.query.bind(client);
+	const spy = vi.spyOn(client, 'query').mockImplementation(async (sql, params, options) => {
+		if (!intervened && /^update "entities"/i.test(sql)) {
+			intervened = true;
+			await update(entities).set(field === 'name' ? { name: 'Concurrent' } : { data: { body: 'Concurrent' } })
+				.where(eq(entities.id, entryId));
+		}
+		return query(sql, params, options);
+	});
+	let result: Response;
+	try {
+		result = await entry.PATCH(request);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(intervened).toBe(true);
+	expect(result.status).toBe(409);
+	const current = await (await entry.GET(event(owner, entryId))).json();
+	expect(current).toMatchObject(field === 'name'
+		? { name: 'Concurrent', data: { body: 'First line' } }
+		: { name: 'Opening', data: { body: 'Concurrent' } });
+	expect(await result.json()).toEqual(current);
 });
