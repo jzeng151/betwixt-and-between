@@ -64,7 +64,7 @@
 <script lang="ts">
 	import { getAbortSignal, onMount } from 'svelte';
 	import { X } from 'lucide-svelte';
-	import { drainPendingCommit } from '$lib/util/pending-commit.js';
+	import { drainPendingCommit, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 	import { failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
 	import { notesStore } from '$lib/stores/notes.js';
 	import { flushBoards } from '$lib/features/whiteboard/store.js';
@@ -279,7 +279,7 @@
 		progress.showModal();
 		let source: SwitchBlocker = 'other';
 		try {
-			await drainPendingCommit(true);
+			await drainPendingCommit(true, { includeDrafts: false });
 			const results = await Promise.allSettled([notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
 			for (const result of results) {
 				if (result.status === 'rejected') throw result.reason;
@@ -289,7 +289,7 @@
 				}
 			}
 			source = 'writes';
-			await flushPendingWrites();
+			await flushPendingWrites().finally(requireSavedEntryDrafts);
 			source = 'other';
 			// A fresh document clears all per-story stores and undo history. Other
 			// tabs keep their URL and cannot redirect this tab's pending writes.

@@ -1,7 +1,11 @@
 <script lang="ts">
-  interface Props {
+  import type { entityField } from '$lib/util/pending-commit.js';
+
+  type Props = (
+    | { editor: ReturnType<typeof entityField>; onSave?: never }
+    | { editor?: never; onSave: (value: string) => void }
+  ) & {
     value: string;
-    onSave: (value: string) => void;
     class?: string;
     placeholder?: string;
     /** Always show the input, never the read-only display + pencil.
@@ -12,6 +16,7 @@
   let {
     value,
     onSave,
+    editor,
     class: cls = '',
     placeholder = 'Untitled',
     forceEditing = false
@@ -22,7 +27,14 @@
   let inputEl = $state<HTMLInputElement | null>(null);
   let selectedOnce = false;
 
-  $effect(() => { draft = value; });
+  $effect(() => {
+    if (!editor) draft = value;
+  });
+
+  $effect(() => {
+    const active = editor;
+    return () => active?.save();
+  });
 
   // Select-all when the input first mounts in `forceEditing` mode (a
   // freshly-created entity whose placeholder name should be replaced by
@@ -41,9 +53,13 @@
 
   function commit() {
     editing = false;
+    if (editor) {
+      editor.save();
+      return;
+    }
     const trimmed = draft.trim();
     if (trimmed && trimmed !== value) {
-      onSave(trimmed);
+      onSave?.(trimmed);
     } else {
       draft = value;
     }
@@ -51,7 +67,11 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') commit();
-    if (e.key === 'Escape') { editing = false; draft = value; }
+    if (e.key === 'Escape') {
+      editing = false;
+      if (editor) editor.cancel();
+      else draft = value;
+    }
   }
 
   function startEdit() {
@@ -65,7 +85,11 @@
   <input
     bind:this={inputEl}
     class="inline-edit-input {cls}"
-    bind:value={draft}
+    value={editor ? editor.value : draft}
+    oninput={(event) => {
+      if (editor) editor.edit(event.currentTarget.value);
+      else draft = event.currentTarget.value;
+    }}
     onblur={commit}
     onkeydown={handleKeydown}
     autofocus

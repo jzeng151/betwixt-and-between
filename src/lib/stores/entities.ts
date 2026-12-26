@@ -65,15 +65,29 @@ function createEntityStore() {
 		setSnapshotStatus('ready');
 	}
 
+	function bounded<T>(request: Promise<T>, controller?: AbortController) {
+		let timer: ReturnType<typeof setTimeout>;
+		const result = Promise.race([request, new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				reject(new Error(controller ? 'Saving took too long. Retry your edit in Wiki.' : 'Reloading entries took too long. Try again.'));
+				controller?.abort();
+			}, 30_000);
+		})]);
+		const clear = () => clearTimeout(timer);
+		void result.then(clear, clear);
+		return result;
+	}
+
 	function load({ fresh = false, rollback = false, replacement = false } = {}): Promise<void> {
 		if (!replacement && replacementPromise) return replacementPromise;
 		if (loadPromise && !fresh) return loadPromise;
 		setSnapshotStatus('loading');
-		const request = list.read(async () => {
+		async function readRows() {
 			const res = await storyFetch('/api/entities');
 			if (!res.ok) throw new Error(`entities.load failed: ${res.status} ${await res.text()}`);
 			return res.json();
-		}).then(async () => {
+		}
+		const request = list.read(() => replacement ? bounded(readRows()) : readRows()).then(async () => {
 			if (request !== loadPromise) return;
 			loadPromise = null;
 			markMutationReady();
@@ -237,6 +251,7 @@ function createEntityStore() {
 		}).finally(() => finish(siblings));
 	}
 
+	type Expected = { name?: string; data?: Record<string, string | null> };
 	/**
 	 * Patch an entity. Locked 2026-04-29 — patch type now accepts
 	 * `parentId` and `position` (D19/Issue 13A). Optimistic update applies
@@ -251,7 +266,8 @@ function createEntityStore() {
 			position?: number;
 		},
 		retryKey?: string,
-		dataKeys?: readonly string[]
+		dataKeys?: readonly string[],
+		expected?: Expected | Promise<Expected>
 	): Promise<Entity> {
 		if (deletionChecks.has(id)) throw new Error("Couldn't confirm the deletion. Check again before editing.");
 		const finish = list.begin(id);
@@ -264,25 +280,35 @@ function createEntityStore() {
 		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic, dataKeys);
 		update((all) => all.map((row) => row.id === id ? { ...row, ...edit.optimistic } : row));
 
+		let conflict = false;
+		const controller = expected && new AbortController();
 		const run = enqueue(id, async () => {
-			const res = await storyFetch(`/api/entities/${id}`, {
+			const base = expected && await expected;
+			const body = { ...edit.body(), expected: base };
+			const request = storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(edit.body())
-			}, { retryKey, fields: edit.fields });
-			if (!res.ok) throw new Error(await res.text());
-			return (await res.json()) as Entity;
+				body: JSON.stringify(body), signal: controller?.signal
+			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
+				conflict = !!expected && res.status === 409;
+				if (!res.ok && !conflict) throw new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text());
+				return (await res.json()) as Entity;
+			});
+			// Text editors track the whole save per field, not just receipt of headers.
+			return controller ? bounded(request, controller) : request;
 		});
 
 		let updated: Entity | undefined;
 		try {
 			updated = await run;
 			if (updated.type === 'Note') notesStore.invalidateEntries();
+			if (conflict) throw Object.assign(new Error('This entry changed elsewhere.'), { current: updated });
 		} finally {
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
 			const recovery = finish(!updated && !edit.queued());
-			if (!updated) await recovery;
+			// A refused text edit is already rolled back. Its list refresh is not a write.
+			if (!updated && !expected) await recovery;
 		}
 		// A structural edit recomputes bars and scene-anchored links even
 		// when the writer immediately follows it with a rename.
