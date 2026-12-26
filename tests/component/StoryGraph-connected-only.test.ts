@@ -402,7 +402,7 @@ it('gives a 4,001-card layout one story-switch deadline, not one per batch', asy
 		const switching = drainPendingCommit(true).then(flushPendingWrites).then(leave);
 		await vi.advanceTimersByTimeAsync(30_000);
 		expect(leave).toHaveBeenCalledOnce();
-		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the last card positions. Move a card to try again.");
+		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't confirm that the last card positions were saved. Move the cards again, or reload to check.");
 		await switching;
 	} finally {
 		await vi.advanceTimersByTimeAsync(90_000);

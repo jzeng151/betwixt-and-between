@@ -9,7 +9,7 @@ const moves = new Set<() => void>();
 const timedOut = new SvelteSet<string>();
 
 export function timeoutWarning(prefix: string) {
-	if ([...timedOut].some(key => key.startsWith(prefix))) return "Couldn't save the last card positions. Move a card to try again.";
+	if ([...timedOut].some(key => key.startsWith(prefix))) return "Couldn't confirm that the last card positions were saved. Move the cards again, or reload to check.";
 }
 
 // Story switching drains the navigation registry. Sign-out calls only

@@ -411,7 +411,7 @@ it('warns on timeout without forgiving an earlier refusal of this card', async (
 	await flushPendingWrites();
 	expect(screen.queryByRole('alert')).toBeNull();
 	expect(remaining).toEqual(refusal);
-	expect(warning).toBe("Couldn't save the last card positions. Move a card to try again.");
+	expect(warning).toBe("Couldn't confirm that the last card positions were saved. Move the cards again, or reload to check.");
 });
 
 it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves around a %s layout, including after reopen', async outcome => {
@@ -572,7 +572,7 @@ it.each([['focused', 'move'], ['focused', 'layout'], ['story', 'move'], ['story'
 	try {
 		await fireEvent.keyDown(card, { key: 'ArrowRight' });
 		await vi.advanceTimersByTimeAsync(30_500);
-		expect(screen.getByRole('alert')).toHaveTextContent(/Move a card to try again/);
+		expect(screen.getByRole('alert')).toHaveTextContent(/Couldn't confirm/);
 		await fireEvent.keyDown(other, { key: 'ArrowRight' });
 		await flushPositions();
 		expect(screen.queryByRole('alert')).not.toBeNull();
@@ -619,7 +619,7 @@ for (const graph of ['focused', 'story']) {
 					if (phase === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
 					else await fireEvent.pointerCancel(card, pointer);
 				}
-				if (phase === 'timeout') expect(screen.getByRole('alert')).toHaveTextContent(/Move a card to try again/);
+				if (phase === 'timeout') expect(screen.getByRole('alert')).toHaveTextContent(/Couldn't confirm/);
 				const atRelease = left(card);
 				await fireEvent.pointerUp(card, pointer);
 				if (phase === 'after') release();
