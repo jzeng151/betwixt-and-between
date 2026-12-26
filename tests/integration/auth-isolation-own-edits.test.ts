@@ -220,7 +220,7 @@ function edits(cases: Edit[]) {
 }
 
 function insert(type: 'Act' | 'Scene', batch: boolean): Edit {
-	return [`insert ${type} between siblings${batch ? ' in batch' : ''}`, () => {
+	return [`insert ${type} at position 1${batch ? ' in batch' : ''}`, () => {
 		const row = { type, name: 'Between', position: 1 };
 		const item = type === 'Scene' ? { ...row, parentId: a.act1 } : row;
 		return [batch ? { route: 'POST entities/batch', body: { entities: [item] } }
