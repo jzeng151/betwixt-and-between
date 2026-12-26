@@ -379,3 +379,35 @@ it.each(['refused', 'stalled', 'saved'])('keeps manual moves around a %s Story G
 		vi.useRealTimers();
 	}
 });
+
+it('gives a 4,001-card layout one story-switch deadline, not one per batch', async () => {
+	// Exercise the actual batching loop without mounting thousands of DOM nodes.
+	const layout = vi.spyOn(await import('$lib/features/graph/type-layout.js'), 'layoutByType')
+		.mockReturnValueOnce(Array.from({ length: 4001 }, (_, x) => ({ id: `card-${x}`, x, y: 0 })));
+	const batches: number[] = [];
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/canvas-positions' && init?.method === 'PUT') {
+			batches.push(JSON.parse(String(init.body)).length);
+			return new Promise<Response>(() => {});
+		}
+		return respond(url, init);
+	});
+	vi.useFakeTimers();
+	try {
+		await fireEvent.click(button('Toggle layout settings'));
+		await fireEvent.click(button('Apply layout'));
+		await vi.waitFor(() => expect(batches).toEqual([2000]));
+		const leave = vi.fn();
+		const switching = drainPendingCommit(true).then(flushPendingWrites).then(leave);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(leave).toHaveBeenCalledOnce();
+		expect(screen.getByRole('alert')).toHaveTextContent("Couldn't save the last card positions. Move a card to try again.");
+		await switching;
+	} finally {
+		await vi.advanceTimersByTimeAsync(90_000);
+		layout.mockRestore();
+		vi.useRealTimers();
+	}
+	expect(batches).toEqual([2000, 2000, 1]);
+});
