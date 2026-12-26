@@ -272,7 +272,14 @@ it('stops waiting after 30 seconds, checks without another delete and treats 404
 });
 
 it('counts the unsaved elements and retires only that draft on a delete 404', async () => {
-  await open(); await fireEvent.click(button('Delete element'));
+  await open();
+  await loadBoard(b.id);
+  editBoard(b.id, b.document, 'Other draft');
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await saveBoard(b.id);
+  const other = get(boardDrafts)[b.id];
+  expect(other).toMatchObject({ name: 'Other draft', dirty: true });
+  await fireEvent.click(button('Delete element'));
   await fireEvent.click(button('Delete board'));
   expect(screen.getByRole('alert')).toHaveTextContent('Delete “Clues” and its 0 elements?');
   fetcher.mockResolvedValueOnce(Response.json({}, { status: 404 }));
@@ -280,6 +287,8 @@ it('counts the unsaved elements and retires only that draft on a delete 404', as
   await waitFor(() => expect(get(boardList)).toEqual([b]));
   expect(deletes()).toEqual([`/api/whiteboards/${a.id}?revision=1`]);
   expect(get(boardDrafts)[a.id]).toBeUndefined();
+  expect(get(boardDrafts)[b.id]).toEqual(other);
+  await saveBoard(b.id);
   await flushPendingWrites();
 });
 
