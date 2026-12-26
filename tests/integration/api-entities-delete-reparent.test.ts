@@ -440,10 +440,9 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		}
 	});
 
-	it('keeps every span on its original scenes through seeded edits', async () => {
-		// Use an independent list model. Each covered scene has its own span for
-		// the same character, so losing or joining adjacent spans is observable.
-		let seed = 137;
+	it.each([137, 913])('keeps every span on surviving scenes through seeded edits (%i)', async seed => {
+		// Use an independent list model. All spans belong to one character.
+		// A batch creates a two-scene span, then loses one of those scenes.
 		function index(length: number) {
 			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
 			return Math.floor((seed / 2 ** 32) * length);
@@ -465,22 +464,28 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 
 		async function verify(step: string) {
 			const [rows, ranges] = await snapshot();
+			expect(rows.filter(r => r.type === 'Act').sort((a, b) => a.position! - b.position!).map(a => a.id), step)
+				.toEqual(model.map(a => a.id));
 			const actual = rows.filter(r => r.type === 'Scene').sort((a, b) => a.position! - b.position!);
-			expect(ranges.map(r => r.id).sort(), step).toEqual([...spans.values()].sort());
+			expect(ranges.map(r => r.id).sort(), step).toEqual([...new Set(spans.values())].sort());
 			expect(new Set(ranges.map(r => `${r.startPosition}:${r.endPosition}`)).size, step).toBe(ranges.length);
 			for (const [i, act] of model.entries()) {
 				expect(actual.filter(s => s.parentId === act.id).map(s => s.id), step).toEqual(act.scenes);
-				for (const [j, id] of act.scenes.entries()) {
-					if (!spans.has(id)) continue;
-					const range = ranges.find(r => r.id === spans.get(id))!;
-					expect(range.startPosition, step).toBeCloseTo(i + j / act.scenes.length, 10);
-					expect(range.endPosition, step).toBeCloseTo(i + (j + 1) / act.scenes.length, 10);
+				for (const range of ranges) {
+					const covered = act.scenes.filter(id => spans.get(id) === range.id);
+					if (!covered.length) continue;
+					const first = act.scenes.indexOf(covered[0]);
+					expect(act.scenes.slice(first, first + covered.length), step).toEqual(covered);
+					expect(range.startActId, step).toBe(act.id);
+					expect(range.endActId, step).toBe(act.id);
+					expect(range.startPosition, step).toBeCloseTo(i + first / act.scenes.length, 10);
+					expect(range.endPosition, step).toBeCloseTo(i + (first + covered.length) / act.scenes.length, 10);
 				}
 			}
 		}
 
 		for (let round = 0; round < 8; round++) {
-			const actions = ['create', 'batch', 'move', 'delete', 'reparent', 'move', 'delete'];
+			const actions = ['create', 'batch', 'move', 'delete', 'reparent', 'move'];
 			while (actions.length) {
 				const removable = model.flatMap(act => act.scenes.filter(id => !spans.has(id)));
 				const allowed = actions.filter(a => a !== 'delete' || removable.length);
@@ -499,6 +504,17 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 					const response = await batchPost(mkEvent({ body: { entities: [body, { ...body, position: position + 1 }] } }));
 					const [a, b] = await response.json();
 					target.scenes.splice(position, 0, a.id, b.id);
+					await verify(`${round}: batch insert`);
+					const span = await writeInterval(currentDb, {
+						entityId: ellie, startActId: target.id, endActId: target.id,
+						startSceneId: a.id, endSceneId: b.id
+					}, userId);
+					spans.set(a.id, span.id);
+					spans.set(b.id, span.id);
+					await verify(`${round}: new span`);
+					const [id] = target.scenes.splice(position + index(2), 1);
+					await idRoute.DELETE(mkEvent({ params: { id } }));
+					spans.delete(id);
 				} else if (action === 'move') {
 					const [id] = source.scenes.splice(index(source.scenes.length), 1);
 					await idRoute.PATCH(mkEvent({ params: { id }, body: { parentId: target.id, position } }));
