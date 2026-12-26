@@ -62,6 +62,10 @@ describe('deliverMagicLink', () => {
 			'https://api.resend.com/emails',
 			expect.objectContaining({ method: 'POST' })
 		);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		const message = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body));
+		expect(message.to).toBe(link.email);
+		expect(message.html).toContain(`href="${link.url}"`);
 	});
 
 	it('throws when Resend returns a non-ok status', async () => {
