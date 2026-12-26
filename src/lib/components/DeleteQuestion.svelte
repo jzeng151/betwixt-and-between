@@ -8,13 +8,13 @@
 	import { relationships } from '$lib/stores/relationships.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 
-	const { entity, onCancel, onDeleted }: {
-		entity: Entity; onCancel: () => void; onDeleted: () => void;
+	const { entity, onCancel, onDeleted, draft = false }: {
+		entity: Entity; draft?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
 	let busy = $state(false);
 	let error = $state('');
-	const folder = $derived(entity.type === 'Note');
+	const folder = $derived(entity.type === 'Note' && !!entity.data.isFolder);
 	let preview = $state<FolderPreview>();
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
@@ -29,6 +29,7 @@
 				.catch(() => error = "Couldn't count the notes. Cancel and try again.");
 			return;
 		}
+		if (entity.type !== 'Act') return;
 		const rows = get(entities);
 		scenes = rows.filter(e => e.type === 'Scene' && e.parentId === entity.id).map(e => e.id);
 		targets = rows.filter(e => e.type === 'Act' && e.id !== entity.id);
@@ -48,6 +49,10 @@
 				error = result === 'changed' ? 'Folder contents changed. Nothing was deleted. Review the new count.'
 					: "Couldn't delete the folder. Check the count and try again.";
 				return count();
+			}
+			if (entity.type === 'Note') {
+				if (!draft) await entities.deleteEntity(entity.id);
+				return onDeleted();
 			}
 			const query = `expectedSceneIds=${scenes.join(',')}` + (moveTo ? `&moveScenesTo=${moveTo}` : '');
 			const res = await storyFetch(`/api/entities/${entity.id}?${query}`, { method: 'DELETE' },
@@ -82,6 +87,9 @@
 					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
 					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
 			{:else if !error}<p>Counting notes…</p>{/if}
+		{:else if entity.type === 'Note'}
+			<p>{draft ? 'This removes the note from this draft.' : 'This deletes the note from the notebook too.'}
+				Cancel in the editor won’t restore it.</p>
 		{:else}
 			<p>This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
 			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}

@@ -59,3 +59,47 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   expect(note.name).toBe('Keep this');
   await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
+
+async function openRemoval(outcome = 'ok') {
+  const note = { id: 'rain', type: 'Note', name: 'Rainfall', data: { body: 'Keep this.' } };
+  const deletes: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'DELETE') {
+      deletes.push(url);
+      if (outcome === 'lost') throw new TypeError('offline');
+      if (outcome === 'refused') return new Response(null, { status: 403 });
+    }
+    if (url === '/api/relationships') return Response.json([{ id: 'rel', fromId: note.id, toId: 'Rosabel', type: 'note_of' }]);
+    return Response.json(url === '/api/entities' ? [note] : []);
+  });
+  await Promise.all([entities.load(), relationships.load()]);
+  const ui = render(NotesSection, { entityId: 'Rosabel' });
+  const remove = ui.getByRole('button', { name: 'Remove note' });
+  remove.focus();
+  await fireEvent.click(remove);
+  return { ui, remove, deletes };
+}
+
+it('warns before removing a character note from the notebook even if editing is cancelled', async () => {
+  const { ui, remove, deletes } = await openRemoval();
+  expect(deletes).toEqual([]);
+  const question = ui.getByRole('dialog');
+  expect(question).toHaveTextContent(/Rainfall.*notebook/i);
+  expect(question).toHaveTextContent(/Cancel.*won.t restore/i);
+  await fireEvent.click(ui.getByText('Cancel'));
+  expect(remove).toHaveFocus();
+  expect(deletes).toEqual([]);
+  expect(ui.getByText('Rainfall')).toBeVisible();
+  await fireEvent.click(remove);
+  await fireEvent.click(ui.getByText('Delete'));
+  expect(deletes).toEqual(['/api/entities/rain']);
+  expect(await ui.findByText('No notes yet.')).toBeVisible();
+});
+
+it.each(['refused', 'lost'])('retains the note on a %s reply when the server still has it', async outcome => {
+  const { ui, deletes } = await openRemoval(outcome);
+  await fireEvent.click(ui.getByText('Delete'));
+  expect(await ui.findByRole('alert')).toHaveTextContent(/check|try again/i);
+  expect(deletes).toEqual(['/api/entities/rain']);
+  expect(ui.getByText('Rainfall')).toBeVisible();
+});

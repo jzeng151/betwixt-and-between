@@ -208,6 +208,7 @@ test('refreshes cached notes after edits from entity details', async ({ page, re
   await notebook.getByRole('button', { name: 'Close', exact: true }).click();
   const deleted = page.waitForResponse(response => response.url().includes('/api/entities/') && response.request().method() === 'DELETE');
   await notes.getByRole('button', { name: 'Remove note', exact: true }).click();
+  await notes.getByRole('button', { name: 'Delete', exact: true }).click();
   await deleted;
   await page.keyboard.press('Control+k');
   await search.fill(renamed);
