@@ -732,7 +732,12 @@ it('on a conflicting Done retry shows the server message and opens only the save
     await fireEvent.click(done);
     expect(ui.getByRole('alert')).toHaveTextContent(message);
     expect(onDraftSaved).not.toHaveBeenCalled();
+    const original = fetch;
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
+      ? Promise.resolve(Response.json([{ id: savedId, type: 'Character', name: 'Updated', data: {} }])) : original(url, init));
     await fireEvent.click(ui.getByRole('button', { name: 'Open saved character' }));
+    await waitFor(() => expect(onDraftSaved).toHaveBeenCalledOnce());
+    expect(get(entities).find(e => e.id === savedId)?.name).toBe('Updated');
     expect(savedId).toBeTruthy();
     expect(onDraftSaved).toHaveBeenCalledExactlyOnceWith(savedId);
     expect(create).toHaveBeenCalledTimes(2);
