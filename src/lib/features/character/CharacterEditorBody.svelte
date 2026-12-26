@@ -31,7 +31,7 @@
 		const open = editing;
 		return untrack(() => {
 			const editor = entityForm(entities, currentId);
-			if (open) for (const key of keys) editor.field(key).mounted = true;
+			if (open) for (const key of keys) editor.field(key);
 			return editor;
 		});
 	});
@@ -44,6 +44,7 @@
 	$effect(() => {
 		if (!editing) return;
 		const current = form;
+		untrack(() => { for (const key of keys) current.field(key).mounted = true; });
 		notice = saveError = '';
 		iconPickerOpen = false;
 		cancelling = undefined;

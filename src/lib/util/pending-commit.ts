@@ -229,7 +229,11 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		get draft() { return drafts.get(key); },
 		get value() { return drafts.get(key)?.value ?? textOf(row()); },
 		get owned() { return drafts.get(key)?.owner === owner; },
-		set mounted(value: boolean) { owner.released = !value; },
+		set mounted(value: boolean) {
+			owner.released = !value;
+			const draft = drafts.get(key);
+			if (value && draft?.owner.released) { owner.name = draft.owner.name; setDraft(key, { ...draft, owner }); }
+		},
 		get changed() {
 			const d = drafts.get(key);
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
