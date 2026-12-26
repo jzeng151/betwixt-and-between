@@ -61,6 +61,74 @@ it.each([true, false])('drops dependent rows after character deletion even with 
 	expect(stores.map((store) => store.rows())).toEqual([[], [], [], []]);
 });
 
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+it.each(stores)('$path keeps an answered edit over a pre-commit read in either reply order', async (store) => {
+	for (const readFirst of [true, false]) {
+		const old = { id: 'a', data: {}, updatedAt: 1 };
+		const saved = { ...old, ...store.local };
+		const patch = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		const check = Promise.withResolvers<Response>();
+		const send = vi.fn().mockResolvedValueOnce(Response.json([old])).mockReturnValueOnce(patch.promise)
+			.mockReturnValueOnce(read.promise).mockReturnValueOnce(check.promise);
+		vi.stubGlobal('fetch', send);
+		await store.load();
+		const saving = store.edit(old.id, 7);
+		await tick();
+		const loading = store.load();
+		const snapshot = Response.json([old]);
+		if (readFirst) {
+			read.resolve(snapshot);
+			await loading;
+		}
+		patch.resolve(Response.json(saved));
+		await saving;
+		if (!readFirst) read.resolve(snapshot);
+		await loading;
+		await tick();
+		const visible = store.rows();
+		check.resolve(Response.json([saved]));
+		await tick();
+		expect.soft(visible, `read first: ${readFirst}`).toEqual([saved]);
+		expect.soft(send).toHaveBeenCalledTimes(4);
+	}
+});
+
+it('keeps a biography changed after a rename in the next age save once the overlap is settled', async () => {
+	const old = { id: 'a', name: 'Old', data: { biography: 'First' }, updatedAt: 1 };
+	const saved = { ...old, name: 'New', updatedAt: 2 };
+	const fresh = { ...saved, data: { biography: 'Second' }, updatedAt: 3 };
+	const read = Promise.withResolvers<Response>();
+	const check = Promise.withResolvers<Response>();
+	const send = vi.fn().mockResolvedValueOnce(Response.json([old])).mockReturnValueOnce(read.promise)
+		.mockResolvedValueOnce(Response.json(saved)).mockImplementation(async (_path, init) => init?.body
+			? Response.json({ ...fresh, ...JSON.parse(init.body) }) : check.promise);
+	vi.stubGlobal('fetch', send);
+	await entities.load();
+	const loading = entities.load();
+	await entities.updateEntity('a', { name: 'New' });
+	read.resolve(Response.json([fresh]));
+	await loading;
+	check.resolve(Response.json([fresh]));
+	await tick();
+	const [visible] = get(entities);
+	await entities.updateEntity('a', { data: { ...visible.data, age: 12 } });
+	expect(JSON.parse(send.mock.calls.at(-1)![1].body)).toEqual({ data: { biography: 'Second', age: 12 } });
+	expect(visible).toEqual(fresh);
+	expect(send).toHaveBeenCalledTimes(5);
+});
+
+it.each(stores)('$path needs no extra read for an ordinary edit', async (store) => {
+	const old = { id: 'a', data: {}, updatedAt: 0 };
+	const send = vi.fn().mockResolvedValueOnce(Response.json([old])).mockResolvedValueOnce(Response.json({ ...old, ...store.local }));
+	vi.stubGlobal('fetch', send);
+	await store.load();
+	await store.edit('a', 7);
+	await tick();
+	expect(send).toHaveBeenCalledTimes(2);
+});
+
 function random(seed: number) {
 	let state = Math.imul(seed, 0x9e3779b9);
 	return (length: number) => {
@@ -69,73 +137,90 @@ function random(seed: number) {
 	};
 }
 
-// A second tab can edit the same field or an unrelated one. Both writes
-// must be observable through a GET or PATCH; there is no push subscription.
-it.each(stores)(
-	'$path keeps another tab’s changes through overlapping reads and writes', async (store) => {
-		for (let seed = 1; seed <= 256; seed++) {
-			const pick = random(seed);
-			const initialData = store.path === '/api/entities' ? { biography: 'First' }
-				: store.path === '/api/map-placements' ? { style: { opacity: 0.4 } } : {};
-			const server = { id: `row-${seed}`, updatedAt: seed * 10, data: initialData };
-			const replies: Array<() => void> = [];
-			const requests: Promise<unknown>[] = [];
-			const bodies: unknown[] = [];
-			function save(fields: object) {
-				Object.assign(server, fields);
-				if (seed % 2 === 0) server.updatedAt++;
-			}
-			vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => {
+// Dispatch, server commit (or snapshot) and response delivery are three
+// different events. The other tab can commit even after both local commits.
+const schedules = stores.flatMap((store) => [1, 513, 1025, 1537].map((first) => ({ ...store, first })));
+it.each(schedules)('$path reconciles another tab’s writes from seed $first', async (store) => {
+	for (let seed = store.first; seed < store.first + 512; seed++) {
+		const pick = random(seed);
+		const initialData = store.path === '/api/entities' ? { biography: 'First' }
+			: store.path === '/api/map-placements' ? { style: { opacity: 0.4 } } : {};
+		const server = { id: `row-${seed}`, updatedAt: 0, data: initialData };
+		vi.stubGlobal('fetch', async () => Response.json([server]));
+		await store.load();
+		const events: Array<() => void> = [];
+		const requests: Promise<unknown>[] = [];
+		const bodies: unknown[] = [];
+		let reads = 0;
+		let confirmed = false;
+		let checked = false;
+		let snapshotReady: (() => void) | undefined;
+		let answer: (() => void) | undefined;
+		function save(fields: object) {
+			Object.assign(server, fields);
+			if (seed % 2 === 0) server.updatedAt++;
+		}
+		vi.stubGlobal('fetch', (_url: string, init?: RequestInit) => new Promise<Response>((resolve) => {
+			if (!init?.body) reads++;
+			const validation = reads > 1;
+			events.push(() => {
 				if (init?.body) {
 					const body = JSON.parse(String(init.body));
 					bodies.push(body);
 					save(body);
+					const receipt = Response.json(server);
+					if (bodies.length === 1) answer = () => { confirmed = true; resolve(receipt); };
+					else events.push(() => resolve(receipt));
+				} else {
+					const snapshot = Response.json([server]);
+					if (validation) events.push(() => { checked = true; resolve(snapshot); });
+					else snapshotReady = () => resolve(snapshot);
 				}
-				const response = Response.json(init?.body ? server : [server]);
-				return new Promise<Response>((resolve) => replies.push(() => resolve(response)));
 			});
-			const initial = store.load();
-			replies.shift()!();
-			await initial;
-			const actions = ['same', 'other', 'read', 'local'];
-			while (actions.length || replies.length) {
-				const index = pick(actions.length + replies.length);
-				if (index >= actions.length) replies.splice(index - actions.length, 1)[0]();
-				else {
-					// Reserve one local request to observe the last remote commit.
-					const lastRequest = !actions.includes('read') || !actions.includes('local');
-					const [action] = actions.splice(lastRequest ? 0 : index, 1);
-					if (action === 'same' || action === 'other') save(store[action]);
-					else requests.push(action === 'read' ? store.load() : store.edit(server.id, 7));
-				}
-				await new Promise<void>((resolve) => setImmediate(resolve));
+		}));
+		// Arrange a real overlap. Both remote changes must be observable by
+		// the post-write read, not an invisible edit after the last response.
+		let remote = 2;
+		events.push(() => { save(store.same); remote--; }, () => { save(store.other); remote--; },
+			() => requests.push(store.load()), () => requests.push(store.edit(server.id, 7)));
+		while (events.length || answer || snapshotReady) {
+			if (snapshotReady && requests.length === 2) {
+				events.push(snapshotReady);
+				snapshotReady = undefined;
 			}
-			await Promise.all(requests);
-			expect(bodies, `seed ${seed}`).toEqual([store.local]);
+			if (answer && !remote && reads) {
+				events.push(answer);
+				answer = undefined;
+			}
+			// Do not answer the first read before the write is dispatched.
+			const [step] = events.splice(pick(events.length), 1);
+			step();
+			await tick();
+			if (confirmed && !checked) expect(store.rows()[0], `seed ${seed}`).toMatchObject(store.local);
+		}
+		await Promise.all(requests);
+		expect(bodies, `seed ${seed}`).toEqual([store.local]);
+		expect(store.rows(), `seed ${seed}`).toEqual([server]);
+		// These editors send the whole data object. Check the next request
+		// against the server *before* it can overwrite the other tab's data.
+		if (store.path === '/api/entities' || store.path === '/api/map-placements') {
+			const change = store.path === '/api/entities' ? { age: 12 } : { style: { opacity: 0.8, scale: 2 } };
+			const expected = { ...server.data, ...change };
+			const placementData = get(mapPlacements)[0]?.data;
+			const next = store.path === '/api/entities'
+				? entities.updateEntity(server.id, { data: { ...get(entities)[0].data, age: 12 } })
+				: mapPlacements.update(server.id, { data: {
+					...placementData, style: { ...placementData.style as object, scale: 2 }
+				} });
+			await tick();
+			while (events.length) { events.shift()!(); await tick(); }
+			await next;
+			expect(bodies[1], `seed ${seed}`).toEqual({ data: expected });
 			expect(store.rows(), `seed ${seed}`).toEqual([server]);
-			// These editors send the whole data object. Check the next request
-			// against the server *before* it can overwrite the other tab's data.
-			if (store.path === '/api/entities' || store.path === '/api/map-placements') {
-				const change = store.path === '/api/entities' ? { age: 12 } : { style: { opacity: 0.8, scale: 2 } };
-				const expected = { ...server.data, ...change };
-				const placementData = get(mapPlacements)[0]?.data;
-				const next = store.path === '/api/entities'
-					? entities.updateEntity(server.id, { data: { ...get(entities)[0].data, age: 12 } })
-					: mapPlacements.update(server.id, { data: {
-						...placementData, style: { ...placementData.style as object, scale: 2 }
-					} });
-				await new Promise<void>((resolve) => setImmediate(resolve));
-				replies.shift()!();
-				await next;
-				expect(bodies[1], `seed ${seed}`).toEqual({ data: expected });
-				expect(store.rows(), `seed ${seed}`).toEqual([server]);
-			}
 		}
 	}
-);
+});
 
-// Bound each batch so a busy test worker can still finish within the default timeout.
-const schedules = stores.flatMap((store) => [1, 513, 1025, 1537].map((first) => ({ ...store, first })));
 it.each(schedules)('$path converges after shuffled edits, refusals, deletes, reads and replies from seed $first', async (store) => {
 	for (let seed = store.first; seed < store.first + 512; seed++) {
 		const pick = random(seed);
@@ -143,50 +228,59 @@ it.each(schedules)('$path converges after shuffled edits, refusals, deletes, rea
 		// one timestamp. Replies below can arrive in any order after commit.
 		let revision = seed * 100;
 		let server = ['a', 'b', 'c'].map((id) => ({ id, data: {}, updatedAt: revision }));
-		const replies: Array<() => void> = [];
-		const actions = ['edit', 'edit', 'edit', 'edit', 'refresh', 'refresh', 'delete', 'refuseDelete'];
+		vi.stubGlobal('fetch', async () => Response.json(server));
+		await store.load();
+		const events: Array<() => void> = [];
 		const requests: Promise<unknown>[] = [];
 		let edits = 0;
 		let failures = 1; // one refused delete
 		const refuse = 1 + pick(3);
-		// The server commits in request order; response delivery is independent.
+		let deleted = false;
+		let refused: object | undefined;
 		vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
 			if (!url.startsWith(store.path)) return Promise.resolve(Response.json([]));
 			const id = url.split('/').pop();
-			let response: Response;
-			if (init?.method === 'DELETE') {
-				if (id === 'c') response = Response.json({ message: 'refused' }, { status: 400 });
-				else {
-					server = server.filter((row) => row.id !== id);
-					response = new Response(null, { status: 204 });
-				}
-			} else if (init?.method === 'PATCH') {
-				const row = server.find((item) => item.id === id);
-				if (++edits === refuse || !row) {
-					failures++;
-					response = Response.json({ message: 'refused' }, { status: 400 });
+			return new Promise<Response>((resolve) => events.push(() => {
+				if (init?.method === 'DELETE') {
+					if (id === 'c') events.push(() => resolve(new Response(null, { status: 400 })));
+					else {
+						server = server.filter((row) => row.id !== id);
+						events.push(() => { deleted = true; resolve(new Response(null, { status: 204 })); });
+					}
+				} else if (init?.method === 'PATCH') {
+					const row = server.find((item) => item.id === id);
+					const body = JSON.parse(String(init.body));
+					if (++edits === refuse || !row) {
+						failures++;
+						events.push(() => { refused = body; resolve(new Response(null, { status: 400 })); });
+					} else {
+						Object.assign(row, body, { updatedAt: seed % 2 ? revision : ++revision });
+						const receipt = Response.json(row);
+						events.push(() => resolve(receipt));
+					}
 				} else {
-					Object.assign(row, JSON.parse(String(init.body)), { updatedAt: seed % 2 ? revision : ++revision });
-					response = Response.json(row);
+					const snapshot = Response.json(server);
+					events.push(() => resolve(snapshot));
 				}
-			} else response = Response.json(server);
-			return new Promise<Response>((resolve) => replies.push(() => resolve(response)));
+			}));
 		});
-		const initial = store.load();
-		replies.shift()!();
-		await initial;
 		let value = 3;
-		while (actions.length || replies.length) {
-			const index = pick(actions.length + replies.length);
-			if (index >= actions.length) replies.splice(index - actions.length, 1)[0]();
-			else {
-				const [action] = actions.splice(index, 1);
+		for (const action of ['edit', 'edit', 'edit', 'edit', 'refresh', 'refresh', 'delete', 'refuseDelete']) {
+			events.push(() => {
 				const request = action === 'refresh' ? store.load() : action === 'delete' ? store.remove('b')
 					: action === 'refuseDelete' ? store.remove('c') : store.edit(value === 4 ? 'b' : 'a', value++);
 				requests.push(request.catch((error) => error));
+			});
+		}
+		while (events.length) {
+			events.splice(pick(events.length), 1)[0]();
+			await tick();
+			for (const row of store.rows()) {
+				if (deleted && row.id === 'b') throw new Error(`seed ${seed}: deleted row returned`);
+				if (refused && Object.entries(refused).every(([key, v]) => Reflect.get(row, key) === v)) {
+					throw new Error(`seed ${seed}: refused edit returned`);
+				}
 			}
-			// Drain promise handlers, including the next queued network request.
-			await new Promise<void>((resolve) => setImmediate(resolve));
 		}
 		const outcomes = await Promise.all(requests);
 		expect(outcomes.filter((outcome) => outcome instanceof Error), `seed ${seed}`).toHaveLength(failures);

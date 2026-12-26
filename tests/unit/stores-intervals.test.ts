@@ -79,7 +79,8 @@ describe('intervals store', () => {
 		const patch = Promise.withResolvers<Response>();
 		const read = Promise.withResolvers<Response>();
 		const send = vi.fn().mockResolvedValueOnce(Response.json([a, b]))
-			.mockReturnValueOnce(patch.promise).mockReturnValueOnce(read.promise);
+			.mockReturnValueOnce(patch.promise).mockReturnValueOnce(read.promise)
+			.mockResolvedValueOnce(Response.json([moved]));
 		globalThis.fetch = send;
 		await intervals.load();
 		const saving = intervals.updateInterval('a', { endPosition: 3 });
@@ -93,7 +94,8 @@ describe('intervals store', () => {
 		await saving;
 		read.resolve(Response.json([moved]));
 		await loading;
-		expect(get(intervals)).toEqual([moved]);
+		expect(send).toHaveBeenCalledTimes(4);
+		await vi.waitFor(() => expect(get(intervals)).toEqual([moved]), { interval: 1 });
 	});
 
 	it('reports a refused resize before the recovery read finishes', async () => {
@@ -255,7 +257,9 @@ describe('intervals store', () => {
 		globalThis.fetch = vi.fn().mockImplementationOnce(() => mkResponse([a]))
 			.mockReturnValueOnce(snapshot.promise)
 			.mockImplementationOnce(() => mkResponse(b))
-			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+			.mockImplementationOnce(() => mkResponse([a, b]))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockImplementationOnce(() => mkResponse([b]));
 		await intervals.load();
 		const loading = intervals.load();
 		await intervals.createInterval({ entityId: 'ent2', startActId: 'act1', endActId: 'act1' });

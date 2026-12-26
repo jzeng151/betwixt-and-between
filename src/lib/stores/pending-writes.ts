@@ -41,12 +41,88 @@ export function removalHistory() {
 	};
 }
 
-type Versioned = { updatedAt: string | number | Date };
+// Retry uses the workspace's existing read-only warning, not failedWrites.
+type Reload = () => Promise<void>;
+export const missedReads = writable(new Set<Reload>());
 
-// The server stamps writes. Use request order only to break timestamp ties.
-export function newerRow<T extends Versioned>(current: T, incoming: T, preferIncoming = true): T {
-	const delta = new Date(incoming.updatedAt).getTime() - new Date(current.updatedAt).getTime();
-	return delta > 0 || (!delta && preferIncoming) ? incoming : current;
+// A list requested before a write was answered cannot decide that row.
+// Keep the writer's result and check once after the last queued write.
+export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (row: T) => T, parents?: (row: T) => string[]) {
+	const store = writable<T[]>([]);
+	const writes = new Set<{ id?: string }>();
+	const reads = new Set<Set<string>>();
+	const removals = removalHistory();
+	let owed = false;
+	let quiet: PromiseWithResolvers<void> | undefined;
+	function beforeRelatedRead() {
+		if (owed) return (quiet ??= Promise.withResolvers<void>()).promise;
+	}
+	function clearWarning() {
+		if (get(missedReads).delete(reload)) missedReads.set(get(missedReads));
+	}
+	function protect(id: string) {
+		for (const read of reads) read.add(id);
+	}
+	function begin(id?: string) {
+		const write = { id };
+		writes.add(write);
+		if (reads.size) owed = true;
+		return (refresh = false) => {
+			if (id) protect(id);
+			writes.delete(write);
+			if (refresh) owed = true;
+			if (!owed || writes.size) return;
+			owed = false;
+			quiet?.resolve();
+			quiet = undefined;
+			return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
+		};
+	}
+	async function read(fetchRows: () => Promise<T[]>) {
+		const protectedIds = new Set<string>();
+		reads.add(protectedIds);
+		if (writes.size) owed = true;
+		try {
+			const rows = await removals.during(async (removed) => (await fetchRows()).filter((row) =>
+				!removed.has(row.id) && !parents?.(row).some((id) => removed.has(`entity:${id}`))));
+			if (!reads.has(protectedIds)) return;
+			// A successful read supersedes outstanding earlier reads. A caller
+			// needn't wait for a later read that hasn't returned yet.
+			for (const read of reads) {
+				reads.delete(read);
+				if (read === protectedIds) break;
+			}
+			const active = new Set([...writes].map((write) => write.id));
+			const keep = get(store).filter((row) => protectedIds.has(row.id) || active.has(row.id));
+			const saved = new Map(keep.map((row) => [row.id, row]));
+			const next: T[] = [];
+			for (const row of rows) {
+				if (protectedIds.has(row.id) || active.has(row.id)) {
+					const current = saved.get(row.id);
+					if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row) : current);
+					saved.delete(row.id);
+				} else next.push(row);
+			}
+			store.set([...next, ...saved.values()]);
+			if (!protectedIds.size && !active.size) clearWarning();
+		} finally {
+			reads.delete(protectedIds);
+		}
+	}
+	function remove(id: string) {
+		removals.record(id);
+		protect(id);
+	}
+	function removeEntity(id: string) {
+		removals.record(`entity:${id}`);
+		store.update((rows) => rows.filter((row) => !parents?.(row).includes(id)));
+	}
+	function reset() {
+		reads.clear();
+		owed = false;
+		clearWarning();
+	}
+	return { ...store, begin, read, beforeRelatedRead, protect, remove, reset, removeEntity, creating: removals.during, changed: removals.record };
 }
 
 type Data = Record<string, unknown>;
@@ -79,19 +155,19 @@ function dataEdit(before: Data, after: Data): (base: Data) => Data {
 
 // Only keep a confirmed base while edits are queued. A refresh can advance
 // that base, but it must not erase local edits or adopt a refused one.
-export function pendingRowEdits<T extends Versioned & { id: string; data: Data }>() {
+export function pendingRowEdits<T extends { id: string; data: Data }>() {
 	type Edit = (base: T) => Partial<T>;
 	const rows = new Map<string, { saved: T; edits: Set<Edit> }>();
-	function refresh(row: T, previous?: T, preferIncoming = true): T {
+	function refresh(row: T): T {
 		const pending = rows.get(row.id);
-		if (!pending) return previous ? newerRow(previous, row, preferIncoming) : row;
-		pending.saved = newerRow(pending.saved, row, preferIncoming);
+		if (!pending) return row;
+		pending.saved = row;
 		let visible = pending.saved;
 		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };
 		return visible;
 	}
 	function queue(visible: T | undefined, patch: Partial<T>) {
-		if (!visible) return { body: () => patch, finish: (saved?: T) => saved };
+		if (!visible) return { queued: () => false, body: () => patch, finish: (saved?: T) => saved };
 		const { id } = visible;
 		const pending = rows.get(id) ?? { saved: visible, edits: new Set<Edit>() };
 		const data = patch.data ? dataEdit(visible.data ?? {}, patch.data) : null;
@@ -100,16 +176,17 @@ export function pendingRowEdits<T extends Versioned & { id: string; data: Data }
 		let sent = pending.saved;
 		rows.set(id, pending);
 		return {
+			queued: () => pending.edits.size > 0,
 			body: () => {
 				sent = pending.saved;
 				return edit(sent);
 			},
-			finish(saved?: T, laterRead = false) {
+			finish(saved?: T) {
 				pending.edits.delete(edit);
-				// A newer reply may include another tab's changes. Only rebase
-				// on a later read when timestamps tie; never drop a newer row.
-				if (saved && laterRead && pending.saved !== sent && newerRow(pending.saved, saved, false) === pending.saved) {
-					saved = data ? { ...saved, data: data(pending.saved.data) } : pending.saved;
+				// A queued full-object save must retain sibling fields seen while
+				// waiting. Apply the confirmed changes, not a copy of the old base.
+				if (saved && pending.edits.size && sent !== pending.saved) {
+					saved = { ...saved, data: dataEdit(sent.data, saved.data)(pending.saved.data) };
 				}
 				const result = refresh(saved ?? pending.saved);
 				if (!pending.edits.size) rows.delete(id);

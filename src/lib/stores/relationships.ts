@@ -1,6 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { removalHistory, rowWriteQueue } from '$lib/stores/pending-writes.js';
-import { writable } from 'svelte/store';
+import { rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
 import type { RelationshipType } from '$lib/server/db/schema.js';
 
 export type Relationship = {
@@ -19,40 +18,15 @@ export type Relationship = {
 };
 
 function createRelationshipStore() {
-	const { subscribe, set, update } = writable<Relationship[]>([]);
-
-	const enqueue = rowWriteQueue();
-	const removals = removalHistory();
+	const list = sharedList<Relationship>(load, undefined, (row) => [row.fromId, row.toId]);
+	const { subscribe, update } = list;
 	const deleting = new Set<string>();
-	// A confirmed edit supersedes only its own row. An unrelated edit must
-	// not cancel the read that restores a refused deletion.
-	// Links have no updatedAt. Break ties by dispatch order, like intervals.
-	let requested = 0;
-	let published = 0;
-	type Change = (rows: Relationship[], snapshot: number) => Relationship[];
-	let loading: Change[] | null = null;
-	function apply(change: Change) {
-		loading?.push(change);
-		update((rows) => change(rows, published));
-	}
-	async function load() {
-		const generation = ++requested;
-		const changed: Change[] = [];
-		loading = changed;
-		return removals.during(async (removed) => {
-			try {
-				const res = await storyFetch('/api/relationships');
-				if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
-				const data: Relationship[] = await res.json();
-				if (loading !== changed) return;
-				// Replay the same operation, not an upsert: PATCH cannot insert a
-				// missing link and POST cannot replace a label changed since creation.
-				published = generation;
-				const rows = changed.reduce((all, change) => change(all, generation), data);
-				set(rows.filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
-			} finally {
-				if (loading === changed) loading = null;
-			}
+	const enqueue = rowWriteQueue();
+	function load(): Promise<void> {
+		return list.read(async () => {
+			const res = await storyFetch('/api/relationships');
+			if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
+			return res.json();
 		});
 	}
 
@@ -63,7 +37,8 @@ function createRelationshipStore() {
 		label?: string,
 		opts?: { startActId?: string; endActId?: string; revealedAtPosition?: number | null }
 	): Promise<Relationship> {
-		return removals.during(async (removed) => {
+		const finish = list.begin();
+		return list.creating(async (removed) => {
 			const res = await storyFetch('/api/relationships', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -73,9 +48,10 @@ function createRelationshipStore() {
 			const created: Relationship = await res.json();
 			if (removed.has(created.id) || deleting.has(created.id)) return created;
 			if (removed.has(`entity:${fromId}`) || removed.has(`entity:${toId}`)) return created;
-			apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
+			list.protect(created.id);
+			update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 			return created;
-		});
+		}).finally(() => { void finish(); });
 	}
 
 	async function updateRelationship(
@@ -90,8 +66,8 @@ function createRelationshipStore() {
 			revealedAtPosition?: number | null;
 		}
 	): Promise<Relationship> {
+		const finish = list.begin(id);
 		return enqueue(id, async () => {
-			const sentAfter = requested;
 			const res = await storyFetch(`/api/relationships/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -99,12 +75,13 @@ function createRelationshipStore() {
 			});
 			if (!res.ok) throw new Error(await res.text());
 			const updated: Relationship = await res.json();
-			apply((all, snapshot) => snapshot > sentAfter ? all : all.map((r) => (r.id === id ? updated : r)));
+			update((all) => all.map((r) => (r.id === id ? updated : r)));
 			return updated;
-		});
+		}).finally(() => { void finish(); });
 	}
 
 	async function deleteRelationship(id: string): Promise<void> {
+		const finish = list.begin(id);
 		deleting.add(id);
 		update((all) => all.filter((r) => r.id !== id));
 		try {
@@ -112,16 +89,16 @@ function createRelationshipStore() {
 			if (!res.ok) throw new Error(await res.text());
 		} catch (err) {
 			deleting.delete(id);
-			await load();
+			await finish(true);
 			throw err;
 		}
-		removals.record(id);
+		list.remove(id);
 		deleting.delete(id);
+		void finish();
 	}
 
 	function removeEntity(id: string) {
-		removals.record(`entity:${id}`);
-		apply((all) => all.filter((row) => row.fromId !== id && row.toId !== id));
+		list.removeEntity(id);
 	}
 
 	return { subscribe, load, createRelationship, updateRelationship, deleteRelationship, removeEntity };
