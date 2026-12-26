@@ -160,7 +160,8 @@ export function saveBoard(id: string, retry = false): Promise<boolean> {
     } catch (cause) { patch(id, { error: cause instanceof Error ? cause.message : 'Could not save. Your draft is kept in this session.' }); return false; }
     finally {
       // A retry sent before confirmation can fail after the writer discarded it.
-      if (get(boardDrafts)[id]?.discarded) clearFailure(id);
+      // storyFetch records a lost connection one step after this catch runs.
+      if (get(boardDrafts)[id]?.discarded) { await null; clearFailure(id); }
       patch(id, { saving: false }); saves.delete(id);
     }
   })();

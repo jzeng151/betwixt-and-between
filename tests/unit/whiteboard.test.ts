@@ -320,7 +320,7 @@ it('counts a pending save against the reload timeout without sending a late read
   } finally { vi.useRealTimers(); }
 });
 
-it('applies a confirmed reload after a pending retry fails without a new edit', async () => {
+it.each(['refused', 'offline'])('applies a confirmed reload after a pending retry is %s without a new edit', async outcome => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const retry = Promise.withResolvers<Response>();
   const unavailable = () => Response.json({ message: 'Unavailable' }, { status: 503 });
@@ -331,7 +331,8 @@ it('applies a confirmed reload after a pending retry fails without a new edit', 
   expect(await saveBoard(id)).toBe(false);
   const saving = saveBoard(id);
   const reload = loadBoard(id, true);
-  retry.resolve(unavailable());
+  if (outcome === 'offline') retry.reject(new Error('Offline'));
+  else retry.resolve(unavailable());
   expect(await saving).toBe(false);
   await reload;
   expect(get(boardDrafts)[id]).toMatchObject({ ...board, dirty: false, error: '', undo: [] });
