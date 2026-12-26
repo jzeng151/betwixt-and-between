@@ -36,7 +36,7 @@ export const PUT: RequestHandler = async event => {
   }
   const [saved] = await event.locals.db.update(whiteboards).set({ name: body.name.trim(), document, revision: sql`${whiteboards.revision} + 1` })
     .where(and(eq(whiteboards.id, existing.id), eq(whiteboards.storyId, storyId), eq(whiteboards.revision, body.revision as number))).returning();
-  if (!saved) error(409, 'This board changed in another tab. Download your draft before reloading.');
+  if (!saved) error(409, 'This board has a newer revision. Download your draft before reloading.');
   return json(saved);
 };
 export const DELETE: RequestHandler = async event => {
