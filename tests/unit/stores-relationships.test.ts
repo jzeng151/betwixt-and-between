@@ -146,6 +146,25 @@ describe('relationships.createRelationship', () => {
 		expect(get(relationships)).toEqual([]);
 	});
 
+	it('keeps the edited label when a late POST arrives during a refresh', async () => {
+		const post = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		const created = rel({ id: 'r1' });
+		const renamed = { ...created, label: 'New label' };
+		globalThis.fetch = vi.fn().mockReturnValueOnce(post.promise)
+			.mockResolvedValueOnce(makeResponse([created])).mockResolvedValueOnce(makeResponse(renamed))
+			.mockReturnValueOnce(read.promise);
+		const creating = relationships.createRelationship('a', 'b', 'other');
+		await relationships.load();
+		await relationships.updateRelationship('r1', { label: 'New label' });
+		const loading = relationships.load();
+		post.resolve(makeResponse(created));
+		await creating;
+		read.resolve(makeResponse([renamed]));
+		await loading;
+		expect(get(relationships)).toEqual([renamed]);
+	});
+
 	it('defaults label to null when omitted', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(makeResponse(rel({ id: 'n' })));
 		globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -191,6 +210,23 @@ describe('relationships.deleteRelationship', () => {
 		await deleting;
 		expect(visible.map((row) => row.id)).toEqual(['r2']);
 		expect(get(relationships)).toEqual([rel({ id: 'r2', label: 'new' })]);
+	});
+
+	it('does not restore a deleted link when an earlier PATCH returns during a later refresh', async () => {
+		const patch = Promise.withResolvers<Response>();
+		const read = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(patch.promise).mockResolvedValueOnce(makeResponse({}, true, 204))
+			.mockReturnValueOnce(read.promise);
+		globalThis.fetch = send;
+		const editing = relationships.updateRelationship('r1', { label: 'Late' });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		await relationships.deleteRelationship('r1');
+		const loading = relationships.load();
+		patch.resolve(makeResponse(rel({ id: 'r1', label: 'Late' })));
+		await editing;
+		read.resolve(makeResponse([rel({ id: 'r2' })]));
+		await loading;
+		expect(get(relationships)).toEqual([rel({ id: 'r2' })]);
 	});
 
 	it('optimistically removes the relationship before the server responds', async () => {

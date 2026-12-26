@@ -52,7 +52,7 @@ function createPlacementsStore() {
 			if (!res.ok) throw new Error('Failed to load placements');
 			const data: MapPlacement[] = await res.json();
 			if (token !== loadToken) return;
-			install(data.filter((row) => !removed.has(row.id)), saved);
+			install(data.filter((row) => !removed.has(row.id) && !removed.has(`entity:${row.placeableId}`)), saved);
 		}).finally(() => {
 			if (savedDuringLoad === saved) savedDuringLoad = null;
 		});
@@ -64,17 +64,19 @@ function createPlacementsStore() {
 		// the new row instead of merging it into a list it doesn't belong to —
 		// the next load() of the original context will pick it up server-side.
 		const token = loadToken;
-		const res = await storyFetch('/api/map-placements', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload)
+		return removals.during(async (removed) => {
+			const res = await storyFetch('/api/map-placements', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload)
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+			const created: MapPlacement = await res.json();
+			if (token === loadToken && !removed.has(`entity:${created.placeableId}`)) {
+				placements.update((all) => [created, ...all]);
+			}
+			return created;
 		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const created: MapPlacement = await res.json();
-		if (token === loadToken) {
-			placements.update((all) => [created, ...all]);
-		}
-		return created;
 	}
 
 	async function update(id: string, payload: UpdatePlacementPayload, retryKey?: string): Promise<MapPlacement> {
@@ -133,6 +135,11 @@ function createPlacementsStore() {
 		install(rows);
 	}
 
+	function removeEntity(id: string) {
+		removals.record(`entity:${id}`);
+		placements.update((all) => all.filter((row) => row.placeableId !== id));
+	}
+
 	function reset(): void {
 		loadToken++;
 		// A return to the same placement must still queue behind its pending save.
@@ -147,6 +154,7 @@ function createPlacementsStore() {
 		create,
 		update,
 		delete: remove,
+		removeEntity,
 		reset
 	};
 }

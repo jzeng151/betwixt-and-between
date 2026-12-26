@@ -4,6 +4,7 @@ import { get, writable } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
 import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 import { relationships } from '$lib/stores/relationships.js';
+import { mapPlacements } from '$lib/stores/map-placements.js';
 import { notesStore } from '$lib/stores/notes.js';
 
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -414,6 +415,11 @@ function createEntityStore() {
 		}
 		deleting.delete(id);
 		removals.record(id);
+		// The server cascades the delete even if a dependent POST response
+		// has not arrived yet. A later refresh alone cannot fence that reply.
+		intervalsStore.removeEntity(id);
+		relationships.removeEntity(id);
+		mapPlacements.removeEntity(id);
 		if (removed?.type === 'Note') notesStore.invalidateEntries();
 		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
 		update((all) => all.filter((e) => e.id !== id));

@@ -26,9 +26,14 @@ function createRelationshipStore() {
 	const deleting = new Set<string>();
 	// A confirmed edit supersedes only its own row. An unrelated edit must
 	// not cancel the read that restores a refused deletion.
-	let loading: Map<string, Relationship> | null = null;
+	type Change = (rows: Relationship[]) => Relationship[];
+	let loading: Change[] | null = null;
+	function apply(change: Change) {
+		loading?.push(change);
+		update(change);
+	}
 	async function load() {
-		const changed = new Map<string, Relationship>();
+		const changed: Change[] = [];
 		loading = changed;
 		return removals.during(async (removed) => {
 			try {
@@ -36,9 +41,10 @@ function createRelationshipStore() {
 				if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
 				const data: Relationship[] = await res.json();
 				if (loading !== changed) return;
-				const rows = new Map(data.map((row) => [row.id, row]));
-				for (const [id, row] of changed) rows.set(id, row);
-				set([...rows.values()].filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
+				// Replay the same operation, not an upsert: PATCH cannot insert a
+				// missing link and POST cannot replace a label changed since creation.
+				const rows = changed.reduce((all, change) => change(all), data);
+				set(rows.filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
 			} finally {
 				if (loading === changed) loading = null;
 			}
@@ -61,8 +67,8 @@ function createRelationshipStore() {
 			if (!res.ok) throw new Error(await res.text());
 			const created: Relationship = await res.json();
 			if (removed.has(created.id) || deleting.has(created.id)) return created;
-			loading?.set(created.id, created);
-			update((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
+			if (removed.has(`entity:${fromId}`) || removed.has(`entity:${toId}`)) return created;
+			apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 			return created;
 		});
 	}
@@ -87,8 +93,7 @@ function createRelationshipStore() {
 			});
 			if (!res.ok) throw new Error(await res.text());
 			const updated: Relationship = await res.json();
-			loading?.set(id, updated);
-			update((all) => all.map((r) => (r.id === id ? updated : r)));
+			apply((all) => all.map((r) => (r.id === id ? updated : r)));
 			return updated;
 		});
 	}
@@ -108,7 +113,12 @@ function createRelationshipStore() {
 		deleting.delete(id);
 	}
 
-	return { subscribe, load, createRelationship, updateRelationship, deleteRelationship };
+	function removeEntity(id: string) {
+		removals.record(`entity:${id}`);
+		apply((all) => all.filter((row) => row.fromId !== id && row.toId !== id));
+	}
+
+	return { subscribe, load, createRelationship, updateRelationship, deleteRelationship, removeEntity };
 }
 
 export const relationships = createRelationshipStore();

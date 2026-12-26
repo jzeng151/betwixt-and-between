@@ -30,13 +30,44 @@ afterEach(() => {
 	failedWrites.set([]);
 });
 
-it.each(stores)('$path converges after shuffled edits, refusals, deletes, reads and replies', async (store) => {
-	for (let seed = 1; seed <= 32; seed++) {
+it.each([true, false])('drops dependent rows after character deletion even with a pending POST (visible: %s)', async (visible) => {
+	const character = { id: 'person', name: 'Mara', type: 'Character', data: {} };
+	const bar = { entityId: character.id, startActId: 'act', endActId: 'act' };
+	const pin = { placeableId: character.id, mapId: 'map', x: 0.5, y: 0.5 };
+	const link = { fromId: character.id, toId: 'other' };
+	const release = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+		if (init?.method === 'POST') {
+			await release.promise;
+			return Response.json({ id: path, ...JSON.parse(String(init.body)) });
+		}
+		if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+		if (visible && path === '/api/map-placements') return Response.json([{ id: 'prior', ...pin }]);
+		return Response.json(path === '/api/entities' ? [character] : []);
+	});
+	await Promise.all(stores.map((store) => store.load()));
+	const posting = Promise.all([
+		intervals.createInterval(bar),
+		mapPlacements.create(pin),
+		relationships.createRelationship(link.fromId, link.toId, 'other')
+	]);
+	await entities.deleteEntity(character.id);
+	release.resolve();
+	await posting;
+	expect(stores.map((store) => store.rows())).toEqual([[], [], [], []]);
+});
+
+// Bound each batch so a busy test worker can still finish within the default timeout.
+const schedules = stores.flatMap((store) => [1, 513, 1025, 1537].map((first) => ({ ...store, first })));
+it.each(schedules)('$path converges after shuffled edits, refusals, deletes, reads and replies from seed $first', async (store) => {
+	for (let seed = store.first; seed < store.first + 512; seed++) {
 		let state = Math.imul(seed, 0x9e3779b9);
 		function pick(length: number) {
 			state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
 			return Math.floor(state / 2 ** 32 * length);
 		}
+		// Preserve the same actions while forcing every other run to share
+		// one timestamp. Replies below can arrive in any order after commit.
 		let revision = seed * 100;
 		let server = ['a', 'b', 'c'].map((id) => ({ id, data: {}, updatedAt: revision }));
 		const replies: Array<() => void> = [];
@@ -62,7 +93,7 @@ it.each(stores)('$path converges after shuffled edits, refusals, deletes, reads 
 					failures++;
 					response = Response.json({ message: 'refused' }, { status: 400 });
 				} else {
-					Object.assign(row, JSON.parse(String(init.body)), { updatedAt: ++revision });
+					Object.assign(row, JSON.parse(String(init.body)), { updatedAt: seed % 2 ? revision : ++revision });
 					response = Response.json(row);
 				}
 			} else response = Response.json(server);

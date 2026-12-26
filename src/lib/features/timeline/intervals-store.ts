@@ -83,6 +83,7 @@ function createIntervalStore() {
 			if (!res.ok) throw new Error(await errorMessage(res));
 			const created: Interval = await res.json();
 			if (removed.has(created.id) || deleting.has(created.id)) return created;
+			if ([created.entityId, created.startActId, created.endActId].some((id) => removed.has(`entity:${id}`))) return created;
 			apply((all) => all.some((row) => row.id === created.id) ? all : [...all, created]);
 			return created;
 		});
@@ -153,7 +154,12 @@ function createIntervalStore() {
 		deleting.delete(id);
 	}
 
-	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt };
+	function removeEntity(id: string) {
+		removals.record(`entity:${id}`);
+		apply((all) => all.filter((row) => row.entityId !== id && row.startActId !== id && row.endActId !== id));
+	}
+
+	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt, removeEntity };
 }
 
 export const intervals = createIntervalStore();
