@@ -181,3 +181,40 @@ it('keeps the act and its prompt after a failed delete', async () => {
 	expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
 	expect(actNames(view.container)).toEqual(['Setup', 'Return']);
 });
+
+it('keeps the scene draft after batch rejection, then saves every name once despite a failed refresh', async () => {
+	const view = await openTimeline();
+	const saved: string[] = [];
+	const writes: string[] = [];
+	let reject = true;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method !== 'POST') {
+			if (saved.length) throw new Error('Failed to fetch');
+			return Response.json(entries);
+		}
+		writes.push(url);
+		const body = JSON.parse(options.body);
+		const rows = body.entities ?? [body];
+		const names = rows.map((row: { name: string }) => row.name);
+		if (reject && names.includes('Reveal')) {
+			reject = false;
+			return new Response('Rejected', { status: 400 });
+		}
+		saved.push(...names);
+		return Response.json(rows.map((row: { name: string }) => ({ ...row, id: row.name })));
+	}));
+	await fireEvent.click(view.getByText('Break into scenes'));
+	const input = view.getByPlaceholderText('One scene name per line');
+	await fireEvent.input(input, { target: { value: 'Clue\nReveal' } });
+	await fireEvent.click(view.getByText('Save scenes'));
+	await waitFor(() => expect(view.container.querySelector('.scene-error')).not.toBeNull());
+	expect(input).toHaveValue('Clue\nReveal');
+	await fireEvent.click(view.getByText('Save scenes'));
+	await waitFor(() => expect(saved).toContain('Reveal'));
+	expect(saved).toEqual(['Clue', 'Reveal']);
+	expect(writes).toEqual(['/api/entities/batch', '/api/entities/batch']);
+	expect(await view.findByRole('alert')).toHaveTextContent(/saved.*refresh/i);
+	expect(view.queryByText('Save scenes')).toBeNull();
+	expect([...view.container.querySelectorAll('[data-act-id="b"] .scene-name')].map((node) => node.textContent))
+		.toEqual(['Clue', 'Reveal']);
+});

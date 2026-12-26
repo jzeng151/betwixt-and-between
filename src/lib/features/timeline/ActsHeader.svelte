@@ -88,7 +88,7 @@
 	}
 
 	async function saveScenes() {
-		if (!expandingActId) return;
+		if (!expandingActId || savingScenes) return;
 		const actId = expandingActId;
 		const names = sceneNamesInput
 			.split('\n')
@@ -102,28 +102,17 @@
 		savingScenes = true;
 		sceneError = null;
 		try {
-			// Create scenes sequentially so positions are stable.
-			for (let i = 0; i < names.length; i++) {
-				await storyFetch('/api/entities', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ type: 'Scene', name: names[i], parentId: actId, position: i })
-				}).then(async (res) => {
-					if (!res.ok) throw new Error(await res.text());
-				});
-			}
-			// Scene insert changes scene count m → server's recomputeIntervalsForAct
-			// rewrites every interval anchored to scenes in this act, so the intervals
-			// store needs to refresh too. The other 4 mutation sites in this file use
-			// refreshTimelineStores() for the same reason.
-			await refreshTimelineStores();
-			expandingActId = null;
-			sceneNamesInput = '';
-		} catch (err) {
-			sceneError = (err as Error).message;
+			await entities.createEntities(names.map((name, position) => ({
+				type: 'Scene', name, parentId: actId, position
+			})));
+		} catch {
+			sceneError = 'Could not save the scenes. Check the names and try again.';
+			return;
 		} finally {
 			savingScenes = false;
 		}
+		cancelSceneForm();
+		await refreshAfterSave();
 	}
 
 	// ── Act-delete state ──────────────────────────────────────────────────────
@@ -808,7 +797,7 @@
 						rows="3"
 						disabled={savingScenes}
 					></textarea>
-					{#if sceneError}<div class="scene-error">{sceneError}</div>{/if}
+					{#if sceneError}<div class="scene-error" role="alert">{sceneError}</div>{/if}
 					<div class="scene-form-btns">
 						<button class="btn-save" onclick={saveScenes} disabled={savingScenes}>
 							{savingScenes ? 'Saving…' : 'Save scenes'}
@@ -821,7 +810,7 @@
 					{#if sceneCount > 0}
 						{sceneCount} scene{sceneCount === 1 ? '' : 's'}
 					{:else}
-						<button class="break-btn" onclick={() => openSceneForm(act.id)}>
+						<button class="break-btn" disabled={savingScenes} onclick={() => openSceneForm(act.id)}>
 							Break into scenes
 						</button>
 					{/if}
