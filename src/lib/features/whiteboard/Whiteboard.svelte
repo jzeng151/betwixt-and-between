@@ -8,14 +8,14 @@
   import StoryPicker from './StoryPicker.svelte';
   import { whiteboardCommands, type WhiteboardCommand } from './commands.js';
   import { windowStore } from '$lib/os/windows-store.js';
-  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage, uploadingImage } from './store.js';
+  import { boardList, boardDrafts, activeBoardId, loadBoards, loadBoard, createBoard, editBoard, saveBoard, undoBoard, deleteBoard, flushBoards, uploadBoardImage, uploadingImage, reloadingBoard } from './store.js';
   import { emptyDocument, moveElements, assignFrame, isElementLocked, deleteSelected, duplicateSelected, alignElements, alignmentRoots, connectorGeometry, type BoardDocument, type BoardElement, type ElementType, type Point } from './model.js';
 
   const tools = [{ id: 'select', label: 'Select', icon: MousePointer2 }, { id: 'pan', label: 'Pan', icon: Hand }, { id: 'sticky', label: 'Sticky note', icon: StickyNote }, { id: 'text', label: 'Text', icon: Type }, { id: 'rectangle', label: 'Rectangle', icon: Square }, { id: 'ellipse', label: 'Ellipse', icon: Circle }, { id: 'arrow', label: 'Arrow', icon: ArrowUpRight }, { id: 'pen', label: 'Pen', icon: Pencil }, { id: 'frame', label: 'Frame', icon: Frame }];
   let tool = $state('select'), selected = $state<string[]>([]), error = $state('');
   let connectFrom = $state<string | null>(null);
   let marquee = $state<{ x: number; y: number; width: number; height: number } | null>(null);
-  let loading = $state(true), busy = $state(false), newName = $state(''), showCreate = $state(false), showReferences = $state(false);
+  let loading = $state(true), managing = $state(false), newName = $state(''), showCreate = $state(false), showReferences = $state(false);
   let referencePosition: Point | null = null;
   let contextMenu = $state<{ x: number; y: number; position: Point } | null>(null);
   let textInput: HTMLTextAreaElement | undefined = $state();
@@ -40,6 +40,8 @@
   const alignments = ['left', 'center', 'right', 'top', 'middle', 'bottom'] as const;
   const ordered = $derived([...document.elements.filter(e => e.type === 'frame'), ...document.elements.filter(e => e.type === 'connector'), ...document.elements.filter(e => e.type !== 'frame' && e.type !== 'connector')]);
   const uploading = $derived(!!board && uploadingImage(board.id));
+  const reloading = $derived(!!board && reloadingBoard(board.id));
+  const busy = $derived(managing || reloading);
   const ready = $derived(!!board && !loading && !busy);
   const actions: WhiteboardCommand[] = $derived([
     { id: 'new-board', name: 'New board', disabled: loading || busy, run: () => { showCreate = true; void tick().then(() => nameInput?.focus()); } },
@@ -107,6 +109,7 @@
   async function switchBoard(id: string) {
     // Select at request time. Send to whiteboard can choose another board before the GET returns.
     activeBoardId.set(id);
+    if ($boardDrafts[id]) { loading = false; return; }
     loading = true;
     try { await loadBoard(id); }
     catch (cause) { if ($activeBoardId === id) fail(cause); }
@@ -114,8 +117,8 @@
   }
   async function create() {
     if (!newName.trim() || busy) return;
-    busy = true; error = '';
-    try { await createBoard(newName.trim()); newName = ''; showCreate = false; } catch (cause) { fail(cause); } finally { busy = false; }
+    managing = true; error = '';
+    try { await createBoard(newName.trim()); newName = ''; showCreate = false; } catch (cause) { fail(cause); } finally { managing = false; }
   }
   function commit(next: BoardDocument, history = true) {
     if (!board || loading || busy) return false;
@@ -353,9 +356,9 @@
     if (!confirmation || confirmation.id !== board?.id || busy || uploading) return;
     const { action, id, name } = confirmation;
     finish(true);
-    busy = true; error = '';
+    error = '';
     try {
-      if (action === 'delete') await deleteBoard(id);
+      if (action === 'delete') { managing = true; await deleteBoard(id); }
       else await loadBoard(id, true);
       if ($activeBoardId === id || !$activeBoardId) {
         clearSelection();
@@ -363,9 +366,9 @@
       }
     } catch (cause) { if ($activeBoardId === id) fail(cause); }
     finally {
-      busy = false;
+      if (action === 'delete') managing = false;
       await tick();
-      if (announcement) boardSelect?.focus();
+      if (announcement && ($activeBoardId === id || !$activeBoardId)) boardSelect?.focus();
     }
   }
 </script>
@@ -374,10 +377,10 @@
 <!-- Whiteboard extends the desktop's existing Operate surface: compact tools around a pan/zoom workspace, story-owned material as the focus. Live references open existing editors; frames group without imposing narrative structure. -->
 <div class="whiteboard" onkeydown={keydown} role="region" aria-label="Whiteboard workspace">
   <div class="board-bar">
-    <label>Board <select bind:this={boardSelect} aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || busy} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
+    <label>Board <select bind:this={boardSelect} aria-label="Current board" value={$activeBoardId ?? ''} disabled={loading || managing} onchange={e => switchBoard(e.currentTarget.value)}><option value="" disabled>Select a board</option>{#each $boardList as entry}<option value={entry.id}>{entry.name}</option>{/each}</select></label>
     <button onclick={() => { showCreate = !showCreate; }} disabled={busy}>New board</button>
     {#if board?.dirty}<button onclick={download}>Download draft</button>{/if}
-    {#if board}<span class="save-state" role="status">{uploading ? 'Uploading image…' : board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
+    {#if board}<span class="save-state" role="status">{reloading ? 'Reloading…' : uploading ? 'Uploading image…' : board.saving ? 'Saving…' : board.error ? 'Not saved' : board.dirty ? 'Unsaved changes' : 'Saved'}</span>{/if}
   </div>
   {#if showCreate || (!loading && !$boardList.length)}<form class="create" onsubmit={e => { e.preventDefault(); void create(); }}><label>Name <input aria-label="New board name" bind:this={nameInput} bind:value={newName} maxlength="100" placeholder="Ideas for Act II" required disabled={busy} /></label><button disabled={busy || !newName.trim()}>Create board</button></form>{/if}
   {#if error}<div class="message" role="alert">{error}<button onclick={load} disabled={busy}>Retry loading</button></div>{/if}

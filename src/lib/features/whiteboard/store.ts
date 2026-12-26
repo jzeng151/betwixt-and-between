@@ -14,7 +14,10 @@ activeBoardId.subscribe(id => {
   if (id && typeof window !== 'undefined') try { sessionStorage.setItem(selectionKey(), id); } catch { /* Storage may be disabled. */ }
 });
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
-const loads = new Map<string, { task: Promise<void>; discard: boolean }>();
+const loads = new SvelteMap<string, { task: Promise<void>; discard: boolean }>();
+export function reloadingBoard(id: string) {
+  return loads.get(id)?.discard === true;
+}
 const saves = new Map<string, Promise<boolean>>();
 const uploads = new SvelteMap<Promise<void>, string>();
 export function uploadingImage(id: string) {
@@ -68,7 +71,7 @@ export async function loadBoard(id: string, discard = false) {
   clearTimeout(timers.get(id));
   const task = (async () => {
     if (saves.has(id)) await saves.get(id);
-    const board: Board = await responseData(await storyFetch(`/api/whiteboards/${id}`));
+    const board: Board = discard ? await readBoard(id, 30_000) : await responseData(await storyFetch(`/api/whiteboards/${id}`));
     // Even a confirmed discard applies only to the draft the writer saw.
     const current = get(boardDrafts)[id];
     if (current?.document !== draft?.document || current?.name !== draft?.name || current?.undo !== draft?.undo) return;
@@ -124,7 +127,7 @@ export function saveBoard(id: string): Promise<boolean> {
     patch(id, { saving: true, error: '' });
     try {
       while (get(boardDrafts)[id]?.dirty) {
-        if (loads.get(id)?.discard) return false;
+        if (reloadingBoard(id)) return false;
         const submitted = get(boardDrafts)[id];
         const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) });
         let saved: Board;

@@ -145,6 +145,44 @@ it('offers Download draft before autosave and while a conflict read is pending',
   expect(download()).toBeEnabled();
 });
 
+it('unlocks a timed-out reload after thirty seconds and ignores a late result', async () => {
+  await open(); await conflict();
+  const read = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(read.promise);
+  vi.useFakeTimers();
+  try {
+    await fireEvent.click(button('Confirm reload'));
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(screen.getByLabelText('Element text')).toBeDisabled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect.soft(screen.getByLabelText('Element text')).toBeEnabled();
+    expect.soft(button('Confirm reload')).toBeEnabled();
+    expect.soft(screen.queryByText(/too long/i)).toBeInTheDocument();
+    read.resolve(Response.json(a));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get(boardDrafts)[a.id]).toMatchObject({ dirty: true, document: { elements: [{ text: 'Local' }] } });
+  } finally { vi.useRealTimers(); }
+  await fireEvent.click(button('Confirm reload'));
+  await screen.findByText('Reloaded “Clues”.');
+});
+
+it('only locks the reloading board when Send opens another board', async () => {
+  await open(); await conflict();
+  const read = Promise.withResolvers<Response>();
+  fetcher.mockReturnValueOnce(read.promise);
+  await fireEvent.click(button('Confirm reload'));
+  expect.soft(picker()).toBeEnabled();
+  await sendToB();
+  await fireEvent.keyDown(button('sticky: First'), { key: 'Enter' });
+  const text = screen.getByLabelText('Element text');
+  expect.soft(text).toBeEnabled();
+  await fireEvent.input(text, { target: { value: 'Still writing' } });
+  read.resolve(Response.json(a));
+  await waitFor(() => expect(get(boardDrafts)[a.id].dirty).toBe(false));
+  expect(get(boardDrafts)[b.id].document.elements[0].text).toBe('Still writing');
+  await saveBoard(b.id);
+});
+
 it('blocks editing during confirmed reload and unlocks on success', async () => {
   await open(); await conflict();
   const reload = Promise.withResolvers<Response>();
