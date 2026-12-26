@@ -1,3 +1,12 @@
+<script module lang="ts">
+  import type { NodePosition } from '$lib/features/graph/radial-layout.js';
+
+  // All Story Graph windows write the same export. Coalesce in move order,
+  // not the order the windows happen to flush when leaving.
+  const pendingMoves = new Map<string, NodePosition>();
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+</script>
+
 <script lang="ts">
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
@@ -25,7 +34,6 @@
   import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
-  import type { NodePosition } from '$lib/features/graph/radial-layout.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import EntityColorPopover from '$lib/components/EntityColorPopover.svelte';
   import EditRelationshipModal from '$lib/components/EditRelationshipModal.svelte';
@@ -288,8 +296,6 @@
   // Story Graph always opens on a fresh grid. Save the writer's arrangement
   // for account export, not as the seed for the next window.
   let initialPositions = $state<Record<string, NodePosition>>({});
-  const pendingMoves = new Map<string, NodePosition>();
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {

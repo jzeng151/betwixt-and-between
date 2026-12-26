@@ -624,3 +624,41 @@ it.each(['pin', 'unpin', 'pin then unpin'])('keeps the shown and reopened positi
 	render(FocusedGraph, { windowId });
 	expect(left(await screen.findByRole('button', { name: /Open A/ }))).toBe(shown);
 });
+
+it.each(['move', 'Apply'])('saves the latest %s across Story Graph windows before sign-out', async action => {
+	const saved: number[] = [];
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/canvas-positions' && init?.method === 'PUT') {
+			const rows: Row[] = JSON.parse(String(init.body));
+			saved.push(rows.find(row => row.entityId === 'A')!.x);
+		}
+		return respond(url, init);
+	});
+	render(StoryGraph);
+	render(StoryGraph);
+	const [first, second] = await screen.findAllByRole('button', { name: /Open A/ });
+	vi.useFakeTimers();
+	const { stop, revoke } = workspace();
+	const atSignOut: number[] = [];
+	revoke.mockImplementation(async () => { atSignOut.push(...saved); });
+	try {
+		await fireEvent.keyDown(second, { key: 'ArrowRight' });
+		expect(left(second)).toBe(68);
+		await vi.advanceTimersByTimeAsync(180);
+		if (action === 'move') await fireEvent.keyDown(first, { key: 'ArrowLeft' });
+		else {
+			await fireEvent.click(screen.getAllByRole('button', { name: 'Toggle layout settings' })[0]);
+			await fireEvent.click(graphButton('Apply layout'));
+		}
+		await closeWorkspaces(revoke);
+		expect(revoke).toHaveBeenCalledOnce();
+		if (action === 'move') expect(left(first)).toBe(52);
+		else expect(left(first)).not.toBe(68);
+		expect(atSignOut.at(-1)).toBe(left(first));
+		await vi.advanceTimersByTimeAsync(500);
+		expect(saved).toEqual(atSignOut);
+	} finally {
+		stop();
+	}
+});
