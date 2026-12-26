@@ -100,7 +100,7 @@ test('retrying a split preserves both ends and the untouched ranges', async ({ p
 	const middle = win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox');
 	await expect(middle).toBeChecked();
 	await middle.uncheck();
-	await page.route('**/api/intervals', (route) => route.fulfill({ status: 500 }), { times: 1 });
+	await page.route('**/api/intervals/*/split', (route) => route.fulfill({ status: 500 }), { times: 1 });
 	const save = win.getByRole('button', { name: 'Save Region' });
 	await save.click();
 	await expect(win.getByRole('dialog').getByRole('alert')).toContainText(/scenes/i);
@@ -331,3 +331,33 @@ for (const action of ['relink', 'delete']) {
 		await expect.poll(() => refreshed).toBe(true);
 	});
 }
+
+test('cancel after an interrupted split keeps both untouched scenes', async ({ page, request }) => {
+	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', true);
+	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
+	await page.route('**/api/intervals**', (route) => route.request().method() === 'POST'
+		? route.fulfill({ status: 500 }) : route.continue());
+	await win.getByRole('button', { name: 'Save Region' }).click();
+	const dialog = win.getByRole('dialog');
+	await expect(dialog.getByRole('alert')).toContainText(/scenes/i);
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
+	await expect(dialog).toBeHidden();
+	const rows = await (await request.get('/api/intervals')).json();
+	expect(rows).toContainEqual(expect.objectContaining({ id: range, startSceneId: scene, endSceneId: end }));
+});
+
+test('cancel after a refused trim following a successful split keeps both untouched scenes', async ({ page, request }) => {
+	const { win, range, scene, end } = await openRegion(page, request, 'Edit region', true);
+	await win.locator('.scene-check', { hasText: 'Sailing' }).getByRole('checkbox').uncheck();
+	await page.route(`**/api/intervals/${range}`, (route) => route.request().method() === 'PATCH'
+		? route.fulfill({ status: 500 }) : route.continue());
+	await win.getByRole('button', { name: 'Save Region' }).click();
+	const dialog = win.getByRole('dialog');
+	await expect(dialog.getByRole('alert')).toContainText(/scenes/i);
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
+	await expect(dialog).toBeHidden();
+	const rows = await (await request.get('/api/intervals')).json();
+	expect(rows.slice(0, 2)).toMatchObject([
+		{ id: range, startSceneId: scene }, { startSceneId: end, endSceneId: end }
+	]);
+});

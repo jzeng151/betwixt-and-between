@@ -39,8 +39,20 @@ export async function saveSceneChanges(
 			await intervals.deleteInterval(iv.id);
 			continue;
 		}
-		await intervals.updateInterval(iv.id, first);
-		for (const range of rest) await intervals.createInterval({ entityId, ...range });
+		// Trim the outside first. For each interior gap, split atomically at
+		// the next kept run before shortening the left half. Even if the next
+		// request fails and the writer cancels, both kept ends are still there.
+		const runs = [first, ...rest];
+		const endSceneId = runs[runs.length - 1].endSceneId;
+		if (first.startSceneId !== iv.startSceneId || endSceneId !== iv.endSceneId) {
+			await intervals.updateInterval(iv.id, { ...first, endSceneId });
+		}
+		const scenes = scenesByAct.get(iv.startActId)!;
+		for (let i = runs.length - 1; i > 0; i--) {
+			const index = scenes.findIndex((s) => s.id === runs[i].startSceneId);
+			await intervals.splitIntervalAt(iv.id, Math.floor(iv.startPosition) + index / scenes.length);
+			await intervals.updateInterval(iv.id, { ...first, endSceneId: runs[i - 1].endSceneId });
+		}
 	}
 	for (const range of coalesceToRanges(additions, scenesByAct)) {
 		await intervals.createInterval({ entityId, ...range });

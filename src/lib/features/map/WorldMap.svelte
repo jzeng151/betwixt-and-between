@@ -2250,7 +2250,7 @@
 			resetRegionForm();
 		} catch {
 			if (saved && draft) {
-				// A split may have saved only its first range. Keep the intended
+				// A split may have succeeded before a trim failed. Keep the intended
 				// selection, but retry only the differences still outstanding.
 				sceneDraft = {
 					before: new Set([...draft.before, ...draft.selected]),
