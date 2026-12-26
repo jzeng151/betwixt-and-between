@@ -12,7 +12,14 @@
   in one shot; the new disclosure auto-opens so the user can type.
 -->
 
+<script module lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
+	// Keep failed renames available if the writer reopens the character window.
+	const renames = new SvelteMap<string, { name: string; failed: boolean }>();
+</script>
+
 <script lang="ts">
+	import { failedWrites } from '$lib/stores/pending-writes.js';
 	import { entities as persistedEntities } from '$lib/stores/entities.js';
 	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
 	const draft = getCharacterDraft();
@@ -71,10 +78,14 @@
 	}
 
 	async function renameNote(id: string, name: string) {
+		if (draft) return draft.updateEntity(id, { name });
+		const attempt = { name, failed: false };
+		renames.set(id, attempt);
 		try {
-			await entities.updateEntity(id, { name });
+			await persistedEntities.updateEntity(id, { name }, `attached-title:${id}`);
+			if (renames.get(id) === attempt) renames.delete(id);
 		} catch {
-			// store handles its own optimistic rollback via load()
+			if (renames.get(id) === attempt) renames.set(id, { name, failed: true });
 		}
 	}
 
@@ -89,6 +100,8 @@
 		try {
 			if (draft) draft.removeNote(id);
 			else await persistedEntities.deleteEntity(id);
+			renames.delete(id);
+			failedWrites.update(errors => errors.filter(failure => failure.retryKey !== `attached-title:${id}`));
 		} catch {
 			// Surface via the inline create-error slot since failure is rare.
 			createError = "Couldn't remove note.";
@@ -105,6 +118,7 @@
 		<div class="notes-list">
 			{#each attachedNotes as note (note.id)}
 				{@const isOpen = openSet.has(note.id)}
+				{@const rename = renames.get(note.id)}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
 						class="note-summary"
@@ -120,7 +134,12 @@
 							{#if readOnly}
 								<span class="note-title-text">{note.name}</span>
 							{:else}
-								<InlineEdit value={note.name} onSave={(name) => renameNote(note.id, name)} />
+								<InlineEdit value={rename?.name ?? note.name} onSave={(name) => renameNote(note.id, name)} />
+								{#if rename?.failed}
+									<span role="alert" class="notes-error">Couldn't save the title.
+										<button type="button" onclick={() => renameNote(note.id, rename.name)}>Retry</button>
+									</span>
+								{/if}
 							{/if}
 						</span>
 						{#if !readOnly}
