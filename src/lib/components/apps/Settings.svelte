@@ -9,6 +9,7 @@
   import {
     applyPreferencePatch,
     profileConflict,
+    discardProfileChange,
     flushPendingPreferences,
     switchProfile,
     createProfile,
@@ -141,12 +142,13 @@
     }
   }
 
-  async function retryProfileSave() {
+  async function retryProfileSave(discard = false) {
     busy = true;
     try {
-      await flushPendingPreferences();
-    } catch (e) {
-      profileConflict.set(e instanceof Error ? e.message : 'Could not save settings. Try again.');
+      if (discard) await discardProfileChange();
+      else await flushPendingPreferences();
+    } catch {
+      // The waiting change stays visible until saved or discarded.
     } finally {
       busy = false;
     }
@@ -361,8 +363,11 @@
   </nav>
   <div class="panel">
     {#if $profileConflict}
-      <p class="inline-error" role="alert">{$profileConflict}</p>
-      <button type="button" disabled={busy} onclick={retryProfileSave}>Retry save</button>
+      <p class="inline-error" role="alert">Unsaved {$profileConflict.change} for {profiles.find((p) => p.profileId === $profileConflict?.profileId)?.name ?? 'the original profile'}. {$profileConflict.message}</p>
+      {#if !$profileConflict.deleted}
+        <button type="button" disabled={busy} onclick={() => retryProfileSave()}>Retry save</button>
+      {/if}
+      <button type="button" disabled={busy} onclick={() => retryProfileSave(true)}>Discard my change</button>
     {/if}
     {#if $versionError}
       <p class="inline-error" role="alert">{$versionError.message}</p>
@@ -559,7 +564,7 @@
               {:else}
                 <button
                   class="profile-name-btn"
-                  disabled={p.isActive || busy}
+                  disabled={p.isActive || busy || !!$profileConflict}
                   title={p.isActive ? 'Active profile' : 'Switch to this profile'}
                   onclick={() => activateProfile(p)}
                 >

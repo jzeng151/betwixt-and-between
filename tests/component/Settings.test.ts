@@ -75,6 +75,31 @@ it('explains a paused profile save and lets the writer retry it in Settings', as
   expect(saved).toEqual(['original']);
 });
 
+it('offers only discard for a deleted profile and reloads the active appearance', async () => {
+  let profileId = 'original';
+  const profiles = [{ profileId, name: 'Draft', isActive: true }];
+  vi.stubGlobal('fetch', async () => Response.json({ profiles, builtins: [], user: [] }));
+  __setFetchForTesting(async (url, init) => {
+    if (String(url).endsWith('/profiles')) return Response.json({ profiles: [{ profileId, name: 'Other', isActive: true }] });
+    if (init?.method === 'PATCH') return Response.json({}, { status: 409 });
+    return Response.json({ data: { appearance: { accentColor: '#123456' } }, version: 1, profileId });
+  });
+  await hydratePreferences();
+  const ui = render(Settings);
+  await ui.findByText('Profile: Draft');
+  applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
+  profileId = 'other';
+  await expect(flushPendingPreferences()).rejects.toThrow(/profile/);
+  await fireEvent.click(ui.getByRole('button', { name: 'Retry save' }));
+  await vi.waitFor(() => expect(ui.getByRole('alert')).toHaveTextContent(/deleted/i));
+  expect(ui.getByRole('alert')).toHaveTextContent(/accent.*Draft/i);
+  expect(ui.queryByRole('button', { name: 'Retry save' })).toBeNull();
+  await fireEvent.click(ui.getByRole('button', { name: 'Discard my change' }));
+  await vi.waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
+  expect(ui.getByLabelText('Accent Color')).toHaveValue('#123456');
+  expect(ui.getByLabelText('Accent Color')).toBeEnabled();
+});
+
 it('fetches profiles once per active ID, even when the list reflects another tab', async () => {
   let profileId = 'local';
   __setFetchForTesting(async () => Response.json({ data: {}, version: 1, profileId }));

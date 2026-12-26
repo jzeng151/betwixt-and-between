@@ -59,7 +59,15 @@ let serverVersion = 0; // 0 = not hydrated / anonymous (no server writes)
 // not hydrated.
 let serverProfileId: string | null = null;
 const profileWarning = 'Settings paused because another tab switched profiles. Your changes are kept in this tab. Switch back in the other tab, then retry here.';
-export const profileConflict = writable<string | null>(null);
+export const profileConflict = writable<{ profileId: string | null; change: string; message: string; deleted: boolean } | null>(null);
+const retryKey = Symbol('profile change');
+function showConflict(message = '', deleted = false) {
+	const paths = [...leafPaths(pending.set), ...pending.unset].filter((p) => p !== 'schemaVersion');
+	const fields = paths.map((p) => p.replace(/^appearance\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase());
+	const change = [...new Set(fields)].join(', ');
+	profileConflict.set(message ? { profileId: serverProfileId, change: change || 'settings', message, deleted } : null);
+	failedWrites.update((errors) => [...errors.filter((e) => e.retryKey !== retryKey), ...(message ? [{ message, retryKey }] : [])]);
+}
 let pending: PendingPatch = { set: {}, unset: [] };
 // The currently-running flush() promise (null when idle). flushPendingPreferences
 // awaits it so a profile switch can't proceed while a save is still in the air —
@@ -232,13 +240,23 @@ function reapplyOntoBase(base: Preferences): Preferences {
  * (writes suppressed, "update the app").
  */
 export function hydratePreferences(): Promise<void> {
-	const task = hydratePreferencesNow();
+	return startHydration(false);
+}
+
+export async function discardProfileChange(): Promise<void> {
+	while (hydrations.size) await Promise.all(hydrations);
+	if (activeFlush) await activeFlush;
+	if (get(profileConflict)) await startHydration(true);
+}
+
+function startHydration(discard: boolean): Promise<void> {
+	const task = hydratePreferencesNow(discard);
 	hydrations.add(task);
 	void task.then(() => hydrations.delete(task), () => hydrations.delete(task));
 	return task;
 }
 
-async function hydratePreferencesNow(): Promise<void> {
+async function hydratePreferencesNow(discard: boolean): Promise<void> {
 	hydrating = true;
 	_status.set('syncing');
 	// We are hydrating now — cancel any scheduled hydrate retry so it can't pile up.
@@ -305,14 +323,20 @@ async function hydratePreferencesNow(): Promise<void> {
 	// Even a version-only conflict can cross a profile switch before this GET.
 	// Keep the original ID and optimistic values until that profile is active again.
 	const nextId = typeof body.profileId === 'string' ? body.profileId : null;
-	if (serverProfileId && nextId !== serverProfileId && (hasPending() || activeFlush)) {
+	if (discard) {
+		drainPending();
+		showConflict();
+	} else if (serverProfileId && nextId !== serverProfileId && (hasPending() || activeFlush)) {
 		serverVersion = 0;
 		_profileId.set(null);
+		let deleted = false;
+		if (get(profileConflict)) {
+			const list = await fetchImpl('/api/preferences/profiles').then((r) => r.ok ? r.json() : null).catch(() => null);
+			deleted = Array.isArray(list?.profiles) && !list.profiles.some((p: ProfileSummary) => p.profileId === serverProfileId);
+		}
 		hydrating = false;
 		_status.set('error');
-		profileConflict.set(profileWarning);
-		failedWrites.update((errors) => errors.some((e) => e.message === profileWarning)
-			? errors : [...errors, { message: profileWarning }]);
+		showConflict(deleted ? 'This profile was deleted. Note your change before discarding it.' : profileWarning, deleted);
 		return;
 	}
 	serverVersion = body.version;
@@ -353,7 +377,7 @@ async function hydratePreferencesNow(): Promise<void> {
 		_status.set('stale-app');
 		return;
 	}
-	if (body.initialized === false && !foreignCache) {
+	if (!discard && body.initialized === false && !foreignCache) {
 		const delta = diffFromBase(PREFERENCES_DEFAULTS, get(preferences));
 		// Always queue at least the schemaVersion stamp — even with an empty delta —
 		// so the server marks the row initialized (its COALESCE sets
@@ -492,7 +516,8 @@ export async function onAuthChange(kind: 'logout' | 'switch'): Promise<void> {
 /** Refuse a profile switch/create before the initial hydrate has reconciled
  *  localStorage into the server row (codex). */
 function requireHydrated(): void {
-	if (get(profileConflict)) throw new Error(profileWarning);
+	const conflict = get(profileConflict);
+	if (conflict) throw new Error(conflict.message);
 	// serverVersion 0 means there is NO resolved current server profile right now —
 	// covers pre-initial-hydrate (956) AND post-switch limbo (a failed post-activate
 	// hydrate leaves hasHydratedOnce true but serverVersion 0). In either case a
@@ -507,7 +532,9 @@ function requireHydrated(): void {
 export async function flushPendingPreferences(): Promise<void> {
 	while (hydrations.size) await Promise.all(hydrations);
 	if (activeFlush) await activeFlush;
-	if (get(profileConflict) && !serverVersion) await hydratePreferences();
+	const conflict = get(profileConflict);
+	if (conflict?.deleted) throw new Error(conflict.message);
+	if (conflict && !serverVersion) await hydratePreferences();
 	if (!get(_resolved) && get(_status) !== 'stale-app') {
 		throw new Error('Preferences are still loading; try again.');
 	}
@@ -531,7 +558,8 @@ export async function flushPendingPreferences(): Promise<void> {
 	// the CURRENT profile, and the scheduled retry delivers it once the server
 	// recovers (codex). On a clean flush `pending` is already empty — no-op.
 	if (hasPending()) {
-		if (get(profileConflict) && !serverVersion) throw new Error(profileWarning);
+		const warning = get(profileConflict);
+		if (warning) throw new Error(warning.message);
 		if (get(_status) === 'stale-app') {
 			throw new Error('This tab cannot save your settings. Note your changes, then update the app and reload this tab. Unsaved settings will be lost.');
 		}
@@ -754,10 +782,7 @@ async function flushNow(): Promise<'retry' | void> {
 
 	const body = (await res.json()) as { version: number };
 	serverVersion = body.version;
-	if (get(profileConflict)) {
-		profileConflict.set(null);
-		failedWrites.update((errors) => errors.filter((e) => e.message !== profileWarning));
-	}
+	if (get(profileConflict)) showConflict();
 	retryBackoffMs = RETRY_BASE_MS; // recovered — reset backoff
 	if (hasPending()) {
 		scheduleFlush();
