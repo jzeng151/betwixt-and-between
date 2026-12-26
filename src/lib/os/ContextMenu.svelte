@@ -148,6 +148,7 @@
       role="menuitem"
       disabled={item.disabled}
       tabindex={item.disabled ? -1 : 0}
+      onfocus={() => (focusIndex = i)}
       onclick={() => selectItem(i)}
     >
       {#if item.icon}<span class="icon" aria-hidden="true">{item.icon}</span>{/if}

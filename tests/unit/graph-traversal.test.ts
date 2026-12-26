@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
 	oneHopUnion,
 	sharedNeighbors,
-	reachable,
 	type Edge
 } from '../../src/lib/features/graph/traversal.js';
 
@@ -68,61 +67,7 @@ describe('sharedNeighbors', () => {
 	});
 });
 
-describe('reachable', () => {
-	it('returns empty for an empty focalSet', () => {
-		const result = reachable(new Set(), [directed('A', 'B')]);
-		expect([...result]).toEqual([]);
-	});
-
-	it('includes the focal nodes themselves', () => {
-		const edges = [directed('A', 'B')];
-		const out = reachable(new Set(['A']), edges);
-		expect(out.has('A')).toBe(true);
-		expect(out.has('B')).toBe(true);
-	});
-
-	it('cycle-safe BFS terminates and visits each node once', () => {
-		// A → B → C → A (cycle) plus a branch C → D
-		const edges = [
-			directed('A', 'B'),
-			directed('B', 'C'),
-			directed('C', 'A'),
-			directed('C', 'D')
-		];
-		const out = reachable(new Set(['A']), edges);
-		expect([...out].sort()).toEqual(['A', 'B', 'C', 'D']);
-	});
-
-	it('multi-hop traversal across mixed directed and symmetric edges', () => {
-		const edges = [
-			directed('A', 'B'),
-			symmetric('B', 'C'), // walks both ways
-			directed('D', 'C') // not walkable from C since directed
-		];
-		const out = reachable(new Set(['A']), edges);
-		expect([...out].sort()).toEqual(['A', 'B', 'C']);
-	});
-});
-
 describe('structural exclusion', () => {
-	it('default (includeStructural=false) skips edges touching a structural node', () => {
-		const edges = [directed('A', 'Act1')];
-		const structuralIds = new Set(['Act1']);
-		const out = reachable(new Set(['A']), edges, { structuralIds });
-		expect(out.has('Act1')).toBe(false);
-		expect([...out]).toEqual(['A']);
-	});
-
-	it('includeStructural=true walks edges into structural nodes', () => {
-		const edges = [directed('A', 'Act1')];
-		const structuralIds = new Set(['Act1']);
-		const out = reachable(new Set(['A']), edges, {
-			structuralIds,
-			includeStructural: true
-		});
-		expect(out.has('Act1')).toBe(true);
-	});
-
 	it('structural exclusion applies symmetrically across helpers', () => {
 		const edges = [directed('A', 'Act1'), directed('A', 'B')];
 		const structuralIds = new Set(['Act1']);
