@@ -1,5 +1,5 @@
 import { storyFetch } from '$lib/story-fetch.js';
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { mapWrite } from './map-write.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
@@ -25,6 +25,7 @@ export type MapEvent = {
 };
 
 export type EventInput = {
+	draftId?: string;
 	tPosition: number;
 	kind: EventKind;
 	payloadJsonb: unknown;
@@ -63,6 +64,8 @@ function createMapEventsStore() {
 	// new event is authored (which clears the stack). Scoped to the
 	// currently-loaded map.
 	const redoStore = writable<MapEvent[]>([]);
+	// Each re-post gets its own row id. Retrying the same stack entry keeps it.
+	const redoIds = new WeakMap<MapEvent, string>();
 	let redoStackForMapId: string | null = null;
 	// Invalidates grid history still in flight when the map geometry changes.
 	let gridRedoGeneration = 0;
@@ -165,42 +168,28 @@ function createMapEventsStore() {
 		if (lastLoadedMapId === mapId) {
 			store.update((rows) => [...rows, optimistic].sort(compareEvents));
 		}
-		let res: Response;
+		let result: MapEvent & { invalidatedAnchorIds?: string[]; checkpointCreated?: boolean; replayed?: boolean };
 		try {
 			const body = JSON.stringify(input);
-			res = await mapWrite(`/api/maps/${mapId}/events`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body
-			}, `map-event:${mapId}:${body}`);
+			const key = input.draftId ? `map-redo:${mapId}:${input.commandId ?? input.draftId}` : `map-event:${mapId}:${body}`;
+			const res = await mapWrite(`/api/maps/${mapId}/events`, {
+				method: 'POST', headers: { 'Content-Type': 'application/json' }, body
+			}, key);
+			if (!res.ok) throw new Error(`Failed to create event: ${await errorMessage(res)}`);
+			result = await res.json();
 		} catch (err) {
-			// Network failure — roll back the optimistic row.
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
+			// The body can also be lost after the headers arrive.
+			if (lastLoadedMapId === mapId) store.update((rows) => rows.filter((r) => r.id !== tempId));
 			throw err;
 		}
-		if (!res.ok) {
-			if (lastLoadedMapId === mapId) {
-				store.update((rows) => rows.filter((r) => r.id !== tempId));
-			}
-			throw new Error(`Failed to create event: ${await errorMessage(res)}`);
-		}
-		// codex P2 (PR #58): the server drops synthetic anchors at/after this
-		// event's tPosition and returns their ids. Evict them from the anchors
-		// store so projectState doesn't keep picking a stale snapshot that
-		// excludes the just-authored event. Strip the field before storing —
-		// it's not part of the MapEvent shape.
-		const { invalidatedAnchorIds, checkpointCreated, ...created } = (await res.json()) as MapEvent & {
-			invalidatedAnchorIds?: string[];
-			checkpointCreated?: boolean;
-		};
+		const { invalidatedAnchorIds, checkpointCreated, replayed, ...created } = result;
 		if (lastLoadedMapId !== mapId) return created;
+		// A replay cannot tell us which checkpoints the original response invalidated.
 		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
-		else if (checkpointCreated) mapAnchorsStore.resyncAfterWrite(mapId);
+		else if (checkpointCreated || replayed) mapAnchorsStore.resyncAfterWrite(mapId);
 		// Swap the provisional row for the server row in one update so the
 		// terrain never flickers off between the two.
-		store.update((rows) => [...rows.filter((r) => r.id !== tempId), created].sort(compareEvents));
+		store.update((rows) => [...rows.filter((r) => r.id !== tempId && r.id !== created.id), created].sort(compareEvents));
 		// New event authored — invalidate the redo stack (D3 contract).
 		if (clearRedo && redoStackForMapId === mapId) redoStore.set([]);
 		return created;
@@ -306,17 +295,20 @@ function createMapEventsStore() {
 		void mapAnchorsStore.load(mapId).catch((err) => {
 			console.error('anchor re-sync after undo failed; projection may be stale until reload', err);
 		});
-		// The server returns a command newest first. Give it a fresh id now so
-		// a retry after a partially successful redo can finish the same command.
-		const commandId = latest.commandId ? crypto.randomUUID() : null;
-		const redoable = undone
+		// After a partial redo, the unsent tail is still on the stack. Reunite
+		// it with the committed prefix before assigning the next command id.
+		// A lost reply can put one chunk in BOTH lists: keep the server copy.
+		const stack = redoStackForMapId === mapId ? get(redoStore) : [];
+		const group = latest.commandId;
+		const tail = group ? stack.filter((row) => row.commandId === group && !undoneIds.has(redoIds.get(row)!)) : [];
+		const commandId = group ? crypto.randomUUID() : null;
+		const redoable = [...tail, ...undone]
 			.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)
 			.map((row) => commandId ? { ...row, commandId } : row);
-		if (redoStackForMapId === mapId) {
-			redoStore.update((stack) => [...stack, ...redoable]);
-		} else {
-			redoStackForMapId = mapId;
-			redoStore.set(redoable);
+		redoStackForMapId = mapId;
+		redoStore.set([...stack.filter((row) => !group || row.commandId !== group), ...redoable]);
+		if (group) {
+			failedWrites.update((errors) => errors.filter((e) => e.retryKey !== `map-redo:${mapId}:${group}`));
 		}
 		return latest;
 	}
@@ -339,7 +331,10 @@ function createMapEventsStore() {
 		try {
 			while (pending.length) {
 				const row = pending[pending.length - 1];
+				const draftId = redoIds.get(row) ?? crypto.randomUUID();
+				redoIds.set(row, draftId);
 				created = await createImpl(mapId, {
+					draftId,
 					tPosition: row.tPosition,
 					kind: row.kind as EventKind,
 					payloadJsonb: row.payloadJsonb,

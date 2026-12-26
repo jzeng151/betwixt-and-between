@@ -195,7 +195,10 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		expect(await leaving).toBe(2);
 	});
 
-	it.each([false, true])('one redo restores a whole grid drag under a fresh command (retry: %s)', async (failLast) => {
+	it.each(['none', 'retry', 'undo', 'lost reply', 'lost then undo', 'lost body'])('one redo restores a whole grid drag under a fresh command (%s)', async (failure) => {
+		failedWrites.set([]);
+		let failLast = failure !== 'none';
+		const ids = new Set<string>();
 		const chunks = [256, 1].map((length, i) => ({
 			...event(`chunk-${i}`, 'A'), kind: 'paint_cells', commandId: 'original',
 			payloadJsonb: {
@@ -208,22 +211,32 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		globalThis.fetch = vi.fn(async (url, init) => {
 			if (String(url).endsWith('/undo')) return resp(live.splice(0).reverse());
 			if (init?.method !== 'POST') return resp({ rows: [], next_cursor: null });
-			if (failLast && live.length === 1) {
+			if (failLast && !failure.startsWith('lost') && live.length === 1) {
 				failLast = false;
 				return resp('unavailable', false, 500);
 			}
-			const saved = { ...event(`saved-${live.length}`, 'A'), ...JSON.parse(String(init.body)) };
+			const saved = { ...event(`saved-${live.length}`, 'A'), createdAt: new Date(live.length).toISOString(), ...JSON.parse(String(init.body)) };
+			if (saved.draftId && ids.has(saved.draftId)) return resp(live.find((r) => r.id === saved.draftId));
+			if (saved.draftId) saved.id = saved.draftId;
+			ids.add(saved.id);
 			live.push(saved);
+			if (failLast && failure.startsWith('lost') && live.length === 2) {
+				failLast = false;
+				if (failure === 'lost body') return { ...resp(saved), json: async () => { throw new Error('unavailable'); } };
+				throw new Error('unavailable');
+			}
 			return resp(saved);
 		}) as typeof fetch;
 		await mapEventsStore.undo('A');
 		if (failLast) await expect(mapEventsStore.redo('A')).rejects.toThrow('unavailable');
+		if (failure.endsWith('undo')) await mapEventsStore.undo('A');
 		await mapEventsStore.redo('A');
 		expect(live.map((r) => r.payloadJsonb)).toEqual(chunks.map((r) => r.payloadJsonb));
 		expect(live[0].commandId).toBeTruthy();
 		expect(live[0].commandId).not.toBe('original');
 		expect(live[1].commandId).toBe(live[0].commandId);
 		expect(get(mapEventsStore)).toEqual(live);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
 		expect(get(mapEventsStore.redoStack)).toEqual([]);
 	});
 
