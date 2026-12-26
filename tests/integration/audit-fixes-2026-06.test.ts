@@ -147,10 +147,11 @@ describe('B1b — swap-normalization that would overlap a sibling rolls back', (
 });
 
 describe('B2 — DELETE act with moveScenesTo follows the scenes', () => {
-	it('an interval [scene-in-deleted → end-of-deleted] lands in the target act', async () => {
+	it.each([1, 2])('a span from a scene to the end of an act with %i scene(s) follows the move', async count => {
 		const acts = await seedActs(db, userId);
 		const ellie = await seedCharacter('Ellie');
 		const scene = await seedScene(acts.act1, 'S', 0);
+		if (count === 2) await seedScene(acts.act1, 'T', 1);
 		const created = await writeInterval(
 			db,
 			{ entityId: ellie, startActId: acts.act1, startSceneId: scene, endActId: acts.act1 },
@@ -175,7 +176,8 @@ describe('B2 — DELETE act with moveScenesTo follows the scenes', () => {
 		expect(row.startActId).toBe(acts.act2);
 		expect(row.startSceneId).toBe(scene);
 		expect(row.endActId).toBe(acts.act2);
-		expect(row.endSceneId).toBeNull();
+		// A one-scene span follows S at both ends. A longer span retains its act boundary.
+		expect(row.endSceneId).toBe(count === 1 ? scene : null);
 		// act2's post-delete index is 1: the interval covers [scene start, end-of-act2).
 		expect(row.startPosition).toBe(1);
 		expect(row.endPosition).toBe(2);
