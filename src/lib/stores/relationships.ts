@@ -26,13 +26,17 @@ function createRelationshipStore() {
 	const deleting = new Set<string>();
 	// A confirmed edit supersedes only its own row. An unrelated edit must
 	// not cancel the read that restores a refused deletion.
-	type Change = (rows: Relationship[]) => Relationship[];
+	// Links have no updatedAt. Break ties by dispatch order, like intervals.
+	let requested = 0;
+	let published = 0;
+	type Change = (rows: Relationship[], snapshot: number) => Relationship[];
 	let loading: Change[] | null = null;
 	function apply(change: Change) {
 		loading?.push(change);
-		update(change);
+		update((rows) => change(rows, published));
 	}
 	async function load() {
+		const generation = ++requested;
 		const changed: Change[] = [];
 		loading = changed;
 		return removals.during(async (removed) => {
@@ -43,7 +47,8 @@ function createRelationshipStore() {
 				if (loading !== changed) return;
 				// Replay the same operation, not an upsert: PATCH cannot insert a
 				// missing link and POST cannot replace a label changed since creation.
-				const rows = changed.reduce((all, change) => change(all), data);
+				published = generation;
+				const rows = changed.reduce((all, change) => change(all, generation), data);
 				set(rows.filter((row) => !removed.has(row.id) && !deleting.has(row.id)));
 			} finally {
 				if (loading === changed) loading = null;
@@ -86,6 +91,7 @@ function createRelationshipStore() {
 		}
 	): Promise<Relationship> {
 		return enqueue(id, async () => {
+			const sentAfter = requested;
 			const res = await storyFetch(`/api/relationships/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -93,7 +99,7 @@ function createRelationshipStore() {
 			});
 			if (!res.ok) throw new Error(await res.text());
 			const updated: Relationship = await res.json();
-			apply((all) => all.map((r) => (r.id === id ? updated : r)));
+			apply((all, snapshot) => snapshot > sentAfter ? all : all.map((r) => (r.id === id ? updated : r)));
 			return updated;
 		});
 	}

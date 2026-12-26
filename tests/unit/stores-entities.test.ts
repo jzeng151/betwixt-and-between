@@ -586,9 +586,9 @@ describe('entities.updateEntity', () => {
 		expect(get(entities).map((item) => item.name)).toEqual(['A', 'B']);
 	});
 
-	it('keeps the biography from a newer rename reply on screen and in the next age save', async () => {
+	it.each([0, 2])('keeps the biography from a later rename in the next age save (reply timestamp %i)', async (updatedAt) => {
 		const first = entity({ id: 'e1', name: 'Old', data: { biography: 'First' } });
-		const renamed = { ...first, name: 'New', data: { biography: 'Second' }, updatedAt: 2 };
+		const renamed = { ...first, name: 'New', data: { biography: 'Second' }, updatedAt };
 		const read = Promise.withResolvers<Response>();
 		const reply = Promise.withResolvers<Response>();
 		const send = vi.fn().mockResolvedValueOnce(makeResponse([first])).mockReturnValueOnce(read.promise)
@@ -608,6 +608,23 @@ describe('entities.updateEntity', () => {
 		await entities.updateEntity('e1', { data: { ...visible.data, age: 12 } });
 		expect(JSON.parse(send.mock.calls[3][1].body)).toEqual({ data: { biography: 'Second', age: 12 } });
 		expect(visible).toEqual(renamed);
+	});
+
+	it('does not rewind a newer rename when a read taken before commit arrives last', async () => {
+		const old = get(entities)[0];
+		const renamed = { ...old, name: 'New', data: { biography: 'Second' }, updatedAt: 2 };
+		const read = Promise.withResolvers<Response>();
+		const reply = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(reply.promise).mockReturnValueOnce(read.promise);
+		globalThis.fetch = send;
+		const saving = entities.updateEntity('e1', { name: 'New' });
+		await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { interval: 1 });
+		const refreshing = entities.load();
+		reply.resolve(Response.json(renamed));
+		await saving;
+		read.resolve(Response.json([old]));
+		await refreshing;
+		expect(get(entities)).toEqual([renamed]);
 	});
 
 	it.each([true, false])('clearing the last color preserves refreshed opacity (rename saved: %s)', async (saved) => {

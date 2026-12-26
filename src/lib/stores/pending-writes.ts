@@ -104,12 +104,12 @@ export function pendingRowEdits<T extends Versioned & { id: string; data: Data }
 				sent = pending.saved;
 				return edit(sent);
 			},
-			finish(saved?: T) {
+			finish(saved?: T, laterRead = false) {
 				pending.edits.delete(edit);
-				// A newer reply may include another tab's changes. Only rebase on
-				// the intervening snapshot if the reply is no newer than that read.
-				if (saved && pending.saved !== sent && newerRow(pending.saved, saved, false) === pending.saved) {
-					saved = { ...saved, data: data ? data(pending.saved.data) : pending.saved.data };
+				// A newer reply may include another tab's changes. Only rebase
+				// on a later read when timestamps tie; never drop a newer row.
+				if (saved && laterRead && pending.saved !== sent && newerRow(pending.saved, saved, false) === pending.saved) {
+					saved = data ? { ...saved, data: data(pending.saved.data) } : pending.saved;
 				}
 				const result = refresh(saved ?? pending.saved);
 				if (!pending.edits.size) rows.delete(id);

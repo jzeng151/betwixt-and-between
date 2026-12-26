@@ -25,7 +25,7 @@ function createPlacementsStore() {
 	// a quick locId → null → locId swap can't be resurrected by a stale fetch.
 	let loadToken = 0;
 	const pending = pendingRowEdits<MapPlacement>();
-	// Writes confirmed during a read win ties at millisecond precision.
+	// Writes sent after the read started win ties at millisecond precision.
 	let savedDuringLoad: Set<string> | null = null;
 	function install(data: MapPlacement[], saved?: Set<string>) {
 		const current = new Map(get(placements).map((row) => [row.id, row]));
@@ -83,7 +83,9 @@ function createPlacementsStore() {
 		const edit = pending.queue(get(placements).find((row) => row.id === id), payload);
 		placements.update((all) => all.map((row) => row.id === id ? { ...row, ...payload } : row));
 
+		let sentAfter = loadToken;
 		const run = enqueue(id, async () => {
+			sentAfter = loadToken;
 			const res = await storyFetch(`/api/map-placements/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -95,10 +97,10 @@ function createPlacementsStore() {
 		let saved: MapPlacement | undefined;
 		try {
 			saved = await run;
-			savedDuringLoad?.add(id);
+			if (sentAfter === loadToken) savedDuringLoad?.add(id);
 			return saved;
 		} finally {
-			const visible = edit.finish(saved);
+			const visible = edit.finish(saved, sentAfter < loadToken);
 			if (visible) placements.update((all) => all.map((row) => row.id === id ? visible : row));
 		}
 	}

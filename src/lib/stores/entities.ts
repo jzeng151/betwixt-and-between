@@ -32,6 +32,7 @@ function createEntityStore() {
 	let replacementPromise: Promise<void> | null = null;
 	let mutationRefreshPromise: Promise<void> | null = null;
 	let loadGeneration = 0;
+	let published = 0;
 	// The workspace's refresh warning has a read-only Retry action. A saved
 	// move or deletion must not turn into a failed write if a read fails.
 	let snapshotStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
@@ -92,7 +93,9 @@ function createEntityStore() {
 			if (generation !== loadGeneration) return;
 			// Editors build the next full data object from this snapshot. Keep
 			// submitted fields visible while accepting unrelated server changes.
-			set(data.map((row) => pending.refresh(row)));
+			published = generation;
+			const current = new Map(get({ subscribe }).map((row) => [row.id, row]));
+			set(data.map((row) => pending.refresh(row, current.get(row.id))));
 			// A rollback must not reuse this already published snapshot while
 			// Retry waits for interval and relationship reads.
 			if (generation === loadGeneration) loadPromise = null;
@@ -324,7 +327,9 @@ function createEntityStore() {
 		const edit = pending.queue(get({ subscribe }).find((row) => row.id === id), optimistic);
 		update((all) => all.map((row) => row.id === id ? { ...row, ...optimistic } : row));
 
+		let sentAfter = loadGeneration;
 		const run = enqueue(id, async () => {
+			sentAfter = loadGeneration;
 			const res = await storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -351,8 +356,11 @@ function createEntityStore() {
 		}
 		// Advance the base before the next queued PATCH can read it, even if
 		// a structural refresh still has to settle before publishing this row.
-		const confirmed = edit.finish(updated) ?? updated;
-		const needsFreshSnapshot = await settleSnapshotBeforeMutation();
+		const confirmed = edit.finish(updated, sentAfter < published) ?? updated;
+		// Do not invalidate a later background read: it can contain edits
+		// committed in another tab after this request was sent.
+		const laterRead = sentAfter < loadGeneration && loadPromise && !rollbackPromise && !replacementPromise;
+		const needsFreshSnapshot = laterRead ? false : await settleSnapshotBeforeMutation();
 		// Whether THIS patch was a structural Act/Scene change that the server
 		// recomputes interval bounds for. Captured before the supersede check so a
 		// later non-structural edit (e.g. a rename) can't make us skip the refresh.
