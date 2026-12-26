@@ -129,6 +129,22 @@ describe('notesStore.createEntry', () => {
 // =============================================================================
 
 describe('notesStore.updateEntry', () => {
+	it('clears a failed title save when the retry also saves the body', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({}, false, 503));
+		notesStore.editDraft('entry', { name: 'Changed' });
+		expect(await notesStore.flushDrafts()).toBe(false);
+		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+
+		const saved = { id: 'entry', type: 'Note', name: 'Changed', data: { body: 'Both' } };
+		globalThis.fetch = vi.fn().mockResolvedValueOnce(makeResponse(saved)).mockResolvedValue(makeResponse([saved]));
+		notesStore.editDraft('entry', { body: 'Both' });
+		expect(await notesStore.flushDrafts()).toBe(true);
+		expect(globalThis.fetch).toHaveBeenCalledWith('/api/notes/entries/entry', expect.objectContaining({
+			body: JSON.stringify({ name: 'Changed', body: 'Both' })
+		}));
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
 	it.each([true, false])('updates both caches when entity refresh succeeds: %s', async (refreshOk) => {
 		// Seed an entry
 		const seed = [{ id: 'e1', name: 'Old', type: 'Note', data: { body: 'old' }, parentId: 'f1', position: 0, createdAt: 0, updatedAt: 0 }];
@@ -170,7 +186,7 @@ describe('notesStore.updateEntry', () => {
 		expect(get(entities)[0]).toMatchObject({ id: 'e1', name: 'Saved', data: { body: 'Kept' } });
 		expect(notesStore.drafts.size).toBe(0);
 		expect(get(notesStore.saveState)).toBe('saved');
-		expect(get(entityLoadStatus)).toBe('error');
+		await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 		expect(get(failedWrites)).toHaveLength(0);
 	});
 });
@@ -328,8 +344,8 @@ it.each([
 	await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
 	finishRead(makeResponse(mutation === 'create' ? [unrelated] : [unrelated, old]));
 	await Promise.all([oldRead, writing]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual(mutation === 'delete' ? [unrelated] : [unrelated, saved]);
-	expect(get(entityLoadStatus)).toBe('error');
 });
 
 it('settles an already queued replacement before applying a saved note', async () => {
@@ -352,6 +368,7 @@ it('settles an already queued replacement before applying a saved note', async (
 	await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(3));
 	finishQueued(makeResponse([unrelated, old]));
 	await Promise.all([active, queued, writing]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual([unrelated, saved]);
 });
 
@@ -376,8 +393,8 @@ it('keeps a newer EntityDetail save when an earlier Notes response waits for a s
 	expect(get(entities)).toEqual([detailSave]);
 	finishSnapshot(makeResponse([original]));
 	await Promise.all([snapshot, notesWriting]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual([detailSave]);
-	expect(get(entityLoadStatus)).toBe('error');
 });
 
 
@@ -417,4 +434,126 @@ it('tracks a failed folder creation once and a successful retry clears it', asyn
 	await notesStore.createFolder('Retry folder');
 	await expect(flushPendingWrites()).resolves.toBeUndefined();
 	expect(get(failedWrites)).toHaveLength(0);
+});
+
+it('merges seeded overlapping reads with independent request, server and delivery order', async () => {
+	let seed = 135;
+	const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 2 ** 32;
+	const shuffle = () => {
+		const pending = [0, 1, 2];
+		return [0, 1, 2].map(() => pending.splice(Math.floor(random() * pending.length), 1)[0]);
+	};
+	for (let run = 0; run < 120; run++) {
+		noteEntries.set([]);
+		const folders = [undefined, 'drafts', 'research'];
+		const requests = shuffle(), server = shuffle(), delivery = shuffle();
+		const rows = folders.map((folder, i) => ({
+			id: 'moving', name: `Name ${i}`, data: { body: `Text ${i}` },
+			parentId: folder ?? 'drafts', updatedAt: run % 2 ? 0 : Math.floor(random() * 3)
+		}));
+		const current = rows[server[2]];
+		const replies: Array<(r: Response) => void> = [];
+		const reads: Promise<void>[] = [];
+		let started = 0, fresh = 0;
+		globalThis.fetch = vi.fn((url) => {
+			if (started < 3) return new Promise<Response>(resolve => {
+				replies[requests[started++]] = resolve;
+			});
+			expect(url).toBe('/api/notes/entries');
+			fresh++;
+			return Promise.resolve(makeResponse([current]));
+		});
+		for (const i of requests) {
+			reads[i] = notesStore.loadEntries(folders[i]);
+			await Promise.resolve();
+			expect(replies[i]).toBeDefined();
+		}
+		const snapshots: Response[] = [];
+		for (const i of server) snapshots[i] = makeResponse([structuredClone(rows[i])]);
+		for (const i of delivery) {
+			expect(fresh).toBe(0);
+			replies[i](snapshots[i]);
+			await reads[i];
+			expect(get(noteEntries).length).toBeLessThanOrEqual(1);
+		}
+		expect(get(noteEntries), `run ${run}: requests ${requests}; server ${server}; delivery ${delivery}`).toMatchObject([{
+			id: 'moving', name: current.name, body: current.data.body, folderId: current.parentId
+		}]);
+		expect.soft(fresh).toBe(1);
+	}
+});
+
+it('reconciles seeded moves, stale reads, lost DELETE replies and 404s without losing drafts', async () => {
+	let seed = 4242;
+	const roll = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) < 0x80000000;
+	const preview = { notes: ['n'], folders: [], others: [] };
+	for (let run = 0; run < 100; run++) {
+		const old = { id: 'n', name: 'Old', data: { body: 'Old' }, parentId: 'a', updatedAt: 1 };
+		const moved = { ...old, name: 'Moved', data: { body: 'New' }, parentId: 'b', updatedAt: 2 };
+		const lost = roll();
+		const exists = lost && roll();
+		const survives = exists || roll();
+		const current = exists ? old : moved;
+		const typed = `Typed ${run}`;
+		globalThis.fetch = vi.fn().mockResolvedValue(makeResponse([old]));
+		noteEntries.set([]);
+		await notesStore.loadEntries();
+		let release!: () => void;
+		let checking = false;
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (init?.method === 'DELETE') {
+				checking = true;
+				if (lost) throw new TypeError('lost');
+				return makeResponse({}, false, 404);
+			}
+			if (init?.method === 'PATCH') return makeResponse({}, false, 503);
+			if (url === '/api/entities') return makeResponse([]);
+			if (!checking) return new Promise<Response>(resolve => { release = () => resolve(makeResponse([old])); });
+			if (url === '/api/notes/folders') return makeResponse([{ id: exists ? 'a' : 'b' }]);
+			return makeResponse(survives ? [current] : []);
+		});
+		const delayed = notesStore.loadEntries(roll() ? 'a' : undefined);
+		await Promise.resolve();
+		notesStore.editDraft('n', { name: typed });
+		await notesStore.deleteFolder('a', preview);
+		release();
+		await delayed;
+		if (survives) {
+			expect(get(noteEntries), `run ${run}`).toMatchObject([{ id: 'n', body: current.data.body, folderId: current.parentId }]);
+			expect(notesStore.drafts.get('n')?.name).toBe(typed);
+			globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({ ...current, name: typed, updatedAt: 3 }));
+			if (!exists) {
+				expect(await notesStore.flushDrafts()).toBe(false);
+				await notesStore.resolveConflict(get(noteEntries)[0], 'draft');
+			}
+			expect(await notesStore.flushDrafts()).toBe(true);
+			expect(get(noteEntries)[0].name).toBe(typed);
+		} else {
+			expect(get(noteEntries)).toEqual([]);
+			expect(notesStore.drafts.has('n')).toBe(false);
+		}
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	}
+});
+
+it.each(['folder delete', 'autosave'])('drains a confirmed %s while the entity refresh is still pending', async (action) => {
+	const row = { id: 'n', name: 'Saved', data: { body: 'Text' }, parentId: 'f' };
+	let release!: (response: Response) => void;
+	globalThis.fetch = vi.fn(async (url) => {
+		if (url === '/api/entities') return new Promise<Response>(resolve => { release = resolve; });
+		return makeResponse(action === 'autosave' ? row : { ok: true });
+	});
+	if (action === 'autosave') notesStore.editDraft('n', { body: 'Text' });
+	const writing = action === 'autosave' ? notesStore.flushDrafts() : notesStore.deleteFolder('f');
+	const drained = vi.fn();
+	const leaving = notesStore.flushDrafts().then(flushPendingWrites).then(drained);
+	try {
+		await vi.waitFor(() => expect(release).toBeDefined());
+		await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+		expect(get(notesStore.saveState)).toBe('saved');
+	} finally {
+		release(makeResponse([]));
+		await Promise.all([writing, leaving]);
+		await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('ready'));
+	}
 });
