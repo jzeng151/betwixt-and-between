@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import WorldMap from '$lib/features/map/WorldMap.svelte';
 import RegionLayer from '$lib/features/map/PixiRegionLayer.svelte';
 import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
 import { mapRegions, worldMapStore } from '$lib/features/map/store.js';
@@ -12,6 +13,8 @@ import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-s
 import { projectState, type ProjectionEvent, type RenderedState } from '$lib/features/map/projection.js';
 import * as story from '$lib/story-structure.js';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
+import { windowStore } from '$lib/os/windows-store.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { fillStroke } from '../helpers/map-test-harness.js';
 
 vi.mock('$lib/stores/entities.js', async () => {
@@ -23,6 +26,7 @@ vi.mock('$lib/stores/entities.js', async () => {
 	]) };
 });
 
+vi.mock('$lib/features/map/PixiStage.svelte', () => ({ default: () => {} }));
 vi.mock('pixi.js', () => ({
 	Container: class {
 		addChild() {}
@@ -62,7 +66,10 @@ const events = [
 	{ id: 'e', tPosition: 2.25, kind: 'transfer_region', payloadJsonb: { region_id: region.id, new_faction_id: 'blue' } }
 ].map((event) => ({ ...event, createdAt: '2026-01-02' })) satisfies ProjectionEvent[];
 
-beforeEach(() => mapAnchorsStore.applyPrefetched(region.mapId, [baseline]));
+beforeEach(() => {
+	windowStore.open('world-map');
+	mapAnchorsStore.applyPrefetched(region.mapId, [baseline]);
+});
 
 async function openMap(renderedState: RenderedState, props?: ReturnType<typeof windowProps>) {
 	const viewport = Object.assign(new EventEmitter(), { addChild() {} });
@@ -77,12 +84,15 @@ async function openMap(renderedState: RenderedState, props?: ReturnType<typeof w
 	async function snapshot() {
 		viewport.emit('rightclick', { getLocalPosition: () => ({ x: 50, y: 50 }) });
 		await fireEvent.click(await view.findByText('Snapshot world state here'));
+		await tick();
 	}
 	return { view, viewport, snapshot };
 }
 
 afterEach(() => {
 	cleanup();
+	for (const win of get(windowStore)) windowStore.close(win.id);
+	failedWrites.set([]);
 	playhead.dismiss();
 	factions.reset();
 	mapEventsStore.reset();
@@ -240,80 +250,81 @@ function windowProps(mapId: MapId) {
 	};
 }
 
-it.each([
-	['map-a', 'map-b', null], ['map-a', 'map-b', 3],
-	['map-b', 'map-a', null], ['map-b', 'map-a', 3]
-] as const)('restores each window without saving the other map: %s then %s, playhead %s', async (first, second, t) => {
-	if (t !== null) playhead.scrubTo(t);
-	vi.stubGlobal('fetch', async (url: string) => {
-		const [, , , id, part] = url.split('/');
-		const data = maps[id as MapId];
-		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events, next_cursor: null } : data);
+function gate() {
+	let release!: () => void;
+	const wait = new Promise<void>((resolve) => { release = resolve; });
+	return { wait, release };
+}
+
+it('does not read stale history over a pending stroke or save it on retry', async () => {
+	windowStore.open('world-map', 'town');
+	playhead.scrubTo(2.25);
+	const paint = gate(), read = gate();
+	const rows: typeof maps['map-a']['events'] = [];
+	const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST') {
+			await paint.wait;
+			rows.push(maps['map-a'].events[0]);
+			return Response.json(rows[0], { status: 201 });
+		}
+		const before = Response.json(url.endsWith('events') ? { rows } : url.endsWith('anchors') ? { rows: [baseline] } : { regions: [region] });
+		await read.wait;
+		return before;
 	});
+	vi.stubGlobal('fetch', fetch);
 	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	async function open(id: MapId) {
-		await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id), worldMapStore.loadMapRegions(id)]);
-		const props = windowProps(id);
-		return openMap(props.renderedState, props);
-	}
-	const one = await open(first);
-	const two = await open(second);
-	for (const [win, id] of [[one, first], [two, second]] as const) {
-		const foreign = windowProps(id);
-		expect(foreign.snapshotHistory.events[0].worldMapId).not.toBe(id);
-		await win.view.rerender(foreign);
-		await win.snapshot();
-		expect(save).not.toHaveBeenCalled();
-		await waitFor(() => expect(win.view.container.querySelector('[role=alert]')?.textContent).toMatch(/another map window.*look.*try again/i));
-		const restored = windowProps(id);
-		expect(restored.snapshotHistory).toEqual({ anchors: maps[id].anchors, events: maps[id].events });
-		expect(restored.regions).toEqual(maps[id].regions);
-	}
-	await two.view.rerender(windowProps(second));
-	await two.snapshot();
-	expect(save).toHaveBeenCalledTimes(1);
-	expect(save.mock.calls[0][0]).toBe(second);
-	const input = save.mock.calls[0][1];
-	expect(input.tPosition).toBe(t ?? (second === 'map-a' ? 2.25 : 2.75));
-	expect(input.stateJsonb.cells).toEqual(second === 'map-a' ? [] : [grass]);
-	expect(input.stateJsonb.strokes).toHaveLength(second === 'map-a' ? 2 : 0);
-	expect(input.stateJsonb.regions?.map((r) => r.faction_id)).toEqual(second === 'map-a' ? ['blue'] : []);
+	mapEventsStore.applyPrefetched('map-a', []);
+	const post = mapEventsStore.create('map-a', { kind: 'paint_stroke', tPosition: 2.25, payloadJsonb: fillStroke() });
+	await tick();
+	mapAnchorsStore.applyPrefetched('map-b', maps['map-b'].anchors);
+	const props = windowProps('map-a');
+	const { view, snapshot } = await openMap(props.renderedState, props);
+	await snapshot();
+	paint.release();
+	await post;
+	read.release();
+	await view.findByRole('alert');
+	await view.rerender(windowProps('map-a'));
+	await snapshot();
+	expect(save).not.toHaveBeenCalled();
+	expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it.each(['anchors', 'events', 'empty', 'regions first'] as const)('rejects a partial picture (%s) while map B is still loading', async (held) => {
-	const a = maps['map-a'];
-	const b = maps['map-b'];
-	let release!: () => void;
-	const pending = new Promise<void>((resolve) => { release = resolve; });
+it('blocks the same map twice when blank events arrive before the new anchors', async () => {
+	windowStore.open('world-map', 'town');
+	worldMapStore.applyPrefetchedRegions('map-a', [region]);
+	mapEventsStore.applyPrefetched('map-a', maps['map-a'].events);
+	const loading = gate();
 	vi.stubGlobal('fetch', async (url: string) => {
-		const [, , , id, part] = url.split('/');
-		if (id === 'map-b' && (held === 'empty' || held === 'regions first' || part === held)) await pending;
-		const data = id === 'map-a' ? a : b;
-		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events, next_cursor: null } : data);
+		if (url.endsWith('anchors')) await loading.wait;
+		return Response.json({ rows: url.endsWith('events') ? [] : maps['map-b'].anchors });
 	});
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	worldMapStore.applyPrefetchedRegions('map-a', a.regions);
-	mapAnchorsStore.applyPrefetched('map-a', held === 'empty' ? [] : a.anchors);
-	mapEventsStore.applyPrefetched('map-a', a.events);
 	const anchors = mapAnchorsStore.load('map-b');
-	const rows = mapEventsStore.load('map-b');
-	if (held === 'anchors') await rows;
-	if (held === 'events') await anchors;
-	if (held === 'regions first') worldMapStore.applyPrefetchedRegions('map-b', b.regions);
-	const mixed = windowProps('map-a');
-	const { snapshot, view } = await openMap(mixed.renderedState, mixed);
-	// A fresh store read alone cannot vouch for the picture already projected.
-	if (held === 'empty') mapAnchorsStore.applyPrefetched('map-a', a.anchors);
-	try {
-		await snapshot();
-		expect(save).not.toHaveBeenCalled();
-		expect((await view.findByRole('alert')).textContent).toMatch(/another map window/i);
-	} finally {
-		release();
-		await Promise.all([anchors, rows]);
-	}
-	expect(get(mapAnchorsStore)).toEqual(a.anchors);
-	expect(get(mapEventsStore)).toEqual(a.events);
+	await mapEventsStore.load('map-b');
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const props = windowProps('map-a');
+	const { snapshot } = await openMap(props.renderedState, props);
+	await snapshot();
+	loading.release();
+	await anchors;
+	expect(save).not.toHaveBeenCalled();
+});
+
+it('leaves the second window’s geometry load alone', async () => {
+	windowStore.open('world-map', 'town');
+	const loading = gate();
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url.endsWith('map-b')) await loading.wait;
+		return Response.json({ regions: [], rows: [baseline] });
+	});
+	const geometry = worldMapStore.loadMapRegions('map-b');
+	mapAnchorsStore.applyPrefetched('map-b', maps['map-b'].anchors);
+	const props = windowProps('map-a');
+	const { snapshot, view } = await openMap(props.renderedState, props);
+	await snapshot();
+	await view.findByRole('alert');
+	loading.release();
+	expect((await geometry).status).toBe('loaded');
 });
 
 it('saves once and shows one message for two fast clicks', async () => {
@@ -378,4 +389,79 @@ it('names the exact story end in the confirmation', async () => {
 	const { snapshot, view } = await openMap(projectState(1, [baseline], events, ctx));
 	await snapshot();
 	expect(view.getByRole('status').textContent).toContain('Snapshot saved for the story end');
+});
+
+it('counts a minimized second map', async () => {
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const other = windowStore.open('world-map', 'town');
+	windowStore.minimize(other);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	expect(save).not.toHaveBeenCalled();
+	expect(view.getByRole('alert').textContent).toContain('Close the other map window, then save the snapshot.');
+});
+
+it('refuses a pending story write', async () => {
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	const pending = gate();
+	const task = trackWrite(pending.wait);
+	await snapshot();
+	pending.release();
+	await task;
+	expect(save).not.toHaveBeenCalled();
+	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
+});
+
+it.each([
+	['map-a', 'map-b', null, true], ['map-b', 'map-a', 3, false],
+	['map-b', 'map-a', null, true], ['map-a', 'map-b', 3, false]
+] as const)('reloads only the remaining map after writes: %s then %s, playhead %s, close first %s', async (first, second, t, closeFirst) => {
+	if (t !== null) playhead.scrubTo(t);
+	const other = windowStore.open('world-map', 'town');
+	const id = closeFirst ? second : first;
+	const keep = closeFirst ? other : 'world-map';
+	const close = closeFirst ? 'world-map' : other;
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json([first, second].map((id) => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part] = url.split('/');
+		const data = maps[map as MapId];
+		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	const loads = vi.spyOn(mapEventsStore, 'load');
+	const view = render(WorldMap, { props: { windowId: keep, mapTarget: { id } } });
+	await waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+	const save = gate();
+	const write = trackWrite(save.wait.then(() => { if (closeFirst) throw new Error('Not saved'); }));
+	windowStore.minimize(close);
+	await tick();
+	windowStore.close(close);
+	await tick();
+	expect(loads).toHaveBeenCalledTimes(1);
+	save.release();
+	await write.catch(() => {});
+	await waitFor(() => expect(loads).toHaveBeenCalledTimes(2));
+	await waitFor(() => expect(view.container.querySelector('.map-loading-overlay')).toBeNull());
+	expect(loads).toHaveBeenLastCalledWith(id);
+});
+
+it('refuses a snapshot between chunks of another map’s brush command', async () => {
+	const chunk = gate();
+	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
+	vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => {
+		await chunk.wait;
+		return maps['map-b'].events[0];
+	} }));
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const post = mapEventsStore.createCommand('map-b', [cell, cell]);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	chunk.release();
+	await post;
+	expect(save).not.toHaveBeenCalled();
+	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
 });

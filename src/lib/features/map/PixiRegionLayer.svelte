@@ -35,12 +35,12 @@
 	import { factions as factionsStore, type Faction } from './factions-store.js';
 	import { mapEventsStore, type MapEvent } from './map-events-store.js';
 	import { mapAnchorsStore, type MapAnchor } from './map-anchors-store.js';
-	import { worldMapStore } from './store.js';
+	import { windowStore } from '$lib/os/windows-store.js';
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
-	import { writeRetryKey } from '$lib/stores/pending-writes.js';
+	import { flushPendingWrites, writeRetryKey } from '$lib/stores/pending-writes.js';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
 	import type { MapRegion, ProvenanceResult } from './types.js';
@@ -262,20 +262,18 @@
 	let destroyed = false;
 	async function snapshotWorldState() {
 		if (snapshotPending) return;
-		if (!mapId) {
-			actionError = 'No active map';
+		actionError = null;
+		actionInfo = null;
+		if ($windowStore.filter((w) => w.appId === 'world-map').length !== 1) {
+			actionError = 'Close the other map window, then save the snapshot.';
 			return;
 		}
-		if (dataLoading) {
-			// Defense-in-depth — the menu item is already disabled in this
-			// state, but a programmatic invocation could still slip through.
-			// A snapshot of "ownership not yet loaded" would silently persist
-			// faction_id: null where there should be real owners.
+		const { anchors, events } = snapshotHistory;
+		if (!mapId || dataLoading || !anchors.length || anchors.some((r) => r.worldMapId !== mapId) ||
+			events.some((r) => r.worldMapId !== mapId)) {
 			actionError = 'Map data is still loading — try again in a moment.';
 			return;
 		}
-		actionError = null;
-		actionInfo = null;
 		// With the playhead off, the picture may be from later in the story.
 		const t = renderedState?.tPosition ?? 0;
 		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
@@ -288,36 +286,18 @@
 		const conflict = `A snapshot already exists for ${moment}. ${nextStep}`;
 		snapshotPending = true;
 		try {
-			// Other map windows can replace these shared rows independently. Check
-			// the actual inputs to this picture, not a later read of the stores.
-			const { anchors, events } = snapshotHistory;
-			if (
-				!anchors.length || anchors.some((row) => row.worldMapId !== snapshotMapId) ||
-				events.some((row) => row.worldMapId !== snapshotMapId) ||
-				(!regions.length && anchors[0].stateJsonb.regions?.length)
-			) {
-				const [geometry, freshAnchors, freshEvents] = await Promise.all([
-					worldMapStore.prefetchMapRegions(snapshotMapId),
-					mapAnchorsStore.prefetch(snapshotMapId),
-					mapEventsStore.prefetch(snapshotMapId)
-				]);
-				if (destroyed || mapId !== snapshotMapId) return;
-				if (!geometry || !freshAnchors.length) throw new Error('Incomplete map history');
-				worldMapStore.applyPrefetchedRegions(snapshotMapId, geometry.regions);
-				mapAnchorsStore.applyPrefetched(snapshotMapId, freshAnchors);
-				mapEventsStore.applyPrefetched(snapshotMapId, freshEvents);
-				actionError = 'Another map window changed the picture. Nothing was saved. Look at the map and try again.';
+			// Both queues start on the next microtask when idle. A prior failed
+			// write is settled; a brush command between POSTs is still busy.
+			let brushIdle = false;
+			void mapEventsStore.enqueue(async () => { brushIdle = true; });
+			const pending = await Promise.race([flushPendingWrites(), true]).catch(() => false);
+			if (destroyed || mapId !== snapshotMapId) return;
+			if (pending || !brushIdle) {
+				actionError = 'Still saving your changes. Try again in a moment.';
 				return;
 			}
-			const renderedRegionMap = new Map<string, string | null>();
-			if (renderedState) {
-				for (const r of renderedState.regions) {
-					renderedRegionMap.set(r.regionId, r.factionId);
-				}
-			}
-			const ownedRegionCount = Array.from(renderedRegionMap.values()).filter(
-				(f) => f !== null
-			).length;
+			const renderedRegionMap = new Map(renderedState?.regions.map((r) => [r.regionId, r.factionId]));
+			const ownedRegionCount = [...renderedRegionMap.values()].filter((f) => f !== null).length;
 			// codex review P1 #1: post-T4 anchor schema carries polygon +
 			// locationId. Post-T6 anchor JSON is canonical for region
 			// geometry — if a snapshot becomes the earliest anchor (e.g.,
