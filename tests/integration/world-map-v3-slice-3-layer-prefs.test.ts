@@ -222,3 +222,15 @@ describe('Slice 3 E1 — world_map_layer_prefs', () => {
 		}
 	});
 });
+
+it('rejects null layer preferences without writing a row', async () => {
+	await expect(PATCH_PREF(mkEvent({ body: null }))).rejects.toMatchObject({ status: 400 });
+	expect(await currentDb.select().from(worldMapLayerPrefs)).toEqual([]);
+});
+
+it('explains how to recover from a malformed map ID on the layer list', async () => {
+	const url = new URL('http://localhost/api/world-map-layer-prefs?worldMapId=bad');
+	await expect(LIST_PREFS(mkEvent({ url }))).rejects.toMatchObject({
+		status: 400, body: { message: expect.stringMatching(/choose a map/i) }
+	});
+});

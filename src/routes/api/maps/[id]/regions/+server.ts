@@ -2,9 +2,10 @@ import { json, error } from '@sveltejs/kit';
 import { worldMaps, entities } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { readJson } from '$lib/server/read-json.js';
-import { isSelfIntersecting } from '$lib/server/validation.js';
-import { ensurePartOf } from '$lib/server/location-hierarchy.js';
+import { isSelfIntersecting, isUuid } from '$lib/server/validation.js';
+import { ensurePartOf, lockLocationHierarchy } from '$lib/server/location-hierarchy.js';
 import { fanOutRegionAdd } from '$lib/server/anchor-region-write-through.js';
 import { ensureNeutralFaction } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
@@ -12,6 +13,7 @@ import type { RequestHandler } from './$types';
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 
 	// Verify map exists AND belongs to user.
 	const [map] = await db
@@ -62,6 +64,7 @@ export const POST: RequestHandler = async (event) => {
 	// uppercase JSON value. Use the validated `loc.id` (PG-canonicalized)
 	// for all anchor JSON writes.
 	if (typeof locationId === 'string') {
+		if (!isUuid(locationId)) error(400, 'Choose a location from this story.');
 		// codex PR review iter 7: the prior validation accepted any user-
 		// owned entity. Post-T6 the anchor JSON locationId is a free-form
 		// string with no FK and no type discriminator; without an explicit
@@ -93,11 +96,15 @@ export const POST: RequestHandler = async (event) => {
 	let created: { id: string; mapId: string; locationId: string | null; polygon: number[][] };
 	try {
 		created = await db.transaction(async (tx) => {
+			if (resolvedLocationId) await lockLocationHierarchy(tx, storyId);
 			// Slice 2 D1: ensure the user has a Neutral faction before the
 			// region's anchor entry needs to reference one. Idempotent.
 			const neutralFactionId = await ensureNeutralFaction(tx, storyId);
-			if (resolvedLocationId && map.locationId) {
-				await ensurePartOf(tx, storyId, resolvedLocationId, map.locationId);
+			if (resolvedLocationId) {
+				const [current] = await tx.select({ locationId: worldMaps.locationId }).from(worldMaps)
+					.where(and(eq(worldMaps.id, map.id), eq(worldMaps.storyId, storyId)));
+				if (!current) error(404, 'Map not found');
+				await ensurePartOf(tx, storyId, resolvedLocationId, current.locationId);
 			}
 			await fanOutRegionAdd(tx, event.params.id!, storyId, {
 				id: newRegionId,

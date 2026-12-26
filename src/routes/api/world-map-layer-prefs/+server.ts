@@ -20,29 +20,28 @@ import {
 	listWorldMapLayerPrefs,
 	upsertWorldMapLayerPref
 } from '$lib/server/world-map-v3.js';
-import { isUuid } from '$lib/server/validation.js';
+import { assertMapId } from '$lib/server/world-maps.js';
+import { readJson } from '$lib/server/read-json.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
 	const worldMapId = event.url.searchParams.get('worldMapId');
-	if (!worldMapId || !isUuid(worldMapId)) {
-		error(400, 'worldMapId query param required (uuid)');
-	}
+	assertMapId(worldMapId);
 	return json(await listWorldMapLayerPrefs(db, storyId, worldMapId));
 };
 
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
-	const body = await event.request.json();
+	const body = await readJson(event).catch(() => error(400, 'The layer settings are invalid. Select the layer and try again.'));
 	const { worldMapId, layerKey, visible } = body as {
 		worldMapId?: string;
 		layerKey?: string;
 		visible?: number;
 	};
-	if (!worldMapId || !isUuid(worldMapId)) error(400, 'worldMapId required (uuid)');
+	assertMapId(worldMapId);
 	const row = await upsertWorldMapLayerPref(
 		db,
 		storyId,

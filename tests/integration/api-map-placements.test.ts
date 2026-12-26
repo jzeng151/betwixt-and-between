@@ -551,3 +551,50 @@ describe('Slice 3 T24 — style whitelist on placement endpoints', () => {
 		).rejects.toMatchObject({ status: 400 });
 	});
 });
+
+it.each(['GET', 'PATCH', 'DELETE'] as const)('rejects a malformed placement ID on %s', async (method) => {
+	await expect(placementIdRoute[method](mkEvent({ params: { id: 'invalid' }, body: { x: 0.2 } })))
+		.rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/placement/i) } });
+});
+
+describe('placement isolation between accounts', () => {
+	it.each(['list', 'GET', 'PATCH', 'DELETE'] as const)('does not expose or change another account’s placement on %s', async (method) => {
+		const ch = await seedCharacter();
+		const placement = await readJson(await CREATE_PLACEMENT(mkEvent({ body: { placeableId: ch.id, x: 0.2, y: 0.3 } })));
+		const before = await currentDb.select().from(mapPlacements);
+		expect(before).toHaveLength(1);
+		userId = (await seedTestUser(currentDb)).id;
+		if (method === 'list') {
+			const response = await LIST_PLACEMENTS(mkEvent());
+			expect(response.status).toBe(200);
+			expect(await readJson(response)).toEqual([]);
+		} else {
+			const event = mkEvent({ params: { id: placement.id }, body: { x: 0.9 } });
+			await expect(placementIdRoute[method](event)).rejects.toMatchObject({ status: 404 });
+		}
+		expect(await currentDb.select().from(mapPlacements)).toEqual(before);
+	});
+
+	it.each(['placeableId', 'locationId', 'mapId'] as const)('rejects a foreign %s on create and edit', async (field) => {
+		const other = {
+			placeableId: (await seedCharacter()).id,
+			locationId: (await seedLocation()).id,
+			mapId: (await seedMap()).id
+		};
+		userId = (await seedTestUser(currentDb)).id;
+		const body = {
+			placeableId: (await seedCharacter()).id,
+			locationId: (await seedLocation()).id,
+			mapId: (await seedMap()).id, x: 0.4, y: 0.7
+		};
+		const created = await CREATE_PLACEMENT(mkEvent({ body }));
+		expect(created.status).toBe(201);
+		const { id } = await readJson(created);
+		const before = await currentDb.select().from(mapPlacements);
+		const patch = { [field]: other[field] };
+		await expect(CREATE_PLACEMENT(mkEvent({ body: { ...body, ...patch } }))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(mapPlacements)).toEqual(before);
+		await expect(placementIdRoute.PATCH(mkEvent({ params: { id }, body: patch }))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(mapPlacements)).toEqual(before);
+	});
+});
