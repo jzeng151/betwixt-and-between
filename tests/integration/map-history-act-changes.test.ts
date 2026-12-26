@@ -245,9 +245,14 @@ describe('Map history across act changes', () => {
 
 	it('pages the baseline before negative snapshots without hiding them at zero', async () => {
 		await db.insert(mapAnchors).values({ worldMapId, tPosition: -2, stateJsonb: { cells: [cell(1)] } });
-		const first = await (await getAnchors(request(worldMapId, undefined, '?limit=1'))).json();
+		async function page(query: string) {
+			const event = mkEvent({ db, userId: storyId }, { params: { id: worldMapId } });
+			event.url = new URL(`http://localhost/api/maps/${worldMapId}/anchors?${query}`);
+			return (await getAnchors(event)).json();
+		}
+		const first = await page('limit=1');
 		expect(first.next_cursor).toBeTruthy();
-		const second = await (await getAnchors(request(worldMapId, undefined, `?after=${first.next_cursor}`))).json();
+		const second = await page(`after=${first.next_cursor}`);
 		const anchors = [...first.rows, ...second.rows];
 		expect(anchors.map((row) => row.tPosition)).toEqual([-Number.MAX_VALUE, -2]);
 		for (const at of [-2, 0]) {
