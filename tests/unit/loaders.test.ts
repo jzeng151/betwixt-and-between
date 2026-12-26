@@ -4,7 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('$lib/stores/entities.js', async () => {
 	const { writable } = await import('svelte/store');
-	return { entities: { refreshAfterMutation: vi.fn() }, entityLoadStatus: writable('idle') };
+	return { entities: { ...writable([{ id: 'a', position: 0 }]), refreshAfterMutation: vi.fn() }, entityLoadStatus: writable('idle') };
 });
 vi.mock('$lib/features/timeline/intervals-store.js', () => ({
 	intervals: { load: vi.fn() }
@@ -14,6 +14,9 @@ import { entities, entityLoadStatus } from '$lib/stores/entities.js';
 import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { get } from 'svelte/store';
 import { refreshTimelineStores, savedChanges, showSavedChange } from '../../src/lib/features/timeline/loaders.js';
+
+const rows = entities as unknown as import('svelte/store').Writable<unknown[]>;
+const publish = () => rows.set([{ id: 'a', position: 2 }]);
 
 describe('refreshTimelineStores', () => {
 	it('runs each load pair in parallel and serializes overlapping refreshes', async () => {
@@ -54,7 +57,7 @@ describe('refreshTimelineStores', () => {
 		let finish!: () => void;
 		vi.mocked(entities.refreshAfterMutation).mockImplementationOnce(() => new Promise<void>((resolve) => {
 			entityLoadStatus.set('loading');
-			finish = () => { entityLoadStatus.set('ready'); resolve(); };
+			finish = () => { publish(); entityLoadStatus.set('ready'); resolve(); };
 		}));
 		vi.mocked(intervals.load).mockResolvedValue(undefined);
 		showSavedChange({ kind: 'act', id: 'a', position: 1 });
@@ -67,9 +70,25 @@ describe('refreshTimelineStores', () => {
 		expect(get(savedChanges)).toEqual([next]);
 		vi.mocked(entities.refreshAfterMutation).mockImplementationOnce(async () => {
 			entityLoadStatus.set('loading');
+			publish();
 			entityLoadStatus.set('ready');
 		});
 		await refreshTimelineStores();
+		expect(get(savedChanges)).toEqual([]);
+	});
+
+	it('retires the saved order on an entity snapshot even when related reads leave the status in error', () => {
+		showSavedChange({ kind: 'act', id: 'a', position: 1 });
+		entityLoadStatus.set('loading');
+		entityLoadStatus.set('error');
+		expect(get(savedChanges)).toHaveLength(1);
+		entityLoadStatus.set('loading');
+		// Unrelated optimistic edits during the request still retain the original act.
+		rows.update(rows => [...rows, { id: 'other' }]);
+		expect(get(savedChanges)).toHaveLength(1);
+		// The entity store publishes the list before reporting a missed links read.
+		publish();
+		entityLoadStatus.set('error');
 		expect(get(savedChanges)).toEqual([]);
 	});
 });

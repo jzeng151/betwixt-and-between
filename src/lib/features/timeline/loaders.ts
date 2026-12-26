@@ -27,13 +27,24 @@ export const savedChanges = { subscribe: pending.subscribe };
 export function showSavedChange(change: SavedChange) {
 	if (!get(pending).length) {
 		let readCount = 0;
-		const stop = entityLoadStatus.subscribe((status) => {
-			if (status === 'loading') readCount = get(pending).length;
-			else if (status === 'ready' && readCount) {
-				pending.update((changes) => changes.slice(readCount));
-				if (!get(pending).length) stop();
-				readCount = 0;
-			} else readCount = 0;
+		let before = get(entities);
+		const stopStatus = entityLoadStatus.subscribe((status) => {
+			readCount = status === 'loading' ? get(pending).length : 0;
+			if (readCount) before = get(entities);
+		});
+		// A full entity list is published before related reads (such as links)
+		// report their own failures. Do not wait for the combined ready status.
+		const stopRows = entities.subscribe((rows) => {
+			if (!readCount) return;
+			// Optimistic edits to an unrelated row reuse the original objects.
+			const ids = new Set(get(pending).slice(0, readCount).map((edit) => edit.id));
+			if (rows.some(row => ids.has(row.id) && before.includes(row))) return;
+			pending.update((changes) => changes.slice(readCount));
+			readCount = 0;
+			if (!get(pending).length) {
+				stopStatus();
+				stopRows();
+			}
 		});
 	}
 	pending.update((changes) => [...changes, change]);
