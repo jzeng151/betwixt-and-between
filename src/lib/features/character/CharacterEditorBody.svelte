@@ -38,45 +38,30 @@
 	const failed = $derived(keys.some(key => form.field(key).failed));
 	let iconPickerOpen = $state(false);
 	let saveError = $state('');
-	let notice = $state('');
-	const refused = "Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.";
-	let undoFailed = $state('');
-	let cancelling: Promise<void | string> | undefined;
+	let notice = $state<string | false>('');
+	let cancelling: Promise<void | string | false> | undefined;
 
 	$effect(() => {
 		if (!editing) return;
 		const current = form;
-		notice = saveError = undoFailed = '';
+		notice = saveError = '';
 		iconPickerOpen = false;
 		cancelling = undefined;
 		session.finish = async function finish(cancel) {
-			if (cancel && !cancelling) cancelling = current.cancel();
+			if (cancel && !cancelling) cancelling = current.cancel().catch(() => false as const);
 			if (cancelling) {
-				try {
-					const message = await cancelling;
-					if (session.finish !== finish) return false;
-					undoFailed = '';
-					notice = message ?? '';
-				} catch (error) {
-					if (session.finish !== finish) { current.clearRestoreError(); return false; }
-					const status = (error as { status?: number })?.status ?? 0;
-					undoFailed = status >= 400 && status < 500 ? refused : "Couldn't confirm the undo. Press Cancel to try again, or Done to check what's saved.";
-				} finally {
-					if (session.finish === finish) cancelling = undefined;
-				}
+				const message = await cancelling;
+				if (session.finish !== finish) return false;
+				cancelling = undefined;
+				notice = message ?? '';
 			}
-			if (cancel) return !undoFailed && !keys.some(key => current.field(key).owned);
-			if (!undoFailed) return true;
-			try { notice = undoFailed === refused ? '' : await current.checkRestore(); }
-			catch { current.save(false, true); undoFailed = "Couldn't check what's saved. Press Done to check again."; return false; }
-			current.clearRestoreError();
-			undoFailed = '';
-			if (notice) await current.save();
-			return !notice;
+			if (cancel) return notice !== false && !keys.some(key => current.field(key).owned);
+			current.done();
+			notice = '';
+			return true;
 		};
 		return () => {
 			session.finish = undefined;
-			current.clearRestoreError();
 			if (!cancelling) current.save();
 		};
 	});
@@ -89,16 +74,14 @@
 	}
 
 	async function saveAll(event?: Event) {
-		if (readOnly || cancelling || (undoFailed && undoFailed !== refused)) return;
-		const cancelButton = session.button;
+		if (readOnly) return;
+		const current = form, cancelButton = session.button;
 		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
-			const current = form;
-			cancelButton.addEventListener('blur', () => {
-				if (current === form && !cancelling) current.save();
-			}, { once: true });
+			cancelButton.addEventListener('blur', () => { if (current === form) void saveAll(); }, { once: true });
 			return;
 		}
-		await form.save();
+		if (cancelling) await cancelling;
+		if (current === form) await current.save();
 	}
 
 	const data = $derived(entity?.data ?? {});
@@ -128,8 +111,8 @@
 			entityName={entity.name}
 			avatar={String(data.avatar ?? '')}
 			icon={String(data.icon ?? '')}
-			bind:role={() => form.field('role').value, value => form.edit('role', value)}
-			bind:affiliation={() => form.field('affiliation').value, value => form.edit('affiliation', value)}
+			bind:role={() => form.value('role'), value => form.edit('role', value)}
+			bind:affiliation={() => form.value('affiliation'), value => form.edit('affiliation', value)}
 			{readOnly}
 			{iconPickerOpen}
 			onSaveAll={saveAll}
@@ -146,8 +129,8 @@
 			/>
 		{/if}
 
-		{#if undoFailed}
-			<p class="save-error" role="alert">{undoFailed}</p>
+		{#if notice === false}
+			<p class="save-error" role="alert">Couldn't undo your changes. Press Cancel to try again, or Done to keep them.</p>
 		{:else if notice}<p role="status">{notice}</p>{/if}
 		{#each appearance.values() as attempt}
 			{#if attempt.id === id && attempt.retry}
@@ -183,7 +166,7 @@
 				<CharacterTimelinePrefs {entityId} {readOnly} onSaveNotes={saveAll} {onTextKeydown}
 					bind:color={() => color, color => changeAppearance({ color })}
 					bind:timelineLabel={() => timelineLabel, timelineLabel => changeAppearance({ timelineLabel })}
-					bind:notes={() => form.field('notes').value, value => form.edit('notes', value)}
+					bind:notes={() => form.value('notes'), value => form.edit('notes', value)}
 				/>
 			{/snippet}
 			{#if readOnly}
@@ -202,14 +185,14 @@
 					onkeydown={onTextKeydown}
 					class="field-textarea"
 					placeholder="What drives this character?"
-					bind:value={() => form.field('motivation').value, value => form.edit('motivation', value)}
+					bind:value={() => form.value('motivation'), value => form.edit('motivation', value)}
 					onblur={saveAll}
 					rows="3"
 				></textarea>
 			{:else}
 				<span class="field-label">Motivation</span>
-				<p class="field-display" class:field-empty={!form.field('motivation').value}>
-					{form.field('motivation').value || 'Not set.'}
+				<p class="field-display" class:field-empty={!form.value('motivation')}>
+					{form.value('motivation') || 'Not set.'}
 				</p>
 			{/if}
 		</div>

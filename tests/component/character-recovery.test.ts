@@ -16,6 +16,7 @@ import { relationships } from '$lib/stores/relationships.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import CharacterEditor from '$lib/features/character/CharacterEditor.svelte';
+import AccountSettings from '$lib/components/apps/AccountSettings.svelte';
 import EntryWindow from './EntryWindow.svelte';
 import EntryStoryPicker from './EntryStoryPicker.svelte';
 
@@ -483,7 +484,7 @@ it.each([false, true])('Done waits for Cancel and saves the newer typing (refuse
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
-const undoWarning = "Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.";
+const undoWarning = "Couldn't undo your changes. Press Cancel to try again, or Done to keep them.";
 
 it.each(['before reply', 'after reply', 'failed Done'])('Done keeps a new snippet after a refused undo: %s', async when => {
 	const view = open();
@@ -544,72 +545,205 @@ it('a refused restore leaves newer typing based on the last successful save', as
 	expect((await saved()).data.motivation).toBe('Not lost');
 });
 
-it('closing during an undo leaves no orphaned failure when the refusal arrives', async () => {
+const failures = ['503', 'lost before storing', 'lost after storing'] as const;
+async function firstEdit() {
 	const view = open();
-	const release = await holdCancel(view, true);
-	view.unmount();
-	release();
+	await type(view.getByLabelText('Motivation'), 'First');
 	await flushPendingWrites();
-	expect(get(failedWrites)).toEqual([]);
-	expect((await saved()).data.motivation).toBe('Before Cancel');
+	return view;
+}
+
+function failUndo(reason: string) {
+	const started = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, body) => {
+		if (reason === 'lost after storing') expect((await PATCH(event(body, key))).ok).toBe(true);
+		started.resolve();
+		await reply.promise;
+		if (reason === '503') return new Response('Unavailable', { status: 503 });
+		throw new TypeError('Offline');
+	});
+	return { started: started.promise, release: reply.resolve };
+}
+
+async function failedCancel(reason: string) {
+	const view = await firstEdit();
+	failUndo(reason).release();
+	await fireEvent.click(view.getByText('Cancel'));
+	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	expect.soft(await view.findByRole('alert')).toHaveTextContent(undoWarning);
+	expect((await saved()).data.motivation).toBe(reason === 'lost after storing' ? 'Home' : 'First');
+	return view;
+}
+
+it.each(['mouse', 'Escape', 'close'])('Cancel drops the unblurred snippet before a lost undo reply: %s', async action => {
+	const view = await firstEdit();
+	const snippet = view.getByLabelText('Timeline snippet');
+	snippet.focus();
+	await fireEvent.input(snippet, { target: { value: 'Do not save' } });
+	const gate = failUndo('lost after storing');
+	try {
+		if (action === 'Escape') await fireEvent.keyDown(snippet, { key: 'Escape' });
+		else await fireEvent.click(view.getByText('Cancel'));
+		await gate.started;
+		expect.soft(snippet).toHaveValue('');
+	} finally { gate.release(); }
+	await view.findByRole('alert');
+	await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('Home'));
+	expect.soft(view.getByLabelText('Motivation')).toHaveValue('First');
+	if (action === 'close') {
+		view.unmount();
+		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+	} else {
+		await fireEvent.click(view.getByText('Done'));
+		await view.findByText('Edit');
+		await flushPendingWrites();
+	}
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: action === 'close' ? 'Home' : 'First' });
+	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
-it.each(['response lost', '503', 'timeout', 'read fails', 'new Motivation', 'close'])('Done checks an uncertain undo: %s', async scenario => {
-	const view = open();
-	const input = view.getByLabelText('Motivation');
-	await type(input, 'First');
-	await flushPendingWrites();
+it.each(failures.flatMap(reason => ['Cancel', 'Done', 'Acknowledge'].map(action => ({ reason, action }))))(
+	'Account retains one named failure after closing during $reason until $action', async ({ reason, action }) => {
+		const view = await firstEdit();
+		const account = render(AccountSettings, { user });
+		const gate = failUndo(reason);
+		try {
+			await fireEvent.click(view.getByText('Cancel'));
+			await gate.started;
+			view.unmount();
+		} finally { gate.release(); }
+		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+		expect(get(failedWrites)).toHaveLength(1);
+		expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+		const again = open();
+		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge failed changes'));
+		else {
+			await fireEvent.click(again.getByText(action));
+			await again.findByText('Edit');
+		}
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		expect(get(failedWrites)).toEqual([]);
+		expect((await saved()).data.motivation).toBe(reason === 'lost after storing' ? 'Home' : 'First');
+	}
+);
+
+it('two windows failing to undo Cass leave just one notice, separate from Dave', async () => {
+	const dave = await (await POST(event({ type: 'Character', name: 'Dave' }))).json();
+	await entities.load();
+	for (const [key, value] of [[id, 'One'], [id, 'Two'], [dave.id, 'Three']]) {
+		const view = open(key);
+		await type(view.getByLabelText('Motivation'), value);
+		await flushPendingWrites().catch(() => {}); // Earlier failed undos are still in Account.
+		failUndo('503').release();
+		await fireEvent.click(view.getByText('Cancel'));
+		await view.findByText(undoWarning);
+		view.unmount();
+	}
+	expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('Cass'), expect.stringContaining('Dave')]);
+	const again = open();
+	await fireEvent.click(again.getByText('Done'));
+	await again.findByText('Edit');
+	expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('Dave')]);
+});
+
+it('Done replays after a committed undo times out even if the recovery read fails', async () => {
+	const view = await firstEdit();
 	const online = fetch;
 	let reads = 0;
-	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-		if (url === '/api/entities' && !init?.method) {
-			reads++;
-			// The automatic recovery read fails, and sometimes the first explicit check too.
-			if (reads === 2 || (reads === 3 && scenario === 'read fails')) return new Response('Offline', { status: 503 });
-		}
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (url === '/api/entities' && ++reads > 1) return Promise.reject(new TypeError('Offline'));
 		return online(url, init);
 	});
 	patch.mockImplementationOnce(async (key, body) => {
-		if (scenario === '503') return new Response('Unavailable', { status: 503 });
 		await PATCH(event(body, key));
-		if (scenario === 'timeout') throw new DOMException('Timed out', 'TimeoutError');
-		throw new TypeError('Response lost');
+		throw new DOMException('Timed out', 'TimeoutError');
 	});
 	await fireEvent.click(view.getByText('Cancel'));
-	await expect(flushPendingWrites()).rejects.toThrow();
-	expect.soft(await view.findByRole('alert')).toHaveTextContent("Couldn't confirm the undo. Press Cancel to try again, or Done to check what's saved.");
-	expect(reads).toBe(2);
-	expect(input).toHaveValue('First');
-	if (scenario === 'close') {
-		view.unmount();
-		const again = open();
-		await fireEvent.click(again.getByText('Done'));
-		await again.findByText('Edit');
-		await flushPendingWrites().finally(requireSavedEntryDrafts);
-		return;
-	}
-	if (scenario === 'new Motivation') await type(input, 'Later');
-	else await type(view.getByLabelText('Timeline snippet'), 'Mine');
+	await view.findByText(undoWarning);
+	expect((await saved()).data.motivation).toBe('Home');
 	await fireEvent.click(view.getByText('Done'));
-	if (scenario === 'read fails') {
-		await view.findByText(/couldn't check/i);
-		expect(view.getByLabelText('Timeline snippet')).toHaveValue('Mine');
-		await expect(flushPendingWrites()).rejects.toThrow();
-		expect((await saved()).data.notes).toBe('Mine');
-		await fireEvent.click(view.getByText('Done'));
-	}
-	if (scenario !== '503') {
-		await view.findByText('Your changes were undone.');
-		expect(input).toHaveValue(scenario === 'new Motivation' ? 'Later' : 'Home');
-		await flushPendingWrites().finally(requireSavedEntryDrafts);
-		await fireEvent.click(view.getByText('Done'));
-	}
 	await view.findByText('Edit');
-	expect(reads).toBe(scenario === 'read fails' ? 4 : 3);
 	await flushPendingWrites().finally(requireSavedEntryDrafts);
-	const data = (await saved()).data;
-	expect(data.motivation).toBe(scenario === '503' ? 'First' : scenario === 'new Motivation' ? 'Later' : 'Home');
-	if (scenario !== 'new Motivation') expect(data.notes).toBe('Mine');
+	expect(reads).toBe(2);
+	expect((await saved()).data.motivation).toBe('First');
+});
+
+it.each(failures)('Done replays the saved edit after %s and keeps a refused replay for Retry', async reason => {
+	const view = await failedCancel(reason);
+	offline();
+	await fireEvent.click(view.getByText('Done'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ data: { motivation: 'First' }, expected: { data: { motivation: 'Home' } } });
+	await fireEvent.click(await view.findByText('Retry'));
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data.motivation).toBe('First');
+});
+
+it.each(failures)('Done offers a choice for another tab’s change after %s', async reason => {
+	const view = await failedCancel(reason);
+	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Theirs' } }));
+	await fireEvent.click(view.getByText('Done'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(view.getByLabelText('Saved text')).toHaveValue('Theirs');
+	expect(view.getByText('First')).toBeVisible();
+	expect((await saved()).data.motivation).toBe('Theirs');
+	await fireEvent.click(view.getByText('Use saved text'));
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+});
+
+it('Done may reapply First when another tab deliberately put back exactly the original Home', async () => {
+	const view = await failedCancel('lost before storing');
+	await PATCH(event({ data: { motivation: 'Home' }, expected: { data: { motivation: 'First' } } }));
+	expect((await saved()).data.motivation).toBe('Home');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect(view.queryByText('Save my draft')).toBeNull();
+	expect((await saved()).data.motivation).toBe('First');
+});
+
+it('Cancel twice after a stored undo with a lost reply counts Home as undone, not changed elsewhere', async () => {
+	const view = await failedCancel('lost after storing');
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect(view.queryByText(/changed elsewhere/i)).toBeNull();
+	expect((await saved()).data.motivation).toBe('Home');
+});
+
+it.each(['during', 'after', 'back to Home'])('keeps later typing over a stored undo with a lost reply: %s', async when => {
+	const view = await firstEdit();
+	const input = view.getByLabelText('Motivation');
+	const gate = failUndo('lost after storing');
+	try {
+		await fireEvent.click(view.getByText('Cancel'));
+		await gate.started;
+		if (when === 'during') await fireEvent.input(input, { target: { value: 'Later' } });
+	} finally { gate.release(); }
+	await view.findByRole('alert');
+	await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('Home'));
+	if (when !== 'during') await fireEvent.input(input, { target: { value: 'Later' } });
+	if (when === 'back to Home') await fireEvent.input(input, { target: { value: 'Home' } });
+	await fireEvent.blur(input);
+	await vi.waitFor(async () => expect((await saved()).data.motivation).toBe(when === 'back to Home' ? 'Home' : 'Later'));
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect((await saved()).data.motivation).toBe(when === 'back to Home' ? 'Home' : 'Later');
+});
+
+it('Cancel restores only this form’s stored fields and remembers a discarded conflict', async () => {
+	const view = await firstEdit();
+	await type(view.getByPlaceholderText('Affiliation'), 'Away');
+	await flushPendingWrites();
+	await PATCH(event({ fields: ['motivation', 'notes'], data: { motivation: 'Theirs', notes: 'Their note' } }));
+	await type(view.getByLabelText('Timeline snippet'), 'My note');
+	await expect(flushPendingWrites()).rejects.toThrow();
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect(view.getByText(/kept the newer text/i)).toBeVisible();
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Theirs', notes: 'Their note' });
 });
 
 it('typing the restored text leaves no draft and Done sends no redundant save', async () => {
