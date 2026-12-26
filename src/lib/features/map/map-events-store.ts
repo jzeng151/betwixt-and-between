@@ -51,6 +51,7 @@ function compareEvents(a: MapEvent, b: MapEvent): number {
 function createMapEventsStore() {
 	const store = writable<MapEvent[]>([]);
 	const uncertain = writable<string | null>(null);
+	let recoverUndo: ((rows: MapEvent[]) => void) | undefined;
 	async function bounded<T>(run: (signal: AbortSignal) => Promise<T>, ms = 30_000) {
 		const controller = new AbortController();
 		let timer: ReturnType<typeof setTimeout>;
@@ -68,6 +69,7 @@ function createMapEventsStore() {
 		const [rows, anchors] = await bounded(() => Promise.all([prefetch(mapId), mapAnchorsStore.prefetch(mapId)]), 5_000);
 		if (lastLoadedMapId !== mapId || token !== loadToken) return;
 		mapAnchorsStore.applyPrefetched(mapId, anchors);
+		recoverUndo?.(rows);
 		applyPrefetched(mapId, rows);
 		return rows;
 	}
@@ -175,6 +177,7 @@ function createMapEventsStore() {
 		} while (cursor != null);
 		if (stale()) return;
 		store.set(collected);
+		recoverUndo = undefined;
 		uncertain.set(null);
 	}
 
@@ -295,9 +298,18 @@ function createMapEventsStore() {
 		};
 
 		let undone: MapEvent[];
+		const key = `map-undo:${mapId}:${JSON.stringify(target)}`;
 		try {
-			undone = await postHistory(mapId, `map-undo:${mapId}:${JSON.stringify(target)}`, target, predicted);
+			undone = await postHistory(mapId, key, target, predicted);
 		} catch (err) {
+			// Only an unknown write, not a refused Undo, can have committed.
+			if (get(uncertain) === mapId && get(failedWrites).some(e => e.retryKey === key)) {
+				recoverUndo = rows => {
+					if (rows.some(r => ids.has(r.id))) return;
+					rememberUndo(mapId, [...predicted].reverse(), ids, gridGeneration);
+					failedWrites.update(errors => errors.filter(e => e.retryKey !== key));
+				};
+			}
 			rollback();
 			throw err;
 		}
@@ -331,6 +343,11 @@ function createMapEventsStore() {
 		void mapAnchorsStore.load(mapId).catch((err) => {
 			console.error('anchor re-sync after undo failed; projection may be stale until reload', err);
 		});
+		return rememberUndo(mapId, undone, undoneIds, gridGeneration);
+	}
+
+	function rememberUndo(mapId: string, undone: MapEvent[], undoneIds: Set<string>, gridGeneration: number) {
+		const latest = undone[0];
 		// After a partial redo, the unsent tail is still on the stack. Reunite
 		// it with the committed prefix before assigning the next command id.
 		// A lost reply can put one chunk in BOTH lists: keep the server copy.
@@ -416,11 +433,13 @@ function createMapEventsStore() {
 			redoStore.set([]);
 		}
 		store.set(rows);
+		recoverUndo = undefined;
 		uncertain.set(null);
 	}
 
 	function reset(): void {
 		lastLoadedMapId = null;
+		recoverUndo = undefined;
 		uncertain.set(null);
 		redoStackForMapId = null;
 		redoStore.set([]);

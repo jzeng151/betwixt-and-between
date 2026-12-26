@@ -164,6 +164,36 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		expect(globalThis.fetch).toHaveBeenCalledOnce();
 	});
 
+	it('Check again restores the missing Undo ahead of an older Redo after both replies fail', async () => {
+		failedWrites.set([]);
+		const strokes = ['A', 'B', 'C'].map(id => ({ ...event(id, 'map'), commandId: id,
+			kind: 'paint_cells' as const, payloadJsonb: { cells: [{ x: id.charCodeAt(0), y: 0 }] } }));
+		mapEventsStore.applyPrefetched('map', strokes);
+		let online = false;
+		const painted: unknown[] = [];
+		globalThis.fetch = vi.fn(async (url, init) => {
+			if (String(url).endsWith('/anchors')) return resp({ rows: [] });
+			if (init?.method !== 'POST') return online ? resp({ rows: [strokes[0]] }) : resp('offline', false, 503);
+			const input = JSON.parse(String(init.body));
+			if (String(url).endsWith('/undo')) {
+				if (input.commandId === 'C') return resp([strokes[2]]);
+				throw new Error('lost receipt');
+			}
+			painted.push(input.payloadJsonb);
+			return resp({ ...event(input.draftId, 'map'), ...input });
+		}) as typeof fetch;
+		await mapEventsStore.undo('map');
+		await expect(mapEventsStore.undo('map')).rejects.toThrow();
+		await expect(mapEventsStore.recheck()).rejects.toThrow();
+		online = true;
+		await mapEventsStore.recheck();
+		await mapEventsStore.redo('map');
+		expect(painted).toEqual([strokes[1].payloadJsonb]);
+		await mapEventsStore.redo('map');
+		expect(painted).toEqual([strokes[1].payloadJsonb, strokes[2].payloadJsonb]);
+		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	});
+
 	it('reloads a lost single paint before choosing the next Undo target', async () => {
 		failedWrites.set([]);
 		const a = event('A', 'map');
