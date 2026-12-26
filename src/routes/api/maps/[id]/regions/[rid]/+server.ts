@@ -127,11 +127,12 @@ export const PATCH: RequestHandler = async (event) => {
 					.select({ locationId: worldMaps.locationId })
 					.from(worldMaps)
 					.where(eq(worldMaps.id, event.params.id));
-				if (parentMap?.locationId && region.locationId) {
-					await removeImpliedPartOf(tx, storyId, region.locationId, parentMap.locationId);
-				}
+				// Apply the requested link first. Optional restoration must check the resulting hierarchy.
 				if (parentMap?.locationId && typeof patch.locationId === 'string') {
 					await ensurePartOf(tx, storyId, patch.locationId, parentMap.locationId);
+				}
+				if (parentMap?.locationId && region.locationId) {
+					await removeImpliedPartOf(tx, storyId, region.locationId, parentMap.locationId);
 				}
 			}
 

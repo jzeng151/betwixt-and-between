@@ -1146,6 +1146,46 @@ describe('region → implied part_of edge', () => {
 		expect(await partOfRow(city.id, west.id)).not.toBeNull();
 	});
 
+	it.each(['removing a third drawing', 'clearing the parent by hand'])(
+		'applies a replacement before restoring the previous parent after %s', async (setup) => {
+			const [west, east, city] = await seedPlaces();
+			await draw(west.id, city.id);
+			const params = await draw(east.id, city.id);
+			if (setup === 'removing a third drawing') {
+				const [north] = await currentDb.insert(entities).values({
+					storyId: userId, name: 'North', type: 'Location'
+				}).returning();
+				const third = await draw(north.id, city.id);
+				await regionIdRoute.DELETE(mkEvent({ params: third }));
+			} else {
+				await currentDb.delete(relationships).where(eq(relationships.fromId, city.id));
+			}
+			expect(await currentDb.select().from(relationships)).toEqual([]);
+			await draw(city.id, east.id);
+			const response = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: west.id } }));
+			expect(response.status).toBe(200);
+			const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+			expect(map.regions).toMatchObject([{ id: params.rid, locationId: west.id }]);
+			expect(await partOfRow(west.id, east.id)).not.toBeNull();
+			expect(await partOfRow(east.id, city.id)).not.toBeNull();
+			expect(await partOfRow(city.id, west.id)).toBeNull();
+		}
+	);
+
+	it('allows unlinking a region when restoring its previous parent would create a loop', async () => {
+		const [west, east, city] = await seedPlaces();
+		await draw(west.id, city.id);
+		const params = await draw(east.id, city.id);
+		await draw(city.id, west.id);
+		const response = await regionIdRoute.PATCH(mkEvent({ params, body: { locationId: null } }));
+		expect(response.status).toBe(200);
+		const map = await readJson(await mapIdRoute.GET(mkEvent({ params })));
+		expect(map.regions).toMatchObject([{ id: params.rid, locationId: null }]);
+		expect(await partOfRow(west.id, city.id)).not.toBeNull();
+		expect(await partOfRow(city.id, east.id)).toBeNull();
+		expect(await partOfRow(city.id, west.id)).toBeNull();
+	});
+
 	it('never replaces another manual parent when removing a region', async () => {
 		const [west, east, city] = await seedPlaces();
 		await draw(west.id, city.id);
