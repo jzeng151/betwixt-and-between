@@ -71,32 +71,30 @@ function createIntervalStore() {
 		}).finally(() => { void finish(); });
 	}
 
-	function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+	function updateInterval(id: string, patch: UpdateIntervalInput, onMerge?: (ids: string[]) => void): Promise<Interval> {
 		const finish = list.begin(id);
-		return enqueue(id, () => patchInterval(id, patch)).then(
+		return enqueue(id, () => patchInterval(id, patch, onMerge)).then(
 			(row) => { void finish(); return row; },
 			(error) => { void finish(true); throw error; }
 		);
 	}
 
-	async function patchInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
+	async function patchInterval(id: string, patch: UpdateIntervalInput, onMerge?: (ids: string[]) => void): Promise<Interval> {
 		const res = await storyFetch(`/api/intervals/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(patch)
 		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const body: Interval & { absorbed?: string[] } = await res.json();
-		const absorbed = new Set(body.absorbed ?? []);
-		const updated: Interval = { ...body };
-		// strip the helper field so the store entries match the Interval type
-		delete (updated as Interval & { absorbed?: string[] }).absorbed;
+		if (!res.ok) throw new Error(await errorMessage(res), { cause: res.status });
+		const { absorbed: ids = [], ...updated }: Interval & { absorbed?: string[] } = await res.json();
+		const absorbed = new Set(ids);
 		for (const sibling of absorbed) list.remove(sibling);
 		update((all) =>
 			all
 				.filter((i) => !absorbed.has(i.id))
 				.map((i) => (i.id === id ? updated : i))
 		);
+		if (ids.length) onMerge?.(ids);
 		return updated;
 	}
 

@@ -12,12 +12,13 @@ export function rulerKey({ acts, scenesByActId }: Ruler) {
 	return JSON.stringify(acts.map(act => [act.id, ...(scenesByActId.get(act.id) ?? []).map(scene => scene.id)]));
 }
 
-type Edge = { position: number; acts: Entity[]; stops?: number[] };
+type Edge = { position: number; acts: Entity[]; stops?: number[]; steps?: number };
 type Edit = { start?: Edge; end?: Edge; task?: Promise<boolean> };
 const latest = new SvelteMap<string, Edit>();
 // A split holds the lock without a deletion snapshot.
 const finishing = new Map<string, Interval | undefined>();
-export const rangeWarning = writable('');
+export const deleteWarning = 'The range changed. Nothing was deleted.';
+export const rangeWarning = writable<string | null>('');
 
 // An integer end belongs to the preceding act, not the next one.
 function at(acts: Entity[], id: string, fraction: number) {
@@ -44,9 +45,11 @@ export function preview(iv: Interval, acts: Entity[]) {
 	return { start: iv.startPosition, end: iv.endPosition };
 }
 
-function clearFailures(id: string) {
+function clearFailures(id: string, patch?: Partial<Interval>) {
 	const story = new URL(window.location.href).searchParams.get('story');
-	const key = JSON.stringify([story, 'PATCH', `/api/intervals/${id}`]).slice(0, -1) + ',';
+	const prefix = [story, 'PATCH', `/api/intervals/${id}`];
+	const key = patch && (patch.startPosition == null || patch.endPosition == null)
+		? JSON.stringify([...prefix, [Object.keys(patch).sort(), null]]) : JSON.stringify(prefix).slice(0, -1) + ',';
 	failedWrites.update(list => list.filter(f => typeof f.retryKey !== 'string' || !f.retryKey.startsWith(key)));
 }
 
@@ -65,9 +68,10 @@ export async function finishRange(id: string, read: Snapshot, splitAt?: number) 
 			const expected = finishing.get(id);
 			if (row && expected && (Object.keys(expected) as (keyof Interval)[]).every(k => row[k] === expected[k])) {
 				await intervals.deleteInterval(id);
+				rangeWarning.set(null);
 				return clearFailures(id);
 			}
-			return rangeWarning.set('The range changed. Nothing was deleted.');
+			return rangeWarning.set(deleteWarning);
 		}
 		const point = at(current.acts, acts[Math.floor(splitAt)]?.id, splitAt % 1);
 		if (row && row.startPosition < point && point < row.endPosition) return intervals.splitIntervalAt(id, point);
@@ -79,34 +83,38 @@ export async function finishRange(id: string, read: Snapshot, splitAt?: number) 
 	try { await request; } finally { finishing.delete(id); }
 }
 
-export function saveRange(id: string, change: { start?: number; end?: number; acts: Entity[]; stops?: number[] }, read: Snapshot) {
+export function saveRange(id: string, change: { start?: number; end?: number; acts: Entity[]; stops?: number[]; step?: number }, read: Snapshot) {
 	if (finishing.has(id)) return Promise.resolve(false);
 	const edit = { ...latest.get(id) };
-	if (change.start != null) edit.start = { ...change, position: change.start };
-	if (change.end != null) edit.end = { ...change, position: change.end };
+	for (const side of ['start', 'end'] as const) {
+		const position = change[side], prior = edit[side];
+		if (position == null) continue;
+		const steps = change.step && (!prior || prior.steps != null) ? (prior?.steps ?? 0) + change.step : undefined;
+		edit[side] = { ...change, position, steps };
+	}
 	latest.set(id, edit);
 	edit.task ??= trackWrite(drain(id, read));
 	return edit.task;
 }
 
 // A carried edge is settled. Rebase only keys pressed again on the same ruler.
-function settle(sent: Edit, saved: Interval, next: Edit) {
+function settle(sent: Edit, saved: Interval, next: Edit, sameRuler: boolean) {
 	for (const side of ['start', 'end'] as const) {
-		const before = sent[side], after = next[side];
-		if (before === after) { delete next[side]; continue; }
-		if (!before?.stops || !after?.stops || before.acts !== after.acts || before.position === saved[`${side}Position`]) continue;
-		const from = before.position, to = after.position;
+		const after = next[side];
+		if (sent[side] === after) { delete next[side]; continue; }
+		if (!sameRuler || !after?.stops || after.steps == null) continue;
+		const steps = after.steps, stops = steps > 0 ? after.stops : [...after.stops].reverse();
 		let edge = saved[`${side}Position`];
-		const steps = after.stops.filter(p => p > Math.min(from, to) && p <= Math.max(from, to));
-		const stops = to > from ? after.stops : [...after.stops].reverse();
-		for (const _ of steps) edge = stops.find(p => to > from ? p > edge : p < edge) ?? edge;
+		for (let i = 0; i < Math.abs(steps); i++) {
+			edge = stops.find(p => steps > 0 ? p > edge + 1e-9 : p < edge - 1e-9) ?? edge;
+		}
 		next[side] = { ...after, position: edge };
 	}
 	return next;
 }
 
 async function drain(id: string, read: Snapshot): Promise<boolean> {
-	let order = rulerKey(read()), failed = false;
+	let order = rulerKey(read());
 	try {
 		while (true) {
 			const edit = latest.get(id)!;
@@ -114,7 +122,7 @@ async function drain(id: string, read: Snapshot): Promise<boolean> {
 			const current = rulerKey(snapshot);
 			const changed = order !== current;
 			// A PATCH response may predate a reorder. Its row was protected during the earlier GET.
-			if (changed || failed) {
+			if (changed) {
 				await withRefreshLimit(intervals.load());
 				snapshot = read();
 				if (finishing.get(id)) return false;
@@ -126,31 +134,44 @@ async function drain(id: string, read: Snapshot): Promise<boolean> {
 			const left = start ?? row?.startPosition ?? NaN;
 			const right = end ?? row?.endPosition ?? NaN;
 			// Never let a reordered edit absorb a previously separate range.
-			const wouldMerge = row && rows.some(other => other.entityId === row.entityId &&
+			if (!row || !(left < right) || (changed && rows.some(other => other.entityId === row.entityId &&
 				(row.endPosition <= other.startPosition || other.endPosition <= row.startPosition) &&
-				left < other.endPosition && other.startPosition < right);
-			if (!row || !(left < right) || (changed && wouldMerge)) {
+				left < other.endPosition && other.startPosition < right))) {
 				rangeWarning.set('The range changed. The last edit was not applied. Check its dates and try again.');
 				if (!changed) void intervals.load().catch(() => {});
 				return false;
 			}
 			order = current;
-			failed = false;
+			const patch = {
+				...(start != null && positionToStartFKs(start, acts, scenesByActId)),
+				...(end != null && positionToEndFKs(end, acts, scenesByActId))
+			};
+			// Count only keys pressed after dispatch, even if this edit was a drag.
+			if (edit.start) edit.start.steps = 0;
+			if (edit.end) edit.end.steps = 0;
+			let saved: Interval | undefined, merged = false, refused = false;
 			try {
-				const patch = {
-					...(start != null && positionToStartFKs(start, acts, scenesByActId)),
-					...(end != null && positionToEndFKs(end, acts, scenesByActId))
-				};
-				const saved = await intervals.updateInterval(id, patch);
-				clearFailures(id);
-				// Only the writer's own unmerged change is covered by the original confirmation.
-				if (finishing.get(id) && !wouldMerge) finishing.set(id, { ...row, ...patch, updatedAt: saved.updatedAt });
-				if (latest.get(id) !== edit) latest.set(id, settle(edit, saved, { ...latest.get(id) }));
-			} catch {
-				failed = true; // Check that the range survived before sending a waiting edit.
-				if (!finishing.get(id) && latest.get(id) === edit) rangeWarning.set('Could not save the range. Check its dates and try again.');
+				saved = await intervals.updateInterval(id, patch, () => { merged = true; });
+			} catch (error) {
+				const status = error instanceof Error ? Number(error.cause) : NaN;
+				refused = status >= 400 && status < 500;
+				await withRefreshLimit(intervals.load());
+				// A lost reply can hide a committed merge. Never replay its old edge.
+				const fresh = read().intervals.find(iv => iv.id === id);
+				if (!refused && fresh && (fresh.updatedAt !== row.updatedAt ||
+					fresh.startPosition !== row.startPosition || fresh.endPosition !== row.endPosition)) saved = fresh;
 			}
-			if (finishing.get(id) || latest.get(id) === edit) return !failed;
+			if (saved) clearFailures(id, patch);
+			if (finishing.get(id)) {
+				// Only a refusal leaves the original confirmation valid unchanged.
+				if (!refused) finishing.set(id, saved && !merged ? { ...row, ...patch, updatedAt: saved.updatedAt } : undefined);
+				return !!saved;
+			}
+			if (latest.get(id) === edit) {
+				if (!saved) rangeWarning.set('Could not save the range. Check its dates and try again.');
+				return !!saved;
+			}
+			if (saved) latest.set(id, settle(edit, saved, { ...latest.get(id) }, order === rulerKey(read())));
 		}
 	} catch {
 		rangeWarning.set('Could not check the changed range. Refresh the timeline before trying again.');

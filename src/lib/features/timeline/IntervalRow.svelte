@@ -207,7 +207,7 @@
 			? [...stops].reverse().find((stop) => stop < current - 1e-9)
 			: stops.find((stop) => stop > current + 1e-9);
 		if (next == null || (edge === 'start' ? next >= state.end : next <= state.start)) return;
-		const request = saveRange(iv.id, { [edge]: next, acts, stops }, snapshot);
+		const request = saveRange(iv.id, { [edge]: next, acts, stops, step: next > current ? 1 : -1 }, snapshot);
 		if (!keyboardLock) {
 			keyboardLock = iv.id;
 			onLockAcquire();

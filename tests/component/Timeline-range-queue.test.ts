@@ -87,20 +87,26 @@ it.each([false, true])('keeps both ranges after reordering between keyboard save
 	expect(edits[1]).toMatchObject({ endActId: b.id });
 }, 30_000);
 
-async function ellieRanges(refuse = false, scenes = false) {
+async function ellieRanges(scenario = '') {
+	const refuse = scenario.startsWith('refusal');
 	vi.stubGlobal('Blob', Blob);
 	const db = await createTestDb();
 	const user = await seedTestUser(db);
 	const storyId = user.id;
-	const [act, ellie] = await db.insert(entities).values([
-		{ storyId, name: 'Return', type: 'Act', position: 0 }, { storyId, name: 'Ellie', type: 'Character' }
+	const stale = scenario === 'unseen';
+	const half = scenario === 'from half';
+	const [act, ellie, other] = await db.insert(entities).values([
+		{ storyId, name: stale ? 'Setup' : 'Return', type: 'Act', position: 0 },
+		{ storyId, name: 'Ellie', type: 'Character' },
+		...(stale ? [{ storyId, name: 'Return', type: 'Act' as const, position: 1 }] : [])
 	]).returning();
-	if (scenes) await db.insert(entities).values(['Before', 'After'].map((name, position) => ({
+	if (scenario === 'scenes') await db.insert(entities).values(['Before', 'After'].map((name, position) => ({
 		storyId, name, position, parentId: act.id, type: 'Scene' as const
 	})));
 	const base = { storyId, entityId: ellie.id, startActId: act.id, endActId: act.id };
 	const [part, sibling] = await db.insert(intervals).values([
-		{ ...base, startPosition: 0, endPosition: 0.4 }, { ...base, startPosition: 0.55, endPosition: 0.9 }
+		{ ...base, startPosition: 0, endPosition: half ? 0.5 : 0.4 },
+		...(stale ? [] : [{ ...base, startPosition: 0.55, endPosition: 0.9 }])
 	]).returning();
 	const first = gate(), last = gate(), started = gate();
 	const edits: { startPosition?: number; endPosition?: number }[] = [];
@@ -117,16 +123,21 @@ async function ellieRanges(refuse = false, scenes = false) {
 		if (init?.method === 'DELETE') return remove(event(init));
 		edits.push(JSON.parse(String(init?.body)));
 		if (edits.length === 1) {
-			const reply = refuse ? new Response(null, { status: 409 }) : await resize(event(init));
+			const reply = refuse ? new Response(null, { status: 409 }) : scenario === 'not stored' ? null : await resize(event(init));
 			started.release();
 			await first.wait;
+			if (!reply) throw new TypeError('Offline');
+			if (scenario === 'timeout') throw new DOMException('Timed out', 'TimeoutError');
+			if (scenario === 'cut off') return new Response((await reply.text()).slice(0, -1));
 			return reply;
 		}
 		await last.wait;
 		return resize(event(init));
 	});
 	const view = render(Timeline);
-	const end = await view.findByRole('slider', { name: /Interval end: .*first 40%/ });
+	const end = await view.findByRole('slider', { name: /Interval end: .*first (40|50)%/ });
+	if (stale) await db.insert(intervals).values({ ...base, startActId: other.id, endActId: other.id,
+		startPosition: 1, endPosition: 2 });
 	return { view, end, edits, writes, first, last, started, part, sibling,
 		rows: () => db.select().from(intervals).orderBy(intervals.startPosition),
 		external: (startPosition = 0.2) => resize(event({ method: 'PATCH', body: JSON.stringify({ startPosition }) })) };
@@ -138,27 +149,53 @@ async function drag(edge: Element, clientX: number) {
 	await fireEvent.pointerUp(window, { pointerId: 1 });
 }
 
-it.each(['mouse', 'keyboard', 'refusal', 'refusal before merge'])('keeps the merged end while saving a later start: %s', async kind => {
-	const refused = kind.startsWith('refusal');
+it.each(['mouse', 'keyboard', 'refusal', 'refusal before merge', 'refusal after edit', 'cut off', 'not stored', 'timeout'])(
+	'keeps the merged end while saving a later start: %s', async kind => {
+	const retry = kind.startsWith('refusal') || kind === 'not stored';
 	const goal = kind === 'refusal' ? 0.5 : 0.7;
-	const { view, end, edits, first, last, started, rows } = await ellieRanges(refused);
+	const { view, end, edits, first, last, started, rows, external } = await ellieRanges(kind);
 	await drag(end, goal * 600);
 	await started.wait;
 	const start = view.getByRole('slider', { name: /Interval start: .*first 40%/ });
 	if (kind === 'keyboard') await fireEvent.keyDown(start, { key: 'ArrowRight' });
 	else await drag(start, 60);
+	if (kind === 'refusal after edit') expect((await external()).ok).toBe(true);
 	first.release();
 	try {
 		await waitFor(() => expect(edits).toHaveLength(2));
-		expect(end).toHaveAttribute('aria-valuenow', refused ? String(goal) : '0.9');
-	} finally { last.release(); }
-	await flushPendingWrites();
+		expect(end).toHaveAttribute('aria-valuenow', retry ? String(goal) : '0.9');
+	} finally { last.release(); await flushPendingWrites(); }
 	expect(edits.map(e => [e.startPosition, e.endPosition])).toEqual([
-		[undefined, goal], [0.1, refused ? goal : undefined]
+		[undefined, goal], [0.1, retry ? goal : undefined]
 	]);
 	const current = await rows();
 	expect(current[0]).toMatchObject({ startPosition: 0.1, endPosition: kind === 'refusal' ? 0.5 : 0.9 });
 	expect(end).toHaveAttribute('aria-valuenow', String(current[0].endPosition));
+}, 30_000);
+
+it.each(['mouse', 'keyboard'])('counts Right from the saved merged end after %s', async kind => {
+	const { end, first, last, started, edits, rows } = await ellieRanges(kind === 'keyboard' ? 'from half' : kind);
+	if (kind === 'mouse') await drag(end, 420);
+	else await fireEvent.keyDown(end, { key: 'ArrowRight' });
+	await started.wait;
+	if (kind === 'keyboard') await entityStore.load({ fresh: true });
+	await fireEvent.keyDown(end, { key: 'ArrowRight' });
+	first.release();
+	last.release();
+	await flushPendingWrites();
+	expect(edits.map(e => e.endPosition)).toEqual([kind === 'mouse' ? 0.7 : 0.6, 1]);
+	expect(await rows()).toMatchObject([{ startPosition: 0, endPosition: 1 }]);
+}, 30_000);
+
+it('does not clear an earlier end failure when only the start saves', async () => {
+	const { view, end, first, last, rows } = await ellieRanges('refusal');
+	await drag(end, 300);
+	first.release();
+	await expect(flushPendingWrites()).rejects.toThrow();
+	last.release();
+	await drag(view.getByRole('slider', { name: /Interval start: .*first 40%/ }), 60);
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect((await rows())[0]).toMatchObject({ startPosition: 0.1, endPosition: 0.4 });
 }, 30_000);
 
 async function confirmDelete(bar: Element, label = 'first 40% of Return') {
@@ -168,9 +205,36 @@ async function confirmDelete(bar: Element, label = 'first 40% of Return') {
 	expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(label));
 }
 
+it('does not delete after a lost reply when the requested dates are absent', async () => {
+	const { view, end, first, started, part, rows, writes } = await ellieRanges('not stored');
+	await drag(end, 300);
+	await started.wait;
+	await confirmDelete(view.container.querySelector(`[data-interval-id="${part.id}"] .bar-activate`)!);
+	first.release();
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(writes).toEqual(['PATCH']);
+	expect((await rows()).map(row => row.endPosition)).toEqual([0.4, 0.9]);
+	expect(await view.findByRole('alert')).toHaveTextContent('The range changed. Nothing was deleted.');
+}, 30_000);
+
+it.each(['unseen', 'cut off'])('refuses stale deletion after a merge: %s', async kind => {
+	const { view, end, first, started, part, rows, writes } = await ellieRanges(kind);
+	const bar = view.container.querySelector(`[data-interval-id="${part.id}"] .bar-activate`)!;
+	await drag(end, kind === 'unseen' ? 600 : 420);
+	await started.wait;
+	const extent = { startPosition: 0, endPosition: kind === 'unseen' ? 2 : 0.9 };
+	expect(await rows()).toMatchObject([extent]);
+	await confirmDelete(bar, kind === 'unseen' ? 'first 40% of Setup' : 'first 40% of Return');
+	first.release();
+	await flushPendingWrites();
+	expect(writes).toEqual(['PATCH']);
+	expect(await rows()).toMatchObject([extent]);
+	expect(await view.findByRole('alert')).toHaveTextContent('The range changed. Nothing was deleted.');
+}, 30_000);
+
 it.each(['same window', 'second window', 'refusal', 'running merge', 'external edit'])(
 	'deletes only the range the writer confirmed: %s', async kind => {
-	const { view, end, first, last, started, sibling, part, rows, writes, external } = await ellieRanges(kind === 'refusal');
+	const { view, end, first, last, started, sibling, part, rows, writes, external } = await ellieRanges(kind);
 	const target = kind === 'second window' ? render(Timeline) : view;
 	const bar = await waitFor(() => {
 		const b = target.container.querySelector(`[data-interval-id="${part.id}"] .bar-activate`);
@@ -195,6 +259,7 @@ it.each(['same window', 'second window', 'refusal', 'running merge', 'external e
 			await confirmDelete(bar, 'first 90% of Return');
 			await flushPendingWrites();
 			expect(await rows()).toEqual([]);
+			expect(view.queryByText(/Nothing was deleted/)).toBeNull();
 		}
 	} else {
 		expect(current).toMatchObject([{ id: sibling.id, startPosition: 0.55, endPosition: 0.9 }]);
@@ -203,7 +268,7 @@ it.each(['same window', 'second window', 'refusal', 'running merge', 'external e
 }, 30_000);
 
 it.each([true, false])('splits a merged range only while the point is still inside: %s', async inside => {
-	const { view, end, first, started, writes, rows, external } = await ellieRanges(false, true);
+	const { view, end, first, started, writes, rows, external } = await ellieRanges('scenes');
 	await drag(end, 420);
 	await started.wait;
 	await fireEvent.click(view.container.querySelector('.hairline-hit')!);

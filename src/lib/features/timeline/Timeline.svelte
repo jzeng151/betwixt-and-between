@@ -15,7 +15,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
-	import { rangeWarning, rulerKey } from './range-edits.js';
+	import { deleteWarning, rangeWarning, rulerKey } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -69,6 +69,7 @@
 	const showError = (msg: string) => errorToast.show(msg);
 
 	$effect(() => {
+		if ($rangeWarning === null && errorMsg === deleteWarning) errorMsg = null;
 		if ($rangeWarning) { showError($rangeWarning); rangeWarning.set(''); }
 	});
 
