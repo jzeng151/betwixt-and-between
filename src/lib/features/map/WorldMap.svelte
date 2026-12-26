@@ -31,6 +31,7 @@
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
 	import { scenesInInterval } from './scene-ranges.js';
 	import { saveRegion, saveSceneChanges } from './region-save.js';
+	import { locationDraft } from './location-draft.js';
 	import CreateMapOfferModal from '$lib/features/map/CreateMapOfferModal.svelte';
 	import VariantFormModal from '$lib/features/map/VariantFormModal.svelte';
 	import RegionFormModal from '$lib/features/map/RegionFormModal.svelte';
@@ -2038,9 +2039,12 @@
 	let toolbarNewLocationName = $state('');
 	let toolbarNewLocationError = $state('');
 	let toolbarNewLocationBusy = $state(false);
+	const regionLocation = locationDraft();
+	const toolbarLocation = locationDraft();
 	let pendingLink: { mapId: string; name: string; locationId: string } | null = null;
 
 	function startCreateToolbarLocation() {
+		toolbarLocation.reset();
 		if (!activeMapId) return;
 		creatingToolbarLocation = true;
 		toolbarNewLocationName = '';
@@ -2063,6 +2067,7 @@
 	let regionNewLocationBusy = $state(false);
 
 	function startCreateRegionLocation() {
+		regionLocation.reset();
 		creatingRegionLocation = true;
 		regionNewLocationName = '';
 		regionNewLocationError = '';
@@ -2084,7 +2089,7 @@
 		regionNewLocationBusy = true;
 		regionNewLocationError = '';
 		try {
-			const created = await entities.createEntity('Location', name);
+			const created = await regionLocation.save(name, true);
 			regionFormLocationId = created.id;
 			creatingRegionLocation = false;
 			regionNewLocationName = '';
@@ -2095,7 +2100,7 @@
 		}
 	}
 
-	async function commitCreateToolbarLocation() {
+	async function commitCreateToolbarLocation(confirm = false) {
 		const name = toolbarNewLocationName.trim();
 		if (!name) {
 			cancelCreateToolbarLocation();
@@ -2111,16 +2116,16 @@
 		try {
 			if (pendingLink?.mapId !== mapId || pendingLink.name !== name) {
 				pendingLink = null;
-				const created = await entities.createEntity('Location', name);
+				const created = await toolbarLocation.save(name, confirm);
 				pendingLink = { mapId, name, locationId: created.id };
 			}
 			await worldMapStore.updateMap(mapId, { locationId: pendingLink.locationId });
 			refreshMapParents(mapId);
 			cancelCreateToolbarLocation();
-		} catch {
+		} catch (err) {
 			toolbarNewLocationError = pendingLink
 				? 'Location created, but not linked. Press Enter in the name field to try again.'
-				: "Couldn't create location. Try again.";
+				: err instanceof Error ? err.message : "Couldn't create location. Try again.";
 		} finally {
 			toolbarNewLocationBusy = false;
 		}

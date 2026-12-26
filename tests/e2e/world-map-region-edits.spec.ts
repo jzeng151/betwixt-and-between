@@ -423,3 +423,47 @@ test('retry after a lost undo reply leaves the previous gesture alone', async ({
 	expect(rows.map((row: { id: string }) => row.id)).toEqual([ids[0]]);
 	await expect(button).toBeEnabled();
 });
+
+test('retry after a lost location reply creates only one Port', async ({ page, request }) => {
+	await clearAll(request);
+	const id = await seedMap(request, 'Island');
+	const win = await openMap(page);
+	await win.getByRole('button', { name: 'New location', exact: true }).click();
+	const input = win.getByLabel('Name of new location');
+	await input.fill('Port');
+	await page.route('**/api/entities', async (route) => {
+		expect((await route.fetch()).ok()).toBe(true);
+		await route.abort();
+	}, { times: 1 });
+	await input.press('Enter');
+	await expect(win.getByRole('alert')).toContainText(/press Enter to use/i);
+	await input.focus();
+	await input.blur();
+	await expect(input).toBeVisible();
+	await input.press('Enter');
+	await expect(input).toBeHidden();
+	const rows = await (await request.get('/api/entities')).json();
+	expect(rows).toHaveLength(1);
+	expect((await (await request.get(`/api/maps/${id}`)).json()).locationId).toBe(rows[0].id);
+});
+
+test('region location retry never creates a second place or picks a namesake', async ({ page, request }) => {
+	const { win } = await openRegion(page, request);
+	const dialog = win.getByRole('dialog');
+	await dialog.getByRole('button', { name: 'New location', exact: true }).click();
+	const input = dialog.getByLabel('Name of new location');
+	await input.fill('Port');
+	let committed = '';
+	await page.route('**/api/entities', async (route) => {
+		const saved = await route.fetch();
+		expect(saved.ok()).toBe(true);
+		committed = (await saved.json()).id;
+		await route.abort();
+	}, { times: 1 });
+	await input.press('Enter');
+	await expect(dialog.getByRole('alert')).toContainText(/press Enter to use/i);
+	await input.press('Enter');
+	await expect(dialog.getByRole('combobox')).toHaveValue(committed);
+	const rows = await (await request.get('/api/entities')).json();
+	expect(rows.filter((r: { name: string }) => r.name === 'Port')).toHaveLength(2);
+});

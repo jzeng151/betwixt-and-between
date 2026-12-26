@@ -70,7 +70,7 @@
 		onCommitRename: () => void;
 		onCancelRename: () => void;
 		onStartCreateToolbarLocation: () => void;
-		onCommitCreateToolbarLocation: () => void;
+		onCommitCreateToolbarLocation: (confirm?: boolean) => void;
 		onCancelCreateToolbarLocation: () => void;
 		onOpenVariantForm: () => void;
 		onDuplicate: () => void;
@@ -173,9 +173,9 @@
 				bind:value={toolbarNewLocationName}
 				autofocus
 				disabled={toolbarNewLocationBusy}
-				onblur={onCommitCreateToolbarLocation}
+				onblur={() => onCommitCreateToolbarLocation()}
 				onkeydown={(e) => {
-					if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+					if (e.key === 'Enter') onCommitCreateToolbarLocation(true);
 					if (e.key === 'Escape') onCancelCreateToolbarLocation();
 				}}
 			/>

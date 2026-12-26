@@ -93,7 +93,7 @@
 					<button type="button" onclick={onCancelCreateLocation} disabled={newLocationBusy}>Cancel</button>
 				</div>
 				{#if newLocationError}
-					<span class="region-new-loc-error">{newLocationError}</span>
+					<span class="region-new-loc-error" role="alert">{newLocationError}</span>
 				{/if}
 			{:else}
 				<div class="region-loc-row">
