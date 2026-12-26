@@ -3,6 +3,7 @@
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
   import { positionRequest, queuePositions } from './position-queue.js';
+  import { failedWrites } from '$lib/stores/pending-writes.js';
   import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
@@ -674,6 +675,7 @@
     ];
   });
   let graphMenu = $state<{ x: number; y: number } | null>(null);
+  const positionError = $derived($failedWrites.find(error => String(error.retryKey).startsWith('canvas:'))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
@@ -957,7 +959,7 @@
   </div>
 {/if}
 
-{#if exportError}<div class="graph-export-error" role="alert">{exportError}</div>{/if}
+{#if exportError || positionError}<div class="graph-export-error" role="alert">{exportError || positionError}</div>{/if}
 {#if graphMenu}<ContextMenu items={graphMenuItems} x={graphMenu.x} y={graphMenu.y} onClose={() => (graphMenu = null)} />{/if}
 
 {#if contextMenu}

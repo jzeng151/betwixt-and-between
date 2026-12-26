@@ -66,7 +66,7 @@ function workspace() {
 	return { stop, revoke };
 }
 
-it.each(['text', 'notes', 'graph'])('sends a mounted graph move before sign-out and still waits for %s', async last => {
+it.each(['text', 'notes', 'graph'] as const)('sends a mounted graph move before sign-out and still waits for %s', async last => {
 	const windowId = windowStore.openFocusedGraph(['A']);
 	const { release, sent } = holdFirstMove(windowId);
 	render(FocusedGraph, { windowId });
@@ -275,4 +275,36 @@ it('keeps a new move of the same card when an old window delete is still running
 	expect(during).toBe(expected);
 	expect(saved.get(path)).toBe(expected);
 	expect(writes).toEqual(['PUT', 'DELETE']);
+});
+
+it('recovers the same card after a refused save without hiding failures in another graph', async () => {
+	const first = windowStore.openFocusedGraph(['A']);
+	const second = windowStore.openFocusedGraph(['D']);
+	render(FocusedGraph, { windowId: first });
+	render(FocusedGraph, { windowId: second });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	const other = await screen.findByRole('button', { name: /Open D/ });
+	const respond = fetch;
+	const moves: number[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'PUT') {
+			const { x } = JSON.parse(String(init.body));
+			if (url.endsWith(first)) moves.push(x);
+			if (moves.length < 2) return new Response('Rejected', { status: 400 });
+		}
+		return respond(url, init);
+	});
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await fireEvent.keyDown(other, { key: 'ArrowLeft' });
+	await drainPendingCommit(true);
+	expect(screen.getAllByRole('alert')).toHaveLength(2);
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	expect(moves[1]).toBe(moves[0] + 8);
+	expect(screen.getAllByRole('alert')).toHaveLength(1);
+	await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+	await fireEvent.keyDown(other, { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	await flushPendingWrites();
+	expect(screen.queryByRole('alert')).toBeNull();
 });

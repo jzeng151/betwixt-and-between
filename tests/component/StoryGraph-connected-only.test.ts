@@ -9,6 +9,7 @@ import { boardImport } from '$lib/features/whiteboard/send-to-board.js';
 import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
+import { flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { drainPendingCommit } from '$lib/util/pending-commit.js';
 
 // jsdom has no canvas color conversion; keep the real capture and caption.
@@ -315,4 +316,21 @@ it('bounds a stalled Story Graph batch without dropping the next move', async ()
 		release();
 		vi.useRealTimers();
 	}
+});
+
+it('shows a refused batch in the graph and saves the next move', async () => {
+	const { bodies, release } = holdFirstWrite('/api/canvas-positions', 'PUT');
+	const move = () => fireEvent.keyDown(button(/Open Ivo/), { key: 'ArrowRight' });
+	await move();
+	release(new Response('Rejected', { status: 400 }));
+	await drainPendingCommit(true);
+	await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+	const warning = screen.queryByRole('alert')?.textContent;
+	await move();
+	await drainPendingCommit(true);
+	await flushPendingWrites();
+	expect(bodies).toHaveLength(2);
+	expect(positions).toMatchObject([{ entityId: 'Ivo', x: Math.round(parseFloat(button(/Open Ivo/).parentElement!.style.left)) }]);
+	expect(warning).toMatch(/save graph positions/i);
+	expect(screen.queryByRole('alert')).toBeNull();
 });
