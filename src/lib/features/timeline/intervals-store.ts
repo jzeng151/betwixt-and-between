@@ -55,7 +55,7 @@ function createIntervalStore() {
 
 	async function createInterval(input: CreateIntervalInput): Promise<Interval> {
 		const finish = list.begin();
-		return list.creating(async (removed) => {
+		return list.observe(async (removed) => {
 			const res = await storyFetch('/api/intervals', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -101,18 +101,18 @@ function createIntervalStore() {
 	}
 
 	async function splitIntervalAt(id: string, atPosition: number): Promise<void> {
-		const res = await storyFetch(`/api/intervals/${id}/split`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ atPosition })
-		});
-		if (!res.ok) {
-			await load();
-			throw new Error(await errorMessage(res));
+		const finish = list.begin(id);
+		try {
+			const res = await storyFetch(`/api/intervals/${id}/split`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ atPosition })
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+		} finally {
+			// Reload both halves. A failed read must not invite another split.
+			await finish(true);
 		}
-		// Server-side splitInterval mutates the original (left half) and inserts
-		// a new row (right half). Reload rather than tracking the diff client-side.
-		await load();
 	}
 
 	async function deleteInterval(id: string): Promise<void> {

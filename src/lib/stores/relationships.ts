@@ -38,7 +38,7 @@ function createRelationshipStore() {
 		opts?: { startActId?: string; endActId?: string; revealedAtPosition?: number | null }
 	): Promise<Relationship> {
 		const finish = list.begin();
-		return list.creating(async (removed) => {
+		return list.observe(async (removed) => {
 			const res = await storyFetch('/api/relationships', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },

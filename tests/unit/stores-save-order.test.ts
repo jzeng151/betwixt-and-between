@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { entities } from '../../src/lib/stores/entities.js';
+import { entities, entityLoadStatus } from '../../src/lib/stores/entities.js';
 import { relationships } from '../../src/lib/stores/relationships.js';
 import { mapPlacements } from '../../src/lib/stores/map-placements.js';
 import { intervals } from '../../src/lib/features/timeline/intervals-store.js';
@@ -129,6 +129,56 @@ it.each(stores)('$path needs no extra read for an ordinary edit', async (store) 
 	expect(send).toHaveBeenCalledTimes(2);
 });
 
+it.each(stores)('$path checks many overlaps once and retries only the failed read', async (store) => {
+	const old = { id: 'a', data: {}, updatedAt: 1 };
+	const saved = { ...old, ...store.local };
+	const fresh = { ...saved, ...store.other };
+	const patch = Promise.withResolvers<Response>();
+	let reads = 0;
+	let writes = 0;
+	const send = async (url: string, init?: RequestInit) => {
+		if (init?.body) { writes++; return patch.promise; }
+		if (url !== store.path) return Response.json([]);
+		reads++;
+		if (reads === 5) return new Response(null, { status: 503 });
+		return Response.json([reads > 5 ? fresh : old]);
+	};
+	vi.stubGlobal('fetch', send);
+	await entities.load();
+	if (store.path !== '/api/entities') await store.load();
+	const saving = store.edit('a', 7);
+	await tick();
+	for (let i = 0; i < 3; i++) await store.load();
+	expect(reads).toBe(4);
+	patch.resolve(Response.json(saved));
+	await saving;
+	await tick();
+	expect(reads).toBe(5);
+	expect(store.rows()).toEqual([saved]);
+	expect(get(entityLoadStatus)).toBe('error');
+	expect(get(failedWrites)).toEqual([]);
+	await entities.load(); // Workspace Retry
+	expect(store.rows()).toEqual([fresh]);
+	expect(get(entityLoadStatus)).toBe('ready');
+	expect({ reads, writes }).toEqual({ reads: 6, writes: 1 });
+});
+
+it('keeps a saved split when the read for its two halves fails', async () => {
+	const original = { id: 'a', startPosition: 1, endPosition: 3 };
+	const halves = [{ ...original, endPosition: 2 }, { ...original, id: 'b', startPosition: 2 }];
+	const send = vi.fn().mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(Response.json([original]))
+		.mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(new Response(null, { status: 503 }))
+		.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(Response.json(halves));
+	vi.stubGlobal('fetch', send);
+	await entities.load();
+	await intervals.load();
+	await expect(intervals.splitIntervalAt('a', 2)).resolves.toBeUndefined();
+	expect(get(entityLoadStatus)).toBe('error');
+	await entities.load();
+	expect(get(intervals)).toEqual(halves);
+	expect(send.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+});
+
 function random(seed: number) {
 	let state = Math.imul(seed, 0x9e3779b9);
 	return (length: number) => {
@@ -139,7 +189,8 @@ function random(seed: number) {
 
 // Dispatch, server commit (or snapshot) and response delivery are three
 // different events. The other tab can commit even after both local commits.
-const schedules = stores.flatMap((store) => [1, 513, 1025, 1537].map((first) => ({ ...store, first })));
+// Bound the work per test even on a busy worker.
+const schedules = stores.flatMap((store) => Array.from({ length: 8 }, (_, batch) => ({ ...store, first: batch * 512 + 1 })));
 it.each(schedules)('$path reconciles another tab’s writes from seed $first', async (store) => {
 	for (let seed = store.first; seed < store.first + 512; seed++) {
 		const pick = random(seed);
@@ -184,6 +235,7 @@ it.each(schedules)('$path reconciles another tab’s writes from seed $first', a
 		events.push(() => { save(store.same); remote--; }, () => { save(store.other); remote--; },
 			() => requests.push(store.load()), () => requests.push(store.edit(server.id, 7)));
 		while (events.length || answer || snapshotReady) {
+			// Hold the first read until both requests are in flight.
 			if (snapshotReady && requests.length === 2) {
 				events.push(snapshotReady);
 				snapshotReady = undefined;
@@ -192,13 +244,13 @@ it.each(schedules)('$path reconciles another tab’s writes from seed $first', a
 				events.push(answer);
 				answer = undefined;
 			}
-			// Do not answer the first read before the write is dispatched.
 			const [step] = events.splice(pick(events.length), 1);
 			step();
 			await tick();
 			if (confirmed && !checked) expect(store.rows()[0], `seed ${seed}`).toMatchObject(store.local);
 		}
 		await Promise.all(requests);
+		expect(reads, `seed ${seed}`).toBe(2);
 		expect(bodies, `seed ${seed}`).toEqual([store.local]);
 		expect(store.rows(), `seed ${seed}`).toEqual([server]);
 		// These editors send the whole data object. Check the next request
@@ -236,7 +288,11 @@ it.each(schedules)('$path converges after shuffled edits, refusals, deletes, rea
 		let failures = 1; // one refused delete
 		const refuse = 1 + pick(3);
 		let deleted = false;
-		let refused: object | undefined;
+		const refused = new Set<number>();
+		let confirmed = 0;
+		const key = Object.keys(store.local)[0];
+		// A monotonically increasing value identifies the local submission.
+		const valueOf = (row: object) => Number(Reflect.get(row, key) ?? 0);
 		vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
 			if (!url.startsWith(store.path)) return Promise.resolve(Response.json([]));
 			const id = url.split('/').pop();
@@ -252,11 +308,14 @@ it.each(schedules)('$path converges after shuffled edits, refusals, deletes, rea
 					const body = JSON.parse(String(init.body));
 					if (++edits === refuse || !row) {
 						failures++;
-						events.push(() => { refused = body; resolve(new Response(null, { status: 400 })); });
+						events.push(() => { refused.add(valueOf(body)); resolve(new Response(null, { status: 400 })); });
 					} else {
 						Object.assign(row, body, { updatedAt: seed % 2 ? revision : ++revision });
 						const receipt = Response.json(row);
-						events.push(() => resolve(receipt));
+						events.push(() => {
+							if (id === 'a') confirmed = valueOf(body);
+							resolve(receipt);
+						});
 					}
 				} else {
 					const snapshot = Response.json(server);
@@ -277,7 +336,8 @@ it.each(schedules)('$path converges after shuffled edits, refusals, deletes, rea
 			await tick();
 			for (const row of store.rows()) {
 				if (deleted && row.id === 'b') throw new Error(`seed ${seed}: deleted row returned`);
-				if (refused && Object.entries(refused).every(([key, v]) => Reflect.get(row, key) === v)) {
+				if (row.id === 'a' && valueOf(row) < confirmed) throw new Error(`seed ${seed}: confirmed edit rewound`);
+				if (refused.has(valueOf(row))) {
 					throw new Error(`seed ${seed}: refused edit returned`);
 				}
 			}

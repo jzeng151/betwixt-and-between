@@ -91,6 +91,42 @@ describe('mapPlacements.update — optimistic', () => {
 		expect(row?.data).toEqual({}); // reverted to the pre-edit row
 	});
 
+	it('does not carry a pending move into a different location while reconciling', async () => {
+		const here = placement({ id: 'p1', x: 0.1, locationId: 'here' });
+		const there = placement({ id: 'p2', locationId: 'there' });
+		const move = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn().mockReturnValueOnce(move.promise)
+			.mockResolvedValueOnce(Response.json([there])).mockResolvedValueOnce(Response.json([there]));
+		mapPlacements.applyPrefetched([here]);
+		const saving = mapPlacements.update('p1', { x: 0.2 });
+		await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledOnce(), { interval: 1 });
+		await mapPlacements.load({ locationId: 'there' });
+		const visible = get(mapPlacements);
+		move.resolve(Response.json({ ...here, x: 0.2 }));
+		await saving;
+		expect(visible).toEqual([there]);
+	});
+
+	it('keeps a confirmed move over a staged read of the same location', async () => {
+		const old = placement({ id: 'p1', x: 0.1, locationId: 'loc' });
+		const saved = { ...old, x: 0.3 };
+		const read = Promise.withResolvers<Response>();
+		const check = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValueOnce(read.promise).mockResolvedValueOnce(Response.json(saved))
+			.mockReturnValueOnce(check.promise);
+		globalThis.fetch = send;
+		mapPlacements.applyPrefetched([old]);
+		const staged = mapPlacements.prefetch({ locationId: 'loc' });
+		await mapPlacements.update('p1', { x: 0.3 });
+		read.resolve(Response.json([old]));
+		mapPlacements.applyPrefetched(await staged);
+		const visible = get(mapPlacements);
+		check.resolve(Response.json([saved]));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(visible).toEqual([saved]);
+		expect(send.mock.calls[2][0]).toBe('/api/map-placements?locationId=loc');
+	});
+
 	it('keeps the opacity from a newer move reply after a delayed refresh', async () => {
 		const old = placement({ id: 'p1', data: { style: { opacity: 0.4 } } });
 		const moved = { ...old, x: 0.2, data: { style: { opacity: 0.8 } }, updatedAt: '2026-01-01T00:00:01Z' };

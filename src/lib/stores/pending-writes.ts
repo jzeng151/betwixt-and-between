@@ -61,7 +61,16 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 		if (get(missedReads).delete(reload)) missedReads.set(get(missedReads));
 	}
 	function protect(id: string) {
+		removals.record(`edit:${id}`);
 		for (const read of reads) read.add(id);
+	}
+	function check() {
+		owed = true;
+		if (writes.size) return;
+		owed = false;
+		quiet?.resolve();
+		quiet = undefined;
+		return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
 	}
 	function begin(id?: string) {
 		const write = { id };
@@ -70,12 +79,7 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 		return (refresh = false) => {
 			if (id) protect(id);
 			writes.delete(write);
-			if (refresh) owed = true;
-			if (!owed || writes.size) return;
-			owed = false;
-			quiet?.resolve();
-			quiet = undefined;
-			return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
+			if (refresh || owed) return check();
 		};
 	}
 	async function read(fetchRows: () => Promise<T[]>) {
@@ -92,22 +96,31 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 				reads.delete(read);
 				if (read === protectedIds) break;
 			}
-			const active = new Set([...writes].map((write) => write.id));
-			const keep = get(store).filter((row) => protectedIds.has(row.id) || active.has(row.id));
-			const saved = new Map(keep.map((row) => [row.id, row]));
-			const next: T[] = [];
-			for (const row of rows) {
-				if (protectedIds.has(row.id) || active.has(row.id)) {
-					const current = saved.get(row.id);
-					if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row) : current);
-					saved.delete(row.id);
-				} else next.push(row);
-			}
-			store.set([...next, ...saved.values()]);
-			if (!protectedIds.size && !active.size) clearWarning();
+			install(rows, protectedIds);
 		} finally {
 			reads.delete(protectedIds);
 		}
+	}
+	function install(rows: T[], protectedIds: Set<string>) {
+		const active = new Set([...writes].map((write) => write.id));
+		const keep = get(store).filter((row) => protectedIds.has(row.id) || active.has(row.id));
+		const saved = new Map(keep.map((row) => [row.id, row]));
+		const next: T[] = [];
+		for (const row of rows) {
+			if (protectedIds.has(row.id) || active.has(row.id)) {
+				const current = saved.get(row.id);
+				if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row) : current);
+				saved.delete(row.id);
+			} else next.push(row);
+		}
+		store.set([...next, ...saved.values()]);
+		if (!protectedIds.size && !active.size) clearWarning();
+	}
+	function applyStaged(rows: T[], changes: ReadonlySet<string>) {
+		reset();
+		const ids = new Set([...changes].filter((id) => id.startsWith('edit:')).map((id) => id.slice(5)));
+		install(rows.filter((row) => !parents?.(row).some((id) => changes.has(`entity:${id}`))), ids);
+		if (changes.size || writes.size) void check();
 	}
 	function remove(id: string) {
 		removals.record(id);
@@ -122,7 +135,7 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 		owed = false;
 		clearWarning();
 	}
-	return { ...store, begin, read, beforeRelatedRead, protect, remove, reset, removeEntity, creating: removals.during, changed: removals.record };
+	return { ...store, begin, read, beforeRelatedRead, protect, remove, reset, removeEntity, observe: removals.during, applyStaged };
 }
 
 type Data = Record<string, unknown>;

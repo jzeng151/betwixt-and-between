@@ -105,7 +105,7 @@ function createEntityStore() {
 	/** Notes asks for a fresh list after applying its receipt. Preserve any
 	 * EntityDetail write answered while queued reads were settling. */
 	async function applyNoteMutation(mutation: { saved: Entity } | { deletedId: string }) {
-		const changed = await list.creating(async (changed) => {
+		const changed = await list.observe(async (changed) => {
 			await Promise.allSettled([loadPromise, replacementPromise, mutationRefreshPromise]);
 			return changed;
 		});
@@ -178,7 +178,7 @@ function createEntityStore() {
 
 		const finish = list.begin();
 		let siblings = false;
-		return list.creating(async (removed) => {
+		return list.observe(async (removed) => {
 			const res = await storyFetch('/api/entities', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -215,7 +215,7 @@ function createEntityStore() {
 	): Promise<Entity[]> {
 		const finish = list.begin();
 		let siblings = false;
-		return list.creating(async (removed) => {
+		return list.observe(async (removed) => {
 			const res = await storyFetch('/api/entities/batch', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -267,10 +267,7 @@ function createEntityStore() {
 		let updated: Entity | undefined;
 		try {
 			updated = await run;
-			if (updated.type === 'Note') {
-				list.changed(`edit:${id}`);
-				notesStore.invalidateEntries();
-			}
+			if (updated.type === 'Note') notesStore.invalidateEntries();
 		} finally {
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));

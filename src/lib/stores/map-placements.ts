@@ -23,16 +23,24 @@ function createPlacementsStore() {
 	let context: Filters | undefined;
 	const placements = sharedList<MapPlacement>(() => load(context), pending.refresh, (row) => [row.placeableId]);
 
-	function load(filters?: Filters): Promise<void> {
-		if (JSON.stringify(filters) !== JSON.stringify(context)) placements.reset();
+	function select(filters?: Filters) {
+		if (filters?.locationId === context?.locationId && filters?.placeableId === context?.placeableId &&
+			filters?.mapId === context?.mapId) return;
+		placements.reset();
 		context = filters;
-		return placements.read(() => prefetch(filters));
+		// Only preserve overlapping edits that belong to this map's slice.
+		placements.update((rows) => rows.filter((row) => (!filters?.locationId || filters.locationId === row.locationId)
+			&& (!filters?.mapId || filters.mapId === row.mapId) && (!filters?.placeableId || filters.placeableId === row.placeableId)));
+	}
+	function load(filters?: Filters): Promise<void> {
+		select(filters);
+		return placements.read(() => fetchRows(filters));
 	}
 
 	async function create(payload: CreatePlacementPayload): Promise<MapPlacement> {
 		const target = context;
 		const finish = placements.begin();
-		return placements.creating(async (removed) => {
+		return placements.observe(async (removed) => {
 			const res = await storyFetch('/api/map-placements', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -86,7 +94,7 @@ function createPlacementsStore() {
 	}
 
 	// Cycling buffers another map's rows until the map switch commits.
-	async function prefetch(filters?: Filters): Promise<MapPlacement[]> {
+	async function fetchRows(filters?: Filters): Promise<MapPlacement[]> {
 		const params = new URLSearchParams();
 		if (filters?.locationId) params.set('locationId', filters.locationId);
 		if (filters?.placeableId) params.set('placeableId', filters.placeableId);
@@ -96,10 +104,18 @@ function createPlacementsStore() {
 		if (!res.ok) throw new Error('Failed to load placements');
 		return (await res.json()) as MapPlacement[];
 	}
+	const staged = new WeakMap<MapPlacement[], { filters?: Filters; changes: ReadonlySet<string> }>();
+	function prefetch(filters?: Filters): Promise<MapPlacement[]> {
+		return placements.observe(async (changes) => {
+			const rows = await fetchRows(filters);
+			staged.set(rows, { filters, changes });
+			return rows;
+		});
+	}
 	function applyPrefetched(rows: MapPlacement[]): void {
-		placements.reset();
-		context = rows.length ? { locationId: rows[0].locationId ?? undefined } : {};
-		placements.set(rows.map(pending.refresh));
+		const snapshot = staged.get(rows);
+		select(snapshot ? snapshot.filters : { locationId: rows[0]?.locationId ?? undefined });
+		placements.applyStaged(rows, snapshot?.changes ?? new Set());
 	}
 
 	function reset(): void {
