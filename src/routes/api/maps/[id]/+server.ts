@@ -1,4 +1,4 @@
-import { json, error } from '@sveltejs/kit';
+import { json, error, isHttpError } from '@sveltejs/kit';
 import { worldMaps } from '$lib/server/db/schema.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -179,7 +179,15 @@ export const PATCH: RequestHandler = async (event) => {
 			startPosition = bounds.startPosition;
 			endPosition = bounds.endPosition;
 		} catch (err) {
-			error(400, (err as Error).message);
+			if (isHttpError(err)) throw err;
+			// The bounds resolver still throws plain Errors for these validation failures.
+			if (err instanceof Error && (
+				err.message === 'resolveRelationshipBounds: startActId and endActId must both be set or both be null' ||
+				/^Derived start_position [\d.]+ >= end_position [\d.]+; interval would have zero or negative extent$/.test(err.message) ||
+				/^(start|end)_scene_id [\da-f-]{36} parent [\da-f-]{36} does not match \1_act_id [\da-f-]{36}$/i.test(err.message)
+			)) error(400, err.message);
+			console.error('Could not resolve map bounds', err);
+			error(500, 'Could not save the map. Please try again.');
 		}
 
 		updates.startActId = mergedStartActId;
@@ -305,7 +313,8 @@ export const PATCH: RequestHandler = async (event) => {
 			return row;
 		});
 	} catch (err) {
-		const wrapped = err as { code?: string; cause?: { code?: string }; message?: string };
+		if (isHttpError(err)) throw err;
+		const wrapped = (err ?? {}) as { code?: string; cause?: { code?: string }; message?: string };
 		const code = wrapped.code ?? wrapped.cause?.code ?? '';
 		const msg = `${wrapped.message ?? ''} ${(wrapped.cause as { message?: string } | undefined)?.message ?? ''}`;
 		if (code === '23P01' || msg.includes('world_maps_variant_no_overlap')) {
@@ -326,7 +335,8 @@ export const PATCH: RequestHandler = async (event) => {
 				"Couldn't save the variant. The end must come after the start."
 			);
 		}
-		throw err;
+		console.error('Could not update map', err);
+		error(500, 'Could not save the map. Please try again.');
 	}
 
 	if (!updated) error(404, 'Map not found');

@@ -1,4 +1,4 @@
-import { json, error } from '@sveltejs/kit';
+import { json, error, isHttpError } from '@sveltejs/kit';
 import { worldMaps, entities } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -136,10 +136,9 @@ export const POST: RequestHandler = async (event) => {
 			};
 		});
 	} catch (err) {
-		// SvelteKit HttpError thrown from ensurePartOf surfaces .status; preserve it.
-		const status = (err as { status?: number }).status;
-		if (typeof status === 'number') throw err;
-		error(400, (err as Error).message);
+		if (isHttpError(err)) throw err;
+		console.error('Could not create map region', err);
+		error(500, 'Could not save the region. Please try again.');
 	}
 
 	return json(created, { status: 201 });
