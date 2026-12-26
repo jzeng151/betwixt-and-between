@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { and, eq, sql } from 'drizzle-orm';
 import { createTestDb, seedActs, seedRegionWithAnchorBackfill, seedTestUser, type TestDb } from '../helpers/test-db.js';
 import {
@@ -7,6 +7,7 @@ import {
 	whiteboards, windowCanvasState, worldMapLayerPrefs, worldMaps
 } from '../../src/lib/server/db/schema.js';
 import { writeInterval } from '../../src/lib/server/intervals.js';
+import * as images from '../../src/lib/server/image-upload.js';
 import { emptyDocument } from '../../src/lib/features/whiteboard/model.js';
 import { handlers } from './api-handlers.js';
 
@@ -54,11 +55,15 @@ async function seed() {
 	const [link, parent] = await db.insert(relationships).values([
 		{ storyId, fromId: hero.id, toId: ally.id, type: 'allied_with', ...dated },
 		{ storyId, fromId: port.id, toId: place.id, type: 'part_of' },
-		{ storyId, fromId: cause.id, toId: reason.id, type: 'caused_by' }
+		{ storyId, fromId: cause.id, toId: reason.id, type: 'caused_by' },
+		{ storyId, fromId: hero.id, toId: ally.id, type: 'rivals',
+			startActId: act0, endActId: act1, startPosition: 0, endPosition: 2 }
 	]).returning();
-	const [map, variant] = await db.insert(worldMaps).values([
-		{ storyId, name: 'Island', locationId: place.id },
-		{ storyId, name: 'Earlier', locationId: port.id, ...dated }
+	const [map, variant, tides] = await db.insert(worldMaps).values([
+		{ storyId, name: 'Island', locationId: place.id,
+			artLayersJsonb: [{ id: 'river', name: 'River', blendMode: 'normal', opacity: 1 }] },
+		{ storyId, name: 'Earlier', locationId: port.id, ...dated },
+		{ storyId, name: 'Tides', locationId: place.id, startActId: act0, endActId: act1, startPosition: 0, endPosition: 2 }
 	]).returning();
 	const [red, blue, unused] = await db.insert(factions).values([
 		{ storyId, name: 'Red', color: '#aa0000' }, { storyId, name: 'Blue', color: '#0000aa' },
@@ -70,6 +75,7 @@ async function seed() {
 	const [baseline] = await db.select().from(mapAnchors).where(eq(mapAnchors.worldMapId, map.id));
 	const [snapshot] = await db.insert(mapAnchors).values([
 		{ worldMapId: map.id, tPosition: 1.25, stateJsonb: baseline.stateJsonb },
+		{ worldMapId: tides.id, tPosition: sql`'-Infinity'::float8`, stateJsonb: { regions: [], artifacts: [], chains: [] } },
 		{ worldMapId: variant.id, tPosition: sql`'-Infinity'::float8`, stateJsonb: { regions: [], artifacts: [], chains: [] } }
 	]).returning();
 	const [transfer] = await db.insert(mapEvents).values({
@@ -85,7 +91,7 @@ async function seed() {
 		{ storyId, profileId, name: 'Default' }, { storyId, profileId: secondProfile, name: 'Second', isActive: 0 }
 	]);
 	await db.insert(appearancePresets).values({ storyId, presetId, name: 'Preset' });
-	return { writer, story, act0, act1, act2, first, middle, last, hero, ally, place, port, hill, cause,
+	return { writer, story, act0, act1, act2, first, middle, last, hero, ally, place, port, hill, cause, reason,
 		folder, target, note, mixed, span, left, right, dates, link, parent, map, variant, red, blue, unused,
 		region, snapshot, transfer, placement, board };
 }
@@ -96,15 +102,16 @@ type Tx = Parameters<Parameters<TestDb['transaction']>[0]>[0];
 // Read directly, not through the handlers or export. PostgreSQL JSON keeps timestamp
 // precision (including updated_at); stable ordering ignores physical row order.
 async function saved(tx: Pick<TestDb, 'execute'>, id: string) {
-	const owners = sql`select id from stories where user_id = ${id}`;
-	const ownMaps = sql`select id from world_maps where user_id in (${owners})`;
-	const ownEntities = sql`select id from entities where user_id in (${owners})`;
+	const storyIds = sql`select id from stories where user_id = ${id}`;
+	const ownMaps = sql`select id from world_maps where user_id in (${storyIds})`;
+	const ownEntities = sql`select id from entities where user_id in (${storyIds})`;
 	const tables = { entities, relationships, canvasPositions, windowCanvasState, intervals, worldMaps,
 		mapPlacements, factions, worldMapLayerPrefs, userPreferences, appearancePresets, whiteboards,
 		stories, user, session, account, mapAnchors, mapEvents, entityAliases };
 	const queries = Object.entries(tables).map(([key, table]) => {
-		let scope = sql`user_id in (${owners})`;
-		if (table === whiteboards) scope = sql`story_id in (${owners})`;
+		// The legacy user_id column stores story IDs on narrative tables.
+		let scope = sql`user_id in (${storyIds})`;
+		if (table === whiteboards) scope = sql`story_id in (${storyIds})`;
 		if (table === user) scope = sql`id = ${id}`;
 		if (table === stories || table === session || table === account) scope = sql`user_id = ${id}`;
 		if (table === mapAnchors || table === mapEvents) scope = sql`world_map_id in (${ownMaps})`;
@@ -119,12 +126,16 @@ async function saved(tx: Pick<TestDb, 'execute'>, id: string) {
 type State = Awaited<ReturnType<typeof saved>>;
 let a: Story, b: Story;
 let originalA: State, originalB: State;
+let otherIds: string[];
 beforeAll(async () => {
 	db = await createTestDb();
-	a = await seed();
 	b = await seed();
+	a = await seed();
 	originalA = await saved(db, a.writer.id);
 	originalB = await saved(db, b.writer.id);
+	otherIds = Object.values(originalB).flatMap(rows => rows.map(row => row.id))
+		.filter((id): id is string => typeof id === 'string');
+	otherIds.push(b.region.id);
 });
 afterAll(async () => { await db.$client.close(); });
 
@@ -144,13 +155,13 @@ async function isolated(test: (tx: Tx) => Promise<void>) {
 }
 
 type Call = { route: string; id?: string; body?: unknown; params?: Record<string, string>; query?: Record<string, string> };
-async function request(tx: Tx, { route, id, body, params, query }: Call) {
+async function request(tx: Tx, { route, id, body, params, query }: Call, writer = a.writer) {
 	const { handle, method } = handlers.find(h => h.name === route)!;
 	const url = new URL(`http://localhost/api/${route.split(' ')[1]}`);
 	url.search = new URLSearchParams(query).toString();
 	return handle({
 		url, request: new Request(url, { method, body: JSON.stringify(body) }),
-		params: { id, ...params }, locals: { db: tx, user: a.writer }
+		params: { id, ...params }, locals: { db: tx, user: writer }
 	} as unknown as Parameters<typeof handle>[0]);
 }
 
@@ -187,12 +198,16 @@ function removed(table: keyof State, fields: Record<string, unknown>): Check {
 	};
 }
 function edits(cases: Edit[]) {
-	it.each(cases)('%s leaves the other writer’s rows untouched', (_, build, prepare) => isolated(async tx => {
+	it.each(cases)('%s: the other writer’s rows stay unchanged', (_, build, prepare) => isolated(async tx => {
 		await prepare?.(tx);
+		const before = prepare ? await saved(tx, a.writer.id) : originalA;
 		const [call, ...checks] = build();
-		expect((await request(tx, call)).ok).toBe(true);
+		const response = await request(tx, call);
+		expect(response.ok).toBe(true);
+		const body = await response.text();
+		expect(otherIds.filter(id => body.includes(id))).toEqual([]);
 		const after = await saved(tx, a.writer.id);
-		expect(after).not.toEqual(originalA);
+		expect(after).not.toEqual(before);
 		for (const check of checks) check(after);
 	}));
 }
@@ -234,7 +249,9 @@ edits([
 	]],
 	['delete an act and its scenes', () => [
 		{ route: 'DELETE entities/[id]', id: a.act1 },
-		removed('entities', { id: a.act1 }), removed('entities', { parent_id: a.act1 })
+		removed('entities', { id: a.act1 }), removed('entities', { parent_id: a.act1 }),
+		has('worldMaps', { name: 'Tides', location_id: null, start_position: null }),
+		has('relationships', { from_id: a.hero.id, type: 'rivals', start_position: null })
 	]],
 	['delete an act with moveScenesTo', () => [
 		{ route: 'DELETE entities/[id]', id: a.act1, query: { moveScenesTo: a.act0 } },
@@ -304,7 +321,8 @@ function region() {
 edits([
 	['create a region linked to a location', () => [
 		{ route: 'POST maps/[id]/regions', id: a.map.id, body: { polygon, locationId: a.hill.id } },
-		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id })
+		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id }),
+		has('factions', { is_system: true })
 	]],
 	['change the location of a region', () => [
 		{ route: 'PATCH maps/[id]/regions/[rid]', ...region(), body: { locationId: a.hill.id } },
@@ -343,6 +361,10 @@ edits([
 	['paint map cells', () => [
 		mapEvent('paint_cells', { cells: [{ x: 1, y: 1, biome: 'forest' }] }),
 		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_cells' })
+	]],
+	['erase paint on a named layer', () => [
+		mapEvent('paint_stroke', { mode: 'erase', layerId: 'river', brushSize: 0.1, softness: 0, path: [{ x: 0.2, y: 0.4 }] }),
+		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_stroke' })
 	]],
 	['undo a map event', () => [
 		{ route: 'POST maps/[id]/events/undo', id: a.map.id },
@@ -512,5 +534,78 @@ it.each(refused)('refuses to %s without changing either account', (_, build, sta
 	const result = request(tx, build());
 	await expect(result).rejects.toMatchObject({ status });
 	if (message) await expect(result).rejects.toHaveProperty('body.message', message);
+	expect(await saved(tx, a.writer.id)).toEqual(originalA);
+}));
+
+it('stores an uploaded image only on the selected map', () => isolated(async tx => {
+	const image = { url: '/api/images/test.png', width: 800, height: 600 };
+	const upload = vi.spyOn(images, 'uploadImage').mockResolvedValue(image);
+	try {
+		const response = await request(tx, { route: 'POST maps/[id]/upload-image', id: a.map.id });
+		expect(response.ok).toBe(true);
+		has('worldMaps', { id: a.map.id, base_image_url: image.url })(await saved(tx, a.writer.id));
+	} finally {
+		upload.mockRestore();
+	}
+}));
+
+it('follows only the writer’s map causes, factions and layer settings', () => isolated(async tx => {
+	const trace = await request(tx, { route: 'GET maps/[id]/provenance', id: a.map.id,
+		query: { regionId: a.region.id, t: '2' } });
+	expect(await trace.json()).toMatchObject({ status: 'found', chain: [{ eventId: a.cause.id }, { eventId: a.reason.id }] });
+	const count = await request(tx, { route: 'GET factions/[id]/dependents', id: a.blue.id });
+	expect(await count.json()).toEqual({ dependentEventCount: 1 });
+	const layers = await request(tx, { route: 'GET world-map-layer-prefs', query: { worldMapId: a.map.id } });
+	expect(await layers.json()).toMatchObject([{ worldMapId: a.map.id, layerKey: 'grid', visible: 1 }]);
+}));
+
+it('keeps later pages of factions in the same story', () => isolated(async tx => {
+	const first = await request(tx, { route: 'GET factions', query: { limit: '1' } });
+	const { rows, next_cursor } = await first.json();
+	expect(next_cursor).toEqual(expect.any(String));
+	const rest = await request(tx, { route: 'GET factions', query: { after: next_cursor } });
+	const all = [...rows, ...(await rest.json()).rows];
+	expect(all.map(row => row.id).sort()).toEqual(originalA.factions.map(row => row.id).sort());
+}));
+
+it('replays a saved preset only within the writer’s story', () => isolated(async tx => {
+	const body = { name: 'Night', presetId: crypto.randomUUID(), appearance };
+	const post = () => request(tx, { route: 'POST preferences/presets', body });
+	const created = await post();
+	expect(created.ok).toBe(true);
+	const before = await saved(tx, a.writer.id);
+	expect(await (await post()).json()).toEqual(await created.json());
+	expect(await saved(tx, a.writer.id)).toEqual(before);
+}));
+
+it('rolls back a reorder that would overlap two ranges of the same character', () => isolated(async tx => {
+	const resize = await request(tx, { route: 'PATCH intervals/[id]', id: a.left.id, body: { endActId: a.act1 } });
+	expect(resize.ok).toBe(true);
+	const before = await saved(tx, a.writer.id);
+	await expect(request(tx, { route: 'PATCH entities/[id]', id: a.act0, body: { position: 2 } }))
+		.rejects.toMatchObject({ status: 409, body: { message: expect.stringContaining('Ally') } });
+	expect(await saved(tx, a.writer.id)).toEqual(before);
+}));
+
+it('provisions only the signed-in writer’s missing original story', () => isolated(async tx => {
+	const id = crypto.randomUUID();
+	const writer = { id, email: `${id}@example.test`, name: 'New writer' };
+	await tx.insert(user).values(writer);
+	await tx.delete(stories).where(eq(stories.id, id));
+	const response = await request(tx, { route: 'GET entities' }, writer);
+	expect(response.ok).toBe(true);
+	expect((await saved(tx, id)).stories).toMatchObject([{ id, user_id: id }]);
+	expect(await saved(tx, a.writer.id)).toEqual(originalA);
+}));
+
+it.each(['act', 'scene'])('treats a foreign %s like a missing one when dating an owned link', kind => isolated(async tx => {
+	async function refusal(id: string) {
+		const body = kind === 'act' ? { startActId: id, startSceneId: null } : { startSceneId: id };
+		const result = request(tx, { route: 'PATCH relationships/[id]', id: a.link.id, body });
+		await expect(result).rejects.toMatchObject({ status: 400 });
+		// The current error can echo the supplied ID, but no other details about the row.
+		return result.catch(err => JSON.stringify(err.body).replaceAll(id, '<id>'));
+	}
+	expect(await refusal(kind === 'act' ? b.act1 : b.first.id)).toEqual(await refusal(crypto.randomUUID()));
 	expect(await saved(tx, a.writer.id)).toEqual(originalA);
 }));
