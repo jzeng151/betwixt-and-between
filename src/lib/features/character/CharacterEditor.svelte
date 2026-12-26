@@ -153,11 +153,7 @@
     }
   });
 
-  // Cancel discards any in-flight body drafts: flipping `mode` to 'view'
-  // propagates `readOnly=true` to CharacterEditorBody, whose own
-  // readOnly-transition $effect calls syncFromEntity() to revert. The
-  // body's saveAll bails when readOnly is true, so a focus-shift blur
-  // from the Cancel button can't commit a draft just before the revert.
+  // Prevent focus moving on press; the body handles undo on activation.
   function cancelEdit() {
     confirmingDelete = false;
     deleteError = '';
@@ -324,7 +320,7 @@
         <button
           type="button"
           class="mode-cancel"
-          onmousedown={() => (mode = 'view')}
+          onmousedown={(event) => event.preventDefault()}
           onclick={cancelEdit}
         >Cancel</button>
       {/if}

@@ -95,6 +95,37 @@ test('Cancel with a blurred edit and an attached note needs neither autosave nor
 	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
 });
 
+test('Tab through character controls to Cancel restores Motivation after a blur save', async ({ page, request }) => {
+	const row = await (await request.post('/api/entities', { data: {
+		type: 'Character', name: 'Aster', data: { motivation: 'Find home' }
+	} })).json();
+	await page.goto('/app');
+	await page.getByRole('button', { name: /Aster Character/ }).click();
+	const win = page.getByRole('dialog', { name: 'Aster', exact: true });
+	const edit = win.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	const motivation = win.getByLabel('Motivation');
+	const cancel = win.getByRole('button', { name: 'Cancel', exact: true });
+	await motivation.fill('Change of heart');
+	const saved = page.waitForResponse(response => response.url().endsWith(`/api/entities/${row.id}`)
+		&& response.request().method() === 'PATCH' && response.ok()
+		&& response.request().postDataJSON().data?.motivation === 'Change of heart');
+	await page.keyboard.press('Shift+Tab');
+	await saved;
+	await expect(cancel).not.toBeFocused();
+	for (let step = 0; step < 80 && !await cancel.evaluate(el => el === document.activeElement); step++) {
+		await page.keyboard.press('Shift+Tab');
+	}
+	await expect(cancel).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(edit).toBeVisible();
+	await expect(win.getByText('Find home', { exact: true })).toBeVisible();
+	await expect.poll(async () => {
+		const rows = await (await request.get('/api/entities')).json();
+		return rows.find((e: { id: string }) => e.id === row.id)?.data.motivation;
+	}).toBe('Find home');
+});
+
 test('Close offers to keep an unfinished character, but closes an untouched draft immediately', async ({ page, request }) => {
 	const { win, name, launcher, writes } = await openDraft(page);
 	const close = win.getByRole('button', { name: 'Close', exact: true });
