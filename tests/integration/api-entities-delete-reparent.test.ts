@@ -516,6 +516,24 @@ describe('DELETE /api/entities/[id] — Act delete cascade and reparent', () => 
 		expect(saved.endPosition).toBeCloseTo(frozen.endPosition * scale, 12);
 	});
 
+	it('rolls back an insert if preserving frozen coverage would hide a third span', async () => {
+		const parentId = acts.act0;
+		const first = await scene(parentId, 'First', 0);
+		await scene(parentId, 'Second', 1);
+		const span = await writeInterval(currentDb, {
+			entityId: ellie, startActId: parentId, endActId: parentId, startSceneId: first, endSceneId: first
+		}, userId);
+		// A historical overlap: the projected end of the first frozen span
+		// would fall exactly on the other, not resolve the conflict.
+		await currentDb.insert(intervals).values([1 / 3, 2 / 9].map(endPosition => ({
+			...span, id: crypto.randomUUID(), startSceneId: null, endSceneId: null, endPosition
+		})));
+		const before = await snapshot();
+		await expect(POST(mkEvent({ body: { type: 'Scene', name: 'Append', parentId } })))
+			.rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(before);
+	});
+
 	it('allows a partial overlap on insert without moving a distinguishable free fraction', async () => {
 		const parentId = acts.act0;
 		const s = await scene(parentId, 'First', 0);
