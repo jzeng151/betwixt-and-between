@@ -15,7 +15,7 @@
 	import { onMount, tick } from 'svelte';
 	import { entities } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
-	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
+	import { refreshTimelineStores, showSavedChange } from '$lib/features/timeline/loaders.js';
 	import type { Entity } from '$lib/stores/entities.js';
 
 	interface Props {
@@ -53,6 +53,21 @@
 		onWeightPreview,
 		onWeightCommit
 	}: Props = $props();
+
+	let needsRefresh = $state(false);
+	let refreshing = $state(false);
+
+	async function refreshAfterSave() {
+		refreshing = true;
+		try {
+			await refreshTimelineStores();
+			needsRefresh = false;
+		} catch {
+			needsRefresh = true;
+		} finally {
+			refreshing = false;
+		}
+	}
 
 	// ── Break into scenes state ───────────────────────────────────────────────
 	let expandingActId: string | null = $state(null);
@@ -154,25 +169,24 @@
 	}
 
 	async function confirmDelete() {
-		if (!deletingActId) return;
+		if (!deletingActId || deletingInProgress) return;
+		const id = deletingActId;
+		const moveScenesTo = deletingSceneCount > 0 && reparentTarget !== '__delete__' ? reparentTarget : null;
+		const url = `/api/entities/${id}` + (moveScenesTo ? `?moveScenesTo=${moveScenesTo}` : '');
 		deletingInProgress = true;
 		deleteError = null;
 		try {
-			const url =
-				deletingSceneCount > 0 && reparentTarget !== '__delete__'
-					? `/api/entities/${deletingActId}?moveScenesTo=${reparentTarget}`
-					: `/api/entities/${deletingActId}`;
 			const res = await storyFetch(url, { method: 'DELETE' });
-			if (!res.ok) throw new Error(await res.text());
-			// Reload both stores; interval CASCADE happens server-side.
-			await refreshTimelineStores();
-			deletingActId = null;
-			deletingAct = null;
-		} catch (err) {
-			deleteError = (err as Error).message;
+			if (!res.ok) throw new Error();
+		} catch {
+			deleteError = 'Could not delete the act. Check the timeline and try again.';
+			return;
 		} finally {
 			deletingInProgress = false;
 		}
+		cancelDelete();
+		showSavedChange({ kind: 'delete', id, moveScenesTo });
+		await refreshAfterSave();
 	}
 
 	// ── Insert-between state ──────────────────────────────────────────────────
@@ -250,8 +264,9 @@
 		const side: 'left' | 'right' = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
 		actDropTarget = { idx, actId: acts[idx].id, side };
 	}
-	async function saveMove(kind: 'act' | 'scene', id: string, move: { position: number; parentId?: string }) {
+	async function saveMove(id: string, move: { position: number; parentId?: string }) {
 		reorderError = null;
+		const kind = move.parentId === undefined ? 'act' : 'scene';
 		let message = `Could not move the ${kind}. Check the order and try again.`;
 		try {
 			const res = await storyFetch(`/api/entities/${id}`, {
@@ -273,17 +288,19 @@
 				}
 			}
 			if (!res.ok) throw new Error(message);
-			message = `The ${kind} moved, but the timeline did not refresh. Reopen it to check the order.`;
-			await refreshTimelineStores();
 		} catch (err) {
 			reorderError = message;
 			throw err;
 		}
+		showSavedChange(move.parentId === undefined
+			? { kind: 'act', id, position: move.position }
+			: { kind: 'scene', id, parentId: move.parentId, position: move.position });
+		void refreshAfterSave();
 	}
 
 	async function moveAct(actId: string, targetPos: number) {
 		if (!acts.some((act) => act.id === actId)) return;
-		await saveMove('act', actId, { position: targetPos });
+		await saveMove(actId, { position: targetPos });
 	}
 	function moveActWithKeyboard(e: KeyboardEvent, actId: string) {
 		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
@@ -378,7 +395,7 @@
 			document.activeElement.dataset.entityId === sceneId
 			? document.activeElement
 			: null;
-		await saveMove('scene', sceneId, { parentId: targetActId, position: targetPos });
+		await saveMove(sceneId, { parentId: targetActId, position: targetPos });
 		if (focusOwner) {
 			await tick();
 			if (document.activeElement === document.body || document.activeElement === focusOwner) {
@@ -613,6 +630,13 @@
 	});
 </script>
 
+{#if needsRefresh}
+	<div class="reorder-error">
+		<div role="alert">Your change was saved, but the timeline did not refresh.</div>
+		<button type="button" onclick={refreshAfterSave} disabled={refreshing}>Refresh timeline</button>
+	</div>
+{/if}
+
 {#if reorderError}
 	<div class="reorder-error">
 		<div role="alert">{reorderError}</div>
@@ -723,6 +747,7 @@
 						class="act-delete-btn"
 						aria-label="Delete {act.name}"
 						title="Delete act"
+						disabled={deletingInProgress}
 						onclick={() => openDeleteConfirm(act)}
 					>×</button>
 				</div>
@@ -772,7 +797,7 @@
 						>{deletingInProgress ? '…' : 'Delete'}</button>
 						<button class="btn-cancel" onclick={cancelDelete} disabled={deletingInProgress}>Cancel</button>
 					</div>
-					{#if deleteError}<div class="scene-error">{deleteError}</div>{/if}
+					{#if deleteError}<div class="scene-error" role="alert">{deleteError}</div>{/if}
 				</div>
 			{:else if expandingActId === act.id}
 				<div class="scene-form">

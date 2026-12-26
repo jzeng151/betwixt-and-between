@@ -1,5 +1,5 @@
 import { writable, get } from 'svelte/store';
-import { entities } from '$lib/stores/entities.js';
+import { timelineActCount } from './loaders.js';
 
 /**
  * Global playhead — a value on the story-time axis (the same `position`
@@ -107,8 +107,7 @@ function createPlayheadStore() {
 	// The map can still paint while both timeline windows are minimized. Keep
 	// the shared time valid here, not in either window's mount lifecycle.
 	let actCount = 0;
-	entities.subscribe((entries) => {
-		const count = entries.filter((entry) => entry.type === 'Act' && entry.parentId == null).length;
+	timelineActCount.subscribe((count) => {
 		if (count === actCount) return;
 		actCount = count;
 		const t = get({ subscribe });

@@ -11,7 +11,8 @@ vi.mock('$lib/features/timeline/intervals-store.js', () => ({
 
 import { entities } from '$lib/stores/entities.js';
 import { intervals } from '$lib/features/timeline/intervals-store.js';
-import { refreshTimelineStores } from '../../src/lib/features/timeline/loaders.js';
+import { get } from 'svelte/store';
+import { refreshTimelineStores, savedChanges, showSavedChange } from '../../src/lib/features/timeline/loaders.js';
 
 describe('refreshTimelineStores', () => {
 	it('runs each load pair in parallel and serializes overlapping refreshes', async () => {
@@ -46,5 +47,24 @@ describe('refreshTimelineStores', () => {
 		resolveEntities();
 		resolveIntervals();
 		await second;
+	});
+
+	it('does not retire a later saved move when an older read finishes', async () => {
+		let finish!: () => void;
+		vi.mocked(entities.refreshAfterMutation).mockImplementationOnce(() => new Promise<void>((resolve) => {
+			finish = resolve;
+		}));
+		vi.mocked(intervals.load).mockResolvedValue(undefined);
+		showSavedChange({ kind: 'act', id: 'a', position: 1 });
+		const first = refreshTimelineStores();
+		await Promise.resolve();
+		const next = { kind: 'scene', id: 's', parentId: 'a', position: 0 } as const;
+		showSavedChange(next);
+		finish();
+		await first;
+		expect(get(savedChanges)).toEqual([next]);
+		vi.mocked(entities.refreshAfterMutation).mockResolvedValueOnce(undefined);
+		await refreshTimelineStores();
+		expect(get(savedChanges)).toEqual([]);
 	});
 });

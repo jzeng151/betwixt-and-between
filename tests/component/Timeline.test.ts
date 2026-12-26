@@ -102,3 +102,82 @@ it('steps a focused playhead by scene and leaves modified arrows alone', async (
 	await fireEvent.keyDown(line, { key: 'Home' });
 	expect(get(playhead)).toBe(0);
 });
+
+function actNames(container: HTMLElement) {
+	return [...container.querySelectorAll('.act-name')].map((node) => node.textContent);
+}
+
+it('shows the saved act order before the read finishes and retries only the read', async () => {
+	const view = await openTimeline();
+	let rejectRead!: (err: Error) => void;
+	const blocked = new Promise<Response>((_, reject) => { rejectRead = reject; });
+	const writes: string[] = [];
+	const reads = vi.fn().mockReturnValueOnce(blocked).mockResolvedValueOnce(Response.json([
+		{ ...entries[1], name: 'Return (updated)' }, entries[0], ...entries.slice(2)
+	]));
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') {
+			writes.push(url);
+			return Response.json({ ...entries[0], position: 1 });
+		}
+		return url === '/api/entities' ? reads() : Response.json(ranges);
+	}));
+	await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Setup/ }), { key: 'ArrowRight' });
+	await waitFor(() => expect(reads).toHaveBeenCalledOnce());
+	const whilePending = actNames(view.container);
+	rejectRead(new Error('Failed to fetch'));
+	const alert = await view.findByRole('alert');
+	expect(whilePending).toEqual(['Return', 'Setup']);
+	expect(actNames(view.container)).toEqual(['Return', 'Setup']);
+	expect(alert).toHaveTextContent(/saved.*refresh/i);
+	await fireEvent.click(view.getByRole('button', { name: 'Refresh timeline' }));
+	await waitFor(() => expect(view.queryByRole('alert')).toBeNull());
+	expect(actNames(view.container)).toEqual(['Return (updated)', 'Setup']);
+	expect(writes).toEqual(['/api/entities/a']);
+});
+
+it('keeps a confirmed cross-act scene move if the entity read fails', async () => {
+	const view = await openTimeline();
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') return Response.json({ ...entries[2], parentId: 'b', position: 0 });
+		if (url === '/api/entities') throw new Error('Failed to fetch');
+		return Response.json(ranges);
+	}));
+	const cell = view.getByRole('button', { name: /Select Opening/ });
+	cell.focus();
+	await fireEvent.keyDown(cell, { key: 'ArrowDown', altKey: true });
+	await view.findByRole('alert');
+	const moved = view.container.querySelector('[data-act-id="b"] .scene-name');
+	expect(moved).toHaveTextContent('Opening');
+	expect(moved?.parentElement).toHaveFocus();
+	expect(view.container.querySelector('[data-act-id="a"] .scene-name')).toHaveTextContent('Hook');
+});
+
+it.each(['/api/entities', '/api/intervals'])('shows the saved deletion and reparenting when %s fails', async (blocked) => {
+	const view = await openTimeline();
+	playhead.scrubTo(2);
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+	const remaining = [entries[1], ...entries.slice(2, 4).map((row) => ({ ...row, parentId: 'b' }))];
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'DELETE') return new Response(null, { status: 204 });
+		if (url === blocked) throw new Error('Failed to fetch');
+		return Response.json(url === '/api/entities' ? remaining : []);
+	}));
+	await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+	await waitFor(() => expect(view.container.querySelector('.delete-confirm')).toBeNull());
+	expect(actNames(view.container)).toEqual(['Return']);
+	expect(get(playhead)).toBe(1);
+	expect(view.container.querySelectorAll('[data-act-id="b"] .scene-name')).toHaveLength(2);
+	expect(await view.findByRole('alert')).toHaveTextContent(/saved.*refresh/i);
+	expect(view.getByRole('button', { name: 'Refresh timeline' })).toBeEnabled();
+});
+
+it('keeps the act and its prompt after a failed delete', async () => {
+	const view = await openTimeline();
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+	vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Failed to fetch')));
+	await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+	expect(await view.findByRole('alert')).toHaveTextContent(/could not delete/i);
+	expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
+	expect(actNames(view.container)).toEqual(['Setup', 'Return']);
+});

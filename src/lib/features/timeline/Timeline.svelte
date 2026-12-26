@@ -27,9 +27,8 @@
 	import { pendingEditMode } from '$lib/components/EntityDetail.svelte';
 	import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 	import { presenceLabel, colorFor, dataNoteSnippet } from '$lib/features/timeline/timeline-helpers.js';
+	import { timelineStructure } from './structure-store.js';
 	import {
-		getActs,
-		getScenesByActId,
 		getSceneBoundaries,
 		getSpotlightLabel,
 		stepForwardScene,
@@ -67,8 +66,8 @@
 
 	// ── Derived data ─────────────────────────────────────────────────────────
 
-	const acts = $derived(getActs($entities));
-	const scenesByActId = $derived(getScenesByActId($entities));
+	const acts = $derived($timelineStructure.acts);
+	const scenesByActId = $derived($timelineStructure.scenesByActId);
 
 	const characters = $derived($entities.filter((e) => e.type === 'Character'));
 	const events = $derived($entities.filter((e) => e.type === 'Event'));
