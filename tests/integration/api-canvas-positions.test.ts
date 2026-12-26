@@ -88,6 +88,17 @@ describe('/api/canvas-positions PUT', () => {
 		for (const row of body) expect(snapshot.tables.canvasPositions).toContainEqual(expect.objectContaining(row));
 	});
 
+	it('accepts 2,000 distinct owned cards but refuses 2,001 before writing', async () => {
+		const cards = await currentDb.insert(entities).values(Array.from({ length: 2001 }, (_, i) => ({
+			storyId: userId, type: 'Character' as const, name: `Card ${i}`
+		}))).returning({ id: entities.id });
+		const body = cards.map(({ id }, x) => ({ entityId: id, x, y: 10, width: 142, height: 42 }));
+		await expect(route.PUT(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		expect(await readJson(await route.GET(mkEvent()))).toEqual([]);
+		const saved = await route.PUT(mkEvent({ body: body.slice(1) }));
+		expect(await readJson(saved)).toHaveLength(2000);
+	});
+
 	it('rejects a mixed-owner batch without changing any card', async () => {
 		const other = await seedTestUser(currentDb);
 		const [foreign] = await currentDb.insert(entities).values({ storyId: other.id, type: 'Character', name: 'Other' }).returning();
