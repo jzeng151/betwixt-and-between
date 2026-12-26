@@ -283,3 +283,140 @@ edits([
 		{ route: 'DELETE relationships/[id]', id: a.parent.id }, removed('relationships', { id: a.parent.id })
 	]]
 ]);
+
+function placement() {
+	return { placeableId: a.ally.id, locationId: a.place.id, mapId: a.map.id, x: 0.4, y: 0.7, ...a.dates };
+}
+function mapEvent(kind: string, payloadJsonb: unknown, sourceEventId?: string): Call {
+	return { route: 'POST maps/[id]/events', id: a.map.id, body: { tPosition: 1.75, kind, payloadJsonb, sourceEventId } };
+}
+function transfer(factionId: string, causeId: string) {
+	return mapEvent('transfer_region', { region_id: a.region.id, new_faction_id: factionId }, causeId);
+}
+function move(placementId: string) {
+	return mapEvent('move_entity', { placement_id: placementId, position: { x: 0.5, y: 0.5 }, tween: 'linear' });
+}
+function region() {
+	return { id: a.map.id, params: { rid: a.region.id } };
+}
+
+edits([
+	['create a region linked to a location', () => [
+		{ route: 'POST maps/[id]/regions', id: a.map.id, body: { polygon, locationId: a.hill.id } },
+		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id })
+	]],
+	['change the location of a region', () => [
+		{ route: 'PATCH maps/[id]/regions/[rid]', ...region(), body: { locationId: a.hill.id } },
+		has('relationships', { type: 'part_of', from_id: a.hill.id, to_id: a.place.id }),
+		removed('relationships', { id: a.parent.id })
+	]],
+	['delete a linked region', () => [
+		{ route: 'DELETE maps/[id]/regions/[rid]', ...region() }, removed('relationships', { id: a.parent.id })
+	]],
+	['create a placement', () => [
+		{ route: 'POST map-placements', body: placement() },
+		has('mapPlacements', { placeable_id: a.ally.id, map_id: a.map.id, start_position: 1, end_position: 2 })
+	]],
+	['move a placement', () => [
+		{ route: 'PATCH map-placements/[id]', id: a.placement.id, body: { x: 0.8, y: 0.1 } },
+		has('mapPlacements', { id: a.placement.id, x: 0.8, y: 0.1 })
+	]],
+	['delete a placement', () => [
+		{ route: 'DELETE map-placements/[id]', id: a.placement.id }, removed('mapPlacements', { id: a.placement.id })
+	]],
+	['create a map version', () => [
+		{ route: 'POST maps', body: { name: 'Later', locationId: a.hill.id, ...a.dates } },
+		has('worldMaps', { name: 'Later', location_id: a.hill.id, start_position: 1, end_position: 2 })
+	]],
+	['change a map version', () => [
+		{ route: 'PATCH maps/[id]', id: a.variant.id, body: { name: 'Old port', ...a.dates, startSceneId: a.middle.id } },
+		has('worldMaps', { id: a.variant.id, name: 'Old port', start_scene_id: a.middle.id })
+	]],
+	['duplicate a map', () => [
+		{ route: 'POST maps/[id]/duplicate', id: a.map.id }, has('worldMaps', { name: 'Island (copy)', location_id: null })
+	]],
+	['delete a map', () => [
+		{ route: 'DELETE maps/[id]', id: a.map.id }, removed('worldMaps', { id: a.map.id }),
+		removed('mapAnchors', { world_map_id: a.map.id }), removed('mapEvents', { world_map_id: a.map.id })
+	]],
+	['paint map cells', () => [
+		mapEvent('paint_cells', { cells: [{ x: 1, y: 1, biome: 'forest' }] }),
+		has('mapEvents', { world_map_id: a.map.id, kind: 'paint_cells' })
+	]],
+	['undo a map event', () => [
+		{ route: 'POST maps/[id]/events/undo', id: a.map.id },
+		has('mapEvents', { id: a.transfer.id, undone_at: expect.any(String) })
+	]],
+	['save a map snapshot', () => [
+		{ route: 'POST maps/[id]/anchors', id: a.map.id, body: { tPosition: 2, stateJsonb: a.snapshot.stateJsonb } },
+		has('mapAnchors', { world_map_id: a.map.id, t_position: 2 })
+	]],
+	['change region ownership', () => [
+		transfer(a.red.id, a.cause.id),
+		has('mapEvents', { kind: 'transfer_region', t_position: 1.75, source_event_id: a.cause.id,
+			payload_jsonb: { region_id: a.region.id, new_faction_id: a.red.id } })
+	]],
+	['record movement on a map', () => [
+		move(a.placement.id), has('mapEvents', { kind: 'move_entity', world_map_id: a.map.id })
+	]],
+	['hide a map layer', () => [
+		{ route: 'PATCH world-map-layer-prefs', body: { worldMapId: a.map.id, layerKey: 'grid', visible: 0 } },
+		has('worldMapLayerPrefs', { world_map_id: a.map.id, layer_key: 'grid', visible: 0 })
+	]],
+	['rename a faction', () => [
+		{ route: 'PATCH factions/[id]', id: a.red.id, body: { name: 'Scarlet' } },
+		has('factions', { id: a.red.id, name: 'Scarlet' })
+	]],
+	['delete a faction', () => [
+		{ route: 'DELETE factions/[id]', id: a.unused.id }, removed('factions', { id: a.unused.id })
+	]]
+]);
+
+
+type Refusal = [string, () => Call, number, string?];
+const refused: Refusal[] = [
+	['move a scene to a foreign act', () => ({ route: 'PATCH entities/[id]', id: a.middle.id,
+		body: { parentId: b.act1, position: 1, name: 'Moved' } }), 400],
+	['move scenes on act deletion to a foreign act', () => ({ route: 'DELETE entities/[id]', id: a.act1,
+		query: { moveScenesTo: b.act0 } }), 400],
+	['replay a foreign character draft', () => ({ route: 'POST entities',
+		body: { type: 'Character', name: b.hero.name, draftId: b.hero.id } }), 409],
+	['create a region with a foreign location', () => ({ route: 'POST maps/[id]/regions', id: a.map.id,
+		body: { polygon, locationId: b.hill.id } }), 400, 'Location not found'],
+	['link a region to a foreign location', () => ({ route: 'PATCH maps/[id]/regions/[rid]', ...region(),
+		body: { locationId: b.hill.id } }), 400, 'Location not found'],
+	['record a foreign cause', () => transfer(a.red.id, b.cause.id), 400],
+	['transfer to a foreign faction', () => transfer(b.red.id, a.cause.id), 400, 'new_faction_id not found'],
+	['move a foreign placement on an owned map', () => move(b.placement.id), 400],
+	['use a foreign faction in a snapshot', () => {
+		const stateJsonb = structuredClone(a.snapshot.stateJsonb) as { regions: { faction_id: string }[] };
+		stateJsonb.regions[0].faction_id = b.red.id;
+		return { route: 'POST maps/[id]/anchors', id: a.map.id, body: { tPosition: 2, stateJsonb } };
+	}, 400],
+	['move a note into a foreign folder', () => ({ route: 'PATCH notes/entries/[id]', id: a.note.id,
+		body: { folderId: b.target.id, body: 'Changed' } }), 400],
+	['update a foreign map with invalid grid bounds', () => ({ route: 'PATCH maps/[id]', id: b.map.id,
+		body: { gridCellsX: 0 } }), 404],
+	['update a foreign link with invalid dates', () => ({ route: 'PATCH relationships/[id]', id: b.link.id,
+		body: { startActId: a.hero.id } }), 404]
+];
+
+// Check the specific refusal so a later date calculation cannot mask a missing ownership check.
+for (const field of ['startActId', 'endActId', 'startSceneId', 'endSceneId', 'placeableId', 'locationId'] as const) {
+	const foreign = () => field === 'placeableId' ? b.hero.id : field === 'locationId' ? b.place.id : b.dates[field];
+	const column = field.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`);
+	const message = `${column} does not reference an existing entity`;
+	refused.push(
+		[`create a placement with foreign ${field}`, () => ({ route: 'POST map-placements',
+			body: { ...placement(), [field]: foreign() } }), 400, message],
+		[`change a placement to foreign ${field}`, () => ({ route: 'PATCH map-placements/[id]',
+			id: a.placement.id, body: { [field]: foreign() } }), 400, message]
+	);
+}
+
+it.each(refused)('refuses to %s without changing either account', (_, build, status, message) => isolated(async tx => {
+	const result = request(tx, build());
+	await expect(result).rejects.toMatchObject({ status });
+	if (message) await expect(result).rejects.toHaveProperty('body.message', message);
+	expect(await saved(tx, a.writer.id)).toEqual(originalA);
+}));
