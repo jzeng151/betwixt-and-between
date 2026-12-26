@@ -900,9 +900,9 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		let activeProfile = PROFILE_A;
 		mockFetch((c) => {
 			if (c.method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
-			if (c.method === 'PATCH')
+			if (c.method === 'PATCH' && activeProfile !== PROFILE_A)
 				return fakeRes(409, { message: 'active profile changed; re-fetch and retry' });
-			return fakeRes(200, { ok: true });
+			return fakeRes(200, { version: 2 });
 		});
 		await hydratePreferences(); // active = PROFILE_A
 		activeProfile = PROFILE_B; // server reports a different active profile on re-hydrate
@@ -919,36 +919,41 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		expect(get(failedWrites)[0].message).toContain('another tab switched profiles');
 		failedWrites.set([]);
 		await expect(flushPendingWrites()).resolves.toBeUndefined();
+		activeProfile = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, set: { appearance: { theme: 'light' } }
+		} });
 	});
 
 	it('holds the whole pending queue on a profile-change 409', async () => {
 		let releasePatch!: () => void;
 		const gate = new Promise<void>((r) => (releasePatch = r));
 		let activeProfile = PROFILE_A;
-		__setFetchForTesting((async (_url: unknown, init: { method?: string; body?: string } | undefined) => {
-			const method = init?.method ?? 'GET';
-			const body = init?.body ? JSON.parse(init.body) : undefined;
-			calls.push({ method, body });
+		mockFetch(({ method, index }) => {
 			if (method === 'GET') return fakeRes(200, { data: {}, version: 1, profileId: activeProfile });
-			return gate.then(() => fakeRes(409, { message: 'active profile changed; re-fetch and retry' }));
-		}) as unknown as typeof fetch);
+			if (index === 1) return gate.then(() => fakeRes(409, { message: 'active profile changed; re-fetch and retry' }));
+			return fakeRes(200, { version: 2 });
+		});
 		await hydratePreferences();
-
-		__setDebounceForTesting(0);
-		applyPreferencePatch({ set: { appearance: { theme: 'light' } } }); // patch1 → flush (gated)
-		await new Promise((r) => setTimeout(r, 0));
-		await new Promise((r) => setTimeout(r, 0)); // flush now in flight
+		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+		const saving = __flushForTesting();
 		// A second edit queued while patch1 is in flight (authored against PROFILE_A).
 		applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
 		activeProfile = PROFILE_B; // the re-hydrate will report the new active profile
 
 		releasePatch(); // patch1 → 409 profile-change → pauses the whole queue
-		await new Promise((r) => setTimeout(r, 0));
+		await saving;
 		await __flushForTesting();
 		// The queued second edit was not replayed onto PROFILE_B.
 		expect(
 			calls.filter((c) => c.method === 'PATCH' && c.body?.set?.appearance?.accentColor === '#abcdef')
 		).toHaveLength(0);
+		activeProfile = PROFILE_A;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: {
+			profileId: PROFILE_A, set: { appearance: { theme: 'light', accentColor: '#abcdef' } }
+		} });
 	});
 
 	// codex PR #69: after a profile-change 409 whose rehydrate fails transiently,
