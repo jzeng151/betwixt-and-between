@@ -1,5 +1,6 @@
 import { invalidateAll } from '$app/navigation';
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
+import { windowStore } from '$lib/os/windows-store.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { flushBoards } from '$lib/features/whiteboard/store.js';
 import { flushPendingWrites } from '$lib/stores/pending-writes.js';
@@ -43,8 +44,13 @@ async function saveWorkspace(id: string) {
 	// Wait for every category even when one fails, so cancellation cannot expose
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
-	await flushPendingWrites();
-	for (const result of writes) {
+	const pending = await Promise.allSettled([flushPendingWrites()]);
+	// Only Done can create a character. Check every tab before acknowledging it,
+	// even when its draft is minimized or its last attempt failed.
+	if (get(windowStore).some(win => win.characterDraft)) {
+		throw new Error('Finish or cancel your character draft before signing out.');
+	}
+	for (const result of [...pending, ...writes]) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}

@@ -136,6 +136,22 @@ test('a browser without Web Locks can still use the workspace', async ({ page })
   await expect(settings.getByRole('button', { name: 'Sign out', exact: true })).toBeEnabled();
 });
 
+test('a rejected sign-out request closes the workspace and shows an unconfirmed sign-out at login', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+  await page.goto('/auth/login');
+  await signIn(page);
+  await page.route('**/api/auth/sign-out', route => route.fulfill({ status: 503, json: { message: 'Network unavailable' } }));
+  await page.getByTitle('Settings', { exact: true }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await settings.getByRole('button', { name: 'Account', exact: true }).click();
+  const response = page.waitForResponse('**/api/auth/sign-out');
+  await settings.getByRole('button', { name: 'Sign out', exact: true }).click();
+  expect((await response).status()).toBe(503);
+  await expect(page).toHaveURL(/\/auth\/login\?signOut=unconfirmed$/);
+  await expect(page.getByRole('alert')).toContainText('sign-out could not be confirmed');
+  await expect(page.locator('.window')).toHaveCount(0);
+});
+
 for (const interruptedBy of ['timeout', 'closing the initiating tab']) {
   test(`${interruptedBy} after revocation closes the remaining workspaces`, async ({ page, context }) => {
     await context.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));

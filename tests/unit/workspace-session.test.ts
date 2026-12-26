@@ -4,6 +4,7 @@ import { invalidateAll } from '$app/navigation';
 import { startWorkspaceSession, workspaceReady } from '$lib/workspace-session.js';
 
 vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
+vi.mock('$lib/os/windows-store.js', () => ({ windowStore: {} }));
 vi.mock('$lib/stores/notes.js', () => ({ notesStore: {} }));
 vi.mock('$lib/stores/pending-writes.js', () => ({ flushPendingWrites: vi.fn() }));
 vi.mock('$lib/os/preferences-sync.js', () => ({ flushPendingPreferences: vi.fn() }));

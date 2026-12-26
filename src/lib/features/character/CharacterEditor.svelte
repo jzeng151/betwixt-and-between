@@ -36,7 +36,11 @@
       : characters
   );
 
-  async function createCharacter() {
+  let creating = $state(false);
+  async function createCharacter(event: MouseEvent) {
+    // A fast save can finish between clicks of the same pointer gesture.
+    if (creating || event.detail > 1) return;
+    creating = true;
     createError = '';
     try {
       const created = await entities.createEntity('Character', 'New Character');
@@ -56,6 +60,8 @@
       // network or 500 from the server — user gets a brief notice and can
       // retry. Self-clears on the next attempt.
       createError = "Couldn't create character.";
+    } finally {
+      creating = false;
     }
   }
 
@@ -147,11 +153,7 @@
     }
   });
 
-  // Cancel discards any in-flight body drafts: flipping `mode` to 'view'
-  // propagates `readOnly=true` to CharacterEditorBody, whose own
-  // readOnly-transition $effect calls syncFromEntity() to revert. The
-  // body's saveAll bails when readOnly is true, so a focus-shift blur
-  // from the Cancel button can't commit a draft just before the revert.
+  // Prevent focus moving on press; the body handles undo on activation.
   function cancelEdit() {
     confirmingDelete = false;
     deleteError = '';
@@ -228,7 +230,7 @@
         {/if}
       {:else}
         <button class="select-toggle-btn" onclick={() => (selecting = true)}>Select</button>
-        <button class="create-btn" onclick={createCharacter}>+ New</button>
+        <button class="create-btn" disabled={creating} onclick={createCharacter}>+ New</button>
       {/if}
     </div>
 
@@ -318,7 +320,7 @@
         <button
           type="button"
           class="mode-cancel"
-          onmousedown={() => (mode = 'view')}
+          onmousedown={(event) => event.preventDefault()}
           onclick={cancelEdit}
         >Cancel</button>
       {/if}
