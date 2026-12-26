@@ -129,7 +129,9 @@ function confirmedRow(entities: EntityStore, id: string) {
 
 type SubmitField = (key: string, value: string, base: Promise<string>) => Promise<void>;
 
-export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: { text: string; prior: string }) => void) {
+type Receipt = { text: string; prior: string; unconfirmedBase?: string };
+
+export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: Receipt) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare };
@@ -250,6 +252,11 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
 		cancel,
+		discardForUndo() {
+			const draft = drafts.get(key);
+			if (draft?.state.kind === 'failed') onSaved?.({ text: draft.state.sent, prior: draft.base, unconfirmedBase: draft.base });
+			cancel();
+		},
 		save(retry = false) {
 			const draft = drafts.get(key);
 			if (!draft || !row() || draft.state.kind === 'conflict' || (!retry && (failed(draft) || draft.owner !== owner))) return;
@@ -262,8 +269,8 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 // this session. Only the list of fields this window can undo is local.
 export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
-	const written = new Map<string, { text: string; prior: string }>();
-	const replay = new SvelteMap<string, { text: string; prior: string }>();
+	const written = new Map<string, Receipt>();
+	const replay = new SvelteMap<string, Receipt>();
 	const row = confirmedRow(entities, id);
 	const inherited = new Set<symbol>();
 	function field(key: string) {
@@ -272,7 +279,7 @@ export function entityForm(entities: EntityStore, id: string) {
 				replay.delete(key);
 				const last = written.get(key);
 				if (!receipt) written.delete(key);
-				else written.set(key, last?.text === receipt.prior ? { text: receipt.text, prior: last.prior } : receipt);
+				else written.set(key, last?.text === receipt.prior ? { ...receipt, prior: last.prior } : receipt);
 			});
 			const draft = editor.draft;
 			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
@@ -318,12 +325,12 @@ export function entityForm(entities: EntityStore, id: string) {
 			if (!f.draft || !(f.owned || inherited.has(f.draft.edit))) return;
 			const { state, edit } = f.draft;
 			changed ||= state.kind === 'conflict';
-			f.cancel();
+			f.discardForUndo();
 			if (state.kind !== 'saving') return;
 			cancelling.add(edit);
 			await state.done.catch(() => {});
 			cancelling.delete(edit);
-			if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.cancel(); }
+			if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(); }
 		}));
 		const undo = new Map(written);
 		if (undo.size && 'refreshAfterMutation' in entities) await entities.refreshAfterMutation();
@@ -331,6 +338,9 @@ export function entityForm(entities: EntityStore, id: string) {
 		const expected: Record<string, string> = {};
 		for (const [key, receipt] of undo) {
 			if (written.get(key) !== receipt || field(key).draft) { undo.delete(key); continue; }
+			// If the last submission never landed, undo only the earlier confirmed saves.
+			if (receipt.unconfirmedBase !== undefined && (data[key] ?? '') === receipt.unconfirmedBase) receipt.text = receipt.unconfirmedBase;
+			delete receipt.unconfirmedBase;
 			const { text, prior } = receipt;
 			if ((data[key] ?? '') === prior) continue;
 			if ((data[key] ?? '') !== text) { changed = true; continue; }
@@ -352,7 +362,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		replay.clear();
 		const result = restore();
 		void trackWrite(result.catch(() => {
-			for (const [key, receipt] of written) replay.set(key, receipt);
+			for (const [key, { text, prior, unconfirmedBase }] of written) replay.set(key, { text, prior: unconfirmedBase ?? prior });
 			throw new Error(`Couldn't undo your changes to ${name}. Open the character to check.`);
 		}), restoreKey);
 		return result;
