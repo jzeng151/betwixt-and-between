@@ -8,7 +8,7 @@
 -->
 
 <script lang="ts">
-	import { finishRange, preview, saveRange, type Snapshot } from './range-edits.js';
+	import { blockGesture, cancel, collect, dragging, flush, preview, saveRange, saving, unchecked, type Snapshot } from './range-edits.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -40,7 +40,6 @@
 		pxForRange: (start: number, end: number) => number;
 		onLockAcquire: () => void;
 		onLockRelease: () => void;
-		onError: (msg: string) => void;
 		/** Click on a bar (not on a resize handle) selects the interval's
 		 *  entity for the Timeline side panel. (D2/2B-i) */
 		onSelect?: (entityId: string, intervalId: string) => void;
@@ -62,7 +61,6 @@
 		onLockAcquire,
 		onLockRelease,
 		snapshot = () => ({ acts, scenesByActId, intervals }),
-		onError,
 		onSelect
 	}: Props = $props();
 
@@ -101,6 +99,7 @@
 	function openMenu(event: MouseEvent | KeyboardEvent, id: string) {
 		if (event instanceof KeyboardEvent && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
 		event.preventDefault();
+		if (blockGesture(id)) return;
 		const bar = (event.currentTarget as HTMLElement).querySelector<SVGElement>('.bar-activate')!;
 		bar.focus();
 		const rect = bar.getBoundingClientRect();
@@ -109,17 +108,13 @@
 	}
 
 	async function deleteRange() {
-		if (!menu || !menuLabel || !window.confirm(`Delete this timeline range?\n${menuLabel}\nThe entry itself will stay.`)) return;
+		if (!menu || blockGesture(menu.id) || !menuLabel || !window.confirm(`Delete this timeline range?\n${menuLabel}\nThe entry itself will stay.`)) return;
 		const { id } = menu;
 		const index = intervals.findIndex(iv => iv.id === id);
 		if (index < 0) return;
 		const next = intervals[index + 1] ?? intervals[index - 1];
-		try {
-			await finishRange(id, snapshot);
-			if (next && document.activeElement === document.body) await focusInterval(next.id);
-		} catch {
-			onError('Could not confirm the range was deleted. Refresh the timeline to check it.');
-		}
+		await saveRange(intervals[index], snapshot, 'delete');
+		if (next && document.activeElement === document.body) await focusInterval(next.id);
 	}
 
 	// Live resize preview state; null when not resizing.
@@ -130,25 +125,13 @@
 		previewEnd: number;
 	};
 	let resizing: ResizeState | null = $state(null);
-	let keyboardLock: string | null = null;
-	const splittingIntervals = new Set<string>();
 	async function splitInterval(iv: Interval, fraction: number, origin: Element) {
-		if (splittingIntervals.size > 0 || (keyboardLock && keyboardLock !== iv.id) || resizing || translating) return;
-		splittingIntervals.add(iv.id);
-		const focusOwner = document.activeElement === origin ? origin : null;
-		try {
-			const { start, end } = preview(iv, acts);
-			const atPosition = fracToPos(posToFrac(start) + fraction * (
-				posToFrac(end) - posToFrac(start)
-			));
-			await finishRange(iv.id, snapshot, atPosition);
-			if (focusOwner && (document.activeElement === focusOwner || document.activeElement === document.body)) {
-				await focusInterval(iv.id);
-			}
-		} catch (err) {
-			onError((err as Error).message);
-		} finally {
-			splittingIntervals.delete(iv.id);
+		if (blockGesture(iv.id)) return;
+		const focused = document.activeElement === origin;
+		const left = posToFrac(iv.startPosition);
+		await saveRange(iv, snapshot, fracToPos(left + fraction * (posToFrac(iv.endPosition) - left)));
+		if (focused && (document.activeElement === origin || document.activeElement === document.body)) {
+			await focusInterval(iv.id);
 		}
 	}
 
@@ -193,26 +176,17 @@
 		iv: Interval,
 		edge: 'start' | 'end'
 	) {
-		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
-		if (
-			splittingIntervals.size > 0 || resizing || translating ||
-			(keyboardLock && keyboardLock !== iv.id)
-		) return;
+		if (e.altKey || e.ctrlKey || e.metaKey || !['ArrowLeft', 'ArrowRight', 'Enter', 'Escape'].includes(e.key)) return;
+		if (dragging.has(iv.id)) return;
 		e.preventDefault();
 		e.stopPropagation();
-		const state = preview(iv, acts);
-		const current = edge === 'start' ? state.start : state.end;
-		const stops = storyStops();
-		const next = e.key === 'ArrowLeft'
-			? [...stops].reverse().find((stop) => stop < current - 1e-9)
-			: stops.find((stop) => stop > current + 1e-9);
-		if (next == null || (edge === 'start' ? next >= state.end : next <= state.start)) return;
-		const request = saveRange(iv.id, { [edge]: next, acts, stops, step: next > current ? 1 : -1 }, snapshot);
-		if (!keyboardLock) {
-			keyboardLock = iv.id;
-			onLockAcquire();
-			void request.then(() => { keyboardLock = null; onLockRelease(); });
-		}
+		if (saving.has(iv.id)) return;
+		if (e.key === 'Escape') return cancel(iv.id);
+		if (e.key === 'Enter') return flush(iv.id);
+		const state = preview(iv);
+		const next = (e.key === 'ArrowLeft' ? previousStoryStop : nextStoryStop)(state[edge]);
+		if (next === state[edge] || (edge === 'start' ? next >= state.end : next <= state.start)) return;
+		collect(iv, { [edge]: next }, snapshot);
 	}
 
 	function previousStoryStop(position: number): number {
@@ -234,19 +208,21 @@
 	let cancelResize: (() => void) | null = null;
 	onDestroy(() => {
 		cancelResize?.();
-		if (translating) onLockRelease();
+		cancelTranslation();
+		for (const iv of intervals) void flush(iv.id);
 	});
 
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
 		if (e.button !== 0) return;
-		if ((keyboardLock && keyboardLock !== iv.id) || splittingIntervals.size > 0 || resizing || translating) return;
+		if (resizing || translating || blockGesture(iv.id)) return;
+		dragging.add(iv.id);
 		e.preventDefault();
 		e.stopPropagation();
 
 		// Capture track left offset at drag start (stable for the duration of the drag).
 		const trackLeft = rowEl?.getBoundingClientRect().left ?? 0;
 
-		const { start, end } = preview(iv, acts);
+		const { startPosition: start, endPosition: end } = iv;
 		resizing = {
 			intervalId: iv.id,
 			edge,
@@ -280,6 +256,7 @@
 			window.removeEventListener('pointerup', onUp);
 			window.removeEventListener('pointercancel', onCancel);
 			cancelResize = null;
+			dragging.delete(iv.id);
 			onLockRelease();
 		}
 
@@ -293,10 +270,10 @@
 			if (ev.pointerId !== e.pointerId) return;
 			detach();
 			if (!resizing) return;
-			const { intervalId, previewStart, previewEnd } = resizing;
+			const { previewStart, previewEnd } = resizing;
 
 			resizing = null;
-			await saveRange(intervalId, { [edge]: edge === 'start' ? previewStart : previewEnd, acts }, snapshot);
+			await saveRange(iv, snapshot, { [edge]: edge === 'start' ? previewStart : previewEnd });
 		}
 
 		window.addEventListener('pointermove', onMove);
@@ -311,11 +288,12 @@
 		   the click started on a resize or hairline-split target. */
 		if (e.button !== 0) return;
 		if ($playhead != null) return;
-		if (splittingIntervals.size > 0 || (keyboardLock && keyboardLock !== iv.id) || resizing || translating) return;
+		if (resizing || translating || blockGesture(iv.id)) return;
 		const target = e.target as HTMLElement;
 		if (target.closest('.resize-handle, .hairline-hit')) return;
+		dragging.add(iv.id);
 		e.preventDefault();
-		const { start, end } = preview(iv, acts);
+		const { startPosition: start, endPosition: end } = iv;
 		translating = {
 			intervalId: iv.id,
 			startX: e.clientX,
@@ -355,19 +333,20 @@
 		translating = { ...translating, previewStart: newStart, previewEnd: newEnd };
 	}
 
-	async function endTranslate(e: PointerEvent) {
-		(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
-		const t = translating;
-		if (!t) return;
-		onLockRelease();
-		if (!t.moved) {
-			// Not a drag — treat as click for selection.
-			translating = null;
-			onSelect?.(entity.id, t.intervalId);
-			return;
-		}
+	function cancelTranslation() {
+		if (!translating) return;
+		dragging.delete(translating.intervalId);
 		translating = null;
-		await saveRange(t.intervalId, { start: t.previewStart, end: t.previewEnd, acts }, snapshot);
+		onLockRelease();
+	}
+
+	function endTranslate(e: PointerEvent, iv: Interval) {
+		const t = translating;
+		if (t?.intervalId !== iv.id) return;
+		(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+		cancelTranslation();
+		if (!t.moved) return onSelect?.(entity.id, iv.id);
+		void saveRange(iv, snapshot, { start: t.previewStart, end: t.previewEnd });
 	}
 
 	// Force re-render when trackWidthPx changes (pxForRange closes over it).
@@ -378,7 +357,8 @@
 
 <div class="row" style:height="{layout.height}px" data-entity-id={entity.id} bind:this={rowEl}>
 	{#each intervals as iv (iv.id)}
-		{@const saved = preview(iv, acts)}
+		{@const busy = saving.has(iv.id)}
+		{@const saved = preview(iv)}
 		{@const drag = resizing?.intervalId === iv.id ? resizing : translating?.intervalId === iv.id ? translating : null}
 		{@const previewStart = drag?.previewStart ?? saved.start}
 		{@const previewEnd = drag?.previewEnd ?? saved.end}
@@ -400,6 +380,8 @@
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			class="bar-wrapper"
+			aria-busy={busy && !unchecked.has(iv.id)}
+			aria-disabled={busy}
 			class:stacked={depth > 1}
 			style:top={depth > 1 ? `${slot.lane * heightPx}px` : null}
 			style:height={depth > 1 ? `${heightPx}px` : null}
@@ -412,8 +394,9 @@
 			use:tooltip={{ text: tooltipText, maxWidth: trackWidthPx * 0.6 }}
 			onpointerdown={(e) => startTranslate(e, iv)}
 			onpointermove={moveTranslate}
-			onpointerup={endTranslate}
-			onpointercancel={() => { if (translating) onLockRelease(); translating = null; }}
+			onpointerup={(e) => endTranslate(e, iv)}
+			onpointercancel={cancelTranslation}
+			onlostpointercapture={cancelTranslation}
 		>
 			<IntervalBar
 				name={entity.name}
@@ -454,6 +437,8 @@
 			<div
 				class="resize-handle resize-handle--left"
 				role="slider"
+				aria-disabled={busy}
+				onblur={() => void flush(iv.id)}
 				aria-label="Interval start: {rangeLabel}. Use Left and Right Arrow keys to resize"
 				aria-orientation="horizontal"
 				aria-valuemin={0}
@@ -467,6 +452,8 @@
 			<div
 				class="resize-handle resize-handle--right"
 				role="slider"
+				aria-disabled={busy}
+				onblur={() => void flush(iv.id)}
 				aria-label="Interval end: {rangeLabel}. Use Left and Right Arrow keys to resize"
 				aria-orientation="horizontal"
 				aria-valuemin={Math.min(ariaEnd, nextStoryStop(ariaStart))}
@@ -504,6 +491,17 @@
 		/* Focus glow on the bar when it's being resized — matches the locked
 		   v2 mockup's `.interval.with-handles` box-shadow rule. The glow lives
 		   on the wrapper so it survives the SVG bar's clipping. */
+	}
+	.bar-wrapper[aria-busy="true"] { cursor: progress; opacity: 0.7; }
+	.bar-wrapper[aria-busy="true"]::after {
+		content: 'Saving…';
+		position: absolute;
+		inset: 50% auto auto 50%;
+		transform: translate(-50%, -50%);
+		background: var(--color-surface-2);
+		padding: 1px 4px;
+		font-size: 11px;
+		pointer-events: none;
 	}
 	.bar-wrapper.translating {
 		cursor: grabbing;

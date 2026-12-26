@@ -35,6 +35,53 @@ async function openTimeline(page: Page) {
 }
 
 test.describe('Timeline resize', () => {
+	test('five 80 ms keyboard steps make one save at 100 ms latency', async ({ page, request }) => {
+		await seedTwoActStory(request);
+		const sent: number[] = [];
+		await page.route('**/api/intervals/*', async route => {
+			sent.push(route.request().postDataJSON().startPosition);
+			const response = await route.fetch();
+			await new Promise(resolve => setTimeout(resolve, 100));
+			await route.fulfill({ response });
+		});
+		const start = (await openTimeline(page)).locator('.resize-handle--left');
+		await start.focus();
+		for (let i = 0; i < 5; i++) {
+			if (i) await page.waitForTimeout(80);
+			await page.keyboard.press('ArrowRight');
+		}
+		await expect(start).toHaveAttribute('aria-valuenow', '0.5');
+		await expect.poll(() => sent).toEqual([0.5]);
+		await expect(start).toHaveAttribute('aria-disabled', 'false');
+		expect(await (await request.get('/api/intervals')).json()).toMatchObject([{ startPosition: 0.5 }]);
+	});
+
+	test('a slow save keeps focus and ignores keys until the reply', async ({ page, request }) => {
+		await seedTwoActStory(request);
+		let release!: () => void;
+		const hold = new Promise<void>(resolve => { release = resolve; });
+		const sent: number[] = [];
+		await page.route('**/api/intervals/*', async route => {
+			sent.push(route.request().postDataJSON().endPosition);
+			const response = await route.fetch();
+			await hold;
+			await route.fulfill({ response });
+		});
+		const win = await openTimeline(page);
+		const end = win.locator('.resize-handle--right');
+		await end.press('ArrowLeft');
+		await page.keyboard.press('Enter');
+		try {
+			await expect(win.locator('.bar-wrapper')).toHaveAttribute('aria-busy', 'true');
+			await page.keyboard.press('ArrowLeft');
+			await expect(end).toHaveAttribute('aria-valuenow', '1.9');
+			await expect(end).toBeFocused();
+		} finally { release(); }
+		await expect(end).toHaveAttribute('aria-disabled', 'false');
+		await expect(end).toBeFocused();
+		expect(sent).toEqual([1.9]);
+	});
+
 	test('13 drags including boundaries and cross-act all PATCH 200', async ({ page, request }) => {
 		await seedTwoActStory(request);
 

@@ -15,7 +15,8 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
-	import { deleteWarning, rangeWarning, rulerKey } from './range-edits.js';
+	import { workspaceClosing } from '$lib/workspace-session.js';
+	import { checkAgain, deleteWarning, flushDrafts, rangeWarning, rulerKey, uncertain, unchecked } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -51,6 +52,7 @@
 		}
 	}
 	onMount(loadStructure);
+	onMount(() => workspaceClosing.subscribe(closing => { if (closing) flushDrafts(); }));
 
 	onDestroy(() => {
 		playhead.pause();
@@ -693,7 +695,6 @@
 							{pxForRange}
 							onLockAcquire={() => { interactionLockCount++; }}
 							onLockRelease={() => { interactionLockCount = Math.max(0, interactionLockCount - 1); }}
-							onError={showError}
 							onSelect={(id) => selectFromTimeline(id)}
 						/>
 					</div>
@@ -704,7 +705,12 @@
 		</div>
 
 		<!-- Error toast -->
-		{#if errorMsg}
+		{#if unchecked.size}
+			<div class="error-toast" role="alert">
+				{uncertain}
+				<button style:pointer-events="auto" onclick={() => void checkAgain()}>Check again</button>
+			</div>
+		{:else if errorMsg}
 			<div class="error-toast" role="alert">{errorMsg}</div>
 		{/if}
 

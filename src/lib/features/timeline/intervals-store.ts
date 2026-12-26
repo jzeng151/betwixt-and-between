@@ -71,22 +71,26 @@ function createIntervalStore() {
 		}).finally(() => { void finish(); });
 	}
 
-	function updateInterval(id: string, patch: UpdateIntervalInput, onMerge?: (ids: string[]) => void): Promise<Interval> {
+	function updateInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
 		const finish = list.begin(id);
-		return enqueue(id, () => patchInterval(id, patch, onMerge)).then(
+		return enqueue(id, () => patchInterval(id, patch)).then(
 			(row) => { void finish(); return row; },
 			(error) => { void finish(true); throw error; }
 		);
 	}
 
-	async function patchInterval(id: string, patch: UpdateIntervalInput, onMerge?: (ids: string[]) => void): Promise<Interval> {
+	async function patchInterval(id: string, patch: UpdateIntervalInput): Promise<Interval> {
 		const res = await storyFetch(`/api/intervals/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(patch)
 		});
 		if (!res.ok) throw new Error(await errorMessage(res), { cause: res.status });
-		const { absorbed: ids = [], ...updated }: Interval & { absorbed?: string[] } = await res.json();
+		return applyUpdate(id, await res.json());
+	}
+
+	function applyUpdate(id: string, { absorbed: ids = [], ...updated }: Interval & { absorbed?: string[] }) {
+		list.protect(id);
 		const absorbed = new Set(ids);
 		for (const sibling of absorbed) list.remove(sibling);
 		update((all) =>
@@ -94,7 +98,6 @@ function createIntervalStore() {
 				.filter((i) => !absorbed.has(i.id))
 				.map((i) => (i.id === id ? updated : i))
 		);
-		if (ids.length) onMerge?.(ids);
 		return updated;
 	}
 
@@ -134,7 +137,7 @@ function createIntervalStore() {
 		list.removeEntity(id);
 	}
 
-	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt, removeEntity };
+	return { subscribe, load, createInterval, updateInterval, applyUpdate, deleteInterval, splitIntervalAt, removeEntity };
 }
 
 export const intervals = createIntervalStore();
