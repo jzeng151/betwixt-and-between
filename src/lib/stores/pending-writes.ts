@@ -68,7 +68,9 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 			resolve();
 		}
 	}
+	let checking: Promise<void> | undefined;
 	function clearWarning() {
+		checking = undefined;
 		if (get(missedReads).delete(reload)) missedReads.set(get(missedReads));
 	}
 	function protect(id: string) {
@@ -80,7 +82,10 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 		release();
 		if (writes.size) return;
 		owed = false;
-		return reload().catch(() => missedReads.update((missed) => missed.add(reload)));
+		const request = checking = reload();
+		return request.catch(() => {
+			if (checking === request) missedReads.update((missed) => missed.add(reload));
+		});
 	}
 	function begin(id?: string) {
 		const write = { id };

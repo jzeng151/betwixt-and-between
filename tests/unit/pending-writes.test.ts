@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { sharedList, failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
+import { sharedList, missedReads, failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
 
 afterEach(() => failedWrites.set([]));
 
@@ -101,4 +101,18 @@ it('reset releases callers waiting for an overlapping write', async () => {
   expect(released).toHaveBeenCalledOnce();
   await finish();
   await waiting;
+});
+
+it.each(['success', 'reset'])('ignores a failed extra read superseded by %s', async (by) => {
+  const old = Promise.withResolvers<{ id: string }[]>();
+  const reload = (): Promise<void> => list.read(() => old.promise);
+  const list = sharedList(reload);
+  const finish = list.begin('act');
+  await list.read(async () => []);
+  const extra = finish();
+  if (by === 'reset') list.reset();
+  else await list.read(async () => [{ id: 'new' }]);
+  old.reject(new Error('stale'));
+  await extra;
+  expect(get(missedReads).has(reload)).toBe(false);
 });
