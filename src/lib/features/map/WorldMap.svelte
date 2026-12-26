@@ -36,7 +36,7 @@
 	import VariantFormModal from '$lib/features/map/VariantFormModal.svelte';
 	import RegionFormModal from '$lib/features/map/RegionFormModal.svelte';
 	import MapBreadcrumb from '$lib/features/map/MapBreadcrumb.svelte';
-	import MapToolbar from '$lib/features/map/MapToolbar.svelte';
+	import MapToolbar, { copyDetails } from '$lib/features/map/MapToolbar.svelte';
 	import PixiStage from '$lib/features/map/PixiStage.svelte';
 	import PixiBackgroundLayer from '$lib/features/map/PixiBackgroundLayer.svelte';
 	import PixiGridLayer from '$lib/features/map/PixiGridLayer.svelte';
@@ -2398,6 +2398,7 @@
 		try {
 			const clone = await worldMapStore.duplicateMap(activeMapId);
 			await switchMap(clone.id);
+			mapNotice = `Map copied. ${copyDetails}`;
 		} catch (err) {
 			console.error('Duplicate map failed:', err);
 		}

@@ -1,3 +1,6 @@
+<script module lang="ts">
+	export const copyDetails = 'Layout only: regions, base image, size and grid settings. Does not include painted terrain, ownership changes or history.';
+</script>
 <script lang="ts">
 	import { Copy, ImagePlus } from 'lucide-svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
@@ -219,8 +222,8 @@
 			class="btn-icon"
 			onclick={onDuplicate}
 			disabled={duplicating || $mapGeometrySaving.has(activeMap.id)}
-			title="Duplicate this map (clones regions; clears variant range)"
-			aria-label="Duplicate map"
+			title={`Duplicate map. ${copyDetails}`}
+			aria-label={`Duplicate map. ${copyDetails}`}
 		>
 			<Copy size={15} aria-hidden="true" />
 		</button>

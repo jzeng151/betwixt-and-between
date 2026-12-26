@@ -113,7 +113,7 @@ test('a save finishing after a map switch cannot close or overwrite the new draf
 		await saving;
 		await expect(panel.getByLabel('Columns')).toBeDisabled();
 		await expect.soft(win.locator('input[type=file]')).toBeDisabled();
-		await expect.soft(win.getByRole('button', { name: 'Duplicate map', exact: true })).toBeDisabled();
+		await expect.soft(win.getByRole('button', { name: /^Duplicate map.*layout/i })).toBeDisabled();
 		await expect.soft(win.getByTitle('Grid settings', { exact: true })).toBeDisabled();
 		await win.locator('.map-switcher').selectOption(second.id);
 		await win.locator('.map-switcher').selectOption(first.id);

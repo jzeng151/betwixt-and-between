@@ -525,3 +525,16 @@ for (const action of ['switch', 'cancel']) {
 		await expect(settings.getByRole('button', { name: 'Acknowledge failed changes' })).toHaveCount(0);
 	});
 }
+
+test('recheck duplicate labels describe the actual copy before and after', async ({ page, request }) => {
+	await clearAll(request);
+	const id = await seedMap(request, 'Island');
+	const win = await openMap(page);
+	const duplicate = win.getByRole('button', { name: /^Duplicate map/ });
+	const description = /layout.*regions.*image.*grid settings.*not.*painted terrain.*ownership changes.*history/i;
+	await expect.soft(duplicate).toHaveAccessibleName(description);
+	await expect.soft(duplicate).toHaveAttribute('title', description);
+	await duplicate.click();
+	await expect(win.getByLabel('Active map', { exact: true })).not.toHaveValue(id);
+	await expect(win.getByRole('status').filter({ hasText: description })).toBeVisible();
+});
