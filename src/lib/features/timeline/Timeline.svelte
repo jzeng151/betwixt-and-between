@@ -26,6 +26,7 @@
 	import { pendingEditMode } from '$lib/components/EntityDetail.svelte';
 	import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 	import { presenceLabel, colorFor, dataNoteSnippet } from '$lib/features/timeline/timeline-helpers.js';
+	import { withRefreshLimit } from './loaders.js';
 	import { timelineStructure } from './structure-store.js';
 	import {
 		getSceneBoundaries,
@@ -41,7 +42,7 @@
 	async function loadStructure() {
 		loadFailed = false;
 		try {
-			await entities.refreshAfterMutation();
+			await withRefreshLimit(entities.refreshAfterMutation());
 			loaded = true;
 		} catch {
 			loadFailed = true;
@@ -82,7 +83,8 @@
 		const key = ruler;
 		const previous = rangeRead?.pending;
 		if (previous && rangeRead?.ruler === key) return previous;
-		const request = previous ? previous.catch(() => {}).then(intervalsStore.load) : intervalsStore.load();
+		const read = () => withRefreshLimit(intervalsStore.load());
+		const request = previous ? previous.catch(() => {}).then(read) : read();
 		rangeRead = { ruler: key, pending: request };
 		request.then(() => {
 			if (rangeRead?.pending === request) rangeRead = { ruler: key };

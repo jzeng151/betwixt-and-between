@@ -569,3 +569,34 @@ it('checks the range anchors again if a name changes with the menu open', async 
 	await fireEvent.click(remove);
 	expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Storm · Opening act'));
 });
+
+it('times out a stalled range refresh at 30 seconds and lets a later conflict refresh its prompt', async () => {
+	const view = await openTimeline();
+	let stalled = true;
+	let release!: (response: Response) => void;
+	const read = new Promise<Response>(resolve => { release = resolve; });
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'PATCH') return Response.json({ ...entries[0], position: 1 });
+		if (options?.method === 'DELETE') return new Response('Review the changed scenes.', { status: 409 });
+		if (url === '/api/entities') return Response.json([entries[1], entries[0], ...entries.slice(2)]);
+		return stalled ? read : Response.json(ranges);
+	}));
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	try {
+		await fireEvent.keyDown(view.getByRole('slider', { name: /Reorder Setup/ }), { key: 'ArrowRight' });
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(view.getByText('Loading…')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(view.getByRole('button', { name: 'Retry ranges' })).toBeEnabled();
+		stalled = false;
+		await fireEvent.click(view.getByRole('button', { name: 'Delete Return' }));
+		await fireEvent.click(view.getByRole('button', { name: 'Delete' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(view.getByText('Review the changed scenes.')).toBeInTheDocument();
+		expect(view.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
+	} finally {
+		release(Response.json(ranges));
+		vi.useRealTimers();
+	}
+});

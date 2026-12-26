@@ -56,6 +56,16 @@ export const timelineActCount = derived([entities, savedChanges], ([$entities, c
 	return $entities.filter((entry) => entry.type === 'Act' && entry.parentId == null && !removed.has(entry.id)).length;
 });
 
+// Shared store reads cannot be cancelled here. Stop waiting so Retry and
+// later refreshes (including stale delete prompts) can start a new read.
+export function withRefreshLimit<T>(read: Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout>;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error('Timeline refresh timed out.')), 30_000);
+	});
+	return Promise.race([read, deadline]).finally(() => clearTimeout(timer));
+}
+
 let refreshTail: Promise<void> = Promise.resolve();
 
 /** Reload entities + intervals in mutation order. */
@@ -64,7 +74,7 @@ export function refreshTimelineStores(loadRanges = intervalsStore.load): Promise
 		// A replacement read can start while the status is already loading.
 		const saved = get(pending);
 		const snapshot = entities.refreshAfterMutation().then(() => retire(saved));
-		const results = await Promise.allSettled([snapshot, loadRanges()]);
+		const results = await withRefreshLimit(Promise.allSettled([snapshot, loadRanges()]));
 		const failure = results.find((result) => result.status === 'rejected');
 		if (failure?.status === 'rejected') throw failure.reason;
 	});
