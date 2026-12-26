@@ -144,8 +144,9 @@ it.each(['pending', 'saved', 'retry'])('Cancel restores the starting values afte
 	await flushPendingWrites();
 	expect(saved.motivation).toBe('Find home');
 	expect(get(entities)[0].data.motivation).toBe('Find home');
+	const edit = await ui.findByRole('button', { name: 'Edit' });
 	expect(ui.queryByRole('alert')).toBeNull();
-	await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
+	await fireEvent.click(edit);
 	expect(ui.getByLabelText('Motivation')).toHaveValue('Find home');
 });
 
