@@ -8,6 +8,7 @@
   import { roleColor, initials } from '$lib/character-roles.js';
   import { entities } from '$lib/stores/entities.js';
   import { windowStore } from '$lib/os/windows-store.js';
+  import { entityField } from '$lib/util/pending-commit.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
@@ -127,7 +128,8 @@
   const entity = $derived($entities.find((e) => e.id === entityId));
 
   let mode = $state<'view' | 'edit'>('view');
-  let saveError = $state(''); // rename failures only — body owns its own save errors
+  const titleId = $derived(entityId);
+  const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
   // Mode reset only fires when entityId actually changes (real
   // navigation), not on every parent re-render. Window.svelte's root
@@ -171,13 +173,6 @@
       deleteError = '';
       mode = 'view';
     }
-  }
-
-  async function rename(name: string) {
-    if (!entityId) return;
-    saveError = '';
-    try { await entities.updateEntity(entityId, { name }); }
-    catch { saveError = "Couldn't save."; }
   }
 
   let confirmingDelete = $state(false);
@@ -332,14 +327,23 @@
     </div>
 
     <h1 class="entity-name">
-      {#if mode === 'edit'}
-        <InlineEdit value={entity.name} onSave={rename} forceEditing />
+      {#if mode === 'edit' && title}
+        <InlineEdit value={entity.name} editor={title} forceEditing />
       {:else}
         <span>{entity.name}</span>
       {/if}
     </h1>
 
-    {#if saveError}<p class="save-error">{saveError}</p>{/if}
+    {#if title?.conflict}
+      <p class="save-error" role="alert">This name changed elsewhere. Choose which name to keep.</p>
+      <label>Saved name<input readonly value={title.conflict.saved} /></label>
+      <button type="button" onclick={title.conflict.useSaved}>Use saved name</button>
+      <button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
+    {:else if title?.failed}
+      <p class="save-error" role="alert">Couldn't save the name “{title.value}”.
+        <button type="button" onclick={() => title?.save(true)}>Retry</button>
+      </p>
+    {/if}
 
     <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
 
