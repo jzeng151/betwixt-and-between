@@ -5,6 +5,7 @@ import Timeline from '$lib/features/timeline/Timeline.svelte';
 import { timelineFilter } from '$lib/features/timeline/filter-store.js';
 import { get } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
+import { failedWrites } from '$lib/stores/pending-writes.js';
 import { isPlaying, playhead } from '$lib/features/timeline/playhead-store.js';
 
 vi.mock('$lib/components/EntityDetail.svelte', () => ({ pendingEditMode: new Set() }));
@@ -34,6 +35,8 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	vi.useRealTimers();
+	failedWrites.set([]);
 	playhead.dismiss();
 	timelineFilter.clear();
 	vi.restoreAllMocks();
@@ -223,7 +226,9 @@ it('counts affected time ranges without promising deletion when scenes can move'
 	expect(view.container.querySelector('.delete-confirm-msg')).toHaveTextContent('2 time ranges are affected.');
 });
 
-it('keeps the act and its prompt after a failed delete', async () => {
+it('keeps a failed delete until Cancel, then clears only that failed write', async () => {
+	const other = { message: 'Unsaved note', retryKey: 'note' };
+	failedWrites.set([other]);
 	const view = await openTimeline();
 	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
 	vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Failed to fetch')));
@@ -231,6 +236,9 @@ it('keeps the act and its prompt after a failed delete', async () => {
 	expect(await view.findByRole('alert')).toHaveTextContent(/could not delete/i);
 	expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
 	expect(actNames(view.container)).toEqual(['Setup', 'Return']);
+	expect(get(failedWrites)).toContainEqual(expect.objectContaining({ retryKey: 'delete-act:a' }));
+	await fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
+	expect(get(failedWrites)).toEqual([other]);
 });
 
 it('keeps the scene draft after batch rejection, then saves every name once despite a failed refresh', async () => {
@@ -301,14 +309,20 @@ it.each([
 		await entities.load({ fresh: true });
 		await waitFor(() => expect(row(id)).toHaveTextContent('New'));
 		const confirm = () => view.getByRole('button', { name: 'Delete' });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		await fireEvent.click(confirm());
+		await vi.advanceTimersByTimeAsync(0);
 		expect(deletes[0].get('expectedSceneIds')).toBe(expected);
 		expect(deletes[0].get('moveScenesTo')).toBe(target);
-		expect(await view.findByRole('alert')).toHaveTextContent(message);
-		await waitFor(() => expect(confirm()).toBeEnabled());
+		expect(view.getByRole('alert')).toHaveTextContent(message);
 		expect(view.container.querySelector('.reparent-label')).toHaveTextContent(id === 'a' ? 'Move 3 scenes' : 'Move 1 scene');
-		expect(deletes).toHaveLength(1);
+		expect(confirm()).toBeDisabled();
 		await fireEvent.click(confirm());
+		expect(deletes).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(confirm()).toBeEnabled();
+		await fireEvent.click(confirm());
+		await vi.advanceTimersByTimeAsync(0);
 		expect(deletes[1].get('expectedSceneIds')).toBe([expected, 'new'].filter(Boolean).join(','));
 		expect(deletes[1].get('moveScenesTo')).toBe(id === 'a' ? 'b' : 'a');
 	}
@@ -334,9 +348,12 @@ it('requires a successful prompt refresh after a plain-text conflict, without re
 	const retry = await view.findByRole('button', { name: 'Refresh prompt' });
 	expect(view.getByRole('alert')).toHaveTextContent('The scenes changed. Nothing was deleted.');
 	expect(confirm).toBeDisabled();
+	expect(get(failedWrites)).toEqual([]);
 	offline = false;
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 	await fireEvent.click(retry);
-	await waitFor(() => expect(confirm).toBeEnabled());
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(confirm).toBeEnabled();
 	expect(view.container.querySelector('.reparent-label')).toHaveTextContent('Move 1 scene');
 	expect(deletes).toBe(1);
 });
@@ -620,6 +637,7 @@ it('times out a stalled range refresh at 30 seconds and lets a later conflict re
 		await vi.advanceTimersByTimeAsync(0);
 		expect(view.getByText('Review the changed scenes.')).toBeInTheDocument();
 		expect(view.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(1000);
 		expect(view.getByRole('button', { name: 'Delete' })).toBeEnabled();
 	} finally {
 		release(Response.json(ranges));

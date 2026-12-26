@@ -12,7 +12,7 @@
 	import { errorMessage } from '$lib/util/api-error-message.js';
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
-	import { trackWrite } from '$lib/stores/pending-writes.js';
+	import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onMount, tick } from 'svelte';
 	import { entities } from '$lib/stores/entities.js';
@@ -171,13 +171,21 @@
 	let expectedSceneIds = $state<string[]>([]);
 	const deletingSceneCount = $derived(expectedSceneIds.length);
 	let stalePrompt = $state(false);
+	let reviewingChanges = $state(false);
+	$effect(() => {
+		if (!reviewingChanges) return;
+		// A double-click must not confirm a new set of scenes.
+		const timer = setTimeout(() => { reviewingChanges = false; }, 1000);
+		return () => clearTimeout(timer);
+	});
 
 	// Other root acts the user could move scenes into.
 	const reparentCandidates = $derived(
 		deletingActId ? acts.filter((a) => a.id !== deletingActId) : []
 	);
 
-	function openDeleteConfirm(act: Entity) {
+	function openDeleteConfirm(act: Entity, refreshed = false) {
+		reviewingChanges = refreshed;
 		stalePrompt = false;
 		expectedSceneIds = (scenesByActId.get(act.id) ?? []).map((scene) => scene.id);
 		deletingAct = act;
@@ -197,7 +205,12 @@
 		).length;
 	}
 
+	function clearDeleteFailure(id: string) {
+		failedWrites.update(errors => errors.filter(error => error.retryKey !== `delete-act:${id}`));
+	}
+
 	function cancelDelete() {
+		if (deletingActId) clearDeleteFailure(deletingActId);
 		deletingActId = null;
 		deletingAct = null;
 		deleteError = null;
@@ -216,7 +229,7 @@
 				cancelDelete();
 				return;
 			}
-			openDeleteConfirm(current);
+			openDeleteConfirm(current, true);
 			deleteError = message;
 		} catch {
 			stalePrompt = true;
@@ -265,7 +278,7 @@
 	}
 
 	async function confirmDelete(event: MouseEvent) {
-		if (!deletingActId || deletingInProgress || stalePrompt) return;
+		if (!deletingActId || deletingInProgress || stalePrompt || reviewingChanges) return;
 		const id = deletingActId;
 		const restoreFocus = document.activeElement === event.currentTarget || document.activeElement === document.body;
 		const index = acts.findIndex((act) => act.id === id);
@@ -280,6 +293,7 @@
 			});
 			if (res.status === 409) {
 				deleteError = await errorMessage(res) || 'Nothing was deleted. Review the act and try again.';
+				clearDeleteFailure(id);
 				await refreshDeletePrompt();
 				return;
 			}
@@ -914,7 +928,7 @@
 						<button
 							class="btn-danger"
 							onclick={confirmDelete}
-							disabled={deletingInProgress || stalePrompt}
+							disabled={deletingInProgress || stalePrompt || reviewingChanges}
 						>{deletingInProgress ? '…' : 'Delete'}</button>
 						<button class="btn-cancel" onclick={cancelDelete} disabled={deletingInProgress}>Cancel</button>
 					</div>
