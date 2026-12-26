@@ -33,6 +33,10 @@ type SelectableDB = {
 
 const POSITION_EPSILON = 1e-9;
 
+export function assertMapId(id: unknown): asserts id is string {
+	if (!isUuid(id)) error(400, 'This map ID is invalid. Choose a map and try again.');
+}
+
 export async function assertLocationIdIsLocation(
 	db: unknown,
 	storyId: string,

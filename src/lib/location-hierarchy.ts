@@ -45,8 +45,10 @@ export function buildHierarchyIndex(relationships: Relationship[]): HierarchyInd
  */
 export function walkAncestors(index: HierarchyIndex, locationId: string): string[] {
 	const chain: string[] = [];
+	const seen = new Set([locationId]);
 	let cursor: string | undefined = index.parentOf.get(locationId);
-	for (let i = 0; i < MAX_DEPTH && cursor; i++) {
+	for (let i = 0; i < MAX_DEPTH && cursor && !seen.has(cursor); i++) {
+		seen.add(cursor);
 		chain.unshift(cursor);
 		cursor = index.parentOf.get(cursor);
 	}

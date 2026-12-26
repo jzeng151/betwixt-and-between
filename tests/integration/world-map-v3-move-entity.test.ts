@@ -87,6 +87,14 @@ describe('move_entity validator — happy path', () => {
 		expect(ev.kind).toBe('move_entity');
 	});
 
+	it('accepts movement at the exact time of a saved snapshot', async () => {
+		await db.insert(schema.mapAnchors).values({ worldMapId, tPosition: 3, stateJsonb: { regions: [] } });
+		const event = await createMapEvent(db, userId, worldMapId, {
+			tPosition: 3, kind: 'move_entity', payloadJsonb: validPayload(placementId)
+		});
+		expect(event.kind).toBe('move_entity');
+	});
+
 	it('accepts ease_in_out tween', async () => {
 		const ev = await createMapEvent(db, userId, worldMapId, {
 			tPosition: 3,

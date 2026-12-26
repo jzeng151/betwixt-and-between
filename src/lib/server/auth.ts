@@ -113,6 +113,9 @@ export function buildAuth(db: RuntimeDb, env: AuthEnv) {
 			: undefined,
 		plugins: [
 			magicLink({
+				// OAuth states share the `verification` table and are returned to the
+				// browser. Stored in plain text, a state also passes as a magic link.
+				storeToken: 'hashed',
 				sendMagicLink: async ({ email, url }) =>
 					deliverMagicLink({ env, isTest, isDev: import.meta.env.DEV, email, url }),
 			}),

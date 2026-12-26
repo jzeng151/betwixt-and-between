@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { test, expect, type Page } from '@playwright/test';
 import postgres from 'postgres';
 import { E2E_USER_HEADERS, E2E_USER_EMAIL, PGLITE_URL } from './pglite-config.js';
@@ -7,11 +8,13 @@ test.use({ viewport: { width: 1440, height: 1000 } });
 async function signIn(page: Page) {
   const link = await page.request.post('/api/auth/sign-in/magic-link', { headers: { Origin: new URL(page.url()).origin }, data: { email: E2E_USER_EMAIL } });
   expect(link.ok(), await link.text()).toBe(true);
+  // Only a hash of the emailed token is stored, so swap in one we know.
+  const token = randomUUID();
+  const hash = createHash('sha256').update(token).digest('base64url');
   const sql = postgres(PGLITE_URL, { max: 1, prepare: false });
-  let token: string;
   try {
-    const [verification] = await sql`select identifier from verification where value::jsonb->>'email' = ${E2E_USER_EMAIL} order by created_at desc limit 1`;
-    token = verification.identifier;
+    const updated = await sql`update verification set identifier = ${hash} where id = (select id from verification where value::jsonb->>'email' = ${E2E_USER_EMAIL} order by created_at desc limit 1)`;
+    expect(updated.count).toBe(1);
   } finally { await sql.end(); }
   await page.goto(`/api/auth/magic-link/verify?token=${encodeURIComponent(token)}&callbackURL=/app`);
   await expect(page).toHaveURL(/\/app$/);

@@ -253,7 +253,7 @@ describe('auth isolation: World Map v3 endpoints', () => {
 					}
 				})
 			)
-		).rejects.toMatchObject({ status: 400, body: { message: /Polymorphic FK violation/ } });
+		).rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/choose an event/i) } });
 	});
 
 	it('rejects source_event_id pointing at another user Event', async () => {
@@ -262,8 +262,18 @@ describe('auth isolation: World Map v3 endpoints', () => {
 			.values({ storyId: userB, type: 'Event', name: 'B coronation' })
 			.returning();
 
+		const savedRows = () => Promise.all([entities, mapEvents, mapAnchors, worldMaps, factions]
+			.map(table => currentDb.select().from(table)));
+		async function postAndCheckRows(event: Parameters<typeof eventsRoute.POST>[0]) {
+			const before = await savedRows();
+			try {
+				return await eventsRoute.POST(event);
+			} finally {
+				expect(await savedRows()).toEqual(before);
+			}
+		}
 		await expect(
-			eventsRoute.POST(
+			postAndCheckRows(
 				mkEvent(userA, {
 					params: { id: aMapId },
 					body: {
@@ -274,7 +284,7 @@ describe('auth isolation: World Map v3 endpoints', () => {
 					}
 				})
 			)
-		).rejects.toMatchObject({ status: 400, body: { message: /Entity not found/ } });
+		).rejects.toMatchObject({ status: 400, body: { message: expect.stringMatching(/choose an event/i) } });
 	});
 
 	// ── Happy path for User A (sanity) ──────────────────────────────────────

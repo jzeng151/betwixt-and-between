@@ -97,8 +97,69 @@ test('right-click → Snapshot world state here creates a new anchor', async ({
 		await (await request.get(`/api/maps/${map.id}/anchors`)).json()
 	).rows;
 	expect(after.length).toBe(before.length + 1);
-	// New anchor lands at t=0 (no playhead set in this session — the
-	// snapshot handler defaults to `get(playhead) ?? 0`).
+	// With only a baseline and no playhead, the picture belongs at the story start.
 	const newAnchor = after.find((a) => !before.some((b) => b.id === a.id));
 	expect(newAnchor?.tPosition).toBe(0);
+});
+
+test('a story-start snapshot explains how to retry a duplicate, ownership change and stroke', async ({ page, request }) => {
+	await clearAll(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	const map = await (await request.post('/api/maps', { data: { name: 'Coast' } })).json();
+	const path = `/api/maps/${map.id}`;
+	const name = `Harbor ${map.id.slice(0, 6)}`;
+	const owner = await (await request.post('/api/factions', { data: { name, color: '#0000ff' } })).json();
+	try {
+		expect((await request.patch(path, { data: { baseImageUrl: 'about:blank', width: 640, height: 480 } })).ok()).toBe(true);
+		expect((await request.post(`${path}/regions`, {
+			data: { polygon: [[220, 140], [220, 340], [420, 340], [420, 140]] }
+		})).ok()).toBe(true);
+		await page.goto('/app');
+		await page.click('button[title="World Map"]');
+		const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+		await win.getByRole('button', { name: 'Maximize', exact: true }).click();
+		const canvas = win.locator('.pixi-stage canvas');
+		await expect(canvas).toBeVisible();
+		await expect(win.locator('.map-loading-overlay')).toBeHidden();
+		const box = (await canvas.boundingBox())!;
+		const post = (part: string) => page.waitForResponse((r) =>
+			r.request().method() === 'POST' && new URL(r.url()).pathname === `${path}/${part}`);
+		async function snapshot() {
+			await canvas.click({ button: 'right', position: { x: box.width * 0.8, y: box.height * 0.2 } });
+			const result = post('anchors');
+			await page.getByText('Snapshot world state here', { exact: true }).click();
+			return (await result).status();
+		}
+		expect(await snapshot()).toBe(201);
+		await expect(win.locator('.action-info')).toContainText('Snapshot saved for the story start');
+		expect(await snapshot()).toBe(409);
+		const alert = win.locator('.action-error[role="alert"]');
+		await expect(alert).toContainText('A snapshot already exists for the story start. Add an act');
+		await alert.getByRole('button').click();
+
+		await canvas.click({ button: 'right', position: { x: box.width / 2, y: box.height / 2 } });
+		const transfer = post('events');
+		await page.getByText(`Change owner → ${name}`, { exact: true }).click();
+		expect((await transfer).status()).toBe(409);
+		await expect(alert).toContainText('A snapshot already exists');
+		expect.soft(await alert.innerText()).toMatch(/Timeline.*add an act/i);
+		await alert.getByRole('button').click();
+
+		await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		await expect(win.getByTestId('freeform-brush-palette')).toBeVisible();
+		const brush = (await canvas.boundingBox())!;
+		const stroke = post('events');
+		await page.mouse.move(brush.x + brush.width * 0.3, brush.y + brush.height / 2);
+		await page.mouse.down();
+		await page.mouse.move(brush.x + brush.width / 2, brush.y + brush.height / 2, { steps: 10 });
+		await page.mouse.up();
+		expect((await stroke).status()).toBe(409);
+		const failed = win.getByRole('alert').filter({ hasText: 'Stroke failed' });
+		await expect(failed).toContainText('A snapshot already exists');
+		expect(await failed.innerText()).toMatch(/Timeline.*add an act/i);
+		expect((await (await request.get(`${path}/events`)).json()).rows).toEqual([]);
+	} finally {
+		await request.delete(`/api/factions/${owner.id}`);
+	}
 });

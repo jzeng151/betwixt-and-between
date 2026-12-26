@@ -25,6 +25,7 @@
 -->
 
 <script lang="ts">
+	import { failedWrites } from '$lib/stores/pending-writes.js';
 	import { editorEntities, getCharacterDraft } from './character-draft.js';
 	const entities = editorEntities();
 	const draft = getCharacterDraft();
@@ -109,6 +110,10 @@
 		_prevReadOnly = next;
 	});
 
+	let unconfirmed = new Set<string>();
+	const formKey = $derived(`entity:${entityId}:character-form`);
+	const formFailed = $derived($failedWrites.some((failure) => failure.retryKey === formKey));
+
 	async function saveAll() {
 		if (!entityId) return;
 		// Bail when in view mode. The wrapper Cancel button flips readOnly
@@ -137,10 +142,19 @@
 		} else {
 			delete data.icon;
 		}
+		// A second blur submits the whole outstanding form, not just the
+		// difference from the first blur's optimistic row.
+		const keys = new Set(unconfirmed);
+		for (const key of ['role', 'affiliation', 'motivation', 'notes', 'avatar', 'timelineLabel', 'color', 'icon']) {
+			if (JSON.stringify(existing[key]) !== JSON.stringify(data[key])) keys.add(key);
+		}
+		unconfirmed = keys;
 		try {
-			await entities.updateEntity(entityId, { data }, `entity:${entityId}:character-form`);
+			await entities.updateEntity(entityId, { data }, formKey, [...keys]);
 		} catch {
-			saveError = "Couldn't save.";
+			// The shared failure stays visible until retry or explicit discard.
+		} finally {
+			if (unconfirmed === keys) unconfirmed.clear();
 		}
 	}
 
@@ -186,7 +200,7 @@
 			/>
 		{/if}
 
-		{#if saveError}<p class="save-error">{saveError}</p>{/if}
+		{#if saveError || formFailed}<p class="save-error">{saveError || "Couldn't save."}</p>{/if}
 
 		{#if draft}
 			<p class="draft-hint">Choose Done to save this character and their notes. You can add relationships after saving.</p>

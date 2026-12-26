@@ -1,4 +1,4 @@
-import { json, error } from '@sveltejs/kit';
+import { json, error, isHttpError } from '@sveltejs/kit';
 import { worldMaps, mapAnchors } from '$lib/server/db/schema.js';
 import { desc, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
@@ -73,7 +73,15 @@ export const POST: RequestHandler = async (event) => {
 		startPosition = bounds.startPosition;
 		endPosition = bounds.endPosition;
 	} catch (err) {
-		error(400, (err as Error).message);
+		if (isHttpError(err)) throw err;
+		// The bounds resolver still throws plain Errors for these validation failures.
+		if (err instanceof Error && (
+			err.message === 'resolveRelationshipBounds: startActId and endActId must both be set or both be null' ||
+			/^Derived start_position [\d.]+ >= end_position [\d.]+; interval would have zero or negative extent$/.test(err.message) ||
+			/^(start|end)_scene_id [\da-f-]{36} parent [\da-f-]{36} does not match \1_act_id [\da-f-]{36}$/i.test(err.message)
+		)) error(400, err.message);
+		console.error('Could not resolve map bounds', err);
+		error(500, 'Could not save the map. Please try again.');
 	}
 
 	// Slice 1b A1 invariant: every world_maps row has at least one baseline
