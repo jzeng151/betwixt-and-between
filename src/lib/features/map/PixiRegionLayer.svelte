@@ -275,7 +275,8 @@
 			return;
 		}
 		// With the playhead off, the picture may be from later in the story.
-		const t = renderedState?.tPosition ?? 0;
+		const picture = renderedState;
+		const t = picture?.tPosition ?? 0;
 		const tPosition = Number.isFinite(t) && t > 0 ? t : 0;
 		const acts = getActs($entities);
 		const moment = snapshotMoment(tPosition, acts);
@@ -292,19 +293,14 @@
 			void mapEventsStore.enqueue(async () => { brushIdle = true; });
 			const pending = await Promise.race([flushPendingWrites(), true]).catch(() => false);
 			if (destroyed || mapId !== snapshotMapId) return;
-			if (pending || !brushIdle) {
+			if (pending || !brushIdle || dataLoading || picture !== renderedState) {
 				actionError = 'Still saving your changes. Try again in a moment.';
 				return;
 			}
-			const renderedRegionMap = new Map(renderedState?.regions.map((r) => [r.regionId, r.factionId]));
+			const renderedRegionMap = new Map(picture?.regions.map((r) => [r.regionId, r.factionId]));
 			const ownedRegionCount = [...renderedRegionMap.values()].filter((f) => f !== null).length;
-			// codex review P1 #1: post-T4 anchor schema carries polygon +
-			// locationId. Post-T6 anchor JSON is canonical for region
-			// geometry — if a snapshot becomes the earliest anchor (e.g.,
-			// snapshotted at a t-position less than any other anchor's),
-			// readBaselineRegions returns whatever the snapshot stored.
-			// Snapshots that omit polygon would erase every region's
-			// geometry. Carry the full anchor entry shape.
+			// A snapshot can become the first record of the geometry. It also
+			// replaces every event up to and including its date, so keep all art.
 			const stateJsonb = {
 				regions: regions.map((r) => ({
 					region_id: r.id,
@@ -314,18 +310,8 @@
 				})),
 				artifacts: [],
 				chains: [],
-				// codex P2: an anchor at T is the COMPLETE state at T and shadows
-				// events with t_position <= T, so a snapshot that omits cells
-				// (normalized server-side to []) would erase all terrain painted
-				// at/before this playhead from T forward. Capture the projected
-				// terrain as rendered right now.
-				cells: renderedState?.cells ?? [],
-				// WM3 Slice A: strokes obey the SAME shadowing rule as cells — an
-				// anchor at T excludes paint_stroke events with t_position <= T, so
-				// a snapshot that omits strokes (normalized server-side to []) would
-				// erase every freeform stroke painted at/before this playhead from T
-				// forward. Capture the projected strokes as rendered right now.
-				strokes: renderedState?.strokes ?? []
+				cells: picture?.cells ?? [],
+				strokes: picture?.strokes ?? []
 			};
 			// Automatic checkpoints can be replaced. Avoid a failed write for an
 			// authored snapshot, even when Postgres returned the keys in a new order.

@@ -71,11 +71,11 @@ beforeEach(() => {
 	mapAnchorsStore.applyPrefetched(region.mapId, [baseline]);
 });
 
-async function openMap(renderedState: RenderedState, props?: ReturnType<typeof windowProps>) {
+async function openMap(picture: RenderedState | ReturnType<typeof windowProps>) {
 	const viewport = Object.assign(new EventEmitter(), { addChild() {} });
 	const view = render(RegionLayer, {
-		props: props ?? {
-			regions: [region], renderedState, mapId: region.mapId,
+		props: 'mapId' in picture ? picture : {
+			regions: [region], renderedState: picture, mapId: region.mapId,
 			snapshotHistory: { anchors: get(mapAnchorsStore), events: get(mapEventsStore) }
 		},
 		context: new Map([[PIXI_STAGE_CONTEXT, { viewport, app: {} }]])
@@ -139,31 +139,27 @@ it.each([-Infinity, -Number.MAX_VALUE, -1, NaN, Infinity])('saves a snapshot at 
 	expect(view.getByRole('status').textContent).toContain('story start');
 });
 
-it('uses the last idle paint shown even when the map has later history', async () => {
+it.each([0, 1, 1.5])('saves the shown frame at %s instead of later history', async (t) => {
 	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const history = [{ ...events[0], tPosition: 0 }, ...events];
-	const { snapshot } = await openMap(projectState(0, [baseline], history, ctx));
+	if (t !== 0) playhead.scrubTo(t);
+	const history = t === 0 ? [{ ...events[0], tPosition: 0 }, ...events] : events;
+	const { view, snapshot } = await openMap(projectState(t, [baseline], history, ctx));
 	await snapshot();
-	expect(save.mock.calls[0][1]).toMatchObject({ tPosition: 0, stateJsonb: { cells: [grass], strokes: [] } });
+	expect(save.mock.calls[0][1]).toMatchObject({ tPosition: t, stateJsonb: { cells: [grass], strokes: [] } });
+	if (t === 1) expect(view.getByRole('status').textContent).toContain('Snapshot saved for the story end');
 });
 
-it('saves the active playhead frame rather than the latest art', async () => {
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	playhead.scrubTo(1.5);
-	const { snapshot } = await openMap(projectState(1.5, [baseline], events, ctx));
-	await snapshot();
-	expect(save.mock.calls[0][1]).toMatchObject({ tPosition: 1.5, stateJsonb: { cells: [grass], strokes: [] } });
-});
-
-it.each(['playhead', 'map'] as const)('keeps the original snapshot when the %s changes mid-save', async (change) => {
-	let finish!: (row: MapAnchor) => void;
-	const response = new Promise<MapAnchor>((resolve) => { finish = resolve; });
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockReturnValue(response);
+it.each(['playhead', 'map', 'double click'] as const)('keeps one snapshot and one message mid-save: %s', async (change) => {
+	const { promise: response, resolve: finish } = Promise.withResolvers<MapAnchor>();
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockReturnValueOnce(response)
+		.mockRejectedValueOnce(new Error('An anchor already exists at this t_position'));
 	const { view, snapshot } = await openMap(projectState(0.75, [baseline], events, ctx));
 	await snapshot();
 	expect(save).toHaveBeenCalledWith(region.mapId, expect.objectContaining({ tPosition: 0.75 }));
 	if (change === 'map') {
 		await view.rerender({ mapId: 'map-b', regions: [], renderedState: null });
+	} else if (change === 'double click') {
+		await snapshot();
 	} else {
 		playhead.scrubTo(0);
 		await view.rerender({ mapId: region.mapId, regions: [region], renderedState: projectState(0, [baseline], events, ctx) });
@@ -171,21 +167,10 @@ it.each(['playhead', 'map'] as const)('keeps the original snapshot when the %s c
 	finish({ ...baseline, tPosition: 0.75 });
 	await response;
 	await tick();
+	expect(save).toHaveBeenCalledTimes(1);
+	expect(view.queryByRole('alert')).toBeNull();
 	if (change === 'map') expect(view.queryByRole('status')).toBeNull();
 	else expect(view.getByRole('status').textContent).toContain('Crossing · Scene 2: Landfall');
-});
-
-it('recognizes the same picture after JSON key reordering without sending a duplicate write', async () => {
-	const saved = { ...baseline, tPosition: 2.25, stateJsonb: {
-		...baseline.stateJsonb, cells: [grass], strokes: [fillStroke()],
-		regions: [{ polygon: region.polygon, locationId: 'town', faction_id: null, region_id: region.id }]
-	} };
-	mapAnchorsStore.applyPrefetched(region.mapId, [saved]);
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const { view, snapshot } = await openMap(projectState(2.25, [saved], events, ctx));
-	await snapshot();
-	expect(save).not.toHaveBeenCalled();
-	expect(view.getByRole('status').textContent).toContain('already saved for story time 2.25');
 });
 
 it('keeps a different snapshot and points to the Timeline instead of overwriting it', async () => {
@@ -208,11 +193,14 @@ it('still saves an authored snapshot over an automatic checkpoint', async () => 
 	expect(save).toHaveBeenCalledWith(region.mapId, expect.objectContaining({ tPosition: 2.25 }));
 });
 
-it('does not claim success if another writer took that moment first', async () => {
+it.each([true, false])('explains a same-moment clash without overwriting (acts: %s)', async (hasActs) => {
+	if (!hasActs) vi.spyOn(story, 'getActs').mockReturnValue([]);
 	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error('An anchor already exists at this t_position'));
 	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
 	await snapshot();
-	expect(view.getByRole('alert').textContent).toMatch(/story time 2.25.*different moment.*Timeline/);
+	const message = view.getByRole('alert').textContent;
+	expect(message).toMatch(hasActs ? /story time 2.25.*different moment.*Timeline/ : /already exists.*add an act/i);
+	if (!hasActs) expect(message).not.toContain('Timeline');
 	expect(view.queryByRole('status')).toBeNull();
 });
 
@@ -250,98 +238,47 @@ function windowProps(mapId: MapId) {
 	};
 }
 
-function gate() {
-	let release!: () => void;
-	const wait = new Promise<void>((resolve) => { release = resolve; });
-	return { wait, release };
-}
-
-it('does not read stale history over a pending stroke or save it on retry', async () => {
-	windowStore.open('world-map', 'town');
-	playhead.scrubTo(2.25);
-	const paint = gate(), read = gate();
-	const rows: typeof maps['map-a']['events'] = [];
-	const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-		if (init?.method === 'POST') {
-			await paint.wait;
-			rows.push(maps['map-a'].events[0]);
-			return Response.json(rows[0], { status: 201 });
-		}
-		const before = Response.json(url.endsWith('events') ? { rows } : url.endsWith('anchors') ? { rows: [baseline] } : { regions: [region] });
-		await read.wait;
-		return before;
-	});
-	vi.stubGlobal('fetch', fetch);
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	mapEventsStore.applyPrefetched('map-a', []);
-	const post = mapEventsStore.create('map-a', { kind: 'paint_stroke', tPosition: 2.25, payloadJsonb: fillStroke() });
-	await tick();
-	mapAnchorsStore.applyPrefetched('map-b', maps['map-b'].anchors);
-	const props = windowProps('map-a');
-	const { view, snapshot } = await openMap(props.renderedState, props);
-	await snapshot();
-	paint.release();
-	await post;
-	read.release();
-	await view.findByRole('alert');
-	await view.rerender(windowProps('map-a'));
-	await snapshot();
-	expect(save).not.toHaveBeenCalled();
-	expect(fetch).toHaveBeenCalledTimes(1);
-});
-
-it('blocks the same map twice when blank events arrive before the new anchors', async () => {
-	windowStore.open('world-map', 'town');
-	worldMapStore.applyPrefetchedRegions('map-a', [region]);
-	mapEventsStore.applyPrefetched('map-a', maps['map-a'].events);
-	const loading = gate();
-	vi.stubGlobal('fetch', async (url: string) => {
-		if (url.endsWith('anchors')) await loading.wait;
-		return Response.json({ rows: url.endsWith('events') ? [] : maps['map-b'].anchors });
-	});
-	const anchors = mapAnchorsStore.load('map-b');
-	await mapEventsStore.load('map-b');
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const props = windowProps('map-a');
-	const { snapshot } = await openMap(props.renderedState, props);
-	await snapshot();
-	loading.release();
-	await anchors;
-	expect(save).not.toHaveBeenCalled();
-});
-
-it('leaves the second window’s geometry load alone', async () => {
-	windowStore.open('world-map', 'town');
-	const loading = gate();
-	vi.stubGlobal('fetch', async (url: string) => {
-		if (url.endsWith('map-b')) await loading.wait;
-		return Response.json({ regions: [], rows: [baseline] });
-	});
-	const geometry = worldMapStore.loadMapRegions('map-b');
-	mapAnchorsStore.applyPrefetched('map-b', maps['map-b'].anchors);
-	const props = windowProps('map-a');
-	const { snapshot, view } = await openMap(props.renderedState, props);
-	await snapshot();
-	await view.findByRole('alert');
-	loading.release();
-	expect((await geometry).status).toBe('loaded');
-});
-
-it('saves once and shows one message for two fast clicks', async () => {
-	let finish!: (row: MapAnchor) => void;
-	const response = new Promise<MapAnchor>((resolve) => { finish = resolve; });
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockReturnValueOnce(response)
-		.mockRejectedValueOnce(new Error('An anchor already exists at this t_position'));
-	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
-	await snapshot();
-	await snapshot();
-	finish(baseline);
-	await response;
-	await tick();
-	expect(save).toHaveBeenCalledTimes(1);
-	expect(view.queryByRole('alert')).toBeNull();
-	expect(view.getAllByRole('status')).toHaveLength(1);
-});
+// The old recovery could read before a stroke committed, deliver after it,
+// and then save the empty picture. A click must not issue even a GET.
+it.each(['pending stroke', 'same map twice, blank events first', 'geometry in flight'])(
+	'leaves both windows alone: %s', async (scenario) => {
+		windowStore.open('world-map', 'town');
+		playhead.scrubTo(2.25);
+		const paint = Promise.withResolvers<void>(), read = Promise.withResolvers<void>();
+		const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+			if (init?.method === 'POST') {
+				await paint.promise;
+				return Response.json(maps['map-a'].events[0], { status: 201 });
+			}
+			const rows = url.endsWith('anchors') ? (url.includes('map-b') ? maps['map-b'].anchors : [baseline]) : [];
+			if (!url.endsWith('map-b/events')) await read.promise;
+			return Response.json({ regions: [region], rows });
+		});
+		vi.stubGlobal('fetch', fetch);
+		const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+		mapEventsStore.applyPrefetched('map-a', scenario === 'pending stroke' ? [] : maps['map-a'].events);
+		const post = scenario === 'pending stroke' && mapEventsStore.create('map-a', {
+			kind: 'paint_stroke', tPosition: 2.25, payloadJsonb: fillStroke()
+		});
+		const geometry = scenario === 'geometry in flight' && worldMapStore.loadMapRegions('map-b');
+		const anchors = scenario.startsWith('same map') && mapAnchorsStore.load('map-b');
+		if (anchors) await mapEventsStore.load('map-b');
+		else mapAnchorsStore.applyPrefetched('map-b', maps['map-b'].anchors);
+		const { snapshot, view } = await openMap(windowProps('map-a'));
+		fetch.mockClear();
+		await snapshot();
+		paint.resolve();
+		await post;
+		read.resolve();
+		await anchors;
+		if (geometry) expect((await geometry).status).toBe('loaded');
+		await view.rerender(windowProps('map-a'));
+		await snapshot();
+		expect(save).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
+		expect(view.getByRole('alert').textContent).toContain('Close the other map window, then save the snapshot.');
+	}
+);
 
 it('keeps unexpected snapshot failure details in the console', async () => {
 	const error = new Error('internal database error: private text');
@@ -356,76 +293,33 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 });
 
 it.each<[string, MapAnchor['stateJsonb']]>([
-	['strokes', { regions: baseline.stateJsonb.regions, artifacts: [], chains: [], cells: [grass] }],
-	['owner and location', { regions: [{ region_id: region.id, polygon: region.polygon }] }],
-	['all optional lists', {}]
-])('recognizes a stored snapshot missing %s as already saved', async (_, stateJsonb) => {
+	['reordered JSON keys', { ...baseline.stateJsonb, cells: [grass], strokes: [fillStroke()],
+		regions: [{ polygon: region.polygon, locationId: 'town', faction_id: null, region_id: region.id }] }],
+	['missing strokes', { regions: baseline.stateJsonb.regions, artifacts: [], chains: [], cells: [grass] }],
+	['missing owner and location', { regions: [{ region_id: region.id, polygon: region.polygon }] }],
+	['missing all optional lists', {}]
+])('recognizes a stored snapshot with %s as already saved', async (_, stateJsonb) => {
 	const saved: MapAnchor = { ...baseline, tPosition: 2.25, stateJsonb };
 	mapAnchorsStore.applyPrefetched(region.mapId, [saved]);
 	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
 	const regions = saved.stateJsonb.regions?.map((r) => ({ ...region, locationId: r.locationId ?? null })) ?? [];
 	worldMapStore.applyPrefetchedRegions(region.mapId, regions);
-	const props = windowProps('map-a');
-	const { view, snapshot } = await openMap(props.renderedState, props);
+	const { view, snapshot } = await openMap(windowProps('map-a'));
 	await snapshot();
 	expect(save).not.toHaveBeenCalled();
 	expect(view.queryByRole('alert')).toBeNull();
-	expect(view.getByRole('status').textContent).toContain('already saved');
-});
-
-it('offers a possible next step for an idle clash without acts', async () => {
-	vi.spyOn(story, 'getActs').mockReturnValue([]);
-	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error('An anchor already exists at this t_position'));
-	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
-	await snapshot();
-	const message = view.getByRole('alert').textContent;
-	expect(message).not.toContain('Timeline');
-	expect(message).toMatch(/already exists.*add an act/i);
-});
-
-it('names the exact story end in the confirmation', async () => {
-	vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	playhead.scrubTo(1);
-	const { snapshot, view } = await openMap(projectState(1, [baseline], events, ctx));
-	await snapshot();
-	expect(view.getByRole('status').textContent).toContain('Snapshot saved for the story end');
-});
-
-it('counts a minimized second map', async () => {
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const other = windowStore.open('world-map', 'town');
-	windowStore.minimize(other);
-	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
-	await snapshot();
-	expect(save).not.toHaveBeenCalled();
-	expect(view.getByRole('alert').textContent).toContain('Close the other map window, then save the snapshot.');
-});
-
-it('refuses a pending story write', async () => {
-	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
-	const pending = gate();
-	const task = trackWrite(pending.wait);
-	await snapshot();
-	pending.release();
-	await task;
-	expect(save).not.toHaveBeenCalled();
-	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
+	expect(view.getByRole('status').textContent).toContain('already saved for story time 2.25');
 });
 
 it.each([
 	['map-a', 'map-b', null, true], ['map-b', 'map-a', 3, false],
-	['map-b', 'map-a', null, true], ['map-a', 'map-b', 3, false]
-] as const)('reloads only the remaining map after writes: %s then %s, playhead %s, close first %s', async (first, second, t, closeFirst) => {
+	['map-b', 'map-a', null, true], ['map-a', 'map-b', 3, false], ['map-a', 'map-a', null, false]
+] as const)('reloads once after writes: %s then %s, playhead %s, close first %s', async (first, second, t, closeFirst) => {
 	if (t !== null) playhead.scrubTo(t);
-	const other = windowStore.open('world-map', 'town');
-	const id = closeFirst ? second : first;
-	const keep = closeFirst ? other : 'world-map';
-	const close = closeFirst ? 'world-map' : other;
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal('fetch', async (url: string) => {
-		if (url === '/api/maps') return Response.json([first, second].map((id) => ({ id, name: id, locationId: null })));
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map((id) => ({ id, name: id, locationId: null })));
 		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
 		if (!url.startsWith('/api/maps/')) return Response.json([]);
 		const [, , , map, part] = url.split('/');
@@ -433,35 +327,61 @@ it.each([
 		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
 	});
 	const loads = vi.spyOn(mapEventsStore, 'load');
-	const view = render(WorldMap, { props: { windowId: keep, mapTarget: { id } } });
-	await waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
-	const save = gate();
-	const write = trackWrite(save.wait.then(() => { if (closeFirst) throw new Error('Not saved'); }));
-	windowStore.minimize(close);
+	async function open(id: MapId, windowId: string) {
+		const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
+		await waitFor(() => expect(view.container.querySelector('.map-loading-overlay')).toBeNull());
+		await waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+		return { id, windowId, view };
+	}
+	const one = await open(first, 'world-map');
+	const two = await open(second, windowStore.open('world-map', 'town'));
+	const [close, keep] = closeFirst ? [one, two] : [two, one];
+	const save = Promise.withResolvers<void>();
+	const write = trackWrite(save.promise.then(() => { if (closeFirst) throw new Error('Not saved'); }));
+	if (t === null) windowStore.minimize(close.windowId);
+	close.view.unmount();
 	await tick();
-	windowStore.close(close);
+	windowStore.close(close.windowId);
 	await tick();
-	expect(loads).toHaveBeenCalledTimes(1);
-	save.release();
+	expect(loads).toHaveBeenCalledTimes(2);
+	expect(keep.view.container.querySelector('.map-loading-overlay')).not.toBeNull();
+	save.resolve();
 	await write.catch(() => {});
-	await waitFor(() => expect(loads).toHaveBeenCalledTimes(2));
-	await waitFor(() => expect(view.container.querySelector('.map-loading-overlay')).toBeNull());
-	expect(loads).toHaveBeenLastCalledWith(id);
+	await waitFor(() => expect(keep.view.container.querySelector('.map-loading-overlay')).toBeNull());
+	expect(loads).toHaveBeenCalledTimes(3);
+	const props = windowProps(keep.id);
+	expect(props.snapshotHistory).toEqual({ anchors: maps[keep.id].anchors, events: maps[keep.id].events });
+	expect(props.regions).toEqual(maps[keep.id].regions);
+	const create = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	await (await openMap(props)).snapshot();
+	const [mapId, saved] = create.mock.calls[0];
+	expect(mapId).toBe(keep.id);
+	expect(saved.tPosition).toBe(t ?? (mapId === 'map-a' ? 2.25 : 2.75));
+	expect(saved.stateJsonb.cells).toEqual(mapId === 'map-a' ? [] : [grass]);
+	expect(saved.stateJsonb.strokes).toHaveLength(mapId === 'map-a' ? 2 : 0);
+	expect(saved.stateJsonb.regions?.map((r) => r.faction_id)).toEqual(mapId === 'map-a' ? ['blue'] : []);
 });
 
-it('refuses a snapshot between chunks of another map’s brush command', async () => {
-	const chunk = gate();
+it.each(['story write', 'brush command between chunks'])('refuses a pending %s', async (kind) => {
+	const chunk = Promise.withResolvers<void>();
 	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
-	vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => {
-		await chunk.wait;
-		return maps['map-b'].events[0];
-	} }));
+	vi.stubGlobal('fetch', async () => ({ ok: true, json: () => chunk.promise.then(() => maps['map-b'].events[0]) }));
 	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
-	const post = mapEventsStore.createCommand('map-b', [cell, cell]);
+	const task = kind === 'story write' ? trackWrite(chunk.promise) : mapEventsStore.createCommand('map-b', [cell, cell]);
 	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
 	await snapshot();
-	chunk.release();
-	await post;
+	chunk.resolve();
+	await task;
 	expect(save).not.toHaveBeenCalled();
 	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
+});
+
+it.each(['minimized window', 'missing anchors', 'foreign anchors'])('blocks a snapshot with %s', async (reason) => {
+	if (reason === 'minimized window') windowStore.minimize(windowStore.open('world-map', 'town'));
+	else mapAnchorsStore.applyPrefetched('map-a', reason === 'missing anchors' ? [] : maps['map-b'].anchors);
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	expect(save).not.toHaveBeenCalled();
+	expect(view.getByRole('alert').textContent).toContain(reason === 'minimized window' ? 'Close the other map window' : 'still loading');
 });
