@@ -29,6 +29,22 @@ it('shows a new link prompt for an expired link', () => {
 	expect(ui.getByRole('textbox', { name: 'Email' })).toBeEnabled();
 });
 
+it('focuses the confirmation with its address once, then returns to the email field', async () => {
+	page.url.search = '';
+	signIn.mockResolvedValue({ error: null });
+	const ui = render(Login, { data: { googleEnabled: false } });
+	const field = ui.getByRole('textbox', { name: 'Email' });
+	field.focus();
+	await fireEvent.input(field, { target: { value: 'reader@example.test' } });
+	await fireEvent.click(ui.getByRole('button', { name: 'Send magic link' }));
+	const heading = await ui.findByRole('heading', { name: 'Check your email' });
+	expect(heading).toHaveFocus();
+	expect(heading).toHaveAccessibleDescription(/reader@example\.test/);
+	expect(ui.getByRole('status')).toHaveAttribute('aria-live', 'off');
+	await fireEvent.click(ui.getByRole('button', { name: 'Use a different email' }));
+	expect(ui.getByRole('textbox', { name: 'Email' })).toHaveFocus();
+});
+
 it('keeps the confirmed address and blocks duplicate sends during a resend', async () => {
 	vi.useFakeTimers();
 	page.url.search = '';

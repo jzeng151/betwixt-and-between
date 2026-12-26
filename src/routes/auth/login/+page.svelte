@@ -24,6 +24,7 @@
 
 	const theme = getPublicTheme();
 	let field = $state<HTMLInputElement>();
+	let confirmation = $state<HTMLHeadingElement>();
 	let email = $state('');
 	let loading = $state(false);
 	let error = $derived(isLinkError(page.url.searchParams.get('error'))
@@ -82,6 +83,7 @@
 				resent = sent;
 				sent = true;
 				waitToSend(60, email);
+				void tick().then(() => confirmation?.focus());
 			}
 		} catch {
 			error = 'We couldn’t send the link. Try again.';
@@ -123,13 +125,14 @@
 				<p class="error" role="alert">Your workspaces were closed, but sign-out could not be confirmed. You may still be signed in. <a href="/app">Return to the workspace</a> to try again.</p>
 			{/if}
 			{#if sent}
-				<div role="status">
+				<!-- Focus announces the heading and its description; avoid a second live announcement. -->
+				<div role="status" aria-live="off">
 					<MailCheck size={36} strokeWidth={1.5} aria-hidden="true" />
-					<h1>Check your email</h1>
+					<h1 bind:this={confirmation} tabindex="-1" aria-describedby="sent-address">Check your email</h1>
 					{#if resent}
-						<p>We sent another link to <strong>{email}</strong>. Open it to sign in.</p>
+						<p id="sent-address">We sent another link to <strong>{email}</strong>. Open it to sign in.</p>
 					{:else}
-						<p>Open the link we sent to <strong>{email}</strong> to sign in to your workspace.</p>
+						<p id="sent-address">Open the link we sent to <strong>{email}</strong> to sign in to your workspace.</p>
 					{/if}
 				</div>
 				{#if warning}<p class="error" role="alert">{warning}</p>{/if}
