@@ -530,18 +530,29 @@ it('removes old range controls and their menu until the saved reorder has fresh 
 	await view.findByRole('button', { name: 'Storm · Setup' });
 });
 
-it('reloads on a scene-only reorder and waits for the new read before enabling ranges', async () => {
+it.each(['act', 'scene'])('keeps dimmed, inert bars during a pending %s reorder read', async (kind) => {
 	const view = await openTimeline();
+	await fireEvent.contextMenu(view.getByRole('button', { name: 'Storm · Setup' }));
+	await view.findByRole('menuitem', { name: /Delete range/ });
 	let release!: (value: Response) => void;
 	const read = new Promise<Response>(resolve => { release = resolve; });
 	const load = vi.fn(() => read);
-	vi.stubGlobal('fetch', vi.fn(async url => url === '/api/entities'
-		? Response.json([entries[0], entries[1], entries[3], entries[2], ...entries.slice(4)]) : load()));
+	const reordered = kind === 'act' ? [entries[1], entries[0], ...entries.slice(2)]
+		: [entries[0], entries[1], entries[3], entries[2], ...entries.slice(4)];
+	vi.stubGlobal('fetch', vi.fn(async url => url === '/api/entities' ? Response.json(reordered) : load()));
 	await entities.load({ fresh: true });
 	await waitFor(() => expect(load).toHaveBeenCalledOnce());
-	expect(view.container.querySelector('.bar-wrapper')).toBeNull();
+	const bar = view.container.querySelector('[data-interval-id="storm-1"]');
+	expect(bar).toBeVisible();
+	expect(bar?.closest('.row-wrap')).toHaveClass('row-dimmed');
+	expect(bar?.closest('.row-wrap')).toHaveProperty('inert', true);
+	expect(view.queryByRole('slider', { name: /Interval end/ })).toBeNull();
+	expect(view.queryByRole('menuitem', { name: /Delete range/ })).toBeNull();
 	release(Response.json(ranges));
-	await view.findByRole('button', { name: 'Storm · Setup' });
+	await waitFor(() => expect(view.queryByText('Loading…')).not.toBeInTheDocument());
+	const fresh = view.getByRole('button', { name: 'Storm · Setup' });
+	expect(fresh.closest('.row-wrap')).toHaveProperty('inert', false);
+	expect(fresh.closest('.row-wrap')).not.toHaveClass('row-dimmed');
 });
 
 it('names the actual start and end anchors in the range and delete question, not the ruler positions', async () => {

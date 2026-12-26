@@ -71,11 +71,12 @@
 	const acts = $derived($timelineStructure.acts);
 	const scenesByActId = $derived($timelineStructure.scenesByActId);
 
-	// Any window can replace the ruler. Remove the old controls immediately
+	// Any window can replace the ruler. Lock the old bars immediately
 	// and serialize reads so an earlier response cannot reopen them.
 	const ruler = $derived(JSON.stringify(acts.map(act => [
 		act.id, ...(scenesByActId.get(act.id) ?? []).map(scene => scene.id)
 	])));
+	let hasRanges = $state(false);
 	let rangeRead = $state.raw<{ ruler: string; pending?: Promise<void>; failed?: boolean }>();
 	const rangesReady = $derived(loaded && rangeRead?.ruler === ruler && !rangeRead.pending && !rangeRead.failed);
 
@@ -87,7 +88,9 @@
 		const request = previous ? previous.catch(() => {}).then(read) : read();
 		rangeRead = { ruler: key, pending: request };
 		request.then(() => {
-			if (rangeRead?.pending === request) rangeRead = { ruler: key };
+			if (rangeRead?.pending !== request) return;
+			hasRanges = true;
+			rangeRead = { ruler: key };
 		}, () => {
 			if (rangeRead?.pending === request) rangeRead = { ruler: key, failed: true };
 		});
@@ -626,7 +629,7 @@
 						}}>Retry ranges</button>
 					</div>
 				{:else if !rangesReady}
-					<div class="row-empty">Loading…</div>
+					<div class="row-empty" style:position={hasRanges && rowEntities.length ? 'absolute' : null}>Loading…</div>
 				{:else if rowEntities.length === 0 && acts.length > 0}
 					<div class="row-empty drop-hint">
 						{#if N > 0}
@@ -637,11 +640,14 @@
 					</div>
 				{/if}
 
-				{#each rangesReady ? rowEntities : [] as entity, idx (entity.id)}
+				<!-- Replace interactive rows to cancel unfinished drags and menus, but keep their bars visible. -->
+				{#each hasRanges && !rangeRead?.failed ? rowEntities : [] as entity, idx (rangesReady ? entity.id : `locked:${entity.id}`)}
 					<div
 						class="row-wrap"
-						class:row-dimmed={$timelineFilter.entityId !== null
-							&& $timelineFilter.entityId !== entity.id}
+						inert={!rangesReady}
+						aria-hidden={!rangesReady}
+						class:row-dimmed={!rangesReady || ($timelineFilter.entityId !== null
+							&& $timelineFilter.entityId !== entity.id)}
 					>
 						<IntervalRow
 							{entity}
