@@ -14,6 +14,7 @@ test('creates multiple boards, groups and moves ideas, undoes changes, and reope
   if (!(await app.getByRole('textbox', { name: 'New board name' }).isVisible())) await app.getByRole('button', { name: 'New board', exact: true }).click();
   await app.getByRole('textbox', { name: 'New board name' }).fill('Mystery clues');
   await app.getByRole('button', { name: 'Create board', exact: true }).click();
+  await expect(app.getByRole('textbox', { name: 'Board name', exact: true })).toHaveValue('Mystery clues');
   const canvas = app.getByRole('application', { name: 'Whiteboard canvas' });
   await expect(canvas).toBeVisible();
   const box = (await canvas.boundingBox())!;
