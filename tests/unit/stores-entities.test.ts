@@ -343,6 +343,49 @@ describe('entities.updateEntity', () => {
 		await entities.load();
 	});
 
+	it.each([true, false])('publishes an isolated confirmed title behind queued renames (accepted: %s)', async (accepted) => {
+		const initial = get(entities)[0];
+		const elsewhere = { ...initial, name: 'Elsewhere' };
+		const first = Promise.withResolvers<Response>();
+		const second = Promise.withResolvers<Response>();
+		const saved = { ...initial, name: 'First' };
+		const final = accepted ? { ...initial, name: 'Second' } : saved;
+		globalThis.fetch = vi.fn().mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(makeResponse([elsewhere])).mockReturnValueOnce(second.promise)
+			.mockResolvedValueOnce(makeResponse([final])).mockResolvedValue(makeResponse([]));
+		const seen: (string | undefined)[] = [];
+		const unsubscribe = entities.subscribe(() => seen.push(entities.confirmed('e1')?.name));
+		try {
+			const rename = entities.updateEntity('e1', { name: 'First' });
+			const queued = entities.updateEntity('e1', { name: 'Second' });
+			await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce(), { interval: 1 });
+			expect(entities.confirmed('e1')).toEqual(initial);
+			await entities.load();
+			expect(get(entities)[0].name).toBe('Second');
+			expect(seen.at(-1)).toBe('Elsewhere');
+			const copy = entities.confirmed('e1')!;
+			expect(copy).toEqual(elsewhere);
+			copy.data.age = 99;
+			expect(entities.confirmed('e1')?.data.age).toBe(10);
+			first.resolve(makeResponse(saved));
+			await rename;
+			expect(get(entities)[0].name).toBe('Second');
+			expect(entities.confirmed('e1')).toEqual(saved);
+			second.resolve(accepted ? makeResponse(final) : makeResponse('refused', false, 503));
+			if (accepted) await queued;
+			else await expect(queued).rejects.toThrow('refused');
+			await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('ready'), { interval: 1 });
+			expect(entities.confirmed('e1')).toEqual(final);
+			entities.confirmed('e1')!.data.age = 88;
+			expect(get(entities)[0].data.age).toBe(10);
+			await entities.deleteEntity('e1');
+			expect(entities.confirmed('e1')).toBeUndefined();
+			expect(seen.at(-1)).toBeUndefined();
+		} finally {
+			unsubscribe();
+		}
+	});
+
 	it('waits for a queued field save before leaving, including its response body', async () => {
 		const first = Promise.withResolvers<Response>();
 		const reading = Promise.withResolvers<void>();
