@@ -736,7 +736,7 @@ describe('EntityDetail — Cancel button in edit mode', () => {
 		expect(queryByText('Cancel')).toBeNull();
 		await fireEvent.click(getByText('Edit'));
 		await tick();
-		expect(getByText('Cancel')).toBeInTheDocument();
+		expect(getByText('Cancel')).toBeVisible();
 	});
 
 	it('clicking Cancel reverts a typed-but-not-saved field and exits to view mode', async () => {
