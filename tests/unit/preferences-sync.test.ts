@@ -363,6 +363,27 @@ describe('T4 first-login reconcile (codex)', () => {
 describe('T4 user-scoped cache (codex P1)', () => {
 	const OWNER_KEY = 'btw:preferences:owner';
 
+	it.each(['same writer', 'anonymous', 'legacy', 'another writer'])('checks the browser owner again before writing: %s', async (scenario) => {
+		const key = 'btw:preferences';
+		const storage = memStorage();
+		__setStorageForTesting(storage);
+		mockFetch(() => scenario === 'anonymous' ? fakeRes(401, {}) : fakeRes(200, { userId: 'A', version: 1, data: {} }));
+		await hydratePreferences();
+		if (scenario === 'legacy') storage.removeItem(OWNER_KEY);
+		if (scenario === 'another writer') storage.setItem(OWNER_KEY, 'B');
+		const previous = JSON.stringify({ schemaVersion: 5, editor: { linkPreviewEnabled: true } });
+		storage.setItem(key, previous);
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(get(preferences).editor.linkPreviewEnabled).toBe(false);
+		if (scenario === 'another writer') {
+			expect(storage.getItem(key)).toBe(previous);
+			expect(storage.getItem(OWNER_KEY)).toBe('B');
+		} else {
+			expect(JSON.parse(storage.getItem(key)).editor.linkPreviewEnabled).toBe(false);
+			expect(storage.getItem(OWNER_KEY)).toBe(scenario === 'anonymous' ? null : 'A');
+		}
+	});
+
 	it('does NOT import a different user\'s cached prefs into a fresh row', async () => {
 		// Browser cache is owned by user A; user B now signs in with a fresh row.
 		__setStorageForTesting(memStorage({ [OWNER_KEY]: 'user-A' }));

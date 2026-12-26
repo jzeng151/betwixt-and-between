@@ -14,7 +14,7 @@ import Window from '$lib/os/Window.svelte';
 import Settings from '$lib/components/apps/Settings.svelte';
 import { windowStore } from '$lib/os/windows-store.js';
 import { applyPreset } from '$lib/os/preferences-presets-client.js';
-import { preferences } from '$lib/os/preferences-store.js';
+import { preferences, __reloadFromStorageForTesting } from '$lib/os/preferences-store.js';
 import * as sync from '$lib/os/preferences-sync.js';
 
 vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
@@ -23,6 +23,9 @@ afterEach(() => {
 	cleanup();
 	for (const win of get(windowStore)) windowStore.close(win.id);
 	sync.__resetSyncForTesting();
+	localStorage.removeItem('btw:preferences');
+	localStorage.removeItem('btw:preferences:owner');
+	__reloadFromStorageForTesting();
 	vi.unstubAllGlobals();
 });
 
@@ -162,6 +165,27 @@ it.each([
 	vi.stubGlobal('fetch', request);
 	sync.__setFetchForTesting(request);
 	sync.__setDebounceForTesting(100_000);
+	const key = 'btw:preferences';
+	const owner = `${key}:owner`;
+	let otherCopy: string | null = null;
+	if (scenario === 'discard' || scenario === 'retry') {
+		// Capture the second tab's real local-only edit for replay after A has loaded.
+		user = b;
+		await sync.hydratePreferences();
+		render(Settings);
+		await screen.findByText('Sea notes');
+		await fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
+		await fireEvent.click(screen.getByRole('checkbox', { name: /link preview/i }));
+		otherCopy = localStorage.getItem(key);
+		expect(localStorage.getItem(owner)).toBe(b.id);
+		expect(JSON.parse(otherCopy!)).toMatchObject({ editor: { linkPreviewEnabled: false }, appearance: { accentColor: '#222222' } });
+		cleanup();
+		sync.__resetSyncForTesting();
+		localStorage.removeItem(key);
+		localStorage.removeItem(owner);
+		__reloadFromStorageForTesting();
+		user = a;
+	}
 	await sync.hydratePreferences();
 	render(Settings);
 	await screen.findByText('Profile: First draft');
@@ -170,7 +194,12 @@ it.each([
 	if (changedList || scenario === 'deleted then restored' || scenario === 'switch on discard') {
 		await profiles.POST(event(a, { name: 'Other' }));
 	} else user = b;
+	if (otherCopy) {
+		localStorage.setItem(key, otherCopy);
+		localStorage.setItem(owner, b.id);
+	}
 	await fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
+	if (otherCopy) expect.soft(localStorage.getItem(key)).toBe(otherCopy);
 	await expect(sync.flushPendingPreferences()).rejects.toThrow(user === b ? accountWarning : /switched profiles/);
 	const click = async (name = 'Retry save') => {
 		await fireEvent.click(screen.getByRole('button', { name }));
@@ -217,6 +246,7 @@ it.each([
 		expect(reload).toHaveBeenCalledTimes(2);
 		cleanup();
 		sync.__resetSyncForTesting();
+		__reloadFromStorageForTesting();
 		await sync.hydratePreferences();
 		render(Settings);
 		await screen.findByText('Sea notes');
@@ -225,6 +255,8 @@ it.each([
 		expect(screen.getByLabelText('Accent Color')).toHaveValue('#222222');
 		expect(screen.getByRole('radio', { name: 'Dark' })).toBeChecked();
 		expect(get(preferences).graph.showGhostTrails).toBe(false);
+		await fireEvent.click(screen.getByRole('button', { name: 'Editor' }));
+		expect(screen.getByRole('checkbox', { name: /link preview/i })).not.toBeChecked();
 	} else {
 		if (scenario === 'reopen') {
 			cleanup();
@@ -243,6 +275,10 @@ it.each([
 		expect(await active(a)).toMatchObject({ profileId: original.profileId, data: { appearance: { theme: 'light' }, graph: { showGhostTrails: true } } });
 	}
 	expect(get(sync.profileConflict)).toBeNull();
+	if (otherCopy) {
+		expect.soft(localStorage.getItem(owner)).toBe(b.id);
+		expect(localStorage.getItem(key)).toBe(otherCopy);
+	}
 	if (scenario !== 'discard') expect(screen.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
 	expect(await active(b)).toEqual(untouched);
 }, 20_000);

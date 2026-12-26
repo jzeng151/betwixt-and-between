@@ -30,7 +30,7 @@ import {
 	getCacheError,
 	versionError,
 	getStoredOwner,
-	setStoredOwner
+	preferenceWriter as _userId
 } from './preferences-store.js';
 import { deepMerge, applyUnset, isPlainObject, diffFromBase } from '../preferences-merge.js';
 import { ensureOk } from './api-error.js';
@@ -113,7 +113,6 @@ export const preferencesSyncStatus: Readable<SyncStatus> = { subscribe: _status.
 // anonymous / not yet hydrated. The layout stamps it into the palette cookie so
 // the SSR no-flash hook can scope that cookie to the current account and not
 // inline a different user's colors on first paint (codex P1, SSR half).
-const _userId = writable<string | null>(null);
 export const preferencesUserId: Readable<string | null> = { subscribe: _userId.subscribe };
 
 // The active profile id (Phase 3). The switcher UI reads this to mark which
@@ -445,10 +444,6 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		const localEditor = get(preferences).editor;
 		preferences.set({ ...reapplyOntoBase(merged), editor: localEditor });
 	}
-
-	// Claim the cache for the signed-in user so subsequent loads on this browser
-	// are scoped (a later different user trips `foreignCache` above).
-	if (currentUserId != null && !cacheError) setStoredOwner(currentUserId);
 
 	hydrating = false;
 	hydrateBackoffMs = RETRY_BASE_MS; // recovered — reset hydrate backoff

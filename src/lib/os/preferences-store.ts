@@ -149,15 +149,8 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 	}
 }
 
-/** Claim the cached prefs for `userId`. Silently no-ops without storage. */
-export function setStoredOwner(userId: string, storage: StorageLike | null = _storage): void {
-	if (!storage || get(storageWarning)) return;
-	try {
-		if (!getCacheError(storage)) storage.setItem(OWNER_KEY, userId);
-	} catch {
-		storageWarning.set(saveWarning);
-	}
-}
+// Assigned by sync after a verified read. Never infer this tab's writer from another tab's cache.
+export const preferenceWriter = writable<string | null>(null);
 
 /** Parse JSON without throwing. Returns null on any failure. */
 function safeParse(raw: string | null): unknown {
@@ -239,14 +232,18 @@ export function saveToStorage(
 		return;
 	}
 	try {
+		if (getCacheError(storage)) return;
+		const writer = get(preferenceWriter);
+		const owner = storage.getItem(OWNER_KEY);
+		if (owner !== null && owner !== writer) return;
 		const raw = storage.getItem(STORAGE_KEY);
 		const parsed = safeParse(raw);
 		if (raw !== null && !isPlainObject(parsed)) {
 			const backup = `${STORAGE_KEY}:unreadable`;
 			if (storage.getItem(backup) === null) storage.setItem(backup, raw);
 		}
-		if (getCacheError(storage)) return;
 		storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		if (writer && owner === null) storage.setItem(OWNER_KEY, writer);
 		storageWarning.set(null);
 	} catch {
 		storageWarning.set(saveWarning);
