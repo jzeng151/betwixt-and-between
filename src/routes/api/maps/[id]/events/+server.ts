@@ -19,6 +19,7 @@ export const POST: RequestHandler = async (event) => {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
 	const created = await createMapEvent(db, storyId, event.params.id, {
+		draftId: body.draftId,
 		tPosition: body.tPosition,
 		kind: body.kind,
 		payloadJsonb: body.payloadJsonb,

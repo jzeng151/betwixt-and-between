@@ -781,6 +781,7 @@ export async function deleteMapAnchor(
 // ── Event CRUD ──────────────────────────────────────────────────────────────
 
 export type EventInput = {
+	draftId?: string;
 	tPosition: number;
 	kind: EventKind;
 	payloadJsonb: unknown;
@@ -1142,13 +1143,36 @@ async function validateMoveEntityPayload(
 	}
 }
 
+// Return only a live, identical write on the already ownership-checked map.
+// Compare JSONB in Postgres so key order does not affect a retry.
+async function replayEvent(db: Db, worldMapId: string, input: EventInput, id: string) {
+	const [match] = await db.select({
+		row: mapEvents,
+		samePayload: sql<boolean>`${mapEvents.payloadJsonb} = ${JSON.stringify(input.payloadJsonb ?? null)}::jsonb`
+	}).from(mapEvents).where(and(eq(mapEvents.id, id), eq(mapEvents.worldMapId, worldMapId)));
+	if (!match) return null;
+	const { row } = match;
+	if (row.undoneAt || !match.samePayload || row.kind !== input.kind || row.tPosition !== input.tPosition ||
+		row.commandId !== (input.commandId ?? null) || row.sourceEventId !== (input.sourceEventId ?? null)) {
+		error(409, 'This map edit has changed. Reload the map before trying again.');
+	}
+	return { ...row, replayed: true, invalidatedAnchorIds: [], checkpointCreated: false };
+}
+
 export async function createMapEvent(
 	db: Db,
 	storyId: string,
 	worldMapId: string,
 	input: EventInput
-): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean }> {
+): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean; replayed?: boolean }> {
 	await assertMapOwnership(db, storyId, worldMapId);
+	// A repeat acknowledges an existing event, even if the original date
+	// can no longer be authored (for example after an act deletion).
+	if (input?.draftId !== undefined) {
+		assertUuid(input.draftId, 'draftId');
+		const saved = await replayEvent(db, worldMapId, input, input.draftId);
+		if (saved) return saved;
+	}
 	assertObjectBody(input);
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
 		// t >= 0 parity with createMapAnchor's A1 guard (the A1 audit added the
@@ -1272,6 +1296,7 @@ export async function createMapEvent(
 		const [row] = await tx
 			.insert(mapEvents)
 			.values({
+				id: input.draftId,
 				worldMapId,
 				tPosition: input.tPosition,
 				kind: input.kind,
@@ -1279,7 +1304,14 @@ export async function createMapEvent(
 				sourceEventId: input.sourceEventId ?? null,
 				commandId
 			})
+			.onConflictDoNothing({ target: mapEvents.id })
 			.returning();
+		if (!row) {
+			// A concurrent retry may have committed while we waited for the lock.
+			const saved = input.draftId && await replayEvent(tx, worldMapId, input, input.draftId);
+			if (!saved) error(409, 'This map edit could not be saved. Reload the map and try again.');
+			return saved;
+		}
 
 		// codex P2: a synthetic anchor at a LATER t_position froze a snapshot
 		// that didn't include this event. projectState picks that anchor and

@@ -2731,6 +2731,38 @@ describe('Slice 2 D3 — undo endpoint (T7)', () => {
 		expect((await readJson(await LIST_EVENTS(mkEvent({ params })))).rows).toMatchObject([{ id: first.id }]);
 	});
 
+	it('repeats an event draft exactly once, never on another map or with changed content', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Island' } })));
+		const body = {
+			draftId: crypto.randomUUID(), commandId: crypto.randomUUID(), kind: 'paint_cells', tPosition: 2,
+			payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'Grass' }] }
+		};
+		const post = (mapId = id, patch = {}) => CREATE_EVENT(mkEvent({ params: { id: mapId }, body: { ...body, ...patch } }));
+		const first = await readJson(await post());
+		expect((await readJson(await post())).id).toBe(first.id);
+		expect(first.id).toBe(body.draftId);
+		await expect(post(id, { tPosition: 3 })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { commandId: crypto.randomUUID() })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { payloadJsonb: { cells: [{ x: 1, y: 1, biome: 'Grass' }] } })).rejects.toMatchObject({ status: 409 });
+		await expect(post(id, { draftId: 'bad' })).rejects.toMatchObject({ status: 400 });
+		expect((await readJson(await LIST_EVENTS(mkEvent({ params: { id } })))).rows).toHaveLength(1);
+		userId = (await seedTestUser(currentDb)).id;
+		const other = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Bay' } })));
+		await expect(post(other.id)).rejects.toMatchObject({ status: 409 });
+		await expect(post()).rejects.toMatchObject({ status: 404 });
+	});
+
+	it('acknowledges a repeated redo already saved at an inherited negative date', async () => {
+		const { id } = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'Bay' } })));
+		const draftId = crypto.randomUUID();
+		const paint = { commandId: crypto.randomUUID(), tPosition: -0.25, kind: 'paint_cells',
+			payloadJsonb: { cells: [{ x: 0, y: 0, biome: 'Grass' }] } };
+		await currentDb.insert(mapEvents).values({ ...paint, id: draftId, worldMapId: id });
+		const res = await CREATE_EVENT(mkEvent({ params: { id }, body: { ...paint, draftId } }));
+		expect(await readJson(res)).toMatchObject({ id: draftId, tPosition: -0.25 });
+		expect(await currentDb.select().from(mapEvents)).toHaveLength(1);
+	});
+
 	it('pops by (created_at DESC, id DESC), not by t_position', async () => {
 		const map = await readJson(await CREATE_MAP(mkEvent({ body: { name: 'M' } })));
 		// Event A: t=10, created earlier. Event B: t=1, created later.
