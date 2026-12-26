@@ -2257,8 +2257,12 @@
 
 	let scenesUnavailable = $state(false);
 	async function checkScenes() {
-		try { await bounded(() => intervalsStore.load()); scenesUnavailable = false; }
-		catch { scenesUnavailable = true; }
+		try {
+			await bounded(() => intervalsStore.load());
+			scenesUnavailable = false;
+			// Retry only the changes that did not reach storage.
+			sceneDraft = new Map([...sceneDraft].filter(([id, choice]) => savedScenes.has(id) !== choice.checked));
+		} catch { scenesUnavailable = true; }
 	}
 
 	async function handleSaveRegion() {
@@ -2312,8 +2316,6 @@
 		} catch {
 			if (saved && draft.size) {
 				await checkScenes();
-				// Retry only the changes that did not reach storage.
-				if (!scenesUnavailable) sceneDraft = new Map([...draft].filter(([id, choice]) => savedScenes.has(id) !== choice.checked));
 				regionError = "Region saved, but some scenes didn't save. Check the timeline and try again.";
 			} else {
 				regionError = "Couldn't save region. Try again.";

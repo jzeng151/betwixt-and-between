@@ -355,6 +355,28 @@ it('unticking Landing after another writer removed it shows the saved choices wi
 	expect(port.sent.every(s => s.startsWith('GET '))).toBe(true);
 });
 
+it('keeps the unsaved choice after a partial save and Check again', async () => {
+	const port = await openPort();
+	await port.toggle('Landing');
+	await port.toggle('Sailing');
+	const request = globalThis.fetch;
+	let offline = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (offline || init?.method === 'POST') throw new TypeError('Failed to fetch');
+		const response = await request(url, init);
+		if (init?.method === 'DELETE') offline = true;
+		return response;
+	});
+	await fireEvent.click(port.form().getByText('Save Region'));
+	const again = await port.form().findByText('Check again');
+	vi.stubGlobal('fetch', request);
+	await fireEvent.click(again);
+	await waitFor(() => expect(port.form().queryByText('Check again')).toBeNull());
+	expect(port.form().getByLabelText('Landing')).not.toBeChecked();
+	expect(port.form().getByLabelText('Sailing')).toBeChecked();
+	expect(await port.save()).toMatchObject([{ startSceneId: port.sailing.id, endSceneId: port.sailing.id }]);
+});
+
 it.each(['deleted', 'moved'])('rejects a choice when the scene was %s without a map switch', async reason => {
 	const { view, data, writes } = await setup();
 	edit('r');
