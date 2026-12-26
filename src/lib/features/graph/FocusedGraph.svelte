@@ -2,8 +2,8 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-	import { storyFetch } from '$lib/story-fetch.js';
-  import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
+  import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
@@ -297,13 +297,7 @@
   // shift step. Mirrors via onNodePositionChange + the initial seed.
   let currentPositions = $state<Record<string, NodePosition>>({});
 
-  // Seed-from-state flags. `winMapLoaded` flips true after onMount's
-  // fetch settles; `radialSeeded` flips true once we've laid out a
-  // first-open radial seed. Both gate the $effect below so the radial
-  // pass runs ONCE (when winMap is empty AND displayEntities is
-  // populated) and then never again — subsequent changes to the focal
-  // set would otherwise re-snap user-dragged positions back to the
-  // ring.
+  let readFailed = $state(false);
   let winMapLoaded = $state(false);
   let radialSeeded = $state(false);
 
@@ -315,35 +309,28 @@
     intervalsStore.load();
     void entityAliases.load().catch(() => {});
     loadMaps();
-    void (async () => {
-      // FG canvas is independent of StoryGraph: each FG window has
-      // its own per-window state (Lane A). We don't inherit the
-      // StoryGraph seed (`/api/canvas-positions`) because that
-      // canvas is much wider than an FG window and produced offscreen-
-      // clipping or unreadably-zoomed-out fits.
-      const winRes = await storyFetch(`/api/canvas-positions/window/${windowId}`).catch(() => null);
-      type WinRow = {
-        entityId: string;
-        x: number;
-        y: number;
-        pinned: number;
-      };
-      const winRows: WinRow[] = winRes?.ok ? await winRes.json() : [];
-      const winMap = Object.fromEntries(
-        winRows.map((r) => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }])
-      );
-      pinnedSet = new Set(winRows.filter((r) => r.pinned === 1).map((r) => r.entityId));
-
-      if (winRows.length > 0) {
-        // Subsequent open — restore saved positions immediately.
-        // Skip the radial-seed effect by marking it already done.
-        initialPositions = winMap;
-        currentPositions = { ...initialPositions };
-        radialSeeded = true;
-      }
-      winMapLoaded = true;
-    })();
+    void loadPositions();
   });
+
+  async function loadPositions() {
+    readFailed = false;
+    await positionsSaved(windowId);
+    type WinRow = { entityId: string; x: number; y: number; pinned: number };
+    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
+    // Only a successful empty read permits a fresh layout.
+    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
+      (r.pinned !== 0 && r.pinned !== 1))) {
+      readFailed = true;
+      return;
+    }
+    if (rows.length) {
+      pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
+      initialPositions = Object.fromEntries(rows.map(r => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }]));
+      currentPositions = { ...initialPositions };
+      radialSeeded = true;
+    }
+    winMapLoaded = true;
+  }
 
   // First-open radial seed: laid out once when displayEntityIds settles.
   // Replaces GraphCanvas's grid auto-place fallback for the FG case,
@@ -364,26 +351,37 @@
   // Greptile P2 on PR #12: see StoryGraph for the same fix rationale. Per-node
   // map preserves rapid-re-drag coalescing of the same node without canceling
   // a different node's pending PUT.
-  const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => Promise<Response> }>();
+  const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>();
+  function flushMoves() {
+    for (const { timer, commit } of saveTimers.values()) {
+      clearTimeout(timer);
+      commit();
+    }
+  }
   onMount(() => {
-    const handle = { commitNow: async () => {
-      await layoutLock;
-      await Promise.all([...saveTimers.values()].map(({ timer, commit }) => {
-        clearTimeout(timer);
-        return commit();
-      }));
-    } };
-    registerDirtyField(handle);
-    return () => unregisterDirtyField(handle);
+    const unregister = registerMoves(flushMoves);
+    return () => {
+      unregister();
+      // Closing removes this window's rows. On other unmounts the window
+      // can return, so include the queued save in the sign-out barrier.
+      if (get(windowStore).some(w => w.id === windowId)) {
+        flushMoves();
+      } else {
+        for (const { timer } of saveTimers.values()) clearTimeout(timer);
+        saveTimers.clear();
+      }
+    };
   });
+  const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    lastMove.set(id, p);
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
     currentPositions = { ...currentPositions, [id]: p };
     const existing = saveTimers.get(id);
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return storyFetch(`/api/canvas-positions/window/${windowId}`, {
+      return queuePositions(windowId, () => positionRequest(`/api/canvas-positions/window/${windowId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -396,9 +394,9 @@
           // node updates its position but should NOT unpin it.
           pinned: pinnedSet.has(id) ? 1 : 0
         })
-      });
+      }, `${windowId}:${id}`));
     };
-    saveTimers.set(id, { timer: setTimeout(() => void commit().catch(() => {}), 500), commit });
+    saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
 
   // ── Pin / Unpin (C3 menu item; C5 reads pinnedSet) ────────────────────────
@@ -409,21 +407,14 @@
     else next.add(id);
     pinnedSet = next;
 
-    // Position-fallback chain so the persist always fires (Greptile P2 on
-    // PR #13: silent pin-drop when currentPositions[id] is undefined). A
-    // right-clickable node has been rendered, but the host's currentPositions
-    // mirror only updates on drag — auto-placed nodes fall through to the
-    // initialPositions seed, then to a sane (0,0) default for the very rare
-    // race where a brand-new node is right-clicked before its position
-    // surfaces. Lazy-population spec (Lane A) accepts arbitrary x/y on
-    // first write.
-    const p =
-      currentPositions[id] ?? initialPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
+    // A pin also chooses a position, even for an auto-placed card with no saved row.
+    const p = canvas?.getPosition(id) ?? currentPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
+    lastMove.set(id, { ...p });
     const newPinned = !wasPinned;
 
-    void (async () => {
+    void queuePositions(windowId, async () => {
       try {
-        const res = await storyFetch(`/api/canvas-positions/window/${windowId}`, {
+        const res = await positionRequest(`/api/canvas-positions/window/${windowId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -434,8 +425,8 @@
             height: Math.round(p.h),
             pinned: newPinned ? 1 : 0
           })
-        });
-        if (!res.ok) throw new Error(`pin toggle failed: ${res.status}`);
+        }, `${windowId}:${id}`);
+        if (!res) throw new Error('Pin change timed out');
       } catch (err) {
         // Roll back the local pin state so the UI matches the server.
         const rollback = new Set(pinnedSet);
@@ -444,15 +435,10 @@
         pinnedSet = rollback;
         console.warn('FocusedGraph: pin toggle failed, rolling back', err);
       }
-    })();
+    });
   }
 
   // ── C5: Layout by type ────────────────────────────────────────────────────
-  // Window-local async lock per the locked plan: two simultaneous "Layout by
-  // type" clicks within ONE window queue, but cross-window concurrent layout
-  // is independent (per-window canvas means no cross-talk). The lock is just
-  // a Promise chain — the next layout awaits the current one.
-  let layoutLock: Promise<void> = Promise.resolve();
   // Queue depth instead of a boolean: incremented synchronously on click
   // (before the .then() callback fires) and decremented when the work
   // finishes. This avoids two UX bugs the boolean had:
@@ -465,14 +451,11 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    if (!winMapLoaded) return;
+    flushMoves();
+    const atClick = new Map(lastMove);
     layoutQueueDepth++;
-    layoutLock = layoutLock.then(async () => {
-      // Hoist snapshots so the catch can roll back. Hoist applied-flag so we
-      // don't restore on early-return paths (newPositions.length === 0).
-      const positionsBefore = currentPositions;
-      const initialBefore = initialPositions;
-      let optimisticApplied = false;
-
+    return queuePositions(windowId, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
         const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
@@ -503,28 +486,7 @@
         });
 
         if (newPositions.length === 0) return;
-
-        // Apply to local mirror so the UI updates immediately.
-        const updates: Record<string, NodePosition> = {};
-        for (const np of newPositions) {
-          updates[np.id] = {
-            x: np.x,
-            y: np.y,
-            w: NODE_W,
-            h: NODE_H
-          };
-        }
-        currentPositions = { ...currentPositions, ...updates };
-        initialPositions = { ...initialPositions, ...updates };
-        // Push the new positions THROUGH GraphCanvas so the visible nodes
-        // animate to their new spots immediately (rather than appearing
-        // only after a window remount). canvas.reseed() merges into
-        // GraphCanvas's internal nodePos and re-fits.
-        canvas?.reseed(updates);
-        optimisticApplied = true;
-
-        // Atomic batch write via A3.
-        const res = await storyFetch(`/api/canvas-positions/window/${windowId}/batch`, {
+        const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(
@@ -537,37 +499,22 @@
               pinned: pinnedSet.has(np.id) ? 1 : 0
             }))
           )
-        });
-        if (!res.ok) {
-          // Roll back the optimistic update so the UI matches the server.
-          // reseed() pushes positionsBefore back into the canvas so the
-          // visual reverts too — without it the nodes would stay at the
-          // new positions even though the data layer reverted.
-          currentPositions = positionsBefore;
-          initialPositions = initialBefore;
-          canvas?.reseed(positionsBefore);
-          console.warn(
-            `FocusedGraph: layout-by-type batch write failed (${res.status}), rolled back`
-          );
+        }, `${windowId}:layout`);
+        if (!res) return;
+        // Show only saved positions, never over a move made since Apply.
+        const updates: Record<string, NodePosition> = {};
+        for (const { id, x, y } of newPositions) {
+          if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
         }
+        currentPositions = { ...currentPositions, ...updates };
+        initialPositions = { ...initialPositions, ...updates };
+        canvas?.reseed(updates);
       } catch (err) {
-        // CRITICAL (Greptile P1 on PR #13): swallow errors so the lock
-        // chain stays alive. Without this catch, a network error / CORS
-        // abort / offline state would leave layoutLock as a rejected
-        // promise; every future layoutByType() click would chain
-        // .then(callback) on it and silently no-op for the lifetime of
-        // the window. Always roll back the optimistic update if it landed.
-        if (optimisticApplied) {
-          currentPositions = positionsBefore;
-          initialPositions = initialBefore;
-          canvas?.reseed(positionsBefore);
-        }
-        console.warn('FocusedGraph: layout-by-type failed, rolled back', err);
+        console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {
         layoutQueueDepth--;
       }
     });
-    return layoutLock;
   }
 
   function setTypeOrder(next: EntityType[]) {
@@ -725,11 +672,12 @@
   let edgeLabelsVisible = $state(true);
   const currentTypeOrder = $derived<EntityType[]>(win?.typeOrder ?? DEFAULT_TYPE_ORDER);
   let graphMenu = $state<{ x: number; y: number } | null>(null);
+  const positionError = $derived(timeoutWarning(`${windowId}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${windowId}:`))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
     try {
-      const name = `Focused graph: ${focalSet.map(nameOf).join(', ')} (${viewMode === 'their_worlds' ? 'Immediate connections' : viewMode === 'shared' ? 'Intersections' : 'All'})`;
+      const name = `Focused graph: ${focalSet.map(nameOf).join(', ')} (${viewMode === 'their_worlds' ? 'Immediate connections' : viewMode === 'shared' ? 'Intersections' : 'Within two hops'})`;
       const graph = canvas.capture();
       if (!graph.nodes.length) throw new Error('This graph has no visible entities to add.');
       boardImport.set({ kind, name, graph, caption: graphCaption(name, { time: $playhead, hardFilter, hideOutOfScope: $hideOutOfScope,
@@ -777,7 +725,7 @@
       >
         <option value="their_worlds">Immediate connections</option>
         <option value="shared">Intersections</option>
-        <option value="reachable">All</option>
+        <option value="reachable">Within two hops</option>
       </select>
     </label>
     <div class="fg-chips">
@@ -801,6 +749,7 @@
       class="fg-settings-btn"
       title="Reset view (discard layout, return to default)"
       aria-label="Reset view"
+      disabled={!winMapLoaded}
       onclick={() => {
         // Clear local + canvas positions and the radial-seeded flag.
         // The radial-seed $effect then re-runs and lays focals at
@@ -818,6 +767,7 @@
       class:open={settingsOpen}
       title="Layout settings"
       aria-label="Toggle layout settings"
+      disabled={!winMapLoaded}
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
     >⚙</button>
@@ -831,7 +781,7 @@
     {/if}
     <GraphCanvas
       bind:this={canvas}
-      nodes={graphNodes}
+      nodes={winMapLoaded ? graphNodes : []}
       edges={graphEdges}
       dimmedNodes={outOfScope}
       {initialPositions}
@@ -845,7 +795,15 @@
     >
       {#snippet emptyState()}
         <div class="fg-empty">
-          <p>Pick a focal entity to start.</p>
+          {#if readFailed}
+            <p role="alert">Couldn't load card positions.
+              <button type="button" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
+            </p>
+          {:else if !winMapLoaded}
+            <p role="status">Loading positions…</p>
+          {:else}
+            <p>Pick a focal entity to start.</p>
+          {/if}
         </div>
       {/snippet}
 
@@ -944,7 +902,7 @@
   </div>
 </div>
 
-{#if exportError}<div class="graph-export-error" role="alert">{exportError}</div>{/if}
+{#if exportError || positionError}<div class="graph-export-error" role="alert">{exportError || positionError}</div>{/if}
 {#if graphMenu}<ContextMenu items={graphMenuItems} x={graphMenu.x} y={graphMenu.y} onClose={() => (graphMenu = null)} />{/if}
 
 {#if contextMenu}
@@ -1252,6 +1210,8 @@
     z-index: 6;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
   }
+
+  .fg-empty button { pointer-events: auto; }
 
   .fg-empty {
     position: absolute;

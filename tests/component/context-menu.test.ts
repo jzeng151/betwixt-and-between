@@ -144,6 +144,20 @@ describe('ContextMenu', () => {
 		expect(document.activeElement).toBe(getByText('C').closest('button'));
 	});
 
+	it('Enter activates the item focused directly without arrow keys', async () => {
+		const items = makeItems([{ label: 'A' }, { label: 'B' }]);
+		const onClose = vi.fn();
+		const { getByRole } = render(ContextMenu, { props: { items, x: 0, y: 0, onClose } });
+		await tick();
+		const second = getByRole('menuitem', { name: 'B' });
+		second.focus();
+		expect(second).toHaveFocus();
+		await fireEvent.keyDown(second, { key: 'Enter' });
+		expect(items[1].onSelect).toHaveBeenCalledTimes(1);
+		expect(items[0].onSelect).not.toHaveBeenCalled();
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
 	it('Enter on focused item fires that item onSelect', async () => {
 		const items = makeItems([{ label: 'A' }, { label: 'B' }]);
 		const { getByRole } = render(ContextMenu, {
