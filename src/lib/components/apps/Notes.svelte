@@ -205,7 +205,8 @@
     entryCreateError = false;
     try {
       const entry = await notesStore.createEntry('Untitled', folderId);
-      if (action === navigation && folderId === selectedFolderId && !selectedEntryId) {
+      if (action === navigation && folderId === selectedFolderId && !selectedEntryId &&
+          folderEntries.some(row => row.id === entry.id)) {
         selectEntry(entry.id);
         await tick();
         const focus = document.activeElement;

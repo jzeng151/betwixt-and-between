@@ -276,7 +276,7 @@ function createNotesStore() {
 				else if (drafts.has(id)) {
 					merged.set(id, entry);
 					if (!folderId && !saving.has(id)) markDeleted(id);
-				}
+				} else if (writing) entryVersions.set(id, ++version);
 			}
 			entries.set([...merged.values()]);
 			if (!folderId) entriesLoaded.set(true);
@@ -419,31 +419,44 @@ function createNotesStore() {
 		return 'deleted';
 	}
 
-	async function createEntry(name: string, folderId: string | null, body = '', retryKey?: string): Promise<NoteEntry> {
-		const res = await storyFetch('/api/notes/entries', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name, body, parentId: folderId })
-		}, { retryKey });
-		if (!res.ok) throw new Error('Failed to create entry');
-		const data = await res.json();
-		const entry = asEntry(data);
-		entryVersions.set(entry.id, ++version);
-		entries.update((all) => all.some(e => e.id === entry.id)
-			? all.map(e => e.id === entry.id ? entry : e) : [...all, entry]);
-		publish({ saved: data });
-		return entry;
-	}
-
-	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
+	async function writeEntry<T>(write: () => Promise<T>): Promise<T> {
 		if (reading) needsRefresh = true;
 		writing++;
 		try {
-			await saveEntry(id, updates, retryKey);
+			return await write();
 		} finally {
 			writing--;
 			void refreshWhenIdle().catch(() => entriesLoaded.set(false));
 		}
+	}
+
+	async function createEntry(name: string, folderId: string | null, body = '', retryKey?: string): Promise<NoteEntry> {
+		return writeEntry(async () => {
+			const started = version;
+			const res = await storyFetch('/api/notes/entries', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name, body, parentId: folderId })
+			}, { retryKey });
+			if (!res.ok) throw new Error('Failed to create entry');
+			const data = await res.json();
+			const entry = asEntry(data);
+			// A list can expose the new note before its POST reply. The writer
+			// may already have edited or deleted it by the time we get here.
+			const current = get(entries).find(e => e.id === entry.id);
+			if ((entryVersions.get(entry.id) ?? 0) > started) return current ?? entry;
+			if (!current) {
+				entryVersions.set(entry.id, ++version);
+				entries.update(all => [...all, entry]);
+			}
+			if (current && needsRefresh) void entities.refreshAfterMutation().catch(() => {});
+			else publish({ saved: data });
+			return current ?? entry;
+		});
+	}
+
+	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
+		return writeEntry(() => saveEntry(id, updates, retryKey));
 	}
 
 	async function saveEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {

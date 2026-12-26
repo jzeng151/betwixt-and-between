@@ -400,7 +400,8 @@ it('keeps the current folder visible when creating a note in the previous folder
   await fireEvent.click(await ui.findByTitle('New note'));
   await waitFor(() => expect(finish).toBeDefined());
   await fireEvent.click(ui.getByRole('button', { name: 'Research' }));
-  finish(Response.json({ ...saved, id: 'created', name: 'Untitled' }));
+  saved = { ...saved, id: 'created', name: 'Untitled' };
+  finish(Response.json(saved));
   await waitFor(() => expect(get(notesStore.entries).some((entry) => entry.id === 'created')).toBe(true));
   expect(ui.queryByPlaceholderText('Start writing...')).not.toBeInTheDocument();
   expect(ui.getByTitle('New note')).toBeInTheDocument();
@@ -467,7 +468,8 @@ it.each(['folder switch', 'context menu', 'new note'])('a background refresh doe
       await pending;
     }
     if (init?.method === 'POST') {
-      return Response.json({ ...saved, id: 'created', name: 'Untitled', parentId: direct ? 'drafts' : 'research' });
+      saved = { ...saved, id: 'created', name: 'Untitled', parentId: direct ? 'drafts' : 'research' };
+      return Response.json(saved);
     }
     return normalFetch(url, init);
   });
@@ -951,4 +953,70 @@ it('finishes autosave before counting and confirms the exact preview', async () 
   expect(counted).toEqual(['Before preview']);
   await fireEvent.click(remove);
   await waitFor(() => expect(confirmed).toEqual(preview));
+});
+
+it.each(['saved', 'deleted', 'deleted elsewhere'])('ignores a late New note reply after the listed note was %s', async (action) => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  await ui.findByText('Opening');
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const create = vi.spyOn(notesStore, 'createEntry');
+  let release!: () => void;
+  let deleted = false;
+  let fullReads = 0;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'POST') {
+      saved = { ...saved, id: 'late', name: 'Untitled', data: { body: '' } };
+      const receipt = Response.json(saved);
+      await new Promise<void>(resolve => { release = resolve; });
+      return receipt;
+    }
+    if (init?.method === 'DELETE') {
+      deleted = true;
+      return Response.json({ ok: true });
+    }
+    if (url === '/api/notes/entries') fullReads++;
+    if (deleted) return Response.json([]);
+    return normal(url, init);
+  });
+  await fireEvent.click(ui.getByTitle('New note'));
+  if (action === 'deleted') await notesStore.loadEntries();
+  else {
+    await fireEvent.click(ui.getByText('Research'));
+    await waitFor(() => expect(ui.queryByText('Opening')).toBeNull());
+    await fireEvent.click(ui.getByRole('button', { name: 'Drafts' }));
+  }
+  await ui.findByText('Untitled');
+  if (action === 'saved') {
+    await fireEvent.click(ui.getByText('Untitled'));
+    await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Already saved' } });
+    expect(await notesStore.flushDrafts()).toBe(true);
+    expect(saved.data.body).toBe('Already saved');
+  } else if (action === 'deleted elsewhere') {
+    deleted = true;
+    await notesStore.loadEntries();
+    await tick();
+    expect(ui.queryByText('Untitled')).toBeNull();
+  } else {
+    await fireEvent.click(ui.getByTitle('Delete entry'));
+    await fireEvent.click(ui.getByText('Delete'));
+    await waitFor(() => expect(ui.queryByText('Untitled')).toBeNull());
+  }
+  const before = fullReads;
+  const seen: string[][] = [];
+  const stop = notesStore.entries.subscribe(rows => seen.push(rows.filter(row => row.id === 'late').map(row => row.body)));
+  try {
+    release();
+    await create.mock.results[0].value;
+    await tick();
+    expect.soft(seen.every(bodies => action === 'saved' ? bodies.length === 1 && bodies[0] === 'Already saved' : !bodies.length)).toBe(true);
+    if (action === 'saved') expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('Already saved');
+    else {
+      expect(ui.queryByText('Untitled')).toBeNull();
+      expect(ui.queryByTitle('New note')).toBeInTheDocument();
+    }
+    await waitFor(() => expect(fullReads).toBe(before + 1));
+  } finally {
+    stop();
+  }
 });
