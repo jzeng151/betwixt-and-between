@@ -75,3 +75,76 @@ it('names the two-hop view and stops before a third connection', async () => {
 	expect(screen.getByRole('button', { name: /Open C/ })).toBeVisible();
 	expect(screen.queryByRole('button', { name: /Open D/ })).toBeNull();
 });
+function holdFirstMove(id: string) {
+	const respond = fetch;
+	const path = `/api/canvas-positions/window/${id}`;
+	const sent: number[] = [];
+	const stored = { entityId: 'A', x: 320, y: 200, pinned: 0 };
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url !== path) return respond(url, init);
+		if (!init?.method) return Response.json([stored]);
+		writes.push(init.method);
+		if (init.method === 'PUT') {
+			const { x } = JSON.parse(String(init.body));
+			sent.push(x);
+			if (sent.length === 1) await held;
+			stored.x = x;
+		}
+		return Response.json([]);
+	});
+	return { release, sent, stored };
+}
+
+it('saves the newer move last when minimized, and restores it even if reopened during the save', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	const { release, sent, stored } = holdFirstMove(windowId);
+	const view = render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	vi.useFakeTimers();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(card.parentElement!.style.left).toBe('320px');
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await vi.advanceTimersByTimeAsync(640);
+	expect(sent).toEqual([328]);
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await vi.advanceTimersByTimeAsync(160);
+	windowStore.minimize(windowId);
+	view.unmount();
+	windowStore.focus(windowId);
+	render(FocusedGraph, { windowId });
+	await vi.advanceTimersByTimeAsync(0);
+	const early = [...sent];
+	const stale = screen.queryByRole('button', { name: /Open A/ })?.parentElement!.style.left;
+	release();
+	await flushPendingWrites();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(early).toEqual([328]);
+	expect(stale).not.toBe('320px');
+	expect(sent).toEqual([328, 336]);
+	expect(stored.x).toBe(336);
+	expect(screen.getByRole('button', { name: /Open A/ }).parentElement!.style.left).toBe('336px');
+});
+
+it('deletes closed positions after the running save without holding up another graph', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	const { release } = holdFirstMove(windowId);
+	const view = render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	const other = windowStore.openFocusedGraph(['D']);
+	render(FocusedGraph, { windowId: other });
+	const second = await screen.findByRole('button', { name: /Open D/ });
+	vi.useFakeTimers();
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await vi.advanceTimersByTimeAsync(550);
+	windowStore.close(windowId);
+	view.unmount();
+	await fireEvent.keyDown(second, { key: 'ArrowLeft' });
+	await vi.advanceTimersByTimeAsync(500);
+	const before = [...writes];
+	release();
+	await flushPendingWrites();
+	expect(before).toEqual(['PUT', 'PUT']);
+	expect(writes).toEqual(['PUT', 'PUT', 'DELETE']);
+});

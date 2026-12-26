@@ -3,7 +3,7 @@
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
 	import { storyFetch } from '$lib/story-fetch.js';
-  import { trackWrite } from '$lib/stores/pending-writes.js';
+  import { queuePositions, positionsSaved } from './position-queue.js';
   import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
@@ -322,6 +322,7 @@
       // StoryGraph seed (`/api/canvas-positions`) because that
       // canvas is much wider than an FG window and produced offscreen-
       // clipping or unreadably-zoomed-out fits.
+      await positionsSaved(windowId);
       const winRes = await storyFetch(`/api/canvas-positions/window/${windowId}`).catch(() => null);
       type WinRow = {
         entityId: string;
@@ -365,14 +366,14 @@
   // Greptile P2 on PR #12: see StoryGraph for the same fix rationale. Per-node
   // map preserves rapid-re-drag coalescing of the same node without canceling
   // a different node's pending PUT.
-  const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => Promise<Response> }>();
+  const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>();
   onMount(() => {
-    const handle = { commitNow: async () => {
-      await layoutLock;
-      await Promise.all([...saveTimers.values()].map(({ timer, commit }) => {
+    const handle = { commitNow: () => {
+      for (const { timer, commit } of saveTimers.values()) {
         clearTimeout(timer);
-        return commit();
-      }));
+        commit();
+      }
+      return positionsSaved(windowId);
     } };
     registerDirtyField(handle);
     return () => {
@@ -380,7 +381,7 @@
       // Closing removes this window's rows. On other unmounts the window
       // can return, so include the queued save in the sign-out barrier.
       if (get(windowStore).some(w => w.id === windowId)) {
-        void trackWrite(handle.commitNow().catch(() => {}));
+        void handle.commitNow();
       } else {
         for (const { timer } of saveTimers.values()) clearTimeout(timer);
         saveTimers.clear();
@@ -394,7 +395,7 @@
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return storyFetch(`/api/canvas-positions/window/${windowId}`, {
+      return queuePositions(windowId, () => storyFetch(`/api/canvas-positions/window/${windowId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -407,9 +408,9 @@
           // node updates its position but should NOT unpin it.
           pinned: pinnedSet.has(id) ? 1 : 0
         })
-      });
+      }));
     };
-    saveTimers.set(id, { timer: setTimeout(() => void commit().catch(() => {}), 500), commit });
+    saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
 
   // ── Pin / Unpin (C3 menu item; C5 reads pinnedSet) ────────────────────────
@@ -432,7 +433,7 @@
       currentPositions[id] ?? initialPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
     const newPinned = !wasPinned;
 
-    void (async () => {
+    void queuePositions(windowId, async () => {
       try {
         const res = await storyFetch(`/api/canvas-positions/window/${windowId}`, {
           method: 'PUT',
@@ -455,15 +456,10 @@
         pinnedSet = rollback;
         console.warn('FocusedGraph: pin toggle failed, rolling back', err);
       }
-    })();
+    });
   }
 
   // ── C5: Layout by type ────────────────────────────────────────────────────
-  // Window-local async lock per the locked plan: two simultaneous "Layout by
-  // type" clicks within ONE window queue, but cross-window concurrent layout
-  // is independent (per-window canvas means no cross-talk). The lock is just
-  // a Promise chain — the next layout awaits the current one.
-  let layoutLock: Promise<void> = Promise.resolve();
   // Queue depth instead of a boolean: incremented synchronously on click
   // (before the .then() callback fires) and decremented when the work
   // finishes. This avoids two UX bugs the boolean had:
@@ -477,7 +473,7 @@
 
   async function layoutByType() {
     layoutQueueDepth++;
-    layoutLock = layoutLock.then(async () => {
+    return queuePositions(windowId, async () => {
       // Hoist snapshots so the catch can roll back. Hoist applied-flag so we
       // don't restore on early-return paths (newPositions.length === 0).
       const positionsBefore = currentPositions;
@@ -514,6 +510,11 @@
         });
 
         if (newPositions.length === 0) return;
+        // The layout replaces earlier drags, but not a later move during the POST.
+        for (const { id } of newPositions) {
+          clearTimeout(saveTimers.get(id)?.timer);
+          saveTimers.delete(id);
+        }
 
         // Apply to local mirror so the UI updates immediately.
         const updates: Record<string, NodePosition> = {};
@@ -562,12 +563,6 @@
           );
         }
       } catch (err) {
-        // CRITICAL (Greptile P1 on PR #13): swallow errors so the lock
-        // chain stays alive. Without this catch, a network error / CORS
-        // abort / offline state would leave layoutLock as a rejected
-        // promise; every future layoutByType() click would chain
-        // .then(callback) on it and silently no-op for the lifetime of
-        // the window. Always roll back the optimistic update if it landed.
         if (optimisticApplied) {
           currentPositions = positionsBefore;
           initialPositions = initialBefore;
@@ -578,7 +573,6 @@
         layoutQueueDepth--;
       }
     });
-    return layoutLock;
   }
 
   function setTypeOrder(next: EntityType[]) {
@@ -842,7 +836,7 @@
     {/if}
     <GraphCanvas
       bind:this={canvas}
-      nodes={graphNodes}
+      nodes={winMapLoaded ? graphNodes : []}
       edges={graphEdges}
       dimmedNodes={outOfScope}
       {initialPositions}

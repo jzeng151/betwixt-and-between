@@ -1,3 +1,4 @@
+import { queuePositions } from '$lib/features/graph/position-queue.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { writable, get } from 'svelte/store';
 import type { EntityType } from '$lib/server/db/schema.js';
@@ -14,7 +15,7 @@ export type { AppId };
  * View modes for `focused-graph` windows (Phase 1B Lane C):
  *   - `shared`        — only entities reachable from EVERY focal node (intersection)
  *   - `their_worlds`  — union of 1-hop neighbors of any focal node
- *   - `reachable`     — cycle-safe BFS from any focal node (everything they touch)
+ *   - `reachable`     — nodes within two hops of any focal node
  */
 export type FocusedGraphMode = 'shared' | 'their_worlds' | 'reachable';
 
@@ -362,9 +363,7 @@ function createWindowStore() {
 		const w = get({ subscribe }).find((x) => x.id === id);
 		if (w?.draftSaving) return;
 		if (w?.appId === 'focused-graph' && typeof fetch !== 'undefined') {
-			void storyFetch(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }, { required: false }).catch(() => {
-				// non-fatal — the row stays orphan, no user impact
-			});
+			void queuePositions(id, () => storyFetch(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }, { required: false }));
 		}
 		update((all) => all.filter((w) => w.id !== id));
 	}
