@@ -115,6 +115,33 @@ for (const action of ['delete', 'move', 'delete with two windows']) {
 	});
 }
 
+test('inserting an act drains a pending undo before reloading history', async ({ page, request }) => {
+	const { maps, timeline, path, events, redo } = await openHistory(page, request);
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	await page.route(`**${path}/events/undo`, async route => {
+		const response = await route.fetch();
+		await held;
+		await route.fulfill({ response });
+	});
+	const map = maps.first();
+	try {
+		await map.getByRole('button', { name: 'Undo', exact: true }).click();
+		await expect.poll(async () => (await events()).length).toBe(1);
+		const first = timeline.locator('.act-col-header').first();
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(first).toContainText('Prologue');
+		await expect(map.locator('.map-loading-overlay')).toBeVisible();
+		await expect(redo).toBeDisabled();
+	} finally { release(); }
+	await expect(map.locator('.map-loading-overlay')).toBeHidden();
+	await expect(redo).toBeDisabled();
+	expect((await snapshot(page, map, path)).tPosition).toBe(1.5);
+});
+
 test('a refused deletion leaves the open map and its redo at the original date', async ({ page, request }) => {
 	const { timeline, first, redo, events } = await openHistory(page, request);
 	// Supply a stale scene list to exercise the real server refusal.
