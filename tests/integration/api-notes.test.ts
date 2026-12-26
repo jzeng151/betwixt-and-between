@@ -74,7 +74,7 @@ it.each(['GET', 'PATCH', 'DELETE'] as const)('does not let another account %s an
 	expect(await (await entry.GET(event(owner, entryId))).json()).toEqual(before);
 });
 
-it.each(['PATCH', 'DELETE'] as const)('does not let another account %s a folder', async (method) => {
+it.each(['GET', 'PATCH', 'DELETE'] as const)('does not let another account %s a folder', async (method) => {
 	const other = (await seedTestUser(db)).id;
 	const before = await (await folders.GET(event(owner))).json();
 	await expect(folder[method](event(other, folderId, { name: 'Changed' }))).rejects.toMatchObject({ status: 404 });
@@ -176,4 +176,28 @@ it.each(['name', 'body'])('compares the %s in the UPDATE, not the earlier read',
 		? { name: 'Concurrent', data: { body: 'First line' } }
 		: { name: 'Opening', data: { body: 'Concurrent' } });
 	expect(await result.json()).toEqual(current);
+});
+
+it('previews the full folder cascade and still accepts a legacy delete', async () => {
+	const child = await (await entries.POST(event(owner, undefined, { name: 'Child', parentId: entryId }))).json();
+	const nested = await (await folders.POST(event(owner, undefined, { name: 'Nested', parentId: child.id }))).json();
+	const deep = await (await entries.POST(event(owner, undefined, { name: 'Deep', parentId: nested.id }))).json();
+	const [other] = await db.insert(entities).values({ storyId: owner, type: 'Character', name: 'Other', parentId: deep.id }).returning();
+	const preview = await (await folder.GET(event(owner, folderId))).json();
+	expect(preview).toEqual({ notes: [entryId, child.id, deep.id].sort(), folders: [nested.id], others: [other.id] });
+	expect(await (await folder.DELETE(event(owner, folderId))).json()).toMatchObject({ ok: true });
+	expect(await db.select().from(entities).where(eq(entities.storyId, owner))).toEqual([]);
+});
+
+it('refuses to delete when another note arrives after the count', async () => {
+	const preview = { notes: [entryId], folders: [], others: [] };
+	const added = await (await entries.POST(event(owner, undefined, { name: 'Later', parentId: folderId }))).json();
+	const stale = event(owner, folderId);
+	stale.request = new Request(stale.url, { method: 'DELETE', body: JSON.stringify(preview) });
+	await expect(folder.DELETE(stale)).rejects.toMatchObject({ status: 409 });
+	expect((await entry.GET(event(owner, added.id))).status).toBe(200);
+	const confirmed = event(owner, folderId);
+	confirmed.request = new Request(confirmed.url, { method: 'DELETE', body: JSON.stringify({ ...preview, notes: [entryId, added.id].sort() }) });
+	expect(await (await folder.DELETE(confirmed)).json()).toMatchObject({ ok: true });
+	expect(await db.select().from(entities).where(eq(entities.storyId, owner))).toEqual([]);
 });
