@@ -2,9 +2,8 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { positionRequest, queuePositions, positionsSaved } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
-  import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
@@ -366,21 +365,20 @@
   // map preserves rapid-re-drag coalescing of the same node without canceling
   // a different node's pending PUT.
   const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>();
+  function flushMoves() {
+    for (const { timer, commit } of saveTimers.values()) {
+      clearTimeout(timer);
+      commit();
+    }
+  }
   onMount(() => {
-    const handle = { commitNow: () => {
-      for (const { timer, commit } of saveTimers.values()) {
-        clearTimeout(timer);
-        commit();
-      }
-      return positionsSaved(windowId);
-    } };
-    registerDirtyField(handle);
+    const unregister = registerMoves(flushMoves);
     return () => {
-      unregisterDirtyField(handle);
+      unregister();
       // Closing removes this window's rows. On other unmounts the window
       // can return, so include the queued save in the sign-out barrier.
       if (get(windowStore).some(w => w.id === windowId)) {
-        void handle.commitNow();
+        flushMoves();
       } else {
         for (const { timer } of saveTimers.values()) clearTimeout(timer);
         saveTimers.clear();
@@ -718,7 +716,7 @@
   let edgeLabelsVisible = $state(true);
   const currentTypeOrder = $derived<EntityType[]>(win?.typeOrder ?? DEFAULT_TYPE_ORDER);
   let graphMenu = $state<{ x: number; y: number } | null>(null);
-  const positionError = $derived($failedWrites.find(error => String(error.retryKey).startsWith(`${windowId}:`))?.message);
+  const positionError = $derived(timeoutWarning(`${windowId}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${windowId}:`))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;

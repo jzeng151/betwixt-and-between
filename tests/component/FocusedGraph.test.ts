@@ -5,10 +5,12 @@ import FocusedGraph from '$lib/features/graph/FocusedGraph.svelte';
 import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
-import { flushPendingWrites } from '$lib/stores/pending-writes.js';
+import EditableField from '$lib/components/EditableField.svelte';
+import { failedWrites, flushPendingWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { closeWorkspaces, startWorkspaceSession } from '$lib/workspace-session.js';
-import { registerDirtyField, unregisterDirtyField, drainPendingCommit } from '$lib/util/pending-commit.js';
+import { flushPositions, positionsSaved } from '$lib/features/graph/position-queue.js';
+import { drainPendingCommit } from '$lib/util/pending-commit.js';
 
 vi.mock(import('$lib/os/preferences-sync.js'), async original => ({ ...await original(), flushPendingPreferences: vi.fn() }));
 vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
@@ -34,6 +36,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	cleanup();
 	for (const win of get(windowStore)) windowStore.close(win.id);
+	await flushPositions();
 	await flushPendingWrites();
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
@@ -66,6 +69,44 @@ function workspace() {
 	return { stop, revoke };
 }
 
+it('does not retry a refused Wiki body over a newer Act window save on sign-out', async () => {
+	const act = { id: 'act', name: 'One', type: 'Act', data: { body: 'start' } };
+	const patches: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities/act' && init?.method === 'PATCH') {
+			const { data } = JSON.parse(String(init.body));
+			patches.push(data.body);
+			if (patches.length === 1) return new Response('Refused', { status: 400 });
+			act.data = data;
+			return Response.json(act);
+		}
+		return Response.json(url === '/api/entities' ? [act] : []);
+	});
+	await entities.load();
+	for (const label of ['Wiki', 'Act']) render(EditableField, { entityId: act.id, field: 'body', kind: 'textarea', label });
+	const [wiki, own] = screen.getAllByRole('textbox');
+	async function edit(field: HTMLElement, value: string) {
+		await fireEvent.focus(field);
+		await fireEvent.input(field, { target: { value } });
+		await fireEvent.blur(field);
+	}
+	await edit(wiki, 'old');
+	await screen.findByRole('button', { name: 'Retry' });
+	await edit(own, 'new');
+	await flushPendingWrites();
+	expect(get(failedWrites)).toEqual([]);
+	expect(act.data.body).toBe('new');
+	const { stop, revoke } = workspace();
+	try {
+		await closeWorkspaces(revoke);
+		expect(revoke).toHaveBeenCalledOnce();
+		expect(act.data.body).toBe('new');
+		expect(patches).toEqual(['old', 'new']);
+	} finally {
+		stop();
+	}
+});
+
 it.each(['text', 'notes', 'graph'] as const)('sends a mounted graph move before sign-out and still waits for %s', async last => {
 	const windowId = windowStore.openFocusedGraph(['A']);
 	const { release, sent } = holdFirstMove(windowId);
@@ -75,8 +116,7 @@ it.each(['text', 'notes', 'graph'] as const)('sends a mounted graph move before 
 	await fireEvent.keyDown(card, { key: 'ArrowRight' });
 	const { stop, revoke } = workspace();
 	let finishText!: () => void, finishNotes!: () => void;
-	const field = { commitNow: () => new Promise<void>(resolve => { finishText = resolve; }) };
-	registerDirtyField(field);
+	void trackWrite(new Promise<void>(resolve => { finishText = resolve; }));
 	const notes = vi.spyOn(notesStore, 'flushDrafts').mockImplementationOnce(() =>
 		new Promise<boolean>(resolve => { finishNotes = () => resolve(true); }));
 	const leaving = closeWorkspaces(revoke);
@@ -95,7 +135,6 @@ it.each(['text', 'notes', 'graph'] as const)('sends a mounted graph move before 
 		release();
 		finishText?.();
 		finishNotes?.();
-		unregisterDirtyField(field);
 		await leaving;
 		notes.mockRestore();
 		stop();
@@ -157,6 +196,7 @@ it('saves the newer move last when minimized, and restores it even if reopened d
 	const early = [...sent];
 	const stale = screen.queryByRole('button', { name: /Open A/ })?.parentElement!.style.left;
 	release();
+	await flushPositions();
 	await flushPendingWrites();
 	await vi.advanceTimersByTimeAsync(0);
 	expect(early).toEqual([328]);
@@ -183,6 +223,7 @@ it('deletes closed positions after the running save without holding up another g
 	await vi.advanceTimersByTimeAsync(500);
 	const before = [...writes];
 	release();
+	await flushPositions();
 	await flushPendingWrites();
 	expect(before).toEqual(['PUT', 'PUT']);
 	expect(writes).toEqual(['PUT', 'PUT', 'DELETE']);
@@ -267,10 +308,12 @@ it('keeps a new move of the same card when an old window delete is still running
 	const card = await screen.findByRole('button', { name: /Open A/ });
 	await fireEvent.keyDown(card, { key: 'ArrowRight' });
 	const expected = Math.round(parseFloat(card.parentElement!.style.left));
-	await drainPendingCommit(true);
+	const saving = drainPendingCommit(true);
+	await positionsSaved(windowId);
 	const path = `/api/canvas-positions/window/${windowId}`;
 	const during = saved.get(path);
 	release();
+	await saving;
 	await flushPendingWrites();
 	expect(during).toBe(expected);
 	expect(saved.get(path)).toBe(expected);
@@ -307,4 +350,65 @@ it('recovers the same card after a refused save without hiding failures in anoth
 	await drainPendingCommit(true);
 	await flushPendingWrites();
 	expect(screen.queryByRole('alert')).toBeNull();
+});
+it('gives all queued moves one deadline when signing out', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	const respond = fetch;
+	let stalled = true;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (stalled && init?.method === 'PUT') {
+			writes.push('PUT');
+			return new Promise<Response>(() => {});
+		}
+		return respond(url, init);
+	});
+	vi.useFakeTimers();
+	for (let i = 0; i < 5; i++) {
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await vi.advanceTimersByTimeAsync(510);
+	}
+	expect(writes).toEqual(['PUT']);
+	const { stop, revoke } = workspace();
+	const leaving = closeWorkspaces(revoke).catch(() => {});
+	try {
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(revoke).toHaveBeenCalledOnce();
+	} finally {
+		stalled = false;
+		await vi.advanceTimersByTimeAsync(30_000);
+		await leaving;
+		stop();
+	}
+});
+
+it('warns on timeout without forgiving an earlier refusal of this card', async () => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	render(FocusedGraph, { windowId });
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	const respond = fetch;
+	let attempt = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'PUT') {
+			if (++attempt === 1) return new Response('Refused', { status: 400 });
+			if (attempt === 2) return new Promise<Response>(() => {});
+		}
+		return respond(url, init);
+	});
+	vi.useFakeTimers();
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await vi.advanceTimersByTimeAsync(500);
+	const refusal = get(failedWrites);
+	expect(refusal).toHaveLength(1);
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await vi.advanceTimersByTimeAsync(30_500);
+	const warning = screen.queryByRole('alert')?.textContent;
+	const remaining = get(failedWrites);
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	await flushPendingWrites();
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(remaining).toEqual(refusal);
+	expect(warning).toBe("Couldn't save the last card positions. Move a card to try again.");
 });

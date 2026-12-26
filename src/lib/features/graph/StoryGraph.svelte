@@ -2,9 +2,8 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { positionRequest, queuePositions } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
-  import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 
   import { onMount, tick } from 'svelte';
   import { Scan, Settings, RotateCcw } from 'lucide-svelte';
@@ -318,11 +317,10 @@
   }
 
   onMount(() => {
-    const handle = { commitNow: flushMoves };
-    registerDirtyField(handle);
+    const unregister = registerMoves(flushMoves);
     return () => {
-      unregisterDirtyField(handle);
-      void handle.commitNow();
+      unregister();
+      void flushMoves();
     };
   });
   function onNodePositionChange(id: string, p: NodePosition) {
@@ -675,7 +673,7 @@
     ];
   });
   let graphMenu = $state<{ x: number; y: number } | null>(null);
-  const positionError = $derived($failedWrites.find(error => String(error.retryKey).startsWith('canvas:'))?.message);
+  const positionError = $derived(timeoutWarning('canvas:') ?? $failedWrites.find(error => String(error.retryKey).startsWith('canvas:'))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
