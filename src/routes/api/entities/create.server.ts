@@ -33,7 +33,7 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 	const affectedActs = [...new Set(items.flatMap(item =>
 		item.type === 'Scene' && item.parentId ? [item.parentId.toLowerCase()] : []
 	))];
-	const resolveOverlaps = affectedActs.length ? await prepareSceneEdit(tx, storyId, affectedActs) : undefined;
+	const resolveOverlaps = affectedActs.length ? await prepareSceneEdit(tx, storyId, affectedActs, { kind: 'insert' }) : undefined;
 	const rows: (typeof entities.$inferSelect)[] = [];
 	let shiftedActs = false;
 	let refresh = false;
