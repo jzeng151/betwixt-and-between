@@ -708,8 +708,19 @@
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{deletingAct.name}</strong>?
-						{#if deleteCount > 0}
-							This removes {deleteCount} interval{deleteCount === 1 ? '' : 's'}.
+						{#if reparentCandidates.length === 0}
+							{#if deletingSceneCount || deleteCount}
+								{#if deletingSceneCount}{deletingSceneCount} scene{deletingSceneCount === 1 ? '' : 's'}{/if}
+								{#if deletingSceneCount && deleteCount}and{/if}
+								{#if deleteCount}{deleteCount} timeline range{deleteCount === 1 ? '' : 's'}{/if}
+								will be deleted.
+							{/if}
+							Map history stays. You can still see the latest map without any acts.
+						{:else}
+							{#if deleteCount > 0}
+								{deleteCount} interval{deleteCount === 1 ? '' : 's'} on the timeline may move, shorten or disappear.
+							{/if}
+							Map history stays {actIdx === 0 ? 'visible from the start of the story' : 'at the end of the previous act'}{deletingSceneCount ? ', even if you move the scenes' : ''}.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}

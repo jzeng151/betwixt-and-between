@@ -2670,12 +2670,7 @@ describe('Slice 2 D2 PR-C hardening (codex review)', () => {
 		);
 		const body1 = await readJson(res1);
 		expect(body1.rows).toHaveLength(1);
-		// JSON.stringify(-Infinity) is `null` — preserved as the
-		// existing wire-format quirk (pre-existing behavior, not part
-		// of this hardening). The cursor still needs to round-trip
-		// the actual -Infinity value through the encoder; the next
-		// LIST call below proves that.
-		expect(body1.rows[0].tPosition).toBeNull();
+		expect(body1.rows[0].tPosition).toBeLessThan(0);
 		expect(body1.next_cursor).not.toBeNull();
 
 		// Pre-fix: the next request would 400 because cursor.t decoded as
