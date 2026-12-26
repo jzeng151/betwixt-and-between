@@ -32,6 +32,7 @@ interface Draft {
 		entities: EntityStore;
 		id: string;
 		field?: string;
+		released?: boolean;
 		name: string;
 		retryKey: string;
 		cancel: () => void;
@@ -134,7 +135,7 @@ type Receipt = { text: string; prior: string; unconfirmedBase?: string };
 export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: Receipt) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare };
+	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare };
 	function textOf(entry?: Entity) {
 		const value = field === undefined ? entry?.name : entry?.data[field];
 		return typeof value === 'string' ? value : '';
@@ -228,6 +229,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		get draft() { return drafts.get(key); },
 		get value() { return drafts.get(key)?.value ?? textOf(row()); },
 		get owned() { return drafts.get(key)?.owner === owner; },
+		set mounted(value: boolean) { owner.released = !value; },
 		get changed() {
 			const d = drafts.get(key);
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
@@ -322,7 +324,7 @@ export function entityForm(entities: EntityStore, id: string) {
 	async function restore() {
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
 		await Promise.all([...fields.values()].map(async f => {
-			if (!f.draft || !(f.owned || inherited.has(f.draft.edit))) return;
+			if (!f.draft || !(f.owned || (f.draft.owner.released ?? inherited.has(f.draft.edit)))) return;
 			const { state, edit } = f.draft;
 			changed ||= state.kind === 'conflict';
 			f.discardForUndo();

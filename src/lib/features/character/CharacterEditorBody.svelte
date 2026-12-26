@@ -31,7 +31,7 @@
 		const open = editing;
 		return untrack(() => {
 			const editor = entityForm(entities, currentId);
-			if (open) for (const key of keys) editor.field(key);
+			if (open) for (const key of keys) editor.field(key).mounted = true;
 			return editor;
 		});
 	});
@@ -63,6 +63,7 @@
 		return () => {
 			session.finish = undefined;
 			if (!cancelling) current.save();
+			for (const key of keys) current.field(key).mounted = false;
 		};
 	});
 
