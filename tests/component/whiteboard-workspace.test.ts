@@ -180,6 +180,37 @@ it('keeps autosave off while looking around a failed discard and resumes it on a
   expect(JSON.parse(fetcher.mock.calls.at(-1)![1]!.body as string).document.elements[0].text).toBe('Keep this');
 });
 
+it('does not treat selecting an element without moving it as an edit', async () => {
+  const kept = { ...sticky, id: crypto.randomUUID(), text: 'Second' };
+  const both = { ...a, document: { ...a.document, elements: [sticky, kept] } };
+  fetcher.mockResolvedValueOnce(Response.json([a, b])).mockResolvedValueOnce(Response.json(both));
+  await open();
+  await fireEvent.click(button('Delete element'));
+  fetcher.mockResolvedValueOnce(Response.json({ message: 'Unavailable' }, { status: 503 }));
+  await saveBoard(a.id);
+  await fireEvent.click(button('Reload saved board'));
+  fetcher.mockRejectedValueOnce(new Error('Offline'));
+  await fireEvent.click(button('Confirm reload'));
+  await screen.findByText(/Couldn't reload the saved board/);
+  const canvas = screen.getByLabelText('Whiteboard canvas');
+  Object.assign(canvas, { setPointerCapture() {}, hasPointerCapture: () => false });
+  const pointer = (type: string, clientX = 10) =>
+    Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY: 10 }), { pointerId: 1 });
+  const drag = async (...stops: number[]) => {
+    await fireEvent(button('sticky: Second'), pointer('pointerdown'));
+    for (const x of stops) await fireEvent(canvas, pointer('pointermove', x));
+    await fireEvent(canvas, pointer('pointerup', stops.at(-1)));
+  };
+  // A pen reports pressure at the same place. A mouse can wobble back.
+  await drag(10); await drag(11, 10);
+  await flushBoards();
+  expect.soft(get(boardDrafts)[a.id].discarded).toBe(true);
+  expect.soft(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+  await drag(40);
+  expect(get(boardDrafts)[a.id]).toMatchObject({ discarded: false, document: { elements: [{ id: kept.id, x: 30 }] } });
+  await flushBoards();
+});
+
 it('tries a failed discard once on return and allows the writer to save the visible text instead', async () => {
   await open();
   await fireEvent.input(screen.getByLabelText('Element text'), { target: { value: 'My draft' } });

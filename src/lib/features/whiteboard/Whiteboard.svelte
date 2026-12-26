@@ -267,6 +267,11 @@
     if (cancel) { selected = g.selection; return; }
     if (!next || g.mode === 'marquee') return;
     if (board?.id !== g.boardId) return;
+    // Selecting with a pen or an unsteady mouse can end in a move of zero.
+    if (g.mode === 'move' && next.elements.every((e, i) => {
+      const from = g.original.elements[i];
+      return e.x === from.x && e.y === from.y && e.width === from.width && e.height === from.height;
+    })) return;
     if (board.document !== g.source) {
       // An upload can append an image without changing anything under the pointer.
       const current = board.document;
