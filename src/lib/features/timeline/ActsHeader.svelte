@@ -318,21 +318,18 @@
 		if (!name || savingInsert) return;
 		savingInsert = true;
 		insertError = null;
+		const position = insertingAtIdx;
 		try {
-			const res = await storyFetch('/api/entities', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ type: 'Act', name, position: insertingAtIdx })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			insertingAtIdx = null;
-			insertName = '';
-		} catch (err) {
-			insertError = (err as Error).message;
+			const created = await entities.createEntity('Act', name, { position });
+			showSavedChange({ kind: 'act', id: created.id, position });
+			cancelInsert();
+		} catch {
+			insertError = 'Could not confirm the insert. Check the act list before trying again.';
+			return;
 		} finally {
 			savingInsert = false;
 		}
+		await refreshAfterSave();
 	}
 	function handleInsertKey(e: KeyboardEvent) {
 		if (e.key === 'Enter') commitInsert();
@@ -832,7 +829,7 @@
 						autofocus
 						aria-label="Insert act before {act.name}"
 					/>
-					{#if insertError}<div class="insert-error">{insertError}</div>{/if}
+					{#if insertError}<div class="insert-error" role="alert">{insertError}</div>{/if}
 				{:else}
 					<button
 						class="insert-btn"

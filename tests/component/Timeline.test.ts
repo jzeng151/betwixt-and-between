@@ -391,3 +391,31 @@ it('releases a failed scene draft when its act is deleted', async () => {
 	await fireEvent.click(next);
 	expect(view.getByRole('textbox')).toHaveValue('');
 });
+
+it.each(['/api/entities', '/api/intervals'])('does not submit Insert before twice after a saved insert when %s fails', async (blocked) => {
+	const view = await openTimeline();
+	const inserted = { id: 'p', name: 'Prologue', type: 'Act', position: 0 };
+	let posts = 0;
+	let offline = true;
+	vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+		if (options?.method === 'POST') {
+			posts++;
+			return Response.json(inserted);
+		}
+		if (offline && url === blocked) throw new Error('Offline');
+		return Response.json(url === '/api/entities' ? [inserted, ...entries] : ranges);
+	}));
+	await fireEvent.click(view.getByRole('button', { name: 'Insert act before Setup' }));
+	const input = view.getByRole('textbox', { name: 'Insert act before Setup' });
+	await fireEvent.input(input, { target: { value: 'Prologue' } });
+	await fireEvent.keyDown(input, { key: 'Enter' });
+	await waitFor(() => expect(view.container.querySelector('.insert-error, [role="alert"]')).not.toBeNull());
+	if (input.isConnected) await fireEvent.keyDown(input, { key: 'Enter' });
+	expect(posts).toBe(1);
+	expect(input).not.toBeInTheDocument();
+	expect(actNames(view.container)).toEqual(['Prologue', 'Setup', 'Return']);
+	offline = false;
+	await fireEvent.click(view.getByRole('button', { name: 'Refresh timeline' }));
+	await waitFor(() => expect(view.queryByRole('alert')).toBeNull());
+	expect(posts).toBe(1);
+});
