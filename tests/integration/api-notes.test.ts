@@ -184,20 +184,41 @@ it('previews the full folder cascade and still accepts a legacy delete', async (
 	const deep = await (await entries.POST(event(owner, undefined, { name: 'Deep', parentId: nested.id }))).json();
 	const [other] = await db.insert(entities).values({ storyId: owner, type: 'Character', name: 'Other', parentId: deep.id }).returning();
 	const preview = await (await folder.GET(event(owner, folderId))).json();
-	expect(preview).toEqual({ notes: [entryId, child.id, deep.id].sort(), folders: [nested.id], others: [other.id] });
+	expect(preview).toEqual({ notes: [entryId, child.id, deep.id].sort(), folders: [nested.id], others: [other.id],
+		revisions: [expect.any(String), expect.any(String), expect.any(String)] });
 	expect(await (await folder.DELETE(event(owner, folderId))).json()).toMatchObject({ ok: true });
 	expect(await db.select().from(entities).where(eq(entities.storyId, owner))).toEqual([]);
 });
 
 it('refuses to delete when another note arrives after the count', async () => {
-	const preview = { notes: [entryId], folders: [], others: [] };
+	const preview = await (await folder.GET(event(owner, folderId))).json();
 	const added = await (await entries.POST(event(owner, undefined, { name: 'Later', parentId: folderId }))).json();
 	const stale = event(owner, folderId);
 	stale.request = new Request(stale.url, { method: 'DELETE', body: JSON.stringify(preview) });
 	await expect(folder.DELETE(stale)).rejects.toMatchObject({ status: 409 });
 	expect((await entry.GET(event(owner, added.id))).status).toBe(200);
 	const confirmed = event(owner, folderId);
-	confirmed.request = new Request(confirmed.url, { method: 'DELETE', body: JSON.stringify({ ...preview, notes: [entryId, added.id].sort() }) });
+	confirmed.request = new Request(confirmed.url, { method: 'DELETE', body: JSON.stringify(await (await folder.GET(event(owner, folderId))).json()) });
 	expect(await (await folder.DELETE(confirmed)).json()).toMatchObject({ ok: true });
 	expect(await db.select().from(entities).where(eq(entities.storyId, owner))).toEqual([]);
+});
+
+it('rejects a late folder delete after the timeout check and a saved edit', async () => {
+	const child = await (await entries.POST(event(owner, undefined, { name: 'Child', parentId: entryId }))).json();
+	const count = async () => (await folder.GET(event(owner, folderId))).json();
+	const request = (preview: unknown) => {
+		const req = event(owner, folderId);
+		req.request = new Request(req.url, { method: 'DELETE', body: JSON.stringify(preview) });
+		return req;
+	};
+	const delayed = request(await count());
+	// The timed-out request hasn't reached the transaction. Both checks still see the rows.
+	expect(await (await folders.GET(event(owner))).json()).toMatchObject([{ id: folderId }]);
+	expect(await (await entries.GET(event(owner))).json()).toHaveLength(2);
+	const saved = await entry.PATCH(event(owner, child.id, { body: 'After the timeout' }));
+	expect(saved.status).toBe(200);
+	await expect(folder.DELETE(delayed)).rejects.toMatchObject({ status: 409 });
+	expect(await (await entry.GET(event(owner, child.id))).json()).toMatchObject({ data: { body: 'After the timeout' } });
+	expect((await entry.GET(event(owner, entryId))).status).toBe(200);
+	expect((await folder.DELETE(request(await count()))).status).toBe(200);
 });

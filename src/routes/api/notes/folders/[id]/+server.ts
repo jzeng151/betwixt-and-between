@@ -56,15 +56,22 @@ function subtree(id: string, storyId: string) {
 }
 
 async function preview(db: Pick<App.Locals['db'], 'select'>, id: string, storyId: string) {
-	const rows = await db.select({ id: entities.id, type: entities.type, folder: isFolder })
+	// Preserve microseconds rather than round-tripping the timestamp through a JS Date.
+	const rows = await db.select({
+		id: entities.id, type: entities.type, folder: isFolder,
+		revision: sql<string>`extract(epoch from ${entities.updatedAt})::text`
+	})
 		.from(entities).where(subtree(id, storyId)).orderBy(entities.id);
 	if (!rows.length) error(404, 'Folder not found');
-	const result = { notes: [] as string[], folders: [] as string[], others: [] as string[] };
+	const result = { notes: [] as string[], folders: [] as string[], others: [] as string[], revisions: [] as string[] };
 	for (const row of rows) {
 		if (row.id === id) continue;
 		if (row.type !== 'Note') result.others.push(row.id);
 		else if (row.folder) result.folders.push(row.id);
-		else result.notes.push(row.id);
+		else {
+			result.notes.push(row.id);
+			result.revisions.push(row.revision);
+		}
 	}
 	return result;
 }
@@ -77,7 +84,7 @@ export const GET: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const storyId = await getStoryId(event);
 	const { id } = event.params;
-	// Older clients send no body. New ones confirm the exact set they counted.
+	// Older clients send no body. New ones confirm membership and note revisions.
 	const expected = event.request.body ? await event.request.json() : undefined;
 	await event.locals.db.transaction(async (tx) => {
 		if (expected !== undefined) {

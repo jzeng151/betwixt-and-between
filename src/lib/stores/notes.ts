@@ -4,7 +4,7 @@ import { get, writable } from 'svelte/store';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
-export type FolderPreview = { notes: string[]; folders: string[]; others: string[] };
+export type FolderPreview = { notes: string[]; folders: string[]; others: string[]; revisions?: string[] };
 
 type NoteFolder = {
 	id: string;
@@ -320,6 +320,7 @@ function createNotesStore() {
 	}
 
 	async function previewFolder(id: string): Promise<FolderPreview> {
+		await flushDrafts();
 		const res = await storyFetch(`/api/notes/folders/${id}`, { cache: 'no-store' });
 		if (!res.ok) throw new Error('Failed to count notes');
 		const preview = await res.json();

@@ -929,3 +929,26 @@ it('checks once after an overlapping save and keeps newer typing through the fre
   expect(ui.getByPlaceholderText('Entry title')).toHaveValue('New title');
   expect(replies).toHaveLength(2);
 });
+
+it('finishes autosave before counting and confirms the exact preview', async () => {
+  const ui = await openNote();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const preview = { notes: ['note'], folders: [], others: [], revisions: ['current'] };
+  const counted: string[] = [];
+  let confirmed: unknown;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (url !== '/api/notes/folders/drafts') return normal(url, init);
+    if (init?.method === 'DELETE') {
+      confirmed = JSON.parse(init.body as string);
+      return Response.json({ ok: true });
+    }
+    counted.push(saved.data.body);
+    return Response.json(preview);
+  });
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'Before preview' } });
+  const remove = await promptDelete(ui);
+  await ui.findByText(/1 note inside/);
+  expect(counted).toEqual(['Before preview']);
+  await fireEvent.click(remove);
+  await waitFor(() => expect(confirmed).toEqual(preview));
+});
