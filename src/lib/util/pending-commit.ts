@@ -268,8 +268,9 @@ export function entityForm(entities: EntityStore, id: string) {
 	function field(key: string) {
 		if (!fields.has(key)) {
 			const editor = entityField(entities, id, key, receipt => {
+				const last = written.get(key);
 				if (!receipt) written.delete(key);
-				else written.set(key, { text: receipt.text, prior: written.get(key)?.prior ?? receipt.prior });
+				else written.set(key, last?.text === receipt.prior ? { text: receipt.text, prior: last.prior } : receipt);
 			});
 			const draft = editor.draft;
 			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
@@ -321,7 +322,7 @@ export function entityForm(entities: EntityStore, id: string) {
 			const { text, prior } = receipt;
 			const f = field(key);
 			if (data[key] !== text) { changed = true; continue; }
-			if (f.draft && !edits.has(f.draft.edit)) continue;
+			if (f.draft && !edits.has(f.draft.edit)) { undo.delete(key); continue; }
 			if (prior) data[key] = prior;
 			else delete data[key];
 			expected[key] = text;

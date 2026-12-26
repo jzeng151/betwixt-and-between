@@ -193,7 +193,32 @@ it.each(['Use saved text', 'Save my draft'])('offers %s after the server refuses
 	expect((await saved()).data.motivation).toBe(choice === 'Save my draft' ? 'Draft' : 'Other');
 });
 
-it('keeps typing enabled and preserves edits made during Cancel', async () => {
+it.each(['same window', 'second window', 'another tab', 'refused Cancel'])('Cancel only undoes a continuous chain of saves: %s', async scenario => {
+	const a = open();
+	const motivation = a.getByLabelText('Motivation');
+	await type(motivation, 'First');
+	await flushPendingWrites();
+	if (scenario === 'refused Cancel') {
+		patch.mockResolvedValueOnce(new Response('Refused', { status: 400 }));
+		await fireEvent.click(a.getByText('Cancel'));
+		await a.findByRole('alert');
+	}
+	if (scenario === 'another tab') {
+		await PATCH(event({ fields: ['motivation'], data: { motivation: 'Second' } }));
+		await type(a.getByPlaceholderText('Affiliation'), 'Mine');
+	} else {
+		const writer = scenario === 'same window' ? a : open();
+		await type(writer.getByLabelText('Motivation'), 'Second');
+	}
+	await vi.waitFor(() => expect(motivation).toHaveValue('Second'));
+	await type(motivation, 'Second!');
+	await vi.waitFor(async () => expect((await saved()).data.motivation).toBe('Second!'));
+	await fireEvent.click(a.getByText('Cancel'));
+	await a.findByText('Edit');
+	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: scenario === 'same window' ? 'Home' : 'Second' });
+});
+
+it.each(['Done', 'Cancel'])('keeps typing enabled and preserves edits made during Cancel until %s', async finish => {
 	const view = open();
 	await type(view.getByLabelText('Motivation'), 'First');
 	await flushPendingWrites();
@@ -213,9 +238,10 @@ it('keeps typing enabled and preserves edits made during Cancel', async () => {
 		await flushPendingWrites();
 		expect(view.getByLabelText('Motivation')).toHaveValue('While waiting');
 		expect(view.queryByText(/changed elsewhere/i)).toBeNull();
-		await fireEvent.click(view.getByText('Done'));
+		await fireEvent.click(view.getByText(finish));
+		await view.findByText('Edit');
 		await flushPendingWrites();
-		expect((await saved()).data.motivation).toBe('While waiting');
+		expect((await saved()).data.motivation).toBe(finish === 'Done' ? 'While waiting' : 'Home');
 	} finally {
 		resume.resolve();
 		check.mockRestore();
