@@ -279,8 +279,9 @@ export function entityForm(entities: EntityStore, id: string) {
 		return fields.get(key)!;
 	}
 
-	function save(retry = false) {
-		const active = [...fields.values()].filter(f => f.owned || (retry && f.failed));
+	function save(retry = false, skipUndo = false) {
+		const active = [...fields].flatMap(([key, f]) =>
+			(skipUndo && written.has(key)) || !(f.owned || (retry && f.failed)) ? [] : [f]);
 		if (!active.some(f => f.changed || (retry && f.failed))) return;
 		// Collect the fields that pass their comparison into one PATCH. A
 		// second blur includes this window's still-unconfirmed fields, too.
@@ -302,6 +303,8 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 
 	const restoreKey = Symbol(`entity:${id}:restore`);
+	const refresh = () => 'refreshAfterMutation' in entities && entities.refreshAfterMutation();
+	let verified = () => '';
 	function clearRestoreError() {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 	}
@@ -312,7 +315,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		// Collect every running save first: one submitted while we wait is newer than Cancel.
 		await Promise.allSettled(discard.map(f => f.draft?.state.kind === 'saving' ? f.draft.state.done : undefined));
 		const undo = new Map(written);
-		if ('refreshAfterMutation' in entities && (undo.size || discard.some(f => f.conflict))) await entities.refreshAfterMutation();
+		if (undo.size || discard.some(f => f.conflict)) await refresh();
 		const current = row();
 		const data = { ...current?.data };
 		const expected: Record<string, string> = {};
@@ -328,6 +331,18 @@ export function entityForm(entities: EntityStore, id: string) {
 			expected[key] = text;
 		}
 		const keys = Object.keys(expected);
+		verified = () => {
+			const saved = row()?.data;
+			let message = '';
+			for (const key of keys) {
+				const receipt = undo.get(key)!;
+				if (!saved || (saved[key] ?? '') !== receipt.prior || written.get(key) !== receipt) continue;
+				field(key).restored(receipt.text, receipt.prior, edits);
+				written.delete(key);
+				message = 'Your changes were undone.';
+			}
+			return message;
+		};
 		if (keys.length) await trackWrite(Promise.resolve(entities.updateEntity(id, { data }, undefined, keys, { data: expected })), restoreKey);
 		else clearRestoreError();
 		for (const key of keys) field(key).restored(expected[key], undo.get(key)!.prior, edits);
@@ -341,7 +356,8 @@ export function entityForm(entities: EntityStore, id: string) {
 		void trackWrite(result.catch(() => {}));
 		return result;
 	}
-	return { field, edit: (key: string, text: string) => field(key).edit(text), save, cancel, clearRestoreError };
+	async function checkRestore() { await refresh(); return verified(); }
+	return { field, edit: (key: string, text: string) => field(key).edit(text), save, cancel, clearRestoreError, checkRestore };
 }
 
 /** Links commit drafts; leaving waits for submitted writes without submitting text. */

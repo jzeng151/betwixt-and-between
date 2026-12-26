@@ -302,7 +302,7 @@ function createEntityStore() {
 				body: JSON.stringify(body), signal: controller?.signal
 			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
 				conflict = !!expected && res.status === 409;
-				if (!res.ok && !conflict) throw new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text());
+				if (!res.ok && !conflict) throw Object.assign(new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text()), { status: res.status });
 				return (await res.json()) as Entity;
 			});
 			// Text editors track the whole save per field, not just receipt of headers.

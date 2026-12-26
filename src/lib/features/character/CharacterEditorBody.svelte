@@ -39,37 +39,44 @@
 	let iconPickerOpen = $state(false);
 	let saveError = $state('');
 	let notice = $state('');
-	let undoFailed = $state(false);
+	const refused = "Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.";
+	let undoFailed = $state('');
 	let cancelling: Promise<void | string> | undefined;
 
 	$effect(() => {
 		if (!editing) return;
 		const current = form;
-		notice = saveError = '';
-		undoFailed = iconPickerOpen = false;
+		notice = saveError = undoFailed = '';
+		iconPickerOpen = false;
 		cancelling = undefined;
-		session.finish = async cancel => {
+		session.finish = async function finish(cancel) {
 			if (cancel && !cancelling) cancelling = current.cancel();
 			if (cancelling) {
 				try {
 					const message = await cancelling;
-					if (current !== form) return false;
-					undoFailed = false;
+					if (session.finish !== finish) return false;
+					undoFailed = '';
 					notice = message ?? '';
-				} catch {
-					if (current !== form) return false;
-					undoFailed = true;
+				} catch (error) {
+					if (session.finish !== finish) { current.clearRestoreError(); return false; }
+					const status = (error as { status?: number })?.status ?? 0;
+					undoFailed = status >= 400 && status < 500 ? refused : "Couldn't confirm the undo. Press Cancel to try again, or Done to check what's saved.";
 				} finally {
-					if (current === form) cancelling = undefined;
+					if (session.finish === finish) cancelling = undefined;
 				}
 			}
 			if (cancel) return !undoFailed && !keys.some(key => current.field(key).owned);
-			if (undoFailed) current.clearRestoreError();
-			undoFailed = false;
-			return true;
+			if (!undoFailed) return true;
+			try { notice = undoFailed === refused ? '' : await current.checkRestore(); }
+			catch { current.save(false, true); undoFailed = "Couldn't check what's saved. Press Done to check again."; return false; }
+			current.clearRestoreError();
+			undoFailed = '';
+			if (notice) await current.save();
+			return !notice;
 		};
 		return () => {
 			session.finish = undefined;
+			current.clearRestoreError();
 			if (!cancelling) current.save();
 		};
 	});
@@ -82,7 +89,7 @@
 	}
 
 	async function saveAll(event?: Event) {
-		if (readOnly || cancelling) return;
+		if (readOnly || cancelling || (undoFailed && undoFailed !== refused)) return;
 		const cancelButton = session.button;
 		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
 			const current = form;
@@ -140,7 +147,7 @@
 		{/if}
 
 		{#if undoFailed}
-			<p class="save-error" role="alert">Couldn't undo your changes. They are still saved. Press Cancel to try again, or Done to keep them.</p>
+			<p class="save-error" role="alert">{undoFailed}</p>
 		{:else if notice}<p role="status">{notice}</p>{/if}
 		{#each appearance.values() as attempt}
 			{#if attempt.id === id && attempt.retry}

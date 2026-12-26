@@ -397,7 +397,7 @@ async function holdCancel(view: ReturnType<typeof open>, refuse = false) {
 	await flushPendingWrites();
 	const written = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
 	patch.mockImplementationOnce(async (key, body) => {
-		const result = refuse ? new Response('Offline', { status: 503 }) : await PATCH(event(body, key));
+		const result = refuse ? new Response('Refused', { status: 400 }) : await PATCH(event(body, key));
 		written.resolve();
 		await reply.promise;
 		return result;
@@ -542,6 +542,74 @@ it('a refused restore leaves newer typing based on the last successful save', as
 	await expect(flushPendingWrites()).rejects.toThrow(); // Restore still failed.
 	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'Before Cancel' } } });
 	expect((await saved()).data.motivation).toBe('Not lost');
+});
+
+it('closing during an undo leaves no orphaned failure when the refusal arrives', async () => {
+	const view = open();
+	const release = await holdCancel(view, true);
+	view.unmount();
+	release();
+	await flushPendingWrites();
+	expect(get(failedWrites)).toEqual([]);
+	expect((await saved()).data.motivation).toBe('Before Cancel');
+});
+
+it.each(['response lost', '503', 'timeout', 'read fails', 'new Motivation', 'close'])('Done checks an uncertain undo: %s', async scenario => {
+	const view = open();
+	const input = view.getByLabelText('Motivation');
+	await type(input, 'First');
+	await flushPendingWrites();
+	const online = fetch;
+	let reads = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities' && !init?.method) {
+			reads++;
+			// The automatic recovery read fails, and sometimes the first explicit check too.
+			if (reads === 2 || (reads === 3 && scenario === 'read fails')) return new Response('Offline', { status: 503 });
+		}
+		return online(url, init);
+	});
+	patch.mockImplementationOnce(async (key, body) => {
+		if (scenario === '503') return new Response('Unavailable', { status: 503 });
+		await PATCH(event(body, key));
+		if (scenario === 'timeout') throw new DOMException('Timed out', 'TimeoutError');
+		throw new TypeError('Response lost');
+	});
+	await fireEvent.click(view.getByText('Cancel'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect.soft(await view.findByRole('alert')).toHaveTextContent("Couldn't confirm the undo. Press Cancel to try again, or Done to check what's saved.");
+	expect(reads).toBe(2);
+	expect(input).toHaveValue('First');
+	if (scenario === 'close') {
+		view.unmount();
+		const again = open();
+		await fireEvent.click(again.getByText('Done'));
+		await again.findByText('Edit');
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		return;
+	}
+	if (scenario === 'new Motivation') await type(input, 'Later');
+	else await type(view.getByLabelText('Timeline snippet'), 'Mine');
+	await fireEvent.click(view.getByText('Done'));
+	if (scenario === 'read fails') {
+		await view.findByText(/couldn't check/i);
+		expect(view.getByLabelText('Timeline snippet')).toHaveValue('Mine');
+		await expect(flushPendingWrites()).rejects.toThrow();
+		expect((await saved()).data.notes).toBe('Mine');
+		await fireEvent.click(view.getByText('Done'));
+	}
+	if (scenario !== '503') {
+		await view.findByText('Your changes were undone.');
+		expect(input).toHaveValue(scenario === 'new Motivation' ? 'Later' : 'Home');
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		await fireEvent.click(view.getByText('Done'));
+	}
+	await view.findByText('Edit');
+	expect(reads).toBe(scenario === 'read fails' ? 4 : 3);
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	const data = (await saved()).data;
+	expect(data.motivation).toBe(scenario === '503' ? 'First' : scenario === 'new Motivation' ? 'Later' : 'Home');
+	if (scenario !== 'new Motivation') expect(data.notes).toBe('Mine');
 });
 
 it('typing the restored text leaves no draft and Done sends no redundant save', async () => {
