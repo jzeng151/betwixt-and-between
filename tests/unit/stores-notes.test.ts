@@ -18,6 +18,15 @@ function makeResponse(body: unknown, ok = true, status = 200): Response {
 	} as unknown as Response;
 }
 
+// Notes acknowledges a write before the ordered entity store publishes it.
+// Check the actual refresh outcome, not the number of intervening microtasks.
+async function published(ok: boolean, requests = 2) {
+	await vi.waitFor(() => {
+		expect(globalThis.fetch).toHaveBeenCalledTimes(requests);
+		expect(get(entityLoadStatus)).toBe(ok ? 'ready' : 'error');
+	});
+}
+
 beforeEach(async () => {
 	failedWrites.set([]);
 	boardImport.set(null);
@@ -96,6 +105,7 @@ describe('notesStore.createFolder', () => {
 		});
 		expect(result.id).toBe('f3');
 		expect(get(noteFolders)).toHaveLength(1);
+		await published(refreshOk);
 		expect(get(entities)).toEqual([created]);
 	});
 });
@@ -120,6 +130,7 @@ describe('notesStore.createEntry', () => {
 		});
 		expect(result.id).toBe('e3');
 		expect(get(noteEntries)).toHaveLength(1);
+		await published(refreshOk);
 		expect(get(entities)).toEqual([created]);
 	});
 });
@@ -167,6 +178,7 @@ describe('notesStore.updateEntry', () => {
 		expect(get(noteEntries)[0].name).toBe('Updated');
 		expect(get(noteEntries)[0].body).toBe('new body');
 		expect(get(noteEntries)[0].folderId).toBeNull();
+		await published(refreshOk);
 		expect(get(entities)).toEqual([updated]);
 	});
 
@@ -220,6 +232,7 @@ describe('notesStore.deleteEntry', () => {
 		await notesStore.deleteEntry('e1');
 
 		expect(get(noteEntries)).toHaveLength(0);
+		await published(false);
 		expect(get(entities)).toHaveLength(0);
 	});
 });
@@ -251,6 +264,7 @@ describe('notesStore.deleteFolder', () => {
 
 		expect(get(noteFolders)).toHaveLength(0);
 		expect(get(noteEntries)).toHaveLength(0);
+		await published(true);
 		expect(get(entities)).toHaveLength(0);
 	});
 
@@ -269,6 +283,7 @@ describe('notesStore.deleteFolder', () => {
 			.mockResolvedValue(makeResponse({}, false, 503)) as unknown as typeof fetch;
 
 		await notesStore.deleteFolder('folder');
+		await published(false);
 		expect(get(entities)).toEqual([rows[3]]);
 	});
 });
@@ -285,6 +300,7 @@ it.each([true, false])('keeps a renamed folder cached when entity refresh succee
 
 	await notesStore.renameFolder(folder.id, renamed.name);
 	expect(get(noteFolders)[0].name).toBe('Renamed');
+	await published(refreshOk);
 	expect(get(entities)).toEqual([renamed]);
 	expect(globalThis.fetch).toHaveBeenCalledTimes(2);
 });
@@ -303,6 +319,7 @@ it.each(['create', 'rename'])('keeps the initial story snapshot after folder %s 
 	await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
 	finishInitial(makeResponse(mutation === 'create' ? [character] : [character, { ...folder, name: 'Old folder' }]));
 	await Promise.all([initial, writing]);
+	await published(false, 3);
 	expect(get(entities)).toEqual([character, folder]);
 });
 
