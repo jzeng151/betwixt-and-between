@@ -186,7 +186,7 @@ describe('notesStore.updateEntry', () => {
 		expect(get(entities)[0]).toMatchObject({ id: 'e1', name: 'Saved', data: { body: 'Kept' } });
 		expect(notesStore.drafts.size).toBe(0);
 		expect(get(notesStore.saveState)).toBe('saved');
-		expect(get(entityLoadStatus)).toBe('error');
+		await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 		expect(get(failedWrites)).toHaveLength(0);
 	});
 });
@@ -344,8 +344,8 @@ it.each([
 	await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
 	finishRead(makeResponse(mutation === 'create' ? [unrelated] : [unrelated, old]));
 	await Promise.all([oldRead, writing]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual(mutation === 'delete' ? [unrelated] : [unrelated, saved]);
-	expect(get(entityLoadStatus)).toBe('error');
 });
 
 it('settles an already queued replacement before applying a saved note', async () => {
@@ -368,6 +368,7 @@ it('settles an already queued replacement before applying a saved note', async (
 	await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(3));
 	finishQueued(makeResponse([unrelated, old]));
 	await Promise.all([active, queued, writing]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual([unrelated, saved]);
 });
 
@@ -392,8 +393,8 @@ it('keeps a newer EntityDetail save when an earlier Notes response waits for a s
 	expect(get(entities)).toEqual([detailSave]);
 	finishSnapshot(makeResponse([original]));
 	await Promise.all([snapshot, notesWriting]);
+	await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('error'));
 	expect(get(entities)).toEqual([detailSave]);
-	expect(get(entityLoadStatus)).toBe('error');
 });
 
 
@@ -532,5 +533,27 @@ it('reconciles seeded moves, stale reads, lost DELETE replies and 404s without l
 			expect(notesStore.drafts.has('n')).toBe(false);
 		}
 		await expect(flushPendingWrites()).resolves.toBeUndefined();
+	}
+});
+
+it.each(['folder delete', 'autosave'])('drains a confirmed %s while the entity refresh is still pending', async (action) => {
+	const row = { id: 'n', name: 'Saved', data: { body: 'Text' }, parentId: 'f' };
+	let release!: (response: Response) => void;
+	globalThis.fetch = vi.fn(async (url) => {
+		if (url === '/api/entities') return new Promise<Response>(resolve => { release = resolve; });
+		return makeResponse(action === 'autosave' ? row : { ok: true });
+	});
+	if (action === 'autosave') notesStore.editDraft('n', { body: 'Text' });
+	const writing = action === 'autosave' ? notesStore.flushDrafts() : notesStore.deleteFolder('f');
+	const drained = vi.fn();
+	const leaving = notesStore.flushDrafts().then(flushPendingWrites).then(drained);
+	try {
+		await vi.waitFor(() => expect(release).toBeDefined());
+		await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+		expect(get(notesStore.saveState)).toBe('saved');
+	} finally {
+		release(makeResponse([]));
+		await Promise.all([writing, leaving]);
+		await vi.waitFor(() => expect(get(entityLoadStatus)).toBe('ready'));
 	}
 });

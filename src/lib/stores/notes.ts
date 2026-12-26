@@ -204,7 +204,7 @@ function createNotesStore() {
 				} finally {
 					saving.delete(noteId);
 					updateSaveState();
-					await refreshWhenIdle().catch(() => entriesLoaded.set(false));
+					void refreshWhenIdle().catch(() => entriesLoaded.set(false));
 				}
 			})();
 			saving.set(noteId, task);
@@ -286,6 +286,12 @@ function createNotesStore() {
 		}
 	}
 
+	// Updating the other windows can itself wait on a previous snapshot. Neither
+	// that wait nor the follow-up GET is part of saving the writer's changes.
+	function publish(mutation: Parameters<typeof entities.applyNoteMutation>[0]) {
+		void entities.applyNoteMutation(mutation).then(() => entities.refreshAfterMutation()).catch(() => {});
+	}
+
 	async function createFolder(name: string): Promise<NoteFolder> {
 		const res = await storyFetch('/api/notes/folders', {
 			method: 'POST',
@@ -301,8 +307,7 @@ function createNotesStore() {
 			parentId: data.parentId
 		};
 		folders.update((all) => [...all, folder]);
-		await entities.applyNoteMutation({ saved: data });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ saved: data });
 		return folder;
 	}
 
@@ -315,8 +320,7 @@ function createNotesStore() {
 		if (!res.ok) throw new Error('Failed to rename folder');
 		const data = await res.json();
 		folders.update((all) => all.map((f) => (f.id === id ? { ...f, name: data.name } : f)));
-		await entities.applyNoteMutation({ saved: data });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ saved: data });
 	}
 
 	async function previewFolder(id: string): Promise<FolderPreview> {
@@ -411,8 +415,7 @@ function createNotesStore() {
 		++folderLoadRequest;
 		folders.update((all) => all.filter((f) => !removed.has(f.id)));
 		entries.update((all) => all.filter((e) => !removed.has(e.id)));
-		await entities.applyNoteMutation({ deletedId: id });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ deletedId: id });
 		return 'deleted';
 	}
 
@@ -428,8 +431,7 @@ function createNotesStore() {
 		entryVersions.set(entry.id, ++version);
 		entries.update((all) => all.some(e => e.id === entry.id)
 			? all.map(e => e.id === entry.id ? entry : e) : [...all, entry]);
-		await entities.applyNoteMutation({ saved: data });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ saved: data });
 		return entry;
 	}
 
@@ -440,7 +442,7 @@ function createNotesStore() {
 			await saveEntry(id, updates, retryKey);
 		} finally {
 			writing--;
-			await refreshWhenIdle().catch(() => entriesLoaded.set(false));
+			void refreshWhenIdle().catch(() => entriesLoaded.set(false));
 		}
 	}
 
@@ -477,8 +479,7 @@ function createNotesStore() {
 		const saved = asEntry(data);
 		entries.update((all) => all.map(e => e.id === id ? saved : e));
 		if (!res.ok) throw new Error('The saved text changed');
-		await entities.applyNoteMutation({ saved: data });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ saved: data });
 	}
 
 	async function deleteEntry(id: string): Promise<void> {
@@ -486,8 +487,7 @@ function createNotesStore() {
 		const res = await storyFetch(`/api/notes/entries/${id}`, { method: 'DELETE' });
 		if (!res.ok && res.status !== 404) throw new Error('Failed to delete entry');
 		removeLocalEntry(id);
-		await entities.applyNoteMutation({ deletedId: id });
-		await entities.refreshAfterMutation().catch(() => {});
+		publish({ deletedId: id });
 	}
 
 	return {
