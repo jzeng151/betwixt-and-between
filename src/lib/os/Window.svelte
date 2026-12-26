@@ -93,6 +93,7 @@
   });
 
   const draft = provideDraftWindow();
+  const discardDescription = $props.id();
   let discardDialog = $state<HTMLDialogElement>();
 
   function requestClose() {
@@ -391,9 +392,10 @@
     </div>
     {#if draft.edited}
       <dialog class="discard-draft" bind:this={discardDialog} role="alertdialog"
-        aria-label="Discard this character draft?" onkeydown={(event) => event.stopPropagation()}>
+        aria-label="Discard this character draft?" aria-describedby={discardDescription}
+        onkeydown={(event) => event.stopPropagation()}>
         <strong>Discard this character draft?</strong>
-        <p>Your edits and any attached notes will be lost.</p>
+        <p id={discardDescription}>Your edits and any attached notes will be lost.</p>
         <button type="button" onclick={() => discardDialog?.close()}>Keep editing</button>
         <button type="button" class="danger" onclick={() => windowStore.close(id)}>Discard draft</button>
       </dialog>

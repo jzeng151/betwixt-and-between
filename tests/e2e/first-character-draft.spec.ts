@@ -137,6 +137,7 @@ test('Close offers to keep an unfinished character, but closes an untouched draf
 	await close.press('Enter');
 	const prompt = page.getByRole('alertdialog', { name: 'Discard this character draft?' });
 	const keep = prompt.getByRole('button', { name: 'Keep editing' });
+	await expect(prompt).toHaveAccessibleDescription('Your edits and any attached notes will be lost.');
 	await expect(keep).toBeFocused();
 	await page.keyboard.press('Escape');
 	await expect(close).toBeFocused();
