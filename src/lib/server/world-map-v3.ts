@@ -1155,13 +1155,15 @@ async function validateMoveEntityPayload(
 
 // Undo refreshes grid dimensions even for legacy paints. Their current values
 // are checked under the map lock; compare everything else, including the cause.
-async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId: string) {
+async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId?: string) {
 	const stripGrid = input.kind === 'paint_cells' ? sql`- '{grid_type,grid_cells_x,grid_cells_y}'::text[]` : sql``;
 	const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
 		eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
 		eq(mapEvents.kind, input.kind),
 		sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
-		sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`,
+		snapshotId
+			? sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`
+			: sql`${mapEvents.undoneAt} IS NOT NULL`,
 		sql`${mapEvents.payloadJsonb} ${stripGrid} = ${JSON.stringify(input.payloadJsonb)}::jsonb ${stripGrid}`
 	)).limit(1);
 	return !!original;
@@ -1233,20 +1235,6 @@ export async function createMapEvent(
 		// upstream already restricts to user-owned maps, so this is only a
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-		// Redo posts the undone event again. Only the cascade can introduce a
-		// negative date; check the original under the same lock used by a cut.
-		if (input.tPosition < 0) {
-			const payload = sql`${JSON.stringify(input.payloadJsonb)}::jsonb`;
-			const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
-				eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
-				eq(mapEvents.kind, input.kind), sql`${mapEvents.undoneAt} IS NOT NULL`,
-				// Undo adds the current grid dimensions to legacy cell payloads.
-				input.kind === 'paint_cells'
-					? sql`${mapEvents.payloadJsonb}->'cells' = ${payload}->'cells'`
-					: sql`${mapEvents.payloadJsonb} = ${payload}`
-			)).limit(1);
-			if (!original) error(400, 'Only an undone map edit can be replayed before the story starts.');
-		}
 
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;
@@ -1278,25 +1266,24 @@ export async function createMapEvent(
 
 		// Snapshots hide changes folded at the same time. Movement is replayed
 		// separately, and automatic checkpoints are invalidated below.
-		if (input.kind !== 'move_entity') {
-			const [authoredAtT] = await tx
-				.select({ id: mapAnchors.id })
-				.from(mapAnchors)
-				.where(
-					and(
-						eq(mapAnchors.worldMapId, worldMapId),
-						eq(mapAnchors.tPosition, input.tPosition),
-						eq(mapAnchors.isSynthetic, false)
-					)
-				)
-				.limit(1);
-			if (authoredAtT && !(await matchesUndo(tx, worldMapId, input, authoredAtT.id))) {
-				error(
-					409,
-					`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
-					'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
-				);
-			}
+		const [authoredAtT] = input.kind === 'move_entity' ? [] : await tx
+			.select({ id: mapAnchors.id })
+			.from(mapAnchors)
+			.where(and(
+				eq(mapAnchors.worldMapId, worldMapId),
+				eq(mapAnchors.tPosition, input.tPosition),
+				eq(mapAnchors.isSynthetic, false)
+			))
+			.limit(1);
+		// Only a cut can introduce negative dates. If it moved a snapshot too,
+		// replay still requires an undo after that snapshot was taken.
+		if ((authoredAtT || input.tPosition < 0) && !(await matchesUndo(tx, worldMapId, input, authoredAtT?.id))) {
+			if (!authoredAtT) error(400, 'Only an undone map edit can be replayed before the story starts.');
+			error(
+				409,
+				`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
+				'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
+			);
 		}
 
 		const [row] = await tx

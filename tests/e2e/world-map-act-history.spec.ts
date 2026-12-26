@@ -155,7 +155,7 @@ test('one alert explains a refused redo and why the remaining redo was cleared',
 	await expect(redo).toBeEnabled();
 	await timeline.locator('.act-delete-btn').first().click({ force: true });
 	await timeline.locator('.delete-confirm .btn-danger').click();
-	await expect(alert).toContainText(/Redo failed:.*snapshot.*Redo cleared because the acts changed/);
+	await expect(alert).toContainText(/Redo failed:.*snapshot.*remaining Redo entries were cleared because the acts changed/);
 	await expect(redo).toBeDisabled();
 	await expect(maps.locator('.map-loading-overlay')).toBeHidden();
 	const saved = await events();

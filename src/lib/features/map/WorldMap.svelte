@@ -684,7 +684,9 @@
 			if (cancelled) return;
 			previousActOrder = order;
 			if (actsChanged && !switching && get(mapEventsRedoStack).length) {
-				historyError = 'Redo cleared because the acts changed. Make the edit again at the new story time.';
+				historyError = historyError
+					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
+					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';
 			}
 			await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id, { actsChanged })]);
 		};
