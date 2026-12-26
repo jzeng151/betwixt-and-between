@@ -122,7 +122,11 @@ export class PreferencesMigrationError extends Error {
 /** Returns the ambient localStorage if present, else null (SSR / private browsing). */
 function detectBrowserStorage(): StorageLike | null {
 	if (typeof window === 'undefined') return null;
-	return window.localStorage ?? null;
+	try {
+		return window.localStorage ?? null;
+	} catch {
+		return null;
+	}
 }
 
 let _storage: StorageLike | null = detectBrowserStorage();
@@ -147,11 +151,11 @@ export function getStoredOwner(storage: StorageLike | null = _storage): string |
 
 /** Claim the cached prefs for `userId`. Silently no-ops without storage. */
 export function setStoredOwner(userId: string, storage: StorageLike | null = _storage): void {
-	if (!storage) return;
+	if (!storage || get(storageWarning)) return;
 	try {
 		if (!getCacheError(storage)) storage.setItem(OWNER_KEY, userId);
 	} catch {
-		// Storage full / disabled — degrade silently; ownership re-stamps next hydrate.
+		storageWarning.set(saveWarning);
 	}
 }
 
@@ -222,30 +226,30 @@ export function loadFromStorage(storage: StorageLike | null = _storage): Prefere
 	return prefs;
 }
 
-function readStorage(storage: StorageLike | null): Preferences {
-	if (!storage) return structuredClone(PREFERENCES_DEFAULTS);
-	const raw = (() => {
-		try {
-			return storage.getItem(STORAGE_KEY);
-		} catch {
-			return null;
-		}
-	})();
-	return migrateAndMerge(safeParse(raw));
-}
+const saveWarning = 'Could not save settings in this browser. Allow site storage or free up space, then try again.';
+export const storageWarning = writable<string | null>(null);
 
-/** Persist `prefs` to `storage`. Silently no-ops when storage is null or write fails. */
+/** Preserve the first damaged copy before replacing it, never just on opening Settings. */
 export function saveToStorage(
 	prefs: Preferences,
 	storage: StorageLike | null = _storage
 ): void {
-	if (!storage) return;
+	if (!storage) {
+		if (typeof window !== 'undefined') storageWarning.set(saveWarning);
+		return;
+	}
 	try {
-		if (!getCacheError(storage)) storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		const raw = storage.getItem(STORAGE_KEY);
+		const parsed = safeParse(raw);
+		if (raw !== null && !isPlainObject(parsed)) {
+			const backup = `${STORAGE_KEY}:unreadable`;
+			if (storage.getItem(backup) === null) storage.setItem(backup, raw);
+		}
+		if (getCacheError(storage)) return;
+		storage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		storageWarning.set(null);
 	} catch {
-		// Storage full / disabled mid-session — silently degrade. The next
-		// successful save replaces the stale entry; we never block the user
-		// for a write failure on a UI preference.
+		storageWarning.set(saveWarning);
 	}
 }
 
@@ -253,9 +257,11 @@ export function saveToStorage(
 // about whether this build understands the browser's copy.
 function initialLoad(storage: StorageLike | null = _storage) {
 	try {
-		return { prefs: readStorage(storage), error: null };
+		const raw = storage?.getItem(STORAGE_KEY) ?? null;
+		return { prefs: migrateAndMerge(safeParse(raw)), error: null };
 	} catch (e) {
-		const error = e instanceof PreferencesVersionError ? e : new PreferencesMigrationError();
+		const error = e instanceof PreferencesVersionError || e instanceof PreferencesMigrationError
+			? e : new Error('Could not read settings in this browser. Allow site storage and reload.');
 		return { prefs: structuredClone(PREFERENCES_DEFAULTS), error };
 	}
 }
@@ -319,6 +325,7 @@ export function getPreference<K extends keyof Preferences>(key: K): Preferences[
 export function __reloadFromStorageForTesting(): void {
 	const { prefs, error } = initialLoad();
 	cacheError = error;
+	storageWarning.set(null);
 	_initialSaveSkipped = false;
 	preferences.set(prefs);
 	versionError.set(error);

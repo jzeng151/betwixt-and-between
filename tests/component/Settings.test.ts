@@ -10,7 +10,7 @@ vi.mock('$app/navigation', () => ({ invalidateAll: vi.fn() }));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  __setStorageForTesting(null);
+  __setStorageForTesting(window.localStorage);
   __reloadFromStorageForTesting();
   __resetSyncForTesting();
 });
@@ -28,6 +28,22 @@ it('opens without saving and warns if another tab upgrades before an editor chan
   await fireEvent.click(ui.getByRole('checkbox', { name: /link preview/i }));
   expect(setItem).not.toHaveBeenCalled();
   expect(ui.getByRole('alert')).toHaveTextContent(/reload/i);
+});
+
+it('warns when an editor change cannot be saved locally and clears on retry', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ profiles: [], builtins: [], user: [] }));
+  const setItem = vi.fn().mockImplementationOnce(() => { throw new Error('quota exceeded'); });
+  __setStorageForTesting({ getItem: () => null, setItem });
+  __reloadFromStorageForTesting();
+  const ui = render(Settings);
+  await fireEvent.click(ui.getByRole('button', { name: 'Editor' }));
+  const checkbox = ui.getByRole('checkbox', { name: /link preview/i });
+  await fireEvent.click(checkbox);
+  expect(checkbox).not.toBeChecked();
+  expect(ui.getByRole('alert')).toHaveTextContent(/could not save.*browser/i);
+  await fireEvent.click(checkbox);
+  expect(setItem).toHaveBeenCalledTimes(2);
+  expect(ui.queryByRole('alert')).not.toBeInTheDocument();
 });
 
 it('warns when the saved settings could not be upgraded', () => {

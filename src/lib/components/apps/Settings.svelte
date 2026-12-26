@@ -5,7 +5,7 @@
   import AccountSettings from './AccountSettings.svelte';
   import Stories from './Stories.svelte';
   import StoryExport from './StoryExport.svelte';
-  import { preferences, setPreference, getCacheError, versionError } from '$lib/os/preferences-store.js';
+  import { preferences, setPreference, getCacheError, versionError, storageWarning } from '$lib/os/preferences-store.js';
   import {
     applyPreferencePatch,
     profileConflict,
@@ -366,6 +366,8 @@
     {/if}
     {#if $versionError}
       <p class="inline-error" role="alert">{$versionError.message}</p>
+    {:else if $storageWarning}
+      <p class="inline-error" role="alert">{$storageWarning}</p>
     {/if}
     {#if activeSection === 'account'}
       <AccountSettings user={$page.data.user} />

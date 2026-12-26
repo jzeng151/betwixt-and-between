@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import {
 	preferences,
@@ -64,6 +64,50 @@ describe('preferences load path', () => {
 		const loaded = loadFromStorage(storage) as unknown as Record<string, unknown>;
 		expect(loaded.schemaVersion).toBe(PREFERENCES_CODE_MAX_VERSION);
 		expect(loaded._customField).toBe('overridden');
+	});
+
+	it.each(['{"schemaVersion":', '42'])('keeps the first unreadable copy of %s before saving', (raw) => {
+		const storage = makeStubStorage();
+		const key = __testing__.STORAGE_KEY;
+		storage.setItem(key, raw);
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(storage.getItem(`${key}:unreadable`)).toBe(raw);
+		expect(JSON.parse(storage.getItem(key)!).editor.linkPreviewEnabled).toBe(false);
+		storage.setItem(key, '{');
+		setPreference('editor', { linkPreviewEnabled: true });
+		expect(storage.getItem(`${key}:unreadable`)).toBe(raw);
+	});
+
+	it('leaves the original alone if it cannot read or back it up', () => {
+		const key = __testing__.STORAGE_KEY;
+		for (const throwOnGet of [true, false]) {
+			const storage = makeStubStorage({ throwOnGet });
+			storage.setItem(key, '{');
+			storage.setItem = (k, value) => {
+				if (k !== key) throw new Error('full');
+				storage._data.set(k, value);
+			};
+			__setStorageForTesting(storage);
+			__reloadFromStorageForTesting();
+			setPreference('editor', { linkPreviewEnabled: false });
+			expect(storage._data.get(key)).toBe('{');
+		}
+	});
+
+	it('boots when accessing window.localStorage itself is forbidden', async () => {
+		vi.resetModules();
+		vi.stubGlobal('window', {
+			location: { href: 'https://example.test/app' },
+			get localStorage() { throw new Error('storage disabled'); }
+		});
+		try {
+			const store = await import('../../src/lib/os/preferences-store.js');
+			expect(get(store.preferences)).toEqual(PREFERENCES_DEFAULTS);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it('recovers with defaults when JSON is malformed', () => {
