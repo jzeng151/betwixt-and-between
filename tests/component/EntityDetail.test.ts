@@ -629,3 +629,35 @@ it('does not restore a refused title when the queued body and rollback read fail
   expect(get(entities)[0]).toEqual(alpha);
   await flushPendingWrites();
 });
+
+it.each([false, true])('Escape after a refusal never sends the cancelled body with a sibling (second refusal: %s)', async again => {
+  const ui = openAlpha();
+  const body = Promise.withResolvers<Response>();
+  const rename = Promise.withResolvers<Response>();
+  patch.mockReturnValueOnce(body.promise).mockReturnValueOnce(rename.promise);
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
+    ? Promise.reject(new Error('Refresh unavailable')) : original(url, init));
+  await type(ui.body(), 'Cancelled');
+  await type(ui.title(), 'Renamed');
+  ui.title().blur();
+  body.resolve(failure());
+  await ui.retry();
+  const renamed = { ...alpha, name: 'Renamed' };
+  if (again) {
+    patch.mockResolvedValueOnce(failure());
+    await type(ui.body(), 'Cancelled twice');
+    ui.body().blur();
+    rename.resolve(Response.json(renamed));
+    await expect(flushPendingWrites()).rejects.toThrow();
+    await ui.retry();
+  }
+  await fireEvent.keyDown(ui.body(), { key: 'Escape' });
+  expect.soft(ui.body()).toHaveValue('Mill');
+  const synopsis = ui.container.querySelector<HTMLTextAreaElement>('[data-field="synopsis"] textarea')!;
+  await type(synopsis, 'North');
+  synopsis.blur();
+  rename.resolve(Response.json(renamed));
+  await drainPendingCommit(true);
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', { data: { body: 'Mill', synopsis: 'North' } });
+});

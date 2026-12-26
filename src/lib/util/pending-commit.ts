@@ -5,7 +5,6 @@ import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { notesStore } from '$lib/stores/notes.js';
-import type { Entity } from '$lib/stores/entities.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -46,9 +45,6 @@ interface Draft {
 		| { kind: 'conflict'; saved: string; submitted?: string };
 }
 const drafts = new SvelteMap<string, Draft>();
-// A queued edit's starting row may itself be an optimistic write that fails.
-// Follow exact row identities, never text equality, back to its predecessor.
-const rejectedRows = new WeakMap<Entity, Entity>();
 
 function warnAboutDrafts(event: BeforeUnloadEvent) {
 	event.preventDefault();
@@ -148,7 +144,6 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		}
 		const patch = field === undefined ? { name: value } : { data: { ...before.data, [field]: value } };
 		const request = entities.updateEntity(id, patch, retryKey);
-		const optimistic = row();
 		// An incoming snapshot can be replaced by the queued PATCH response.
 		// Keep that version for comparison, excluding our own optimistic edits.
 		let elsewhere: string | undefined;
@@ -161,13 +156,6 @@ export function entityField(entities: EntityStore, id: string, field?: string) {
 		try {
 			await request;
 		} catch (error) {
-			// A failed rollback read can leave our optimistic row in the store.
-			// Restore only that exact row, never a refresh or someone else's edit.
-			if ('applyNoteMutation' in entities && optimistic && optimistic !== before) {
-				const restored = rejectedRows.get(before) ?? before;
-				rejectedRows.set(optimistic, restored);
-				if (row() === optimistic) await entities.applyNoteMutation({ saved: restored });
-			}
 			if (elsewhere !== undefined) throw new DraftConflict(elsewhere);
 			throw error;
 		} finally {
