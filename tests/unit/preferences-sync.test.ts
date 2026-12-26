@@ -29,6 +29,7 @@ import {
 	createProfile,
 	onAuthChange,
 	preferencesUserId,
+	profileConflict,
 	preferencesProfileId,
 	preferencesOwnershipResolved,
 	__setFetchForTesting,
@@ -799,6 +800,37 @@ describe('Phase 3 profile switch/create drains pending edits first', () => {
 		} });
 		expect(get(failedWrites)).toEqual([]);
 	});
+
+	it.each([
+		['GET', 'connection', /connection/i], ['GET', 'session', /sign in/i], ['GET', 'upgrade', /reload/i],
+		['PATCH', 'connection', /connection/i], ['PATCH', 'session', /sign in/i]
+	] as const)('reports the %s retry failure (%s) instead of blaming the profile switch', async (stage, cause, reason) => {
+		let active = PROFILE_A;
+		let retry = false;
+		mockFetch(({ method }) => {
+			if (retry && method === stage) {
+				if (cause === 'connection') throw new Error('offline');
+				if (cause === 'session') return fakeRes(401, {});
+				return fakeRes(200, { data: { schemaVersion: 99 }, version: 3, profileId: active });
+			}
+			if (method === 'PATCH') return fakeRes(active === PROFILE_A ? 200 : 409, { version: 3 });
+			return fakeRes(200, { data: {}, version: 2, profileId: active });
+		});
+		await hydratePreferences();
+		applyPreferencePatch({ set: { appearance: { theme: 'light' } } });
+		active = PROFILE_B;
+		await expect(flushPendingPreferences()).rejects.toThrow(/switched profiles/);
+		active = PROFILE_A;
+		retry = true;
+		await expect(flushPendingPreferences()).rejects.toThrow(reason);
+		expect(get(profileConflict)?.message).toMatch(reason);
+		expect(get(failedWrites).map((e) => e.message)).toEqual([expect.stringMatching(reason)]);
+		retry = false;
+		await flushPendingPreferences();
+		expect(calls.at(-1)).toMatchObject({ method: 'PATCH', body: { profileId: PROFILE_A, set: { appearance: { theme: 'light' } } } });
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 
 	it('switchProfile flushes the pending edit to the current profile before activating', async () => {
 		mockFetch((c) => {

@@ -369,7 +369,7 @@
       {/if}
       <button type="button" disabled={busy} onclick={() => retryProfileSave(true)}>Discard my change</button>
     {/if}
-    {#if $versionError}
+    {#if $versionError && $versionError.message !== $profileConflict?.message}
       <p class="inline-error" role="alert">{$versionError.message}</p>
     {:else if $storageWarning}
       <p class="inline-error" role="alert">{$storageWarning}</p>

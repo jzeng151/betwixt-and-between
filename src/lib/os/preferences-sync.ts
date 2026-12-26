@@ -61,7 +61,9 @@ let serverProfileId: string | null = null;
 const profileWarning = 'Settings paused because another tab switched profiles. Your changes are kept in this tab. Switch back in the other tab, then retry here.';
 export const profileConflict = writable<{ profileId: string | null; change: string; message: string; deleted: boolean } | null>(null);
 const retryKey = Symbol('profile change');
-function showConflict(message = '', deleted = false) {
+const connectionWarning = 'Could not reach your settings. Check your connection and try again.';
+const signInWarning = 'Your session ended. Sign in again in another tab, then retry here.';
+function showConflict(message = '', deleted = get(profileConflict)?.deleted ?? false) {
 	const paths = [...leafPaths(pending.set), ...pending.unset].filter((p) => p !== 'schemaVersion');
 	const fields = paths.map((p) => p.replace(/^appearance\./, '').split('.')[0].replace(/([A-Z])/g, ' $1').toLowerCase());
 	const change = [...new Set(fields)].join(', ');
@@ -275,6 +277,11 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 		scheduleHydrateRetry();
 		return;
 	}
+	if (res.status === 401 && get(profileConflict)) {
+		hydrating = false;
+		_status.set('offline');
+		return showConflict(signInWarning);
+	}
 	if (res.status === 401) {
 		// Unauthenticated: localStorage-only contract. No server writes. This is a
 		// RESOLVED state — the cache is the anonymous viewer's, safe to display.
@@ -316,6 +323,7 @@ async function hydratePreferencesNow(discard: boolean): Promise<void> {
 			serverVersion = 0;
 			hydrating = false;
 			_status.set('stale-app');
+			if (get(profileConflict)) showConflict(e.message);
 			return;
 		}
 		throw e;
@@ -681,6 +689,7 @@ function scheduleFlush(): void {
  * another edit (codex).
  */
 function scheduleRetry(): void {
+	if (get(profileConflict)) return showConflict(connectionWarning);
 	if (retryTimer) return;
 	retryTimer = setTimeout(() => {
 		retryTimer = null;
@@ -701,6 +710,7 @@ function isClientPatchError(status: number): boolean {
  * never reach the server until a manual reload (codex).
  */
 function scheduleHydrateRetry(): void {
+	if (get(profileConflict)) return showConflict(connectionWarning);
 	if (hydrateRetryTimer) return;
 	hydrateRetryTimer = setTimeout(() => {
 		hydrateRetryTimer = null;
@@ -776,6 +786,7 @@ async function flushNow(): Promise<'retry' | void> {
 		// the server once the server recovers / the session is refreshed (codex).
 		requeue(patch);
 		_status.set('offline');
+		if (res.status === 401 && get(profileConflict)) return showConflict(signInWarning);
 		scheduleRetry();
 		return;
 	}
