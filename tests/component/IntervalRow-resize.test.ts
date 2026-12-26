@@ -51,6 +51,33 @@ describe('IntervalRow resize handles', () => {
 		expect(end).toHaveStyle({ clipPath: 'inset(0 0 0 7px)' });
 	});
 
+	it('stacks only overlapping ranges and names equal dates separately in the keyboard menu', async () => {
+		const act = { id: 'act', name: 'Arrival', type: 'Act' } as Entity;
+		const first = { id: 'first', entityId: 'm', startActId: act.id, endActId: act.id,
+			startPosition: 0, endPosition: 0.5 } as Interval;
+		const view = render(IntervalRow, {
+			props: {
+				entity: { id: 'm', type: 'Character', name: 'Mara' } as Entity,
+				intervals: [first, { ...first, id: 'second' }, { ...first, id: 'next', startPosition: 0.5, endPosition: 1 }],
+				idx: 0, trackWidthPx: 200, actCount: 1, acts: [act], scenesByActId: new Map(),
+				colorFor: () => '#c8942a', dataNoteSnippet: () => null,
+				tooltipFor: (_, iv) => `Mara · ${iv.startPosition ? 'last' : 'first'} 50% of Arrival`,
+				posToFrac: value => value, fracToPos: value => value, pxForRange: () => 12,
+				onLockAcquire: vi.fn(), onLockRelease: vi.fn(), onError: vi.fn()
+			}
+		});
+		const [a, b, next] = view.container.querySelectorAll<HTMLElement>('.bar-wrapper');
+		expect(a.style.top).not.toEqual(b.style.top);
+		// Leave the middle third of a very short bar free for selection.
+		expect(a.querySelector('.resize-handle--left')).toHaveStyle({ clipPath: 'inset(0 8px 0 0)' });
+		expect(next.querySelector('svg')).toHaveAttribute('height', '56');
+		expect(next.querySelector('.bar-activate')).toHaveAccessibleName('Mara · last 50% of Arrival');
+		const second = view.getByRole('button', { name: /Mara · first 50% of Arrival.*2 of 2/ });
+		await fireEvent.keyDown(second, { key: 'F10', shiftKey: true });
+		expect(view.getByRole('menuitem', { name: /Send to whiteboard/ })).toBeVisible();
+		expect(view.getByRole('menuitem', { name: /Delete range.*2 of 2/ })).toBeVisible();
+	});
+
 	it('shrinks a whole-act interval from the keyboard', async () => {
 		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
 		const interval = {

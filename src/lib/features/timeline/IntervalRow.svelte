@@ -10,6 +10,8 @@
 <script lang="ts">
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
+	import ContextMenu from '$lib/os/ContextMenu.svelte';
+	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import IntervalBar from '$lib/features/timeline/IntervalBar.svelte';
 	import { tooltip } from '$lib/actions/tooltip.js';
 	import {
@@ -67,6 +69,49 @@
 	}: Props = $props();
 
 	let rowEl: HTMLDivElement | null = $state(null);
+
+	// Timeline supplies ranges in start order. Reuse a lane at a shared end
+	// point; once all lanes are free the next group can use the full row.
+	const layout = $derived.by(() => {
+		const slots = new Map<string, { lane: number; ends: number[] }>();
+		let ends: number[] = [];
+		let height = 56;
+		for (const iv of intervals) {
+			if (ends.every(end => end <= iv.startPosition)) ends = [];
+			const free = ends.findIndex(end => end <= iv.startPosition);
+			const lane = free < 0 ? ends.length : free;
+			ends[lane] = iv.endPosition;
+			slots.set(iv.id, { lane, ends });
+			height = Math.max(height, 18 * ends.length);
+		}
+		return { slots, height };
+	});
+
+	let menu = $state<{ id: string; label: string; x: number; y: number } | null>(null);
+
+	function openMenu(event: MouseEvent | KeyboardEvent, id: string, label: string) {
+		if (event instanceof KeyboardEvent && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+		event.preventDefault();
+		const bar = (event.currentTarget as HTMLElement).querySelector<SVGElement>('.bar-activate')!;
+		bar.focus();
+		const rect = bar.getBoundingClientRect();
+		menu = { id, label, x: event instanceof MouseEvent ? event.clientX : rect.left,
+			y: event instanceof MouseEvent ? event.clientY : rect.bottom };
+	}
+
+	async function deleteRange() {
+		if (!menu || !window.confirm(`Delete this timeline range?\n${menu.label}\nThe entry itself will stay.`)) return;
+		const { id } = menu;
+		const index = intervals.findIndex(iv => iv.id === id);
+		if (index < 0) return;
+		const next = intervals[index + 1] ?? intervals[index - 1];
+		try {
+			await intervalsStore.deleteInterval(id);
+			if (next && document.activeElement === document.body) await focusInterval(next.id);
+		} catch {
+			onError('Could not confirm the range was deleted. Refresh the timeline to check it.');
+		}
+	}
 
 	// Live resize preview state; null when not resizing.
 	type ResizeState = {
@@ -250,6 +295,7 @@
 	onDestroy(() => cancelResize?.());
 
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
+		if (e.button !== 0) return;
 		if (keyboardResizes.size > 0 || splittingIntervals.size > 0 || resizing || translating) return;
 		e.preventDefault();
 		e.stopPropagation();
@@ -431,7 +477,7 @@
 	});
 </script>
 
-<div class="row" data-entity-id={entity.id} bind:this={rowEl}>
+<div class="row" style:height="{layout.height}px" data-entity-id={entity.id} bind:this={rowEl}>
 	{#each intervals as iv (iv.id)}
 		{@const keyboardResize = keyboardResizeAria[iv.id]}
 		{@const previewStart =
@@ -454,12 +500,24 @@
 		{@const widthPx = pxForRange(previewStart, previewEnd)}
 		{@const ariaStart = keyboardResize?.start ?? iv.startPosition}
 		{@const ariaEnd = keyboardResize?.end ?? iv.endPosition}
-		{@const tooltipText = tooltipFor(entity, iv)}
+		{@const slot = layout.slots.get(iv.id)!}
+		{@const depth = slot.ends.length}
+		{@const handleInset = Math.max(0, 12 - widthPx / (depth > 1 ? 3 : 2))}
+		{@const heightPx = depth > 1 ? layout.height / depth : 56}
+		{@const description = tooltipFor(entity, iv)}
+		{@const tooltipText = depth > 1
+			? description.replace(/^[^\n]*/, line => `${line} · range ${slot.lane + 1} of ${depth}`)
+			: description}
 		{@const rangeLabel = tooltipText.split('\n', 1)[0]}
 		<!-- svelte-ignore a11y_click_events_have_key_events -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			class="bar-wrapper"
+			class:stacked={depth > 1}
+			style:top={depth > 1 ? `${slot.lane * heightPx}px` : null}
+			style:height={depth > 1 ? `${heightPx}px` : null}
+			oncontextmenu={(e) => openMenu(e, iv.id, rangeLabel)}
+			onkeydown={(e) => openMenu(e, iv.id, rangeLabel)}
 			data-interval-id={iv.id}
 			class:resizing={resizing?.intervalId === iv.id}
 			class:translating={translating?.intervalId === iv.id && translating.moved}
@@ -476,6 +534,7 @@
 				{tooltipText}
 				color={colorFor(entity, idx)}
 				{widthPx}
+				{heightPx}
 				internalBoundaries={(() => {
 					// Collect boundary positions in story-time, then map them
 					// through posToFrac so they land at the correct spot within
@@ -513,7 +572,7 @@
 				aria-valuemin={0}
 				aria-valuemax={Math.max(ariaStart, previousStoryStop(ariaEnd))}
 				aria-valuenow={ariaStart}
-				style:clip-path={`inset(0 ${Math.max(0, (24 - widthPx) / 2)}px 0 0)`}
+				style:clip-path={`inset(0 ${handleInset}px 0 0)`}
 					tabindex="0"
 					onpointerdown={(e) => startResize(e, iv, 'start')}
 					onkeydown={(e) => void resizeWithKeyboard(e, iv, 'start')}
@@ -526,7 +585,7 @@
 				aria-valuemin={Math.min(ariaEnd, nextStoryStop(ariaStart))}
 				aria-valuemax={actCount}
 				aria-valuenow={ariaEnd}
-				style:clip-path={`inset(0 0 0 ${Math.max(0, (24 - widthPx) / 2)}px)`}
+				style:clip-path={`inset(0 0 0 ${handleInset}px)`}
 					tabindex="0"
 					onpointerdown={(e) => startResize(e, iv, 'end')}
 					onkeydown={(e) => void resizeWithKeyboard(e, iv, 'end')}
@@ -535,9 +594,15 @@
 	{/each}
 </div>
 
+{#if menu}
+	<ContextMenu x={menu.x} y={menu.y} onClose={() => menu = null} items={[
+		{ label: 'Send to whiteboard…', onSelect: () => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name) },
+		{ label: `Delete range: ${menu.label}…`, onSelect: deleteRange }
+	]} />
+{/if}
+
 <style>
 	.row {
-		height: 56px;
 		border-bottom: 1px solid var(--color-border, #2a2d35);
 		position: relative;
 	}
@@ -603,6 +668,10 @@
 		z-index: 2;
 		opacity: 0;
 		transition: opacity 0.12s ease;
+	}
+	.stacked .resize-handle {
+		top: 2px;
+		bottom: 2px;
 	}
 	.resize-handle::after {
 		content: '';
