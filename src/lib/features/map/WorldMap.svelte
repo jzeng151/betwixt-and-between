@@ -187,6 +187,7 @@
 		if ((activeTool === 'place' || activeTool === 'move') && !canPlaceOrMove) activeTool = 'select';
 	});
 	let placementError = $state('');
+	let historyError = $state('');
 	// F17 — freeform brush commit failures (the layer has no UI of its own).
 	let strokeError = $state('');
 	// In-flight flag for the per-map placements fetch (see the placements
@@ -214,10 +215,11 @@
 		// bundle, not the active one (Codex PR #72 #104).
 		const mapId = activeMapId;
 		try {
-			await mapEventsStore.undo(activeMapId);
+			await mapEventsStore.undo(mapId);
+			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
-		} catch (err) {
-			console.error('Undo failed:', err);
+		} catch {
+			if (activeMapId === mapId) historyError = 'Undo failed. Try again.';
 		}
 	}
 	async function handleRedo() {
@@ -225,10 +227,11 @@
 		if (mapLoading || mapTransitionActive) return;
 		const mapId = activeMapId;
 		try {
-			await mapEventsStore.redo(activeMapId);
+			await mapEventsStore.redo(mapId);
+			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
 		} catch (err) {
-			console.error('Redo failed:', err);
+			if (activeMapId === mapId) historyError = `Redo failed: ${err instanceof Error ? err.message : 'Try again.'}`;
 		}
 	}
 
@@ -633,7 +636,6 @@
 	const actOrder = $derived(acts.map((act) => act.id).join(','));
 	let previousActOrder: string | undefined;
 	let previousMapId: string | null = null;
-	let historyError = $state('');
 	$effect(() => {
 		const id = activeMapId;
 		const switching = previousMapId !== id;
@@ -2768,16 +2770,10 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if placementError}
+		{#if historyError || placementError}
 			<div class="placement-error" role="alert">
-				{placementError}
-				<button type="button" onclick={() => (placementError = '')}>✕</button>
-			</div>
-		{/if}
-		{#if historyError}
-			<div class="placement-error" role="alert">
-				{historyError}
-				<button type="button" aria-label="Dismiss history error" onclick={() => (historyError = '')}>✕</button>
+				{historyError || placementError}
+				<button type="button" onclick={() => historyError ? (historyError = '') : (placementError = '')}>✕</button>
 			</div>
 		{/if}
 		{#if strokeError}

@@ -644,6 +644,8 @@ export async function createMapAnchor(
 				.values({
 					worldMapId,
 					tPosition: input.tPosition,
+					// Like Undo, date this after the lock wait, not at transaction start.
+					createdAt: sql`statement_timestamp()`,
 					stateJsonb: normalizedState
 				})
 				.returning();
@@ -1151,6 +1153,20 @@ async function validateMoveEntityPayload(
 	}
 }
 
+// Undo refreshes grid dimensions even for legacy paints. Their current values
+// are checked under the map lock; compare everything else, including the cause.
+async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId: string) {
+	const stripGrid = input.kind === 'paint_cells' ? sql`- '{grid_type,grid_cells_x,grid_cells_y}'::text[]` : sql``;
+	const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
+		eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
+		eq(mapEvents.kind, input.kind),
+		sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
+		sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`,
+		sql`${mapEvents.payloadJsonb} ${stripGrid} = ${JSON.stringify(input.payloadJsonb)}::jsonb ${stripGrid}`
+	)).limit(1);
+	return !!original;
+}
+
 export async function createMapEvent(
 	db: Db,
 	storyId: string,
@@ -1274,7 +1290,7 @@ export async function createMapEvent(
 					)
 				)
 				.limit(1);
-			if (authoredAtT) {
+			if (authoredAtT && !(await matchesUndo(tx, worldMapId, input, authoredAtT.id))) {
 				error(
 					409,
 					`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
@@ -1629,7 +1645,7 @@ export async function deleteMapEvent(
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 		const [updated] = await tx
 			.update(mapEvents)
-			.set({ undoneAt: new Date() })
+			.set({ undoneAt: sql`statement_timestamp()` })
 			.where(
 				and(
 					eq(mapEvents.id, eventId),
@@ -1726,7 +1742,7 @@ export async function undoLatestMapEvent(
 			// its siblings.
 			const [updated] = await tx
 				.update(mapEvents)
-				.set({ undoneAt: new Date() })
+				.set({ undoneAt: sql`statement_timestamp()` })
 				.where(
 					and(
 						eq(mapEvents.id, latest.id),
@@ -1743,7 +1759,7 @@ export async function undoLatestMapEvent(
 			} else {
 				const siblings = await tx
 					.update(mapEvents)
-					.set({ undoneAt: new Date() })
+					.set({ undoneAt: sql`statement_timestamp()` })
 					.where(
 						and(
 							eq(mapEvents.worldMapId, worldMapId),
