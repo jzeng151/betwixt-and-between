@@ -14,6 +14,8 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { get } from 'svelte/store';
+	import { rangeWarning, rulerKey } from './range-edits.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore, type Interval } from '$lib/features/timeline/intervals-store.js';
 	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
@@ -66,6 +68,10 @@
 	onDestroy(() => errorToast.cancel());
 	const showError = (msg: string) => errorToast.show(msg);
 
+	$effect(() => {
+		if ($rangeWarning) { showError($rangeWarning); rangeWarning.set(''); }
+	});
+
 	// ── Derived data ─────────────────────────────────────────────────────────
 
 	const acts = $derived($timelineStructure.acts);
@@ -73,12 +79,25 @@
 
 	// Any window can replace the ruler. Lock the old bars immediately
 	// and serialize reads so an earlier response cannot reopen them.
-	const ruler = $derived(JSON.stringify(acts.map(act => [
-		act.id, ...(scenesByActId.get(act.id) ?? []).map(scene => scene.id)
-	])));
+	const ruler = $derived(rulerKey($timelineStructure));
 	let hasRanges = $state(false);
 	let rangeRead = $state.raw<{ ruler: string; pending?: Promise<void>; failed?: boolean }>();
 	const rangesReady = $derived(loaded && rangeRead?.ruler === ruler && !rangeRead.pending && !rangeRead.failed);
+
+	let trackEl: HTMLDivElement | null = $state(null);
+	let restoreTarget: string | undefined;
+	$effect.pre(() => {
+		const active = document.activeElement;
+		if (rangesReady || !active || !trackEl?.contains(active)) return;
+		const id = active.closest<HTMLElement>('[data-interval-id]')?.dataset.intervalId;
+		const part = ['bar-activate', 'resize-handle--left', 'resize-handle--right'].find(c => active.classList.contains(c));
+		if (id && part) restoreTarget = `[data-interval-id="${id}"] .${part}`;
+	});
+	$effect(() => {
+		if (!rangesReady || !restoreTarget) return;
+		if (document.activeElement === document.body) trackEl?.querySelector<HTMLElement>(restoreTarget)?.focus();
+		restoreTarget = undefined;
+	});
 
 	function loadRanges(): Promise<void> {
 		const key = ruler;
@@ -138,7 +157,6 @@
 	);
 
 	// ── Track measurement ────────────────────────────────────────────────────
-	let trackEl: HTMLDivElement | null = $state(null);
 	let trackWidthPx = $state(0);
 	// Scrollbar gutter reserved by .rows when its content overflows
 	// vertically. .acts-header and .scenes-row don't have overflow, so they
@@ -658,6 +676,7 @@
 							&& $timelineFilter.entityId !== entity.id)}
 					>
 						<IntervalRow
+							snapshot={() => ({ ...get(timelineStructure), intervals: get(intervalsStore) })}
 							{entity}
 							intervals={intervalsByEntityId.get(entity.id) ?? []}
 							{idx}

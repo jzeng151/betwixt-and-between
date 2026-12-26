@@ -339,7 +339,7 @@ describe('IntervalRow resize handles', () => {
 		await waitFor(() => expect(splitFetch).toHaveBeenCalledTimes(2));
 	});
 
-	it('keeps resize and translation pointer writes mutually exclusive', async () => {
+	it('blocks concurrent gestures but queues a later translation behind a pending resize', async () => {
 		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
 		const scenes = [
 			{ id: 'scene-1', type: 'Scene', name: 'Opening', parentId: act.id },
@@ -374,29 +374,30 @@ describe('IntervalRow resize handles', () => {
 		await fireEvent.keyDown(start, { key: 'ArrowRight' });
 		expect(fetchMock).not.toHaveBeenCalled();
 		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 10 });
-		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 10 });
-		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
 		await fireEvent.pointerDown(start, { pointerId: 2, clientX: 10 });
 		await fireEvent.pointerDown(bar, { pointerId: 2, button: 0, clientX: 10 });
 		await fireEvent.click(split);
 		expect(onLockAcquire).toHaveBeenCalledOnce();
-		expect(fetchMock).toHaveBeenCalledOnce();
-		resolvers[0]({ ok: true, json: async () => ({ ...interval, startPosition: 0.1 }) } as Response);
-		await waitFor(() => expect(bar).not.toHaveClass('resizing'));
+		await fireEvent.pointerUp(window, { pointerId: 1, clientX: 10 });
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
 
 		await fireEvent.pointerDown(bar, { pointerId: 3, button: 0, clientX: 10 });
 		expect(onLockAcquire).toHaveBeenCalledTimes(2);
-		await fireEvent.pointerMove(bar, { pointerId: 3, button: 0, clientX: 20 });
-		await fireEvent.pointerUp(bar, { pointerId: 3, button: 0, clientX: 20 });
-		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await fireEvent.pointerMove(bar, { pointerId: 3, button: 0, clientX: 0 });
 		await fireEvent.pointerDown(start, { pointerId: 4, clientX: 20 });
 		await fireEvent.keyDown(start, { key: 'ArrowRight' });
 		await fireEvent.pointerDown(bar, { pointerId: 5, button: 0, clientX: 20 });
 		await fireEvent.click(split);
 		expect(onLockAcquire).toHaveBeenCalledTimes(2);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await fireEvent.pointerUp(bar, { pointerId: 3, button: 0, clientX: 0 });
+		expect(fetchMock).toHaveBeenCalledOnce();
+		resolvers[0]({ ok: true, json: async () => ({ ...interval, startPosition: 0.1 }) } as Response);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		expect(fetchMock).toHaveBeenLastCalledWith('/api/intervals/interval-1',
+			expect.objectContaining({ body: expect.stringContaining('"endPosition":0.9') }));
 		resolvers[1]({ ok: true, json: async () => interval } as Response);
-		await waitFor(() => expect(onLockRelease).toHaveBeenCalledTimes(2));
+		await flushPendingWrites();
+		expect(onLockRelease).toHaveBeenCalledTimes(2);
 	});
 
 	it('returns focus to the interval after a keyboard split', async () => {

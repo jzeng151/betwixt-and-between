@@ -565,6 +565,8 @@ it.each(['act', 'scene'])('keeps dimmed, inert bars during a pending %s reorder 
 	const view = await openTimeline();
 	await fireEvent.contextMenu(view.getByRole('button', { name: 'Storm · Setup' }));
 	await view.findByRole('menuitem', { name: /Delete range/ });
+	const target = () => view.container.querySelector<HTMLElement>(`[data-interval-id="storm-1"] ${kind === 'act' ? '.resize-handle--right' : '.bar-activate'}`)!;
+	target().focus();
 	let release!: (value: Response) => void;
 	const read = new Promise<Response>(resolve => { release = resolve; });
 	const load = vi.fn(() => read);
@@ -584,6 +586,7 @@ it.each(['act', 'scene'])('keeps dimmed, inert bars during a pending %s reorder 
 	const fresh = view.getByRole('button', { name: 'Storm · Setup' });
 	expect(fresh.closest('.row-wrap')).toHaveProperty('inert', false);
 	expect(fresh.closest('.row-wrap')).not.toHaveClass('row-dimmed');
+	expect(target()).toHaveFocus();
 });
 
 it('names the actual start and end anchors in the range and delete question, not the ruler positions', async () => {

@@ -8,24 +8,20 @@
 -->
 
 <script lang="ts">
-	import { trackWrite } from '$lib/stores/pending-writes.js';
+	import { finishRange, preview, saveRange, type Snapshot } from './range-edits.js';
 	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import IntervalBar from '$lib/features/timeline/IntervalBar.svelte';
 	import { tooltip } from '$lib/actions/tooltip.js';
-	import {
-		smartSnap,
-		positionToStartFKs,
-		positionToEndFKs
-	} from '$lib/features/timeline/timeline-helpers.js';
-	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
+	import { smartSnap } from '$lib/features/timeline/timeline-helpers.js';
 	import { playhead } from '$lib/features/timeline/playhead-store.js';
 	import type { Entity } from '$lib/stores/entities.js';
 	import type { Interval } from '$lib/features/timeline/intervals-store.js';
 
 	interface Props {
+		snapshot?: Snapshot;
 		entity: Entity;
 		intervals: Interval[];
 		idx: number;
@@ -65,6 +61,7 @@
 		pxForRange,
 		onLockAcquire,
 		onLockRelease,
+		snapshot = () => ({ acts, scenesByActId, intervals }),
 		onError,
 		onSelect
 	}: Props = $props();
@@ -118,7 +115,7 @@
 		if (index < 0) return;
 		const next = intervals[index + 1] ?? intervals[index - 1];
 		try {
-			await intervalsStore.deleteInterval(id);
+			await finishRange(id, snapshot);
 			if (next && document.activeElement === document.body) await focusInterval(next.id);
 		} catch {
 			onError('Could not confirm the range was deleted. Refresh the timeline to check it.');
@@ -133,28 +130,18 @@
 		previewEnd: number;
 	};
 	let resizing: ResizeState | null = $state(null);
-	const keyboardResizes = new Map<string, {
-		start: number;
-		end: number;
-		writing: boolean;
-		queuedPatch: Parameters<typeof intervalsStore.updateInterval>[1] | null;
-		last: Promise<void>;
-	}>();
-	let keyboardResizeAria = $state<Record<string, { start: number; end: number }>>({});
+	let keyboardLock: string | null = null;
 	const splittingIntervals = new Set<string>();
 	async function splitInterval(iv: Interval, fraction: number, origin: Element) {
-		if (splittingIntervals.size > 0 || keyboardResizes.size > 0 || resizing || translating) return;
+		if (splittingIntervals.size > 0 || (keyboardLock && keyboardLock !== iv.id) || resizing || translating) return;
 		splittingIntervals.add(iv.id);
 		const focusOwner = document.activeElement === origin ? origin : null;
 		try {
-			const pending = keyboardResizes.get(iv.id);
-			if (pending) await pending.last;
-			const start = pending?.start ?? iv.startPosition;
-			const end = pending?.end ?? iv.endPosition;
+			const { start, end } = preview(iv, acts);
 			const atPosition = fracToPos(posToFrac(start) + fraction * (
 				posToFrac(end) - posToFrac(start)
 			));
-			await intervalsStore.splitIntervalAt(iv.id, atPosition);
+			await finishRange(iv.id, snapshot, atPosition);
 			if (focusOwner && (document.activeElement === focusOwner || document.activeElement === document.body)) {
 				await focusInterval(iv.id);
 			}
@@ -201,17 +188,6 @@
 		return [...stops].sort((a, b) => a - b);
 	}
 
-	function rebaseQueuedPosition(serverPosition: number, sentPosition: number, queuedPosition: number): number {
-		const stops = storyStops();
-		const sentIndex = stops.findIndex((stop) => Math.abs(stop - sentPosition) < 1e-9);
-		const queuedIndex = stops.findIndex((stop) => Math.abs(stop - queuedPosition) < 1e-9);
-		if (sentIndex < 0 || queuedIndex < 0) return serverPosition + queuedPosition - sentPosition;
-		let rebased = serverPosition;
-		for (let i = sentIndex; i < queuedIndex; i++) rebased = nextStoryStop(rebased);
-		for (let i = sentIndex; i > queuedIndex; i--) rebased = previousStoryStop(rebased);
-		return rebased;
-	}
-
 	function resizeWithKeyboard(
 		e: KeyboardEvent,
 		iv: Interval,
@@ -220,73 +196,23 @@
 		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
 		if (
 			splittingIntervals.size > 0 || resizing || translating ||
-			(keyboardResizes.size > 0 && !keyboardResizes.has(iv.id))
+			(keyboardLock && keyboardLock !== iv.id)
 		) return;
 		e.preventDefault();
 		e.stopPropagation();
-		let state = keyboardResizes.get(iv.id);
-		const isNew = !state;
-		if (!state) {
-			const settled = Promise.resolve();
-			state = { start: iv.startPosition, end: iv.endPosition, writing: false, queuedPatch: null, last: settled };
-		}
+		const state = preview(iv, acts);
 		const current = edge === 'start' ? state.start : state.end;
 		const stops = storyStops();
 		const next = e.key === 'ArrowLeft'
 			? [...stops].reverse().find((stop) => stop < current - 1e-9)
 			: stops.find((stop) => stop > current + 1e-9);
 		if (next == null || (edge === 'start' ? next >= state.end : next <= state.start)) return;
-		const patch = edge === 'start'
-			? positionToStartFKs(next, acts, scenesByActId)
-			: positionToEndFKs(next, acts, scenesByActId);
-		if (!patch) return;
-		if (edge === 'start') state.start = next;
-		else state.end = next;
-		if (isNew) {
-			keyboardResizes.set(iv.id, state);
+		const request = saveRange(iv.id, { [edge]: next, acts, stops }, snapshot);
+		if (!keyboardLock) {
+			keyboardLock = iv.id;
 			onLockAcquire();
+			void request.then(() => { keyboardLock = null; onLockRelease(); });
 		}
-		keyboardResizeAria = { ...keyboardResizeAria, [iv.id]: { start: state.start, end: state.end } };
-		state.queuedPatch = { ...state.queuedPatch, ...patch };
-		if (state.writing) return;
-		state.writing = true;
-		const request = (async () => {
-			while (state.queuedPatch) {
-				const nextPatch = state.queuedPatch;
-				state.queuedPatch = null;
-				const sentStart = state.start;
-				const sentEnd = state.end;
-				const updated = await intervalsStore.updateInterval(iv.id, nextPatch);
-				let queuedPatch = state.queuedPatch as Parameters<typeof intervalsStore.updateInterval>[1] | null;
-				if (queuedPatch?.startPosition !== undefined) {
-					state.start = rebaseQueuedPosition(updated.startPosition, sentStart, state.start);
-					queuedPatch = {
-						...queuedPatch,
-						...positionToStartFKs(state.start, acts, scenesByActId)
-					};
-				} else state.start = updated.startPosition;
-				if (queuedPatch?.endPosition !== undefined) {
-					state.end = rebaseQueuedPosition(updated.endPosition, sentEnd, state.end);
-					queuedPatch = {
-						...queuedPatch,
-						...positionToEndFKs(state.end, acts, scenesByActId)
-					};
-				} else state.end = updated.endPosition;
-				state.queuedPatch = queuedPatch;
-				keyboardResizeAria = { ...keyboardResizeAria, [iv.id]: { start: state.start, end: state.end } };
-			}
-		})();
-		state.last = request;
-		// Each key is committed, even when the window closes between PATCHes.
-		// storyFetch reports failures; keep navigation waiting for the whole queue.
-		void trackWrite(request.catch((err) => onError((err as Error).message))).finally(() => {
-			if (keyboardResizes.get(iv.id)?.last === request) {
-				keyboardResizes.delete(iv.id);
-				onLockRelease();
-				const { [iv.id]: _, ...remaining } = keyboardResizeAria;
-				keyboardResizeAria = remaining;
-			}
-		});
 	}
 
 	function previousStoryStop(position: number): number {
@@ -313,18 +239,19 @@
 
 	function startResize(e: PointerEvent, iv: Interval, edge: 'start' | 'end') {
 		if (e.button !== 0) return;
-		if (keyboardResizes.size > 0 || splittingIntervals.size > 0 || resizing || translating) return;
+		if ((keyboardLock && keyboardLock !== iv.id) || splittingIntervals.size > 0 || resizing || translating) return;
 		e.preventDefault();
 		e.stopPropagation();
 
 		// Capture track left offset at drag start (stable for the duration of the drag).
 		const trackLeft = rowEl?.getBoundingClientRect().left ?? 0;
 
+		const { start, end } = preview(iv, acts);
 		resizing = {
 			intervalId: iv.id,
 			edge,
-			previewStart: iv.startPosition,
-			previewEnd: iv.endPosition
+			previewStart: start,
+			previewEnd: end
 		};
 		onLockAcquire();
 
@@ -368,33 +295,8 @@
 			if (!resizing) return;
 			const { intervalId, previewStart, previewEnd } = resizing;
 
-			let patch: {
-				startActId?: string;
-				startSceneId?: string | null;
-				endActId?: string;
-				endSceneId?: string | null;
-				startPosition?: number;
-				endPosition?: number;
-			};
-			if (edge === 'start') {
-				const fks = positionToStartFKs(previewStart, acts, scenesByActId);
-				if (!fks) { resizing = null; return; }
-				/* fks.startPosition is canonicalized — integer-aligned boundaries snap
-				   to exact positions; otherwise carries the raw fractional precision. */
-				patch = fks;
-			} else {
-				const fks = positionToEndFKs(previewEnd, acts, scenesByActId);
-				if (!fks) { resizing = null; return; }
-				patch = fks;
-			}
-
-			try {
-				await intervalsStore.updateInterval(intervalId, patch);
-			} catch (err) {
-				onError((err as Error).message);
-			} finally {
-				resizing = null;
-			}
+			resizing = null;
+			await saveRange(intervalId, { [edge]: edge === 'start' ? previewStart : previewEnd, acts }, snapshot);
 		}
 
 		window.addEventListener('pointermove', onMove);
@@ -409,17 +311,18 @@
 		   the click started on a resize or hairline-split target. */
 		if (e.button !== 0) return;
 		if ($playhead != null) return;
-		if (splittingIntervals.size > 0 || keyboardResizes.size > 0 || resizing || translating) return;
+		if (splittingIntervals.size > 0 || (keyboardLock && keyboardLock !== iv.id) || resizing || translating) return;
 		const target = e.target as HTMLElement;
 		if (target.closest('.resize-handle, .hairline-hit')) return;
 		e.preventDefault();
+		const { start, end } = preview(iv, acts);
 		translating = {
 			intervalId: iv.id,
 			startX: e.clientX,
-			originalStart: iv.startPosition,
-			originalEnd: iv.endPosition,
-			previewStart: iv.startPosition,
-			previewEnd: iv.endPosition,
+			originalStart: start,
+			originalEnd: end,
+			previewStart: start,
+			previewEnd: end,
 			moved: false
 		};
 		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -463,29 +366,8 @@
 			onSelect?.(entity.id, t.intervalId);
 			return;
 		}
-		/* Hold the `translating` preview through the in-flight PATCH so the bar
-		   doesn't snap back while we wait — clear AFTER the store updates (or
-		   rolls back on error). Mirrors the edge-resize pattern in startResize. */
-		const startFKs = positionToStartFKs(t.previewStart, acts, scenesByActId);
-		const endFKs = positionToEndFKs(t.previewEnd, acts, scenesByActId);
-		if (!startFKs || !endFKs) {
-			translating = null;
-			return;
-		}
-		try {
-			await intervalsStore.updateInterval(t.intervalId, {
-				startActId: startFKs.startActId,
-				startSceneId: startFKs.startSceneId,
-				endActId: endFKs.endActId,
-				endSceneId: endFKs.endSceneId,
-				startPosition: startFKs.startPosition,
-				endPosition: endFKs.endPosition
-			});
-		} catch (err) {
-			onError((err as Error).message);
-		} finally {
-			translating = null;
-		}
+		translating = null;
+		await saveRange(t.intervalId, { start: t.previewStart, end: t.previewEnd, acts }, snapshot);
 	}
 
 	// Force re-render when trackWidthPx changes (pxForRange closes over it).
@@ -496,27 +378,18 @@
 
 <div class="row" style:height="{layout.height}px" data-entity-id={entity.id} bind:this={rowEl}>
 	{#each intervals as iv (iv.id)}
-		{@const keyboardResize = keyboardResizeAria[iv.id]}
-		{@const previewStart =
-			keyboardResize?.start ?? (resizing?.intervalId === iv.id
-				? resizing.previewStart
-				: translating?.intervalId === iv.id && translating.moved
-					? translating.previewStart
-					: iv.startPosition)}
-		{@const previewEnd =
-			keyboardResize?.end ?? (resizing?.intervalId === iv.id
-				? resizing.previewEnd
-				: translating?.intervalId === iv.id && translating.moved
-					? translating.previewEnd
-					: iv.endPosition)}
+		{@const saved = preview(iv, acts)}
+		{@const drag = resizing?.intervalId === iv.id ? resizing : translating?.intervalId === iv.id ? translating : null}
+		{@const previewStart = drag?.previewStart ?? saved.start}
+		{@const previewEnd = drag?.previewEnd ?? saved.end}
 		{@const span = previewEnd - previewStart}
 		{@const leftFrac = posToFrac(previewStart)}
 		{@const rightFrac = posToFrac(previewEnd)}
 		{@const leftPct = leftFrac * 100}
 		{@const widthPct = (rightFrac - leftFrac) * 100}
 		{@const widthPx = pxForRange(previewStart, previewEnd)}
-		{@const ariaStart = keyboardResize?.start ?? iv.startPosition}
-		{@const ariaEnd = keyboardResize?.end ?? iv.endPosition}
+		{@const ariaStart = previewStart}
+		{@const ariaEnd = previewEnd}
 		{@const slot = layout.slots.get(iv.id)!}
 		{@const depth = slot.ends.length}
 		{@const handleInset = Math.max(0, 12 - widthPx / (depth > 1 ? 3 : 2))}
@@ -540,7 +413,7 @@
 			onpointerdown={(e) => startTranslate(e, iv)}
 			onpointermove={moveTranslate}
 			onpointerup={endTranslate}
-			onpointercancel={endTranslate}
+			onpointercancel={() => { if (translating) onLockRelease(); translating = null; }}
 		>
 			<IntervalBar
 				name={entity.name}
