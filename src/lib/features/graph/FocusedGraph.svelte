@@ -407,16 +407,9 @@
     else next.add(id);
     pinnedSet = next;
 
-    // Position-fallback chain so the persist always fires (Greptile P2 on
-    // PR #13: silent pin-drop when currentPositions[id] is undefined). A
-    // right-clickable node has been rendered, but the host's currentPositions
-    // mirror only updates on drag — auto-placed nodes fall through to the
-    // initialPositions seed, then to a sane (0,0) default for the very rare
-    // race where a brand-new node is right-clicked before its position
-    // surfaces. Lazy-population spec (Lane A) accepts arbitrary x/y on
-    // first write.
-    const p =
-      currentPositions[id] ?? initialPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
+    // A pin also chooses a position, even for an auto-placed card with no saved row.
+    const p = canvas?.getPosition(id) ?? currentPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
+    lastMove.set(id, { ...p });
     const newPinned = !wasPinned;
 
     void queuePositions(windowId, async () => {

@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
 import FocusedGraph from '$lib/features/graph/FocusedGraph.svelte';
 import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
@@ -514,4 +515,112 @@ it.each(['refused', 'stalled'])('blocks layout and edits until retry restores a 
 	await drainPendingCommit(true);
 	expect(stored).toMatchObject({ x: 328, pinned: 1 });
 	expect(writes).toEqual(['PUT']);
+});
+
+type Row = { entityId: string; x: number; y: number; pinned?: number };
+const graphButton = (name: string | RegExp) => screen.getByRole('button', { name });
+const left = (card: HTMLElement) => Math.round(parseFloat(card.parentElement!.style.left));
+
+async function pendingLayout(graph: string, pinned = 0, stall = false) {
+	const respond = fetch;
+	const stored = new Map<string, Row>([['A', { entityId: 'A', x: 320, y: 200, pinned }]]);
+	let release!: (ok?: boolean) => void;
+	const held = new Promise<boolean>(resolve => { release = (ok = true) => resolve(ok); });
+	const layouts: Row[][] = [];
+	const moves: Row[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (!url.startsWith('/api/canvas-positions') || init?.method === 'DELETE') return respond(url, init);
+		if (!init?.method) return Response.json([...stored.values()]);
+		const body = JSON.parse(String(init.body));
+		const rows: Row[] = Array.isArray(body) ? body : [body];
+		if (init.method === 'POST' || rows.length > 1) {
+			layouts.push(rows);
+			if (layouts.length === 1 && !await held) return new Response('Rejected', { status: 400 });
+		} else moves.push(...rows);
+		if (!init.signal?.aborted) for (const row of rows) stored.set(row.entityId, row);
+		return Response.json(rows);
+	});
+	const windowId = graph === 'focused' ? windowStore.openFocusedGraph(['A']) : '';
+	const view = windowId ? render(FocusedGraph, { windowId }) : render(StoryGraph);
+	const card = await screen.findByRole('button', { name: /Open A/ });
+	card.setPointerCapture = vi.fn();
+	await fireEvent.click(graphButton('Toggle layout settings'));
+	const apply = () => fireEvent.click(graphButton('Apply layout'));
+	if (stall) vi.useFakeTimers();
+	await apply();
+	await vi.waitFor(() => expect(layouts).toHaveLength(1));
+	return { card, apply, release, layouts, stored, moves, view, windowId };
+}
+
+for (const graph of ['focused', 'story']) {
+	it.each(['before', 'pressed', 'during', 'after', 'second Apply', 'Escape', 'pointercancel', 'refused', 'timeout'])(
+		`${graph}: respects a drag across a layout reply (%s)`, async phase => {
+			const { card, apply, release, layouts, stored, moves } = await pendingLayout(graph, 0, phase === 'timeout');
+			const other = graphButton(/Open B/);
+			const original = left(other);
+			const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+			const finishLayout = async () => {
+				if (phase === 'timeout') await vi.advanceTimersByTimeAsync(30_000);
+				else release(phase !== 'refused');
+				await flushPositions();
+			};
+			try {
+				if (phase === 'before') await finishLayout();
+				const start = left(card);
+				await fireEvent.pointerDown(card, pointer);
+				if (phase === 'pressed') {
+					await finishLayout();
+					expect(left(card)).toBe(start);
+				}
+				await fireEvent.pointerMove(card, { ...pointer, clientX: 25 });
+				const dragged = left(card);
+				expect(dragged).toBe(start + 75);
+				if (phase === 'second Apply') await apply();
+				if (!['before', 'pressed', 'after'].includes(phase)) await finishLayout();
+				if (phase === 'Escape' || phase === 'pointercancel') {
+					if (phase === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
+					else await fireEvent.pointerCancel(card, pointer);
+				}
+				const atRelease = left(card);
+				await fireEvent.pointerUp(card, pointer);
+				if (phase === 'after') release();
+				await flushPositions();
+				const cancelled = phase === 'Escape' || phase === 'pointercancel';
+				const expected = cancelled ? layouts[0].find(row => row.entityId === 'A')!.x : dragged;
+				expect(stored.get('A')?.x).toBe(expected);
+				expect(atRelease).toBe(expected);
+				expect(left(card)).toBe(expected);
+				expect(moves).toHaveLength(cancelled ? 0 : 1);
+				expect(layouts).toHaveLength(phase === 'second Apply' ? 2 : 1);
+				if (phase === 'refused' || phase === 'timeout') expect(left(other)).toBe(original);
+				else {
+					expect(left(other)).not.toBe(original);
+					expect(left(other)).toBe(stored.get('B')?.x);
+				}
+			} finally {
+				release();
+				if (phase === 'refused') failedWrites.set([]);
+			}
+		}
+	);
+}
+
+it.each(['pin', 'unpin', 'pin then unpin'])('keeps the shown and reopened position after %s during Apply', async action => {
+	const { card, release, stored, view, windowId } = await pendingLayout('focused', action === 'unpin' ? 1 : 0);
+	try {
+		for (const step of action.split(' then ')) {
+			await fireEvent.keyDown(card, { key: 'ContextMenu' });
+			await fireEvent.click(screen.getByRole('menuitem', { name: step === 'pin' ? 'Pin to canvas' : 'Unpin from canvas' }));
+		}
+	} finally {
+		release();
+	}
+	await flushPositions();
+	const shown = left(card);
+	expect(stored.get('A')).toMatchObject({ x: 320, pinned: action === 'pin' ? 1 : 0 });
+	windowStore.minimize(windowId);
+	view.unmount();
+	windowStore.focus(windowId);
+	render(FocusedGraph, { windowId });
+	expect(left(await screen.findByRole('button', { name: /Open A/ }))).toBe(shown);
 });

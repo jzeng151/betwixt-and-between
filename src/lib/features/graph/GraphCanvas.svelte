@@ -171,15 +171,7 @@
 		// server position keep their layout.
 		if (!seededFromServer && Object.keys(initialPositions).length > 0) {
 			seededFromServer = true;
-			const current = untrack(() => nodePos);
-			const seed = { ...current };
-			for (const [id, pos] of Object.entries(initialPositions)) {
-				seed[id] = { ...pos, w: NODE_W, h: NODE_H };
-			}
-			nodePos = seed;
-			// Re-fit so the viewport centers on the restored layout, not
-			// the brief auto-placed one we just overwrote.
-			queueMicrotask(() => fitView(untrack(() => nodePos)));
+			untrack(() => reseed(initialPositions));
 			return;
 		}
 		// Auto-place nodes that don't yet have a position. Falls back to
@@ -213,7 +205,7 @@
 	});
 
 	// ── Interaction state ──────────────────────────────────────────────────────
-	let draggingNode = $state<{ id: string; offX: number; offY: number } | null>(null);
+	let draggingNode = $state<{ id: string; offX: number; offY: number; restore: NodePosition; refit?: boolean } | null>(null);
 	let connecting = $state<{ fromId: string; screenX: number; screenY: number } | null>(null);
 	let panning = $state<{
 		startMX: number;
@@ -229,7 +221,7 @@
 	const namesById = $derived(new Map(nodes.map(node => [node.id, node.name])));
 	$effect(() => {
 		if (connecting && !namesById.has(connecting.fromId)) connecting = null;
-		if (draggingNode && !namesById.has(draggingNode.id)) draggingNode = null;
+		if (draggingNode && !namesById.has(draggingNode.id)) untrack(() => finishDrag(true));
 	});
 
 	let viewport: HTMLDivElement = $state(null!);
@@ -372,7 +364,7 @@
 		if (!p) return;
 		const rect = viewport.getBoundingClientRect();
 		draggingNode = {
-			id,
+			id, restore: p,
 			offX: e.clientX - rect.left - (panX + p.x * zoom),
 			offY: e.clientY - rect.top - (panY + p.y * zoom)
 		};
@@ -395,12 +387,18 @@
 		}
 	}
 
+	function finishDrag(cancelled: boolean) {
+		if (!draggingNode) return;
+		const { id, restore, refit } = draggingNode;
+		draggingNode = null;
+		if (cancelled) nodePos[id] = restore;
+		else if (nodePos[id]) onNodePositionChange?.(id, nodePos[id]);
+		if (refit) fitView(nodePos);
+	}
+
 	function onPointerUp(e: PointerEvent) {
 		if (draggingNode) {
-			const id = draggingNode.id;
-			const p = nodePos[id];
-			if (p && onNodePositionChange) onNodePositionChange(id, p);
-			draggingNode = null;
+			finishDrag(false);
 		} else if (panning) {
 			panning = null;
 		} else if (connecting) {
@@ -427,7 +425,7 @@
 	// particular must NOT fire onConnect even if the cancel point happens
 	// to be over a target node.
 	function onPointerCancel() {
-		draggingNode = null;
+		finishDrag(true);
 		panning = null;
 		connecting = null;
 	}
@@ -651,10 +649,13 @@
 	export function reseed(positions: Record<string, NodePosition>, { fit = true }: { fit?: boolean } = {}) {
 		const merged = { ...nodePos };
 		for (const [id, p] of Object.entries(positions)) {
-			merged[id] = { ...merged[id], ...p, w: NODE_W, h: NODE_H };
+			// A layout arriving during a drag is the cancel destination, not the live position.
+			if (draggingNode?.id === id) draggingNode.restore = p;
+			else merged[id] = { ...merged[id], ...p, w: NODE_W, h: NODE_H };
 		}
 		nodePos = merged;
-		if (fit) queueMicrotask(() => fitView(nodePos));
+		if (fit && draggingNode) draggingNode.refit = true;
+		else if (fit) queueMicrotask(() => fitView(nodePos));
 	}
 
 	/** Re-center the viewport on the current set of nodes (e.g. after a host
@@ -694,6 +695,8 @@
 		focusNode(fromId);
 	}
 </script>
+
+<svelte:window onkeydown={e => { if (e.key === 'Escape') finishDrag(true); }} />
 
 <!-- Graph canvas has keyboard node movement and a keyboard context menu. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
