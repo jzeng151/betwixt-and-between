@@ -142,11 +142,17 @@
     }
   }
 
+  let panel: HTMLDivElement;
   async function retryProfileSave(discard = false) {
     busy = true;
     try {
       if (discard) await discardProfileChange();
       else await flushPendingPreferences();
+      const heading = panel?.querySelector('h2');
+      if (!$profileConflict && heading) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
     } catch {
       // The waiting change stays visible until saved or discarded.
     } finally {
@@ -361,7 +367,7 @@
     <button class="sidebar-item" class:active={activeSection === 'stories'} disabled={busy} onclick={() => (activeSection = 'stories')}>Stories</button>
     <button class="sidebar-item" class:active={activeSection === 'export'} disabled={busy} onclick={() => (activeSection = 'export')}>Export</button>
   </nav>
-  <div class="panel">
+  <div class="panel" bind:this={panel}>
     {#if $profileConflict}
       <p class="inline-error" role="alert">Unsaved {$profileConflict.change} for {profiles.find((p) => p.profileId === $profileConflict?.profileId)?.name ?? 'the original profile'}. {$profileConflict.message}</p>
       {#if !$profileConflict.deleted}

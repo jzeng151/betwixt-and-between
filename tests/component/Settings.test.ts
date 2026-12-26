@@ -84,6 +84,7 @@ it('explains a paused profile save and lets the writer retry it in Settings', as
   profileId = 'original';
   await fireEvent.click(ui.getByRole('button', { name: /retry save/i }));
   await vi.waitFor(() => expect(ui.queryByRole('alert')).not.toBeInTheDocument());
+  expect(ui.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
   expect(ui.getByRole('radio', { name: 'Dark' })).toBeChecked();
   expect(ui.getByRole('radio', { name: 'Light' })).toBeEnabled();
   expect(saved).toMatchObject([{ profileId: 'original', set: { appearance: { accentColor: '#abcdef' } } }]);
@@ -110,6 +111,7 @@ it('offers only discard for a deleted profile and reloads the active appearance'
   expect(ui.queryByRole('button', { name: 'Retry save' })).toBeNull();
   await fireEvent.click(ui.getByRole('button', { name: 'Discard my change' }));
   await vi.waitFor(() => expect(ui.queryByRole('alert')).toBeNull());
+  expect(ui.getByRole('heading', { name: 'Appearance' })).toHaveFocus();
   expect(ui.getByLabelText('Accent Color')).toHaveValue('#123456');
   expect(ui.getByLabelText('Accent Color')).toBeEnabled();
 });
