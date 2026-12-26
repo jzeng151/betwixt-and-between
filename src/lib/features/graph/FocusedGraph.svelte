@@ -297,13 +297,7 @@
   // shift step. Mirrors via onNodePositionChange + the initial seed.
   let currentPositions = $state<Record<string, NodePosition>>({});
 
-  // Seed-from-state flags. `winMapLoaded` flips true after onMount's
-  // fetch settles; `radialSeeded` flips true once we've laid out a
-  // first-open radial seed. Both gate the $effect below so the radial
-  // pass runs ONCE (when winMap is empty AND displayEntities is
-  // populated) and then never again — subsequent changes to the focal
-  // set would otherwise re-snap user-dragged positions back to the
-  // ring.
+  let readFailed = $state(false);
   let winMapLoaded = $state(false);
   let radialSeeded = $state(false);
 
@@ -315,35 +309,28 @@
     intervalsStore.load();
     void entityAliases.load().catch(() => {});
     loadMaps();
-    void (async () => {
-      // FG canvas is independent of StoryGraph: each FG window has
-      // its own per-window state (Lane A). We don't inherit the
-      // StoryGraph seed (`/api/canvas-positions`) because that
-      // canvas is much wider than an FG window and produced offscreen-
-      // clipping or unreadably-zoomed-out fits.
-      await positionsSaved(windowId);
-      type WinRow = {
-        entityId: string;
-        x: number;
-        y: number;
-        pinned: number;
-      };
-      const winRows: WinRow[] = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null) ?? [];
-      const winMap = Object.fromEntries(
-        winRows.map((r) => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }])
-      );
-      pinnedSet = new Set(winRows.filter((r) => r.pinned === 1).map((r) => r.entityId));
-
-      if (winRows.length > 0) {
-        // Subsequent open — restore saved positions immediately.
-        // Skip the radial-seed effect by marking it already done.
-        initialPositions = winMap;
-        currentPositions = { ...initialPositions };
-        radialSeeded = true;
-      }
-      winMapLoaded = true;
-    })();
+    void loadPositions();
   });
+
+  async function loadPositions() {
+    readFailed = false;
+    await positionsSaved(windowId);
+    type WinRow = { entityId: string; x: number; y: number; pinned: number };
+    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
+    // Only a successful empty read permits a fresh layout.
+    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
+      (r.pinned !== 0 && r.pinned !== 1))) {
+      readFailed = true;
+      return;
+    }
+    if (rows.length) {
+      pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
+      initialPositions = Object.fromEntries(rows.map(r => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }]));
+      currentPositions = { ...initialPositions };
+      radialSeeded = true;
+    }
+    winMapLoaded = true;
+  }
 
   // First-open radial seed: laid out once when displayEntityIds settles.
   // Replaces GraphCanvas's grid auto-place fallback for the FG case,
@@ -471,6 +458,7 @@
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
+    if (!winMapLoaded) return;
     flushMoves();
     const atClick = new Map(lastMove);
     layoutQueueDepth++;
@@ -768,6 +756,7 @@
       class="fg-settings-btn"
       title="Reset view (discard layout, return to default)"
       aria-label="Reset view"
+      disabled={!winMapLoaded}
       onclick={() => {
         // Clear local + canvas positions and the radial-seeded flag.
         // The radial-seed $effect then re-runs and lays focals at
@@ -785,6 +774,7 @@
       class:open={settingsOpen}
       title="Layout settings"
       aria-label="Toggle layout settings"
+      disabled={!winMapLoaded}
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
     >⚙</button>
@@ -812,7 +802,15 @@
     >
       {#snippet emptyState()}
         <div class="fg-empty">
-          <p>Pick a focal entity to start.</p>
+          {#if readFailed}
+            <p role="alert">Couldn't load card positions.
+              <button type="button" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
+            </p>
+          {:else if !winMapLoaded}
+            <p role="status">Loading positions…</p>
+          {:else}
+            <p>Pick a focal entity to start.</p>
+          {/if}
         </div>
       {/snippet}
 
@@ -1219,6 +1217,8 @@
     z-index: 6;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
   }
+
+  .fg-empty button { pointer-events: auto; }
 
   .fg-empty {
     position: absolute;

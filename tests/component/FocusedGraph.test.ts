@@ -467,3 +467,51 @@ it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves
 		expect(warning).toMatch(/save/i);
 	} else expect(otherLeft).not.toBe(before);
 });
+
+it.each(['refused', 'stalled'])('blocks layout and edits until retry restores a %s position read', async outcome => {
+	const windowId = windowStore.openFocusedGraph(['A']);
+	const path = `/api/canvas-positions/window/${windowId}`;
+	const respond = fetch;
+	const stored = { entityId: 'A', x: 320, y: 200, pinned: 1 };
+	let reads = 0;
+	let refuse!: () => void;
+	const held = new Promise<Response>(resolve => { refuse = () => resolve(new Response('Refused', { status: 503 })); });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === path && !init?.method) return ++reads === 1 ? held : Response.json([stored]);
+		if (url === path && init?.method === 'PUT') Object.assign(stored, JSON.parse(String(init.body)));
+		return respond(url, init);
+	});
+	vi.useFakeTimers();
+	render(FocusedGraph, { windowId });
+	await vi.advanceTimersByTimeAsync(0);
+	const settings = screen.getByRole('button', { name: 'Toggle layout settings' });
+	const loading = screen.queryByText('Loading positions…');
+	const blocked = settings.hasAttribute('disabled');
+	if (!blocked) {
+		await fireEvent.click(settings);
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply layout' }));
+		await drainPendingCommit(true);
+	}
+	if (outcome === 'refused') refuse();
+	await vi.advanceTimersByTimeAsync(30_000);
+	const card = () => screen.queryByRole('button', { name: /Open A/ });
+	const fallback = card();
+	if (fallback) await fireEvent.keyDown(fallback, { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	expect(writes).toEqual([]);
+	expect(blocked).toBe(true);
+	expect(loading).not.toBeNull();
+	expect(settings).toBeDisabled();
+	expect(fallback).toBeNull();
+	expect(screen.getByRole('alert')).toHaveTextContent(/load.*positions/i);
+	await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(reads).toBe(2);
+	expect(settings).toBeEnabled();
+	expect(card()!.parentElement!.style.left).toBe('320px');
+	expect(screen.getByLabelText('Pinned')).toBeVisible();
+	await fireEvent.keyDown(card()!, { key: 'ArrowRight' });
+	await drainPendingCommit(true);
+	expect(stored).toMatchObject({ x: 328, pinned: 1 });
+	expect(writes).toEqual(['PUT']);
+});
