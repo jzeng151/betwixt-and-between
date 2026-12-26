@@ -1,0 +1,262 @@
+import { eq } from 'drizzle-orm';
+import { get } from 'svelte/store';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
+import { mapEventsStore, type MapEvent } from '$lib/features/map/map-events-store.js';
+import { worldMapStore } from '$lib/features/map/store.js';
+import { projectState } from '$lib/features/map/projection.js';
+import { entities, mapAnchors, stories } from '$lib/server/db/schema.js';
+import { POST as faction } from '../../src/routes/api/factions/+server.js';
+import { POST as createMap } from '../../src/routes/api/maps/+server.js';
+import { GET as geometry } from '../../src/routes/api/maps/[id]/+server.js';
+import { GET as anchors, POST as snapshot } from '../../src/routes/api/maps/[id]/anchors/+server.js';
+import { GET as events, POST as paint } from '../../src/routes/api/maps/[id]/events/+server.js';
+import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server.js';
+import { POST as draw } from '../../src/routes/api/maps/[id]/regions/+server.js';
+import { PATCH as edit, DELETE as remove } from '../../src/routes/api/maps/[id]/regions/[rid]/+server.js';
+import { fillStroke, mkEvent, type TestCtx } from '../helpers/map-test-harness.js';
+import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+
+let ctx: TestCtx;
+beforeAll(async () => {
+	const db = await createTestDb();
+	ctx = { db, userId: (await seedTestUser(db)).id };
+});
+afterAll(async () => { await ctx.db.$client.close(); });
+
+const request = (id: string, body?: unknown) => mkEvent(ctx, { params: { id }, body });
+const polygon = [[1, 1], [1, 10], [10, 10]];
+const grass = { x: 1, y: 1, biome: 'Grass' };
+const stroke = (tPosition: number, brushSize = 0.05) => ({
+	tPosition, kind: 'paint_stroke' as const, payloadJsonb: fillStroke({ brushSize })
+});
+async function newMap(): Promise<string> {
+	return (await (await createMap(mkEvent(ctx, { body: { name: 'Coast' } }))).json()).id;
+}
+async function save(id: string, tPosition: number): Promise<MapAnchor> {
+	const response = await snapshot(request(id, { tPosition }));
+	expect(response.status).toBe(201);
+	return response.json();
+}
+async function history(id: string) {
+	const a: MapAnchor[] = (await (await anchors(request(id))).json()).rows;
+	const e: MapEvent[] = (await (await events(request(id))).json()).rows;
+	return { a, e };
+}
+const empty = { allowedRegions: new Set<string>(), allowedFactions: new Map() };
+function shown(t: number | null) {
+	const a = get(mapAnchorsStore), e = get(mapEventsStore);
+	return projectState(t ?? Math.max(0, ...[...a, ...e].map((row) => row.tPosition)), a, e, empty);
+}
+async function open(id: string) {
+	await mapAnchorsStore.load(id);
+	await mapEventsStore.load(id);
+}
+
+// Exercise the real stores and handlers, including background anchor resyncs.
+async function dispatch(url: string, init?: RequestInit) {
+	const [, , , id, part, action] = url.split('?')[0].split('/');
+	const event = request(id, init?.body ? JSON.parse(String(init.body)) : undefined);
+	const post = init?.method === 'POST';
+	if (part === 'anchors') return post ? snapshot(event) : anchors(event);
+	if (action === 'undo') return undo(event);
+	return post ? paint(event) : events(event);
+}
+beforeEach(() => { vi.stubGlobal('fetch', dispatch); });
+afterEach(() => {
+	mapEventsStore.reset();
+	mapAnchorsStore.reset();
+	vi.unstubAllGlobals();
+});
+
+async function coast() {
+	const id = await newMap();
+	const region = await (await draw(request(id, { polygon }))).json();
+	const owner = await (await faction(mkEvent(ctx, { body: { name: id, color: '#0000ff' } }))).json();
+	const regions = [{ region_id: region.id, faction_id: null }];
+	const legacy = await snapshot(request(id, { tPosition: 0, stateJsonb: { regions, cells: [grass] } }));
+	expect(legacy.status).toBe(201);
+	await paint(request(id, stroke(2.25)));
+	await paint(request(id, { tPosition: 2.25, kind: 'transfer_region',
+		payloadJsonb: { region_id: region.id, new_faction_id: owner.id } }));
+	return { id, region, owner };
+}
+
+it('preserves projectState before, at and after replacing a same-date checkpoint', async () => {
+	const { id, region, owner } = await coast();
+	const context = { allowedRegions: new Set([region.id]), allowedFactions: new Map([[owner.id, owner]]) };
+	await paint(request(id, { tPosition: 2.25, kind: 'paint_cells',
+		payloadJsonb: { cells: [{ ...grass, biome: 'unset' }, { ...grass, x: 2 }] } }));
+	await paint(request(id, { ...stroke(2.25), payloadJsonb: fillStroke({ mode: 'erase', textureKey: undefined }) }));
+	for (let i = 0; i < 17; i++) await paint(request(id, stroke(2.25)));
+	await paint(request(id, stroke(3)));
+	const frames = ({ a, e }: Awaited<ReturnType<typeof history>>) =>
+		[null, -Number.MAX_VALUE].map((baseline) => {
+			const rows = a.map((row) => row.tPosition == null && baseline != null ? { ...row, tPosition: baseline } : row);
+			return [0, 1, 2.249, 2.25, 2.251, 3].map((t) => projectState(t, rows, e, context));
+		});
+	const initial = await history(id);
+	expect(initial.a).toContainEqual(expect.objectContaining({ tPosition: 2.25, isSynthetic: true }));
+	const before = frames(initial);
+	const at = before[0][3];
+	expect(at.strokes).toHaveLength(19);
+	expect(at.regions[0].factionId).toBe(owner.id);
+	expect(at.cells).toEqual([{ ...grass, biome: 'unset' }, { ...grass, x: 2 }]);
+	const saved = await save(id, 2.25);
+	expect(saved.stateJsonb).toMatchObject({ cells: at.cells, strokes: at.strokes,
+		regions: [{ region_id: region.id, faction_id: owner.id, polygon }] });
+	expect(frames(await history(id))).toEqual(before);
+	await expect(save(id, 2.25)).rejects.toMatchObject({ status: 409 });
+	expect(frames(await history(id))).toEqual(before);
+});
+
+it.each([true, false])('uses only the target history with a second window (coast first: %s)', async (first) => {
+	const { id, owner } = await coast();
+	const other = await newMap();
+	await paint(request(other, { tPosition: 2.75, kind: 'paint_cells', payloadJsonb: { cells: [{ ...grass, x: 3 }] } }));
+	await open(first ? id : other);
+	await open(first ? other : id);
+	const saved = await mapAnchorsStore.create(id, { tPosition: shown(null).tPosition });
+	expect(saved.tPosition).toBe(first ? 2.75 : 2.25);
+	expect(saved.stateJsonb).toMatchObject({ cells: [grass], strokes: [fillStroke()], regions: [{ faction_id: owner.id }] });
+	const b = await mapAnchorsStore.create(other, { tPosition: shown(3).tPosition });
+	expect(b.stateJsonb).toMatchObject({ cells: [{ ...grass, x: 3 }], strokes: [], regions: [] });
+});
+
+it('same map twice: blank events arrive before the new anchors', async () => {
+	const id = await newMap();
+	await paint(request(id, stroke(1)));
+	await open(id);
+	await open(id);
+	await mapEventsStore.load(await newMap());
+	expect(shown(1).strokes).toEqual([]);
+	const saved = await mapAnchorsStore.create(id, { tPosition: shown(1).tPosition });
+	expect(saved.stateJsonb.strokes).toEqual([fillStroke()]);
+});
+
+it.each([[true, null], [false, null], [true, 3], [false, 3]] as const)(
+	'close B during paint, switch A to B: GET reply first %s, playhead %s', async (getFirst, t) => {
+		const a = await newMap(), b = await newMap();
+		await paint(request(b, stroke(2.75, 0.1)));
+		await open(a);
+		await open(b);
+		const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (init?.method !== 'POST' || !url.endsWith('/events')) return dispatch(url, init);
+			if (getFirst) {
+				const result = await dispatch(url, init);
+				entered.resolve();
+				await release.promise;
+				return result;
+			}
+			entered.resolve();
+			await release.promise;
+			return dispatch(url, init);
+		});
+		const post = mapEventsStore.create(b, stroke(2.25));
+		await entered.promise;
+		mapEventsStore.reset();
+		const rows = await mapEventsStore.prefetch(b);
+		if (getFirst) mapEventsStore.applyPrefetched(b, rows);
+		release.resolve();
+		const committed = await post;
+		// Replay the old window’s append even on clients that now deduplicate replies.
+		expect(rows.some((row) => row.id === committed.id)).toBe(getFirst);
+		mapEventsStore.applyPrefetched(b, getFirst ? [...rows, committed] : rows);
+		const frame = shown(t);
+		expect(frame.strokes).toHaveLength(getFirst ? 3 : 1);
+		const saved = await mapAnchorsStore.create(b, { tPosition: frame.tPosition });
+		expect(saved.stateJsonb.strokes).toEqual([fillStroke(), fillStroke({ brushSize: 0.1 })]);
+	}
+);
+
+it('stores paint on another map while a geometry response is stalled', async () => {
+	const a = await newMap(), b = await newMap();
+	const held = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url !== `/api/maps/${a}`) return dispatch(url, init);
+		const response = await geometry(request(a));
+		await held.promise;
+		return response;
+	});
+	const loading = worldMapStore.loadMapRegions(a);
+	try {
+		const row = await mapEventsStore.create(b, stroke(1));
+		expect((await history(b)).e.map((event) => event.id)).toEqual([row.id]);
+	} finally {
+		held.resolve();
+		await loading;
+	}
+});
+
+it('uses a second tab’s paint, undo, region edits and intervening snapshot', async () => {
+	const { id, region, owner } = await coast();
+	await open(id);
+	await undo(request(id));
+	await paint(request(id, stroke(2.5, 0.1)));
+	await save(id, 2.5);
+	const [place] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Location', name: 'Port' }).returning();
+	const shape = [[2, 2], [2, 8], [8, 8]];
+	await edit(mkEvent(ctx, { params: { id, rid: region.id }, body: { polygon: shape, locationId: place.id } }));
+	const extra = await (await draw(request(id, { polygon }))).json();
+	const gone = await (await draw(request(id, { polygon }))).json();
+	await remove(mkEvent(ctx, { params: { id, rid: gone.id } }));
+	expect(shown(3).strokes).toHaveLength(1);
+	const saved = await mapAnchorsStore.create(id, { tPosition: 3 });
+	expect(saved.stateJsonb.strokes).toHaveLength(2);
+	expect(saved.stateJsonb.regions).toMatchObject([
+		{ region_id: region.id, polygon: shape, locationId: place.id, faction_id: null },
+		{ region_id: extra.id, polygon }
+	]);
+	expect(saved.stateJsonb.regions?.some((r) => r.faction_id === owner.id)).toBe(false);
+});
+
+it('includes late paint B missing from the client after C is undone and redone', async () => {
+	const id = await newMap();
+	await paint(request(id, stroke(1, 0.1)));
+	await open(id); // The timeout recovery GET ran before B reached the server.
+	await paint(request(id, stroke(1, 0.2)));
+	await mapEventsStore.create(id, stroke(1, 0.3));
+	expect(await mapEventsStore.undo(id)).not.toBeNull();
+	expect(await mapEventsStore.redo(id)).not.toBeNull();
+	expect(shown(null).strokes.map((s) => s.brushSize)).toEqual([0.1, 0.3]);
+	const saved = await mapAnchorsStore.create(id, { tPosition: shown(null).tPosition });
+	expect(saved.stateJsonb.strokes?.map((s) => s.brushSize)).toEqual([0.1, 0.2, 0.3]);
+	expect((await history(id)).a).toContainEqual(saved);
+});
+
+it('one window: paint, undo, redo and snapshot repeatedly, including consecutive snapshots', async () => {
+	const id = await newMap();
+	await open(id);
+	for (const t of [1, 2, 3]) {
+		await mapEventsStore.create(id, stroke(t));
+		await mapEventsStore.undo(id);
+		expect(shown(t).strokes).toHaveLength(t - 1);
+		await mapEventsStore.redo(id);
+		const before = [shown(t - 0.1), shown(t), shown(t + 0.1)];
+		expect(before[1].strokes).toHaveLength(t);
+		const saved = await mapAnchorsStore.create(id, { tPosition: t });
+		expect(get(mapAnchorsStore)).toContainEqual(saved);
+		await mapAnchorsStore.create(id, { tPosition: t + 0.1 });
+		await open(id);
+		expect([shown(t - 0.1), shown(t), shown(t + 0.1)]).toEqual(before);
+	}
+});
+
+it('works without a baseline and still validates an explicitly supplied state', async () => {
+	const id = await newMap();
+	await ctx.db.delete(mapAnchors).where(eq(mapAnchors.worldMapId, id));
+	await paint(request(id, stroke(0)));
+	await expect(snapshot(request(id, { tPosition: 0, stateJsonb: null }))).rejects.toMatchObject({ status: 400 });
+	expect((await save(id, 0)).stateJsonb).toMatchObject({ regions: [], strokes: [fillStroke()] });
+});
+
+it('returns 404 for another story’s map and leaves its rows untouched', async () => {
+	const id = await newMap();
+	const before = await history(id);
+	const [other] = await ctx.db.insert(stories).values({ userId: ctx.userId, name: 'Other' }).returning();
+	const event = request(id, { tPosition: 1 });
+	event.url.searchParams.set('story', other.id);
+	await expect(snapshot(event)).rejects.toMatchObject({ status: 404 });
+	expect(await history(id)).toEqual(before);
+});

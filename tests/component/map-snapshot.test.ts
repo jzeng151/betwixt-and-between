@@ -1,0 +1,258 @@
+import { EventEmitter } from 'node:events';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { get } from 'svelte/store';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import WorldMap from '$lib/features/map/WorldMap.svelte';
+import RegionLayer from '$lib/features/map/PixiRegionLayer.svelte';
+import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
+import { worldMapStore } from '$lib/features/map/store.js';
+import { factions } from '$lib/features/map/factions-store.js';
+import { mapEventsStore } from '$lib/features/map/map-events-store.js';
+import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
+import { projectState, type ProjectionEvent, type RenderedState } from '$lib/features/map/projection.js';
+import * as story from '$lib/story-structure.js';
+import { playhead } from '$lib/features/timeline/playhead-store.js';
+import { windowStore } from '$lib/os/windows-store.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+import { fillStroke } from '../helpers/map-test-harness.js';
+
+vi.mock('$lib/stores/entities.js', async () => {
+	const { readable } = await import('svelte/store');
+	return { entities: readable([
+		{ type: 'Act', id: 'act', name: 'Crossing' },
+		{ type: 'Scene', parentId: 'act', name: 'Departure', position: 0 },
+		{ type: 'Scene', parentId: 'act', name: 'Landfall', position: 1 }
+	]) };
+});
+
+vi.mock('$lib/features/map/PixiStage.svelte', () => ({ default: () => {} }));
+vi.mock('pixi.js', () => ({
+	Container: class {
+		addChild() {}
+		removeChildren() { return []; }
+		destroy() {}
+	},
+	Graphics: class {
+		poly() { return this; }
+		fill() { return this; }
+		stroke() { return this; }
+	}
+}));
+
+const region = {
+	id: 'port', mapId: 'map-a', polygon: [[0, 0], [0, 10], [10, 10]], locationId: 'town',
+	color: null, createdAt: '', updatedAt: ''
+};
+const ctx = {
+	allowedRegions: new Set([region.id]),
+	allowedFactions: new Map([['blue', { id: 'blue', color: '#0000ff' }]])
+};
+const baseline = {
+	id: 'base', worldMapId: region.mapId, createdAt: '2026-01-01', updatedAt: '',
+	tPosition: -Number.MAX_VALUE,
+	stateJsonb: {
+		regions: [{ region_id: region.id, polygon: region.polygon, locationId: 'town', faction_id: null }],
+		artifacts: [], chains: [], cells: [], strokes: []
+	}
+};
+const grass = { x: 1, y: 1, biome: 'Grass' };
+const erased = { ...grass, biome: 'unset' };
+const events = [
+	{ id: 'a', tPosition: 1, kind: 'paint_cells', payloadJsonb: { cells: [grass] } },
+	{ id: 'b', tPosition: 2.25, kind: 'paint_cells', payloadJsonb: { cells: [erased, { ...grass, x: 2 }] } },
+	{ id: 'c', tPosition: 2.25, kind: 'paint_stroke', payloadJsonb: fillStroke() },
+	{ id: 'd', tPosition: 2.25, kind: 'paint_stroke', payloadJsonb: fillStroke({ mode: 'erase', textureKey: undefined }) },
+	{ id: 'e', tPosition: 2.25, kind: 'transfer_region', payloadJsonb: { region_id: region.id, new_faction_id: 'blue' } }
+].map((event) => ({ ...event, createdAt: '2026-01-02' })) satisfies ProjectionEvent[];
+
+beforeEach(() => {
+	windowStore.open('world-map');
+	mapAnchorsStore.applyPrefetched(region.mapId, [baseline]);
+});
+
+async function openMap(picture: RenderedState) {
+	const viewport = Object.assign(new EventEmitter(), { addChild() {} });
+	const view = render(RegionLayer, {
+		props: {
+			regions: [region], renderedState: picture, mapId: region.mapId
+		},
+		context: new Map([[PIXI_STAGE_CONTEXT, { viewport, app: {} }]])
+	});
+	await waitFor(() => expect(viewport.listenerCount('rightclick')).toBe(1));
+	async function snapshot() {
+		viewport.emit('rightclick', { getLocalPosition: () => ({ x: 50, y: 50 }) });
+		await fireEvent.click(await view.findByText('Snapshot world state here'));
+		await tick();
+	}
+	return { view, viewport, snapshot };
+}
+
+afterEach(() => {
+	cleanup();
+	for (const win of get(windowStore)) windowStore.close(win.id);
+	failedWrites.set([]);
+	playhead.dismiss();
+	factions.reset();
+	mapEventsStore.reset();
+	worldMapStore.applyPrefetchedRegions(region.mapId, []);
+	mapAnchorsStore.reset();
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
+it.each([-Infinity, -Number.MAX_VALUE, -1, NaN, Infinity])('saves a snapshot at the story start for %s', async (t) => {
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const history = t === -1 ? [{ ...events[0], tPosition: -1 }] : [];
+	const { snapshot, view } = await openMap(projectState(t, [], history, ctx));
+	await snapshot();
+	expect(save).toHaveBeenCalledWith(region.mapId, { tPosition: 0 });
+	expect(view.getByRole('status').textContent).toContain('story start');
+});
+
+it.each([0, 1, 1.5])('saves the shown frame at %s instead of later history', async (t) => {
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	if (t !== 0) playhead.scrubTo(t);
+	const history = t === 0 ? [{ ...events[0], tPosition: 0 }, ...events] : events;
+	const { view, snapshot } = await openMap(projectState(t, [baseline], history, ctx));
+	await snapshot();
+	expect(save.mock.calls[0][1]).toEqual({ tPosition: t });
+	if (t === 1) expect(view.getByRole('status').textContent).toContain('Snapshot saved for the story end');
+});
+
+it.each(['playhead', 'map', 'double click'] as const)('keeps one snapshot and one message mid-save: %s', async (change) => {
+	const { promise: response, resolve: finish } = Promise.withResolvers<MapAnchor>();
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockReturnValueOnce(response)
+		.mockRejectedValueOnce(new Error('An anchor already exists at this t_position'));
+	const { view, snapshot } = await openMap(projectState(0.75, [baseline], events, ctx));
+	await snapshot();
+	expect(save).toHaveBeenCalledWith(region.mapId, expect.objectContaining({ tPosition: 0.75 }));
+	if (change === 'map') {
+		await view.rerender({ mapId: 'map-b', regions: [], renderedState: null });
+	} else if (change === 'double click') {
+		await snapshot();
+	} else {
+		playhead.scrubTo(0);
+		await view.rerender({ mapId: region.mapId, regions: [region], renderedState: projectState(0, [baseline], events, ctx) });
+	}
+	finish({ ...baseline, tPosition: 0.75 });
+	await response;
+	await tick();
+	expect(save).toHaveBeenCalledTimes(1);
+	expect(view.queryByRole('alert')).toBeNull();
+	if (change === 'map') expect(view.queryByRole('status')).toBeNull();
+	else expect(view.getByRole('status').textContent).toContain('Crossing · Scene 2: Landfall');
+});
+
+it('sends only the date in an old window and counts returned regions and owners', async () => {
+	windowStore.minimize(windowStore.open('world-map', 'town'));
+	const rows = [{ region_id: 'first', faction_id: 'blue' }, { region_id: 'second', faction_id: 'red' }];
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue({ ...baseline, stateJsonb: { regions: rows } });
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	expect(save).toHaveBeenCalledWith(region.mapId, { tPosition: 2.25 });
+	expect(view.getByRole('status').textContent).toContain('story time 2.25 — 2 regions, 2 owned');
+});
+
+it.each([true, false])('explains a same-moment clash without overwriting (acts: %s)', async (hasActs) => {
+	if (!hasActs) vi.spyOn(story, 'getActs').mockReturnValue([]);
+	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error('An anchor already exists at this t_position'));
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	const message = view.getByRole('alert').textContent;
+	expect(message).toMatch(hasActs ? /story time 2.25.*different moment.*Timeline/ : /already exists.*add an act/i);
+	if (!hasActs) expect(message).not.toContain('Timeline');
+	expect(view.queryByRole('status')).toBeNull();
+});
+
+it('still changes ownership at the story start while later art is showing with the playhead off', async () => {
+	vi.stubGlobal('fetch', async () => Response.json({ rows: [{ id: 'red', name: 'Red' }], next_cursor: null }));
+	await factions.load();
+	const save = vi.spyOn(mapEventsStore, 'create').mockImplementation(vi.fn());
+	const { viewport, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	viewport.emit('rightclick', { getLocalPosition: () => ({ x: 7, y: 2 }), stopPropagation() {} });
+	await fireEvent.click(await view.findByText('Change owner → Red'));
+	expect(save).toHaveBeenCalledWith(region.mapId, expect.objectContaining({ tPosition: 0, kind: 'transfer_region' }));
+});
+
+const maps = {
+	'map-a': {
+		regions: [region], anchors: [baseline, { ...baseline, id: 'start', tPosition: 0 }],
+		events: events.slice(2).map((e) => ({ ...e, worldMapId: 'map-a', sourceEventId: null }))
+	},
+	'map-b': {
+		regions: [], anchors: [{ ...baseline, worldMapId: 'map-b', stateJsonb: { regions: [] } }],
+		events: [{ ...events[0], worldMapId: 'map-b', tPosition: 2.75, sourceEventId: null }]
+	}
+};
+
+type MapId = keyof typeof maps;
+
+it('keeps unexpected snapshot failure details in the console', async () => {
+	const error = new Error('internal database error: private text');
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(error);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	const message = view.getByRole('alert').textContent;
+	expect(message).toContain("Couldn't save the snapshot for story time 2.25. Try again.");
+	expect(message).not.toContain(error.message);
+	expect(log).toHaveBeenCalledWith(expect.any(String), error);
+});
+
+it('closing a window cannot stall another map’s paint behind a geometry GET', async () => {
+	const geometry = Promise.withResolvers<void>();
+	const sent = vi.fn();
+	let stall = false;
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map((id) => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part] = url.split('/');
+		if (!part && stall) await geometry.promise;
+		if (init?.method === 'POST' && part === 'events') {
+			sent(map);
+			return Response.json(maps['map-b'].events[0], { status: 201 });
+		}
+		const data = maps[map as MapId];
+		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	async function open(id: MapId, windowId: string) {
+		const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
+		await waitFor(() => expect(view.container.querySelector('.map-loading-overlay')).toBeNull());
+		await waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+		return { id, windowId, view };
+	}
+	await open('map-a', 'world-map');
+	const second = await open('map-b', windowStore.open('world-map', 'town'));
+	stall = true;
+	second.view.unmount();
+	await tick();
+	windowStore.close(second.windowId);
+	await tick();
+	await tick();
+	const loading = worldMapStore.loadMapRegions('map-a');
+	const paint = mapEventsStore.create('map-b', { kind: 'paint_cells', tPosition: 2.75, payloadJsonb: { cells: [grass] } });
+	try {
+		await vi.waitFor(() => expect(sent).toHaveBeenCalledWith('map-b'));
+	} finally {
+		geometry.resolve();
+		await Promise.all([loading, paint]);
+	}
+});
+
+it.each(['story write', 'brush command between chunks'])('refuses a pending %s', async (kind) => {
+	const chunk = Promise.withResolvers<void>();
+	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
+	vi.stubGlobal('fetch', async () => ({ ok: true, json: () => chunk.promise.then(() => maps['map-b'].events[0]) }));
+	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
+	const task = kind === 'story write' ? trackWrite(chunk.promise) : mapEventsStore.createCommand('map-b', [cell, cell]);
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	chunk.resolve();
+	await task;
+	expect(save).not.toHaveBeenCalled();
+	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
+});

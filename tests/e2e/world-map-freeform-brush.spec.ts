@@ -22,6 +22,7 @@ import { STAMP_GROUP_KEYS } from '../../src/lib/features/map/terrain-keys.genera
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
 type MapEvent = {
+	tPosition: number;
 	id: string;
 	kind: string;
 	commandId: string | null;
@@ -144,6 +145,7 @@ test('fill stroke: drag commits a paint_stroke (mode=fill) and renders without e
 
 	const events = await strokeEvents(request, map.id);
 	expect(events).toHaveLength(1); // one gesture = one paint_stroke
+	expect(events[0].tPosition).toBe(0);
 	const p = events[0].payloadJsonb;
 	expect(p.mode).toBe('fill');
 	expect(p.textureKey).toBe('Grass'); // default fill key

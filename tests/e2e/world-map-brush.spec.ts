@@ -19,6 +19,7 @@ import { E2E_USER_HEADERS } from './pglite-config.js';
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
 type MapEvent = {
+	tPosition: number;
 	id: string;
 	kind: string;
 	commandId: string | null;
@@ -129,6 +130,7 @@ test('create a blank canvas, paint a stroke, then grouped-undo reverts every pai
 		.toBeGreaterThan(0);
 
 	const painted = await livePaintEvents(request, map.id);
+	expect(new Set(painted.map((e) => e.tPosition))).toEqual(new Set([0]));
 	const commandIds = new Set(painted.map((e) => e.commandId));
 	expect(commandIds.size).toBe(1); // one gesture = one command
 	const [strokeCommandId] = [...commandIds];
