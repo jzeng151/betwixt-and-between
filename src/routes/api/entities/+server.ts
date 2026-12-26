@@ -1,6 +1,8 @@
 import { json, error } from '@sveltejs/kit';
 import { entities, EntityType, relationships } from '$lib/server/db/schema.js';
-import { getStoryId, assertParentOwned } from '$lib/server/auth-gate.js';
+import { insertEntities } from './create.server.js';
+import { validateFields } from './input.server.js';
+import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isUuid } from '$lib/server/validation.js';
 import { isExclusionViolation, isUniqueViolation } from '$lib/server/pg-errors.js';
@@ -9,12 +11,7 @@ import {
 	validateEntityDataSize,
 	validateNoteDataSize
 } from '$lib/server/style-validation.js';
-import {
-	recomputeAllIntervals,
-	recomputeIntervalsForAct,
-	snapshotActOrdering
-} from '$lib/server/intervals.js';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { RequestHandler } from './$types';
 
 const MAX_DRAFT_NOTES = 32;
@@ -48,6 +45,9 @@ function parseDraftNotes(payload: Record<string, unknown>): { name: string; body
 			error(400, `notes[${i}].name exceeds ${MAX_DRAFT_NOTE_NAME_LENGTH} characters`);
 		}
 		if (typeof note.body !== 'string') error(400, `notes[${i}].body must be a string`);
+		if (name.includes('\0') || note.body.includes('\0')) {
+			error(400, 'A note contains a null character. Remove it and try again.');
+		}
 		validateNoteDataSize({ body: note.body }, `notes[${i}].body`);
 		return { name, body: note.body };
 	});
@@ -99,111 +99,58 @@ export const POST: RequestHandler = async (event) => {
 	if (!name || typeof name !== 'string' || name.trim() === '') {
 		error(400, 'Name is required');
 	}
-	// position lands in an integer column and drives the sibling-bump math —
-	// a float or NaN here previously surfaced as a PG cast error / 500.
-	if (position !== undefined && position !== null && !Number.isInteger(position)) {
-		error(400, 'position must be an integer');
-	}
+	validateFields(body);
 
 	const draftNotes = parseDraftNotes(body);
 	const draftId: unknown = body.draftId;
 	if (draftId !== undefined && (type !== 'Character' || !isUuid(draftId))) {
 		error(400, 'draftId must be a UUID for a Character draft');
 	}
-	if (typeof parentId === 'string') {
-		await assertParentOwned(db, storyId, parentId);
-	}
 
-	// Insert-between cascade for Acts wrapped in a transaction so the sibling
-	// bump + insert + recompute are atomic. preSnapshot is captured BEFORE the
-	// sibling-position UPDATE so map_anchors / map_events can reproject from
-	// pre-insert Act indices (Codex P1 on PR #52 commit a9c550f, line 433:
-	// insert-between shifts indices identically to a reorder, but the
-	// pre-fix POST handler called recomputeAllIntervals WITHOUT a snapshot —
-	// anchors/events were silently skipped while intervals were rewritten).
-	// storyId in WHERE: critical for multi-tenant isolation.
 	let created: typeof entities.$inferSelect;
 	let replayed = false;
 	try {
 		created = await db.transaction(async (tx) => {
-			let didActInsertBetween = false;
-			let preSnapshot: Awaited<ReturnType<typeof snapshotActOrdering>> | undefined;
-
-			// Insert-between bump for Scenes (2026-06 audit fix). The cascade
-			// previously ran for Acts only, so a Scene created at an occupied
-			// position left two siblings with equal positions — the createdAt
-			// tie-break then placed the new scene AFTER the existing one ("insert
-			// at k" landed at k+1) and later reorders shifted the wrong window.
-			// No act-ordering snapshot needed: scene positions don't shift any
-			// act index.
-			if (type === 'Scene' && typeof parentId === 'string' && typeof position === 'number') {
-				await tx
-					.update(entities)
-					.set({
-						position: sql`${entities.position} + 1` as unknown as number
-					})
-					.where(
-						and(
-							eq(entities.storyId, storyId),
-							eq(entities.type, 'Scene'),
-							eq(entities.parentId, parentId),
-							sql`${entities.position} >= ${position}`
-						)
-					);
-			}
-
-			if (type === 'Act' && parentId == null && typeof position === 'number') {
-				const existingAtOrAfter = await tx
-					.select({ id: entities.id })
-					.from(entities)
-					.where(
-						and(
-							eq(entities.storyId, storyId),
-							eq(entities.type, 'Act'),
-							isNull(entities.parentId),
-							sql`${entities.position} >= ${position}`
-						)
-					);
-				if (existingAtOrAfter.length > 0) {
-					didActInsertBetween = true;
-					preSnapshot = await snapshotActOrdering(tx, storyId);
-					await tx
-						.update(entities)
-						.set({
-							position: sql`${entities.position} + 1` as unknown as number
-						})
-						.where(
-							and(
-								eq(entities.storyId, storyId),
-								eq(entities.type, 'Act'),
-								isNull(entities.parentId),
-								sql`${entities.position} >= ${position}`
-							)
-						);
-				}
-			}
-
-			const insert = tx
-				.insert(entities)
-				.values({
-					id: draftId,
-					storyId,
-					type,
-					name: name.trim(),
-					data: (data ?? {}) as Record<string, unknown>,
-					parentId: typeof parentId === 'string' ? parentId : null,
-					position: typeof position === 'number' ? position : null
-				});
-			const [row] = await (draftId ? insert.onConflictDoNothing({ target: entities.id }) : insert).returning();
+			const [row] = await insertEntities(tx, storyId, [{ type, name, data, parentId, position }], draftId);
 			if (!row) {
-				// A concurrent or unacknowledged save already owns this primary key.
-				// Return only a Character from the authorized story; never attach notes twice.
-				const [existing] = await tx.select().from(entities).where(and(
-					eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character')
-				));
-				if (!existing) error(409, 'Character draft ID unavailable');
+				// A lost response can leave the editor open. Lock the saved character
+				// and its notes before deciding whether this is still the original save.
+				const where = and(eq(entities.id, draftId!), eq(entities.storyId, storyId), eq(entities.type, 'Character'));
+				const [saved] = await tx.select({
+					character: entities,
+					sameData: sql<boolean>`${entities.data} = ${JSON.stringify(data ?? {})}::jsonb`,
+					untouched: sql<boolean>`${entities.createdAt} = ${entities.updatedAt}`,
+					created: sql<string>`${entities.createdAt}::text`
+				}).from(entities).where(where).for('update');
+				if (!saved) error(409, 'Character draft ID unavailable');
+				const existing = saved.character;
+				const notes = await tx.select({
+					name: entities.name, data: entities.data,
+					// now() is shared by the whole original transaction. Compare at
+					// database precision, not the millisecond precision of a JS Date.
+					untouched: sql<boolean>`${entities.createdAt} = ${entities.updatedAt}
+						AND ${entities.createdAt} = ${saved.created}::timestamptz`
+				}).from(relationships).innerJoin(entities, eq(entities.id, relationships.fromId))
+					.where(and(
+						eq(relationships.storyId, storyId), eq(relationships.type, 'note_of'),
+						eq(relationships.toId, existing.id), eq(entities.storyId, storyId), eq(entities.type, 'Note')
+					)).orderBy(entities.id).limit(MAX_DRAFT_NOTES + 1).for('update');
+
+				// A draft carries no note IDs or original snapshot. An extra note may
+				// have been deleted elsewhere. Never rewrite notes on a retry.
+				const submitted = draftNotes.map(n => JSON.stringify([n.name, n.body])).sort();
+				const attached = notes.map(n => JSON.stringify([n.name, n.data.body])).sort();
+				const conflict = 'This character was already saved and has changed since. Open the saved character to review your changes.';
+				if (body.notes !== undefined && (submitted.length !== attached.length ||
+					submitted.some((pair, i) => pair !== attached[i]))) error(409, conflict);
+				if (existing.position !== (position ?? null) || existing.parentId !== (parentId?.toLowerCase() ?? null)) {
+					error(409, conflict);
+				}
 				replayed = true;
-				return existing;
+				if ((data === undefined || saved.sameData) && existing.name === name.trim()) return existing;
+				if (!saved.untouched || notes.length > MAX_DRAFT_NOTES || notes.some(n => !n.untouched)) error(409, conflict);
+				const [updated] = await tx.update(entities).set({ name: name.trim(), data }).where(where).returning();
+				return updated;
 			}
 
 			if (draftNotes.length) {
@@ -214,13 +161,6 @@ export const POST: RequestHandler = async (event) => {
 				await tx.insert(relationships).values(notes.map(({ id }) => ({
 					storyId, type: 'note_of' as const, fromId: id, toId: row.id
 				})));
-			}
-
-			if (type === 'Scene' && row.parentId) {
-				await recomputeIntervalsForAct(tx, row.parentId, storyId);
-			}
-			if (didActInsertBetween) {
-				await recomputeAllIntervals(tx, storyId, preSnapshot);
 			}
 
 			return row;
