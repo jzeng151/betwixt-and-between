@@ -298,6 +298,28 @@ it('does not revive a discarded save when another board delays the flush with an
   expect(get(boardDrafts)[id].dirty).toBe(true);
 });
 
+it('counts a pending save against the reload timeout without sending a late read', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const put = Promise.withResolvers<Response>();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockReturnValueOnce(put.promise)
+    .mockImplementation(async () => Response.json(board));
+  vi.stubGlobal('fetch', fetcher);
+  vi.useFakeTimers();
+  try {
+    await loadBoard(id); editBoard(id, board.document, 'Mine');
+    const saving = saveBoard(id);
+    let failure = '';
+    const reload = loadBoard(id, true).catch(error => { failure = error.message; });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect.soft(failure).toMatch(/too long/);
+    put.resolve(Response.json({ message: 'Unavailable' }, { status: 503 }));
+    await Promise.all([saving, reload]);
+    await flushBoards(); await flushPendingWrites();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(get(boardDrafts)[id]).toMatchObject({ dirty: true, name: 'Mine' });
+  } finally { vi.useRealTimers(); }
+});
+
 it('applies a confirmed reload after a pending retry fails without a new edit', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const retry = Promise.withResolvers<Response>();

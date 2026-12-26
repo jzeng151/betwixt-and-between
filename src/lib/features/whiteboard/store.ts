@@ -44,7 +44,7 @@ async function responseData(response: Response) {
   if (!response.ok) throw new Error(data.message ?? 'Could not save the board. Try again.');
   return data;
 }
-async function readBoard(id: string, timeoutMs: number): Promise<Board> {
+async function readBoard(id: string, timeoutMs: number, priorSave?: Promise<boolean>): Promise<Board> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
@@ -54,8 +54,9 @@ async function readBoard(id: string, timeoutMs: number): Promise<Board> {
     }, timeoutMs);
   });
   try {
-    const read = storyFetch(`/api/whiteboards/${id}`, { signal: controller.signal }).then(responseData);
-    return await Promise.race([read, timeout]);
+    const read = () => storyFetch(`/api/whiteboards/${id}`, { signal: controller.signal }).then(responseData);
+    const ready = priorSave ? priorSave.then(() => { controller.signal.throwIfAborted(); return read(); }) : read();
+    return await Promise.race([ready, timeout]);
   } finally { clearTimeout(timer!); }
 }
 export async function loadBoards() {
@@ -78,8 +79,7 @@ export async function loadBoard(id: string, discard = false) {
   }
   clearTimeout(timers.get(id));
   const task = (async () => {
-    if (saves.has(id)) await saves.get(id);
-    const board: Board = draft ? await readBoard(id, 30_000) : await responseData(await storyFetch(`/api/whiteboards/${id}`));
+    const board: Board = draft ? await readBoard(id, 30_000, saves.get(id)) : await responseData(await storyFetch(`/api/whiteboards/${id}`));
     // Even a confirmed discard applies only to the draft the writer saw.
     const current = get(boardDrafts)[id];
     if (current?.document !== draft?.document || current?.name !== draft?.name || current?.undo !== draft?.undo) return;
