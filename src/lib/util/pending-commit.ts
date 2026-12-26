@@ -3,7 +3,6 @@
 
 import { SvelteMap } from 'svelte/reactivity';
 import { fromStore } from 'svelte/store';
-import { untrack } from 'svelte';
 import type { Entity } from '$lib/stores/entities.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
@@ -27,6 +26,7 @@ export function unregisterDirtyField(handle: EditableFieldHandle): void {
 
 // Drafts belong to this document, not the lifetime of a particular Wiki window.
 interface Draft {
+	edit: symbol;
 	value: string;
 	owner: EditableFieldHandle & {
 		entities: EntityStore;
@@ -113,7 +113,7 @@ function confirmedRow(entities: EntityStore, id: string) {
 
 type SubmitField = (key: string, value: string, base: Promise<string>) => Promise<void>;
 
-export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (value?: string) => void) {
+export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: { text: string; prior: string }) => void) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner = { entities, id, field, name: '', commitNow, cancel, compare };
@@ -145,16 +145,18 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			else if (submit) await submit(field, sent, expected);
 			else await entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
 				expected.then(text => ({ data: { [field]: text } })));
+			return expected;
 		}
-		const done = write().then(() => finish(true), error => finish(false, error));
+		const done = write().then(prior => finish(prior), error => finish(undefined, error));
 		const attempt = { kind: 'saving' as const, sent: value, done };
 		setDraft(key, { ...draft, owner, state: attempt });
 		return trackWrite(done, 'id' in entities ? key : retryKey);
 
-		function finish(ok: boolean, error?: unknown) {
+		function finish(prior?: string, error?: unknown) {
 			const current = drafts.get(key);
 			if (!current) return;
-			if (ok) onSaved?.(sent);
+			const ok = prior !== undefined;
+			if (ok) onSaved?.({ text: sent, prior });
 			if (current.state !== attempt) {
 				if (ok) setDraft(key, { ...current, base: sent });
 				return;
@@ -218,7 +220,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			const current = textOf(entry);
 			const base = draft?.base ?? current;
 			if (value === base && value === current && draft?.state.kind !== 'saving') return cancel();
-			setDraft(key, { owner, value, base, state: draft?.state ?? { kind: 'typing' } });
+			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
 		cancel,
 		save(retry = false) {
@@ -233,17 +235,17 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 // this session. Only the list of fields this window can undo is local.
 export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
-	const written = new Map<string, string>();
+	const written = new Map<string, { text: string; prior: string }>();
 	const row = confirmedRow(entities, id);
-	const original = untrack(() => ({ ...row()?.data }));
-	const inherited = new Set<Draft>();
+	const inherited = new Set<symbol>();
 	function field(key: string) {
 		if (!fields.has(key)) {
-			const editor = entityField(entities, id, key, text => {
-				if (text !== undefined) written.set(key, text);
-				else { written.delete(key); original[key] = row()?.data[key]; }
+			const editor = entityField(entities, id, key, receipt => {
+				if (!receipt) written.delete(key);
+				else written.set(key, { text: receipt.text, prior: written.get(key)?.prior ?? receipt.prior });
 			});
-			if (editor.draft && (editor.failed || editor.conflict)) inherited.add(editor.draft);
+			const draft = editor.draft;
+			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
 			fields.set(key, editor);
 		}
 		return fields.get(key)!;
@@ -272,7 +274,7 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 
 	async function restore() {
-		const discard = [...fields.values()].filter(f => f.owned || (f.draft && inherited.has(f.draft)));
+		const discard = [...fields.values()].filter(f => f.owned || (f.draft && inherited.has(f.draft.edit)));
 		for (const f of discard) {
 			const state = f.draft?.state;
 			if (state?.kind === 'saving') await state.done.catch(() => {});
@@ -281,10 +283,10 @@ export function entityForm(entities: EntityStore, id: string) {
 		const current = row();
 		const data = { ...current?.data };
 		const expected: Record<string, string> = {};
-		for (const [key, text] of written) {
+		for (const [key, { text, prior }] of written) {
 			const f = field(key);
 			if (data[key] !== text || (f.draft && !discard.includes(f))) continue;
-			if (Object.hasOwn(original, key)) data[key] = original[key];
+			if (prior) data[key] = prior;
 			else delete data[key];
 			expected[key] = text;
 		}
@@ -294,7 +296,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		else failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 		const changed = keys.length < written.size || discard.some(f => f.conflict);
 		written.clear();
-		for (const f of discard) if (f.owned || (f.draft && inherited.has(f.draft))) f.cancel();
+		for (const f of discard) if (f.owned || (f.draft && inherited.has(f.draft.edit))) f.cancel();
 		if (changed) return 'Some fields changed elsewhere. We kept the newer text.';
 	}
 	function cancel() {

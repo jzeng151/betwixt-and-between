@@ -121,6 +121,63 @@ it.each(Object.keys(initial))('Use saved text releases %s from the form undo lis
 	expect(beforePatch).toHaveBeenCalledTimes(2);
 });
 
+it('Cancel restores the text replaced by this window’s first successful save, not its opening snapshot', async () => {
+	const first = entityForm(entities, id);
+	const gate = hold();
+	first.edit('motivation', 'Newly saved');
+	const saving = first.save();
+	await gate.started;
+	const second = entityForm(entities, id);
+	second.field('motivation');
+	gate.release();
+	await saving;
+	second.edit('motivation', 'Second edit');
+	await second.save();
+	expect((await saved()).data.motivation).toBe('Second edit');
+	second.edit('motivation', 'Third edit');
+	await second.save();
+	await second.cancel();
+	expect((await saved()).data.motivation).toBe('Newly saved');
+});
+
+it('Cancel can discard a pending edit inherited on reopen that subsequently fails', async () => {
+	const first = entityForm(entities, id);
+	const gate = hold();
+	first.edit('motivation', 'First');
+	const saving = first.save();
+	await gate.started;
+	const reopened = entityForm(entities, id);
+	const field = reopened.field('motivation');
+	await update({ data: { ...initial, motivation: 'Other' } });
+	gate.release();
+	await saving;
+	expect(field.conflict?.saved).toBe('Other');
+	await reopened.cancel();
+	expect(field.draft).toBeUndefined();
+	await flushPendingWrites();
+	expect((await saved()).data.motivation).toBe('Other');
+});
+
+it('a form opened before a refusal can discard it without discarding later typing', async () => {
+	const first = entityForm(entities, id);
+	const gate = hold();
+	first.edit('motivation', 'x'.repeat(20000));
+	const saving = first.save();
+	await gate.started;
+	const reopened = entityForm(entities, id);
+	const field = reopened.field('motivation');
+	gate.release();
+	await saving;
+	expect(field.failed).toBe(true);
+	await reopened.cancel();
+	expect(field.draft).toBeUndefined();
+	await flushPendingWrites();
+	first.edit('motivation', 'Later');
+	await reopened.cancel();
+	expect(field.value).toBe('Later');
+	expect((await saved()).data.motivation).toBe('Home');
+});
+
 it('a failed Cancel refresh keeps both texts until Cancel succeeds', async () => {
 	const form = entityForm(entities, id);
 	form.edit('role', 'Scout');
