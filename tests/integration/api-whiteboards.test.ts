@@ -47,6 +47,34 @@ it('leaves the saved board untouched when a tab submits revision 1 after revisio
   await expect(PUT(event(id, { name: 'Stale', revision: 1, document: first.document }))).rejects.toMatchObject({ status: 409, body: { message: expect.stringMatching(/newer revision/i) } });
   expect(await (await GET(event(id))).json()).toEqual(latest);
 });
+function remove(id: string, query: string, story = user.id) {
+  const request = event(id, {}, story);
+  request.url.search = query;
+  return DELETE(request);
+}
+it.each(['rename only', 'rename and sticky'])('requires a new delete confirmation after a %s', async change => {
+  const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Scrap page' }));
+  const document = emptyDocument();
+  document.elements.push({ id: crypto.randomUUID(), type: 'sticky', text: 'First', x: 0, y: 0, width: 200, height: 90, color: '#123456' });
+  const shown = await (await PUT(event(id, { name: 'Scrap page', revision: 0, document }))).json();
+  if (change === 'rename and sticky') document.elements.push({ ...document.elements[0], id: crypto.randomUUID(), text: 'Keep me' });
+  const saved = await (await PUT(event(id, { name: 'Final outline', revision: shown.revision, document }))).json();
+  await expect(remove(id, `revision=${shown.revision}`)).rejects.toMatchObject({ status: 409 });
+  expect(await (await GET(event(id))).json()).toEqual(saved);
+  await remove(id, `revision=${saved.revision}`);
+  await expect(GET(event(id))).rejects.toMatchObject({ status: 404 });
+  await expect(remove(id, `revision=${saved.revision}`)).rejects.toMatchObject({ status: 404 });
+});
+it('rejects bad delete revisions, hides other stories and still accepts an older tab without a revision', async () => {
+  const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Keep' }));
+  for (const revision of ['', '-1', '1.5', 'foo', '1e0', '2147483648', '0&revision=1']) {
+    await expect(remove(id, `revision=${revision}`)).rejects.toMatchObject({ status: 400 });
+  }
+  for (const revision of [0, 1]) await expect(remove(id, `revision=${revision}`, otherStory)).rejects.toMatchObject({ status: 404 });
+  expect(await (await GET(event(id))).json()).toMatchObject({ name: 'Keep', revision: 0 });
+  await DELETE(event(id));
+  await expect(GET(event(id))).rejects.toMatchObject({ status: 404 });
+});
 it('accepts a map from this story but rejects a map from another story', async () => {
   const id = crypto.randomUUID(); await CREATE(event('', { id, name: 'Places' }));
   const [own, foreign] = await db.insert(worldMaps).values([{ storyId: user.id, name: 'Home' }, { storyId: otherStory, name: 'Away' }]).returning();
