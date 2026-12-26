@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { notesStore, noteFolders, noteEntries, type NoteEntry } from '$lib/stores/notes.js';
-  import { onMount, onDestroy } from 'svelte';
+  import { deletionChecks } from '$lib/stores/entities.js';
+  import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { focusTrap } from '$lib/actions/focus-trap.js';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import { windowStore } from '$lib/os/windows-store.js';
   import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
@@ -9,19 +11,35 @@
 
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
-  let editName = $state('');
-  let editBody = $state('');
+  const checkDeletion = $derived(selectedEntryId && deletionChecks.get(selectedEntryId)?.check);
+  const deletingNote = $derived(selectedEntryId !== null && (deletionChecks.has(selectedEntryId) || notesStore.deletingNotes.has(selectedEntryId)));
+  const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
+  let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
+  const listStatus = notesStore.listStatus;
   let loadError = $state(false);
   let loadRequest = 0;
+  let navigation = 0;
 
   // Tweak 1: New folder dialog
   let showNewFolderDialog = $state(false);
   let newFolderName = $state('');
+  let creatingFolder = $state(false);
+  let creatingEntry = $state(false);
+  let bodyInput = $state<HTMLTextAreaElement>();
+  let folderCreateError = $state(false);
+  let entryCreateError = $state(false);
 
   // Tweak 2: Context menu
   let contextMenu = $state<{ folderId: string; x: number; y: number } | null>(null);
+  let confirmDeleteEntryId = $state<string | null>(null);
+  let deletingEntry = $state(false);
+  let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
+  let preview = $state.raw<FolderPreview | null>(null);
+  let countError = $state('');
+  let countRequest = 0;
+  let deletingFolder = $state(false);
 
   // Tweak 4: Inline rename
   let renamingFolderId = $state<string | null>(null);
@@ -36,6 +54,34 @@
   const selectedEntry = $derived(
     selectedEntryId ? $noteEntries.find((e: NoteEntry) => e.id === selectedEntryId) ?? null : null
   );
+
+  const conflict = $derived(selectedEntry && notesStore.conflicts(selectedEntry));
+  const otherConflict = $derived($noteEntries.find((entry) => notesStore.drafts.get(entry.id)?.deleted || notesStore.conflicts(entry)));
+  let resolutionError = $state('');
+
+  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard') {
+    const entry = selectedEntry;
+    if (!entry) return;
+    resolutionError = '';
+    try {
+      if (choice === 'draft' || choice === 'saved') {
+        await notesStore.resolveConflict(entry, choice);
+        return;
+      }
+      const created = await notesStore.recoverDraft(entry, choice === 'copy');
+      if (selectedEntryId !== entry.id || notesStore.drafts.has(entry.id)) return;
+      if (created) {
+        selectedFolderId = created.folderId;
+        selectEntry(created.id);
+      } else {
+        selectedEntryId = null;
+      }
+    } catch {
+      if (selectedEntryId === entry.id) resolutionError = choice === 'copy'
+        ? "Couldn't save a new note. Your draft is here. Try again."
+        : "Couldn't check the saved note. Your draft is here. Try again.";
+    }
+  }
 
   $effect(() => {
     if (!entryId) return;
@@ -63,7 +109,8 @@
       {
         label: 'New Note...',
         onSelect: async () => {
-          if (await selectFolder(id)) await addEntryInFolder(id);
+          const opener = document.activeElement;
+          if (await selectFolder(id)) await addEntryInFolder(id, opener);
         }
       },
       {
@@ -76,33 +123,31 @@
           }
         }
       },
-      { label: 'Delete', onSelect: () => { confirmDeleteFolderId = id; } }
+      { label: 'Delete', onSelect: () => countFolder(id) }
     ];
   });
 
   // ── Helpers ─────────────────────────────────────────────────────────────
 
   function editField(field: 'name' | 'body', value: string) {
-    if (field === 'name') editName = value;
-    else editBody = value;
-    if (selectedEntryId) notesStore.editDraft(selectedEntryId, { name: editName, body: editBody });
+    if (field === 'name') typedTitle = value;
+    if (selectedEntryId) notesStore.editDraft(selectedEntryId, { [field]: value });
   }
 
   async function selectFolder(id: string | null): Promise<boolean> {
-    const request = ++loadRequest;
+    const action = ++navigation;
     if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) return false;
-    if (request !== loadRequest) return false;
+    if (action !== navigation) return false;
+    confirmDeleteEntryId = null;
     selectedFolderId = id;
     selectedEntryId = null;
-    editName = '';
-    editBody = '';
     renamingFolderId = null;
     if (!id) return true;
+    const request = ++loadRequest;
     try {
       await notesStore.loadEntries(id);
-      if (request !== loadRequest) return false;
-      loadError = false;
-      return true;
+      if (request === loadRequest) loadError = false;
+      return action === navigation;
     } catch {
       if (request === loadRequest) loadError = true;
       return false;
@@ -110,61 +155,124 @@
   }
 
   function selectEntry(id: string) {
+    ++navigation;
+    typedTitle = null;
+    resolutionError = '';
+    confirmDeleteEntryId = null;
     selectedEntryId = id;
-    const entry = notesStore.drafts.get(id) ?? $noteEntries.find((e) => e.id === id);
-    editName = entry?.name ?? '';
-    editBody = entry?.body ?? '';
   }
 
   // Tweak 1: New folder dialog
   function openNewFolderDialog() {
     newFolderName = '';
+    folderCreateError = false;
     showNewFolderDialog = true;
   }
 
   async function confirmNewFolder() {
     const name = newFolderName.trim();
-    if (!name) return;
-    if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) return;
-    const folder = await notesStore.createFolder(name);
-    showNewFolderDialog = false;
-    newFolderName = '';
-    selectFolder(folder.id);
+    if (!name || creatingFolder) return;
+    creatingFolder = true;
+    folderCreateError = false;
+    try {
+      if (selectedEntryId && !await notesStore.flushDrafts(selectedEntryId)) {
+        folderCreateError = true;
+        return;
+      }
+      const folder = await notesStore.createFolder(name);
+      showNewFolderDialog = false;
+      newFolderName = '';
+      void selectFolder(folder.id);
+    } catch {
+      folderCreateError = true;
+    } finally {
+      creatingFolder = false;
+    }
   }
 
   function cancelNewFolder() {
+    if (creatingFolder) return;
     showNewFolderDialog = false;
     newFolderName = '';
   }
 
   function handleNewFolderKeydown(e: KeyboardEvent) {
     if (e.key === 'Enter') confirmNewFolder();
-    if (e.key === 'Escape') cancelNewFolder();
   }
 
   // Entries
-  async function addEntryInFolder(folderId: string) {
-    if (folderId !== selectedFolderId) return;
-    const request = loadRequest;
-    const entry = await notesStore.createEntry('Untitled', folderId);
-    if (request === loadRequest && folderId === selectedFolderId) {
-      selectedEntryId = entry.id;
-      editName = entry.name;
-      editBody = '';
+  async function addEntryInFolder(folderId: string, opener = document.activeElement) {
+    if (folderId !== selectedFolderId || creatingEntry) return;
+    const action = navigation;
+    creatingEntry = true;
+    entryCreateError = false;
+    try {
+      const entry = await notesStore.createEntry('Untitled', folderId);
+      if (action === navigation && folderId === selectedFolderId && !selectedEntryId &&
+          folderEntries.some(row => row.id === entry.id)) {
+        selectEntry(entry.id);
+        await tick();
+        const focus = document.activeElement;
+        if (selectedEntryId === entry.id && !showNewFolderDialog && (focus === opener || focus === document.body)) {
+          bodyInput?.focus();
+        }
+      }
+    } catch {
+      entryCreateError = true;
+    } finally {
+      creatingEntry = false;
     }
   }
 
   async function removeEntry(id: string) {
-    await notesStore.deleteEntry(id);
-    if (selectedEntryId === id) selectedEntryId = null;
+    if (deletingEntry) return;
+    deletingEntry = true;
+    deleteError = false;
+    try {
+      await notesStore.deleteEntry(id);
+      confirmDeleteEntryId = null;
+      if (selectedEntryId === id) selectedEntryId = null;
+    } catch {
+      deleteError = true;
+    } finally {
+      deletingEntry = false;
+    }
+  }
+
+  async function countFolder(id: string) {
+    if (deletingFolder) return;
+    const request = ++countRequest;
+    confirmDeleteFolderId = id;
+    preview = null;
+    countError = '';
+    try {
+      const result = await notesStore.previewFolder(id);
+      if (request === countRequest) preview = result;
+    } catch {
+      if (request === countRequest) countError = "Couldn't count the notes.";
+    }
   }
 
   async function removeFolder(id: string) {
-    await notesStore.deleteFolder(id);
-    confirmDeleteFolderId = null;
-    if (selectedFolderId === id) {
-      selectedFolderId = null;
-      selectedEntryId = null;
+    const pending = notesStore.uncertainDeletes.get(id);
+    if (deletingFolder || (!pending && (!preview || confirmDeleteFolderId !== id))) return;
+    deletingFolder = true;
+    try {
+      const result = await notesStore.deleteFolder(id, pending ?? preview ?? undefined);
+      if (result !== 'deleted') {
+        confirmDeleteFolderId = id;
+        countError = result === 'changed' ? 'Folder contents changed. Check the count again.'
+          : "Couldn't delete the folder. Check the count before trying again.";
+      } else confirmDeleteFolderId = null;
+      if (selectedEntryId && !selectedEntry) selectedEntryId = null;
+      if (selectedEntry) selectedFolderId = selectedEntry.folderId;
+      else if (!$noteFolders.some(folder => folder.id === selectedFolderId)) selectedFolderId = null;
+    } catch {
+      // Keep the check available even if the folder disappeared from the sidebar.
+      confirmDeleteFolderId = null;
+    } finally {
+      deletingFolder = false;
+      preview = null;
     }
   }
 
@@ -184,6 +292,8 @@
   }
 
   function commitRename(folderId: string) {
+    // Removing the input after Escape or Enter can also fire blur.
+    if (renamingFolderId !== folderId) return;
     const name = renameDraft.trim();
     if (name) {
       notesStore.renameFolder(folderId, name);
@@ -201,8 +311,8 @@
     }
   }
 
-  onMount(() => { void loadNotes(); });
-  onDestroy(() => { ++loadRequest; void notesStore.flushDrafts(); });
+  onMount(() => notesStore.entryRevision.subscribe(() => { void loadNotes(); }));
+  onDestroy(() => { ++navigation; ++loadRequest; void notesStore.flushDrafts(); });
 </script>
 
 <div class="notes-app">
@@ -237,10 +347,18 @@
         </div>
         {#if confirmDeleteFolderId === folder.id}
           <div class="confirm-delete-bar">
-            <span>Delete "{folder.name}"?</span>
+            <div role="status">
+              {#if countError}
+                <span>{countError}</span> <button onclick={() => countFolder(folder.id)}>Try again</button>
+              {:else if preview}
+                <span>Delete "{folder.name}" and the {preview.notes.length} {preview.notes.length === 1 ? 'note' : 'notes'} inside?</span>
+                {#if preview.folders.length}Subfolders also deleted: {preview.folders.length}.{/if}
+                {#if preview.others.length}Other items also deleted: {preview.others.length}.{/if}
+              {:else}Counting notes…{/if}
+            </div>
             <div class="confirm-delete-actions">
-              <button class="confirm-btn cancel" onclick={() => (confirmDeleteFolderId = null)}>Cancel</button>
-              <button class="confirm-btn delete" onclick={() => removeFolder(folder.id)}>Delete</button>
+              <button class="confirm-btn cancel" disabled={deletingFolder} onclick={() => (confirmDeleteFolderId = null)}>Cancel</button>
+              <button class="confirm-btn delete" disabled={!preview || deletingFolder} onclick={() => removeFolder(folder.id)}>Delete</button>
             </div>
           </div>
         {/if}
@@ -250,11 +368,33 @@
 
   <!-- Content area: entries list or editor -->
   <div class="content" data-entity-id={selectedEntryId ?? undefined}>
-    {#if loadError}
+    {#if loadError || $listStatus === 'error'}
       <div role="alert">Couldn't load notes. <button onclick={loadNotes}>Retry loading</button></div>
     {/if}
+    {#if entryCreateError}
+      <div role="alert">Couldn't create the note. Check the folder and try again.</div>
+    {/if}
     <div class="save-status" role="status">
-      {#if $saveState === 'error'}
+      {#if notesStore.uncertainDeletes.size}
+        {#each notesStore.uncertainDeletes.keys() as id (id)}
+          <span>We don't know whether "{$noteFolders.find(f => f.id === id)?.name ?? 'this folder'}" was deleted. Your text is kept as unsaved.</span>
+          <button disabled={deletingFolder} onclick={() => removeFolder(id)}>Check again</button>
+        {/each}
+      {:else if checkDeletion}
+        Couldn't confirm the deletion. <button onclick={checkDeletion}>Check again</button>
+      {:else if deletingNote}
+        Deleting {selectedEntryId && notesStore.deletingNotes.has(selectedEntryId) ? 'folder' : 'note'}… This note is read-only.
+      {:else if draft?.deleted}
+        This note was deleted. Copy your draft, save it as a new note, or discard it.
+      {:else if conflict}
+        This note changed elsewhere. Choose which version to keep for all changes shown.
+      {:else if otherConflict}
+        <button onclick={() => {
+          if (!otherConflict) return;
+          selectedFolderId = otherConflict.folderId;
+          selectEntry(otherConflict.id);
+        }}>{notesStore.drafts.get(otherConflict.id)?.deleted ? 'Recover draft of' : 'Review changes to'} {otherConflict.name}</button>
+      {:else if $saveState === 'error'}
         Couldn't save. Your draft is kept in this session.
         <button onclick={() => notesStore.flushDrafts()}>Retry saving</button>
       {:else if $saveState === 'saving'}Saving...
@@ -262,47 +402,98 @@
       {:else}Saved{/if}
     </div>
     {#if viewMode === 'editor' && selectedEntry}
+      {#if resolutionError}<div role="alert">{resolutionError}</div>{/if}
       <div class="entry-actions">
-        <button onclick={() => selectFolder(selectedFolderId)}>Back to notes</button>
-        <button onclick={() => selectedEntry && sendReferenceToBoard({ kind: 'entity', id: selectedEntry.id }, selectedEntry.name)}>Send to whiteboard…</button>
+        {#if draft?.deleted}
+          <button disabled={draft.copying} onclick={() => resolve('copy')}>Save as new note</button>
+          <button disabled={draft.copying} onclick={() => resolve('discard')}>Discard draft</button>
+        {:else}
+          <button onclick={() => selectFolder(selectedFolderId)}>Back to notes</button>
+          <button onclick={() => selectedEntry && sendReferenceToBoard({ kind: 'entity', id: selectedEntry.id }, selectedEntry.name)}>Send to whiteboard…</button>
+        {/if}
       </div>
+      <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
+        readonly={deletingNote || draft?.copying}
         type="text"
-        value={editName}
+        value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
+        onblur={() => (typedTitle = null)}
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
+      {#if conflict}
+        {#if conflict.name}
+          <label class="saved-text">Saved title
+            <input readonly value={selectedEntry.name} />
+          </label>
+        {/if}
+        {#if conflict.body}
+          <label class="saved-text">Saved text
+            <textarea readonly value={selectedEntry.body}></textarea>
+          </label>
+        {/if}
+        <div class="entry-actions">
+          <button onclick={() => resolve('saved')}>Use saved text</button>
+          <button onclick={() => resolve('draft')}>Save my draft</button>
+        </div>
+      {/if}
       <textarea
+        aria-label={conflict ? 'My draft' : 'Note body'}
         class="entry-body"
-        value={editBody}
+        readonly={deletingNote || draft?.copying}
+        bind:this={bodyInput}
+        value={draft?.body ?? selectedEntry.body}
         oninput={(event) => editField('body', event.currentTarget.value)}
         placeholder="Start writing..."
       ></textarea>
     {:else if viewMode === 'entries-list'}
       <div class="entries-list-header">
         <span class="entries-list-title">{selectedFolderName}</span>
-        <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note">+</button>
+        <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note" disabled={creatingEntry}>+</button>
       </div>
-      <div class="content-entry-list">
+      <div class="content-entry-list" role="presentation" onkeydown={event => {
+        if (event.key !== 'Escape' || !confirmDeleteEntryId || deletingEntry) return;
+        event.stopPropagation();
+        event.currentTarget.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();
+        confirmDeleteEntryId = null;
+      }}>
         {#each folderEntries as entry (entry.id)}
           <div
             class="content-entry-item"
             data-entity-id={entry.id}
-            class:selected={selectedEntryId === entry.id}
-            role="button"
-            tabindex="0"
-            onclick={() => selectEntry(entry.id)}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectEntry(entry.id); }}
           >
-            <span class="content-entry-name">{entry.name}</span>
-            <button class="icon-btn small" onclick={(e) => { e.stopPropagation(); removeEntry(entry.id); }} title="Delete entry">&times;</button>
+            <button
+              id={`note-name-${entry.id}`}
+              class="content-entry-name"
+              disabled={deletingEntry && confirmDeleteEntryId === entry.id}
+              onclick={() => selectEntry(entry.id)}
+            >{entry.name}</button>
+            <button
+              class="icon-btn small"
+              title="Delete entry"
+              aria-label="Delete entry"
+              aria-describedby={`note-name-${entry.id}`}
+              aria-expanded={confirmDeleteEntryId === entry.id}
+              disabled={deletingEntry}
+              onclick={() => { deleteError = false; confirmDeleteEntryId = entry.id; }}
+            >&times;</button>
           </div>
+          {#if confirmDeleteEntryId === entry.id}
+            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${entry.name}?`}>
+              <span>Delete "{entry.name}"?</span>
+              <div class="confirm-delete-actions">
+                <button class="confirm-btn cancel" disabled={deletingEntry} onclick={() => (confirmDeleteEntryId = null)}>Cancel</button>
+                <button class="confirm-btn delete" disabled={deletingEntry} onclick={() => removeEntry(entry.id)}>Delete</button>
+              </div>
+            </div>
+            {#if deleteError}<div role="alert">Couldn't delete the note. Try again.</div>{/if}
+          {/if}
         {/each}
       </div>
     {:else}
       <div class="editor-empty">
-        {#if !$noteFolders.length && !loadError}
+        {#if !$noteFolders.length && !loadError && $listStatus !== 'error'}
           <p>Keep ideas together in a folder.</p>
           <button class="first-folder" onclick={openNewFolderDialog}>Create a folder</button>
         {:else}
@@ -315,19 +506,24 @@
   <!-- New folder dialog -->
   {#if showNewFolderDialog}
     <div class="dialog-backdrop" role="presentation" onclick={cancelNewFolder}></div>
-    <div class="dialog">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="New folder" tabindex="-1"
+      use:focusTrap={{ onEscape: cancelNewFolder }}>
       <div class="dialog-title">New Folder</div>
       <label class="dialog-field">
         <span>Name</span>
         <input
           type="text"
           bind:value={newFolderName}
+          disabled={creatingFolder}
           onkeydown={handleNewFolderKeydown}
         />
       </label>
+      {#if folderCreateError}
+        <div role="alert">Couldn't create the folder. Check your connection and try again.</div>
+      {/if}
       <div class="dialog-actions">
-        <button class="dialog-btn" onclick={cancelNewFolder}>Cancel</button>
-        <button class="dialog-btn primary" onclick={confirmNewFolder} disabled={!newFolderName.trim()}>Create</button>
+        <button class="dialog-btn" onclick={cancelNewFolder} disabled={creatingFolder}>Cancel</button>
+        <button class="dialog-btn primary" onclick={confirmNewFolder} disabled={creatingFolder || !newFolderName.trim()}>Create</button>
       </div>
     </div>
   {/if}
@@ -406,7 +602,8 @@
     transition: opacity 0.15s;
   }
 
-  .content-entry-item:hover .icon-btn.small {
+  .content-entry-item:hover .icon-btn.small,
+  .icon-btn.small:focus {
     opacity: 1;
   }
 
@@ -458,6 +655,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
     padding: 6px 10px;
     margin: 2px 4px;
     border-radius: 4px;
@@ -495,7 +694,17 @@
 
   /* ── Content area ─────────────────────────────────────────────────────── */
 
+  .saved-text { display: grid; gap: 4px; margin: 0 14px; }
+  .saved-text textarea { min-height: 5em; }
+  .saved-text input, .saved-text textarea {
+    min-width: 0;
+    font: inherit;
+    color: inherit;
+    background: var(--color-surface-2);
+  }
+  .content:has(.saved-text) .entry-body { min-height: 7em; }
   .content {
+    overflow-y: auto;
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -529,8 +738,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
-    cursor: pointer;
+    padding-right: 14px;
     border-bottom: 1px solid var(--color-border);
   }
 
@@ -538,12 +746,15 @@
     background: var(--color-surface-2);
   }
 
-  .content-entry-item.selected {
-    background: var(--color-accent);
-    color: var(--color-on-accent);
-  }
-
   .content-entry-name {
+    min-width: 0;
+    padding: 10px 14px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

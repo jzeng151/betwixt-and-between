@@ -12,14 +12,23 @@
   in one shot; the new disclosure auto-opens so the user can type.
 -->
 
+<script module lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
+	// Keep failed renames available if the writer reopens the character window.
+	const renames = new SvelteMap<string, { name: string; failed: boolean }>();
+</script>
+
 <script lang="ts">
-	import { entities as persistedEntities } from '$lib/stores/entities.js';
+	import { tick } from 'svelte';
+	import { failedWrites } from '$lib/stores/pending-writes.js';
+	import { deletionChecks, entities as persistedEntities } from '$lib/stores/entities.js';
 	import { editorEntities, getCharacterDraft } from '$lib/features/character/character-draft.js';
 	const draft = getCharacterDraft();
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
+	import DeleteQuestion, { protectDraft } from './DeleteQuestion.svelte';
 
 	interface Props {
 		entityId: string;
@@ -56,11 +65,12 @@
 			openSet = new Set([...openSet, draft.addNote().id]);
 			return;
 		}
+		const targetId = entityId;
 		busy = true;
 		createError = '';
 		try {
 			const created = await persistedEntities.createEntity('Note', 'Untitled Note');
-			await relationships.createRelationship(created.id, entityId, 'note_of');
+			await relationships.createRelationship(created.id, targetId, 'note_of');
 			openSet = new Set([...openSet, created.id]);
 		} catch {
 			createError = "Couldn't add note.";
@@ -70,28 +80,26 @@
 	}
 
 	async function renameNote(id: string, name: string) {
+		if (draft) return draft.updateEntity(id, { name });
+		const attempt = { name, failed: false };
+		renames.set(id, attempt);
 		try {
-			await entities.updateEntity(id, { name });
+			await persistedEntities.updateEntity(id, { name }, `attached-title:${id}`);
+			if (renames.get(id) === attempt) renames.delete(id);
 		} catch {
-			// store handles its own optimistic rollback via load()
+			if (renames.get(id) === attempt) renames.set(id, { name, failed: true });
 		}
 	}
 
-	async function detachNote(id: string) {
-		// Detach = delete the Note entity. Cascades the note_of row.
-		// Spec defers a softer "unlink-but-keep" affordance to a later
-		// slice; deleting matches what users currently expect from
-		// CharacterEditor's relationship × button (also a hard delete
-		// of the relationship, not the linked entity — but for Notes
-		// the entity is the note, so deleting it is the only meaningful
-		// "remove this note" action).
-		try {
-			if (draft) draft.removeNote(id);
-			else await persistedEntities.deleteEntity(id);
-		} catch {
-			// Surface via the inline create-error slot since failure is rare.
-			createError = "Couldn't remove note.";
-		}
+	let removing = $state<(typeof attachedNotes)[number]>();
+	let add = $state<HTMLButtonElement>();
+	async function removed(id: string) {
+		removing = undefined;
+		draft?.removeNote(id);
+		renames.delete(id);
+		failedWrites.update(errors => errors.filter(failure => failure.retryKey !== `attached-title:${id}`));
+		await tick();
+		add?.focus();
 	}
 </script>
 
@@ -104,7 +112,11 @@
 		<div class="notes-list">
 			{#each attachedNotes as note (note.id)}
 				{@const isOpen = openSet.has(note.id)}
-				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
+				{@const rename = renames.get(note.id)}
+				{#if deletionChecks.get(note.id)?.check}
+					<p role="status">Couldn't confirm the deletion. <button type="button" onclick={deletionChecks.get(note.id)?.check}>Check again</button></p>
+				{/if}
+				<details {@attach protectDraft(note.id)} class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
 						class="note-summary"
 						onclick={(e) => {
@@ -119,18 +131,23 @@
 							{#if readOnly}
 								<span class="note-title-text">{note.name}</span>
 							{:else}
-								<InlineEdit value={note.name} onSave={(name) => renameNote(note.id, name)} />
+								<InlineEdit value={rename?.name ?? note.name} onSave={(name) => renameNote(note.id, name)} />
+								{#if rename?.failed}
+									<span role="alert" class="notes-error">Couldn't save the title.
+										<button type="button" onclick={() => renameNote(note.id, rename.name)}>Retry</button>
+									</span>
+								{/if}
 							{/if}
 						</span>
 						{#if !readOnly}
 							<button
 								type="button"
-								class="note-detach"
+								class="note-detach" aria-disabled={deletionChecks.has(note.id)}
 								aria-label="Remove note"
 								title="Remove note"
 								onclick={(e) => {
 									e.stopPropagation();
-									detachNote(note.id);
+									if (!deletionChecks.has(note.id)) removing = { ...note, name: rename?.name ?? note.name };
 								}}
 							>×</button>
 						{/if}
@@ -151,9 +168,13 @@
 	{/if}
 
 	{#if !readOnly}
-		<button type="button" class="add-note" onclick={addNote} disabled={busy}>
+		<button type="button" class="add-note" bind:this={add} onclick={addNote} disabled={busy}>
 			{busy ? '…' : '+ Add note'}
 		</button>
+	{/if}
+	{#if removing && !readOnly}
+		{@const note = removing}
+		<DeleteQuestion entity={note} draft={!!draft} onCancel={() => removing = undefined} onDeleted={() => removed(note.id)} />
 	{/if}
 	{#if createError}<p class="notes-error">{createError}</p>{/if}
 </section>

@@ -59,6 +59,7 @@
 	}
 
 	let back = $state<HTMLButtonElement>();
+	let firstEntry = $state<HTMLButtonElement>();
 	let search = $state<HTMLInputElement>();
 	let selectedRow: HTMLButtonElement | undefined;
 	async function selectRow(id: string, row: HTMLButtonElement) {
@@ -71,7 +72,7 @@
 	async function showList() {
 		windowStore.setEntityId(windowId, null);
 		await tick();
-		(selectedRow?.isConnected ? selectedRow : search)?.focus();
+		(selectedRow?.isConnected ? selectedRow : search ?? firstEntry)?.focus();
 	}
 
 	let mounted = true;
@@ -228,7 +229,7 @@
 	<div class="empty-state">
 		<p>Your wiki is empty. Start with a character or location.</p>
 		<div class="empty-actions">
-			<button disabled={creating} onclick={() => createEntry('Character')}>Create a character</button>
+			<button bind:this={firstEntry} disabled={creating} onclick={() => createEntry('Character')}>Create a character</button>
 			<button disabled={creating} onclick={() => createEntry('Location')}>Create a location</button>
 		</div>
 		{#if creating}<p role="status">Creating entry…</p>{/if}
@@ -296,7 +297,7 @@
 		<section class="wiki-content">
 			{#if entityId}
 				<button class="back" bind:this={back} onclick={showList}><ArrowLeft size={16} aria-hidden="true" /> All entries</button>
-				<EntityDetail entityId={entityId} isPopout={true} />
+				<EntityDetail entityId={entityId} isPopout={true} onClose={showList} />
 			{:else}
 				<div class="no-selection">
 					<img src={journal} width="142" height="142" alt="" />

@@ -40,10 +40,12 @@
 <script lang="ts">
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { onDestroy } from 'svelte';
-	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { deletionChecks, entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
+	import DeleteQuestion, { isFolder, protectDraft } from './DeleteQuestion.svelte';
+	let questionFor = $state<string>();
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
 	import LocationEditor from './LocationEditor.svelte';
@@ -269,10 +271,13 @@
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+	<div {@attach protectDraft(entity.id)} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
+		{#if deletionChecks.get(entity.id)?.check}
+			<p role="status" class="check-delete">Couldn't confirm the deletion. <button type="button" onclick={deletionChecks.get(entity.id)?.check}>Check again</button></p>
+		{/if}
 		<div class="entity-detail-header">
 			<div class="entity-detail-eyebrow-row">
 				<span class="entity-detail-eyebrow">{mode === 'edit' ? eyebrowFor(entity) : entity.type}</span>
@@ -394,7 +399,12 @@
 
 		{#if mode !== 'view' && !draft}
 		<div class="entity-detail-footer">
-			{#if confirmingDelete}
+			{#if entity.type === 'Act' || (entity.type === 'Note' && isFolder(entity.data.isFolder))}
+				<button type="button" class="btn-delete" aria-disabled={deletionChecks.has(entity.id)} onclick={() => !deletionChecks.has(entity.id) && (questionFor = entity.id)}>Delete {entity.type === 'Act' ? 'act' : 'folder'}</button>
+				{#if questionFor === entity.id}
+					<DeleteQuestion {entity} onCancel={() => questionFor = undefined} onDeleted={() => onClose?.()} />
+				{/if}
+			{:else if confirmingDelete}
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{entity.name}</strong>?

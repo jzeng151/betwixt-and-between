@@ -75,6 +75,61 @@ describe('/api/entities POST', () => {
 		userId = _user.id;
 	});
 
+	it.each(['single', 'batch'])('enforces act and scene parents in %s creation', async (mode) => {
+		const [character, act, folder] = await currentDb.insert(entities).values([
+			{ storyId: userId, name: 'Ellie', type: 'Character' },
+			{ storyId: userId, name: 'First', type: 'Act' },
+			{ storyId: userId, name: 'Folder', type: 'Note', data: { kind: 'folder' } }
+		]).returning();
+		const batch = await import('../../src/routes/api/entities/batch/+server.js');
+		const create = (type: string, parentId?: string) => {
+			const body = { type, parentId, name: 'New' };
+			return mode === 'batch'
+				? batch.POST(mkEvent({ body: { entities: [{ type: 'Act', name: 'First in batch' }, body] } }))
+				: POST(mkEvent({ body }));
+		};
+		await expect(create('Scene', character.id)).rejects.toMatchObject({ status: 400 });
+		await expect(create('Scene')).rejects.toMatchObject({ status: 400 });
+		await expect(create('Act', act.id)).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities)).toHaveLength(3);
+		expect((await create('Note', folder.id)).status).toBe(201);
+		expect(await currentDb.select().from(entities).where(eq(entities.parentId, folder.id)))
+			.toMatchObject([{ name: 'New', type: 'Note' }]);
+	});
+
+	it.each([
+		{ position: 2147483648 }, { position: -2147483649 }, { data: null },
+		{ name: 'Bad\0name' }, { parentId: 'invalid' }, { parentId: 42 }
+	])('rejects bad fields with 400 on edit and both create paths: %j', async (bad) => {
+		const [entity] = await currentDb.insert(entities).values({ storyId: userId, name: 'Ellie', type: 'Character' }).returning();
+		const body = { type: 'Character', name: 'New', ...bad };
+		const batch = await import('../../src/routes/api/entities/batch/+server.js');
+		await expect(idRoute.PATCH(mkEvent({ params: { id: entity.id }, body: bad }))).rejects.toMatchObject({ status: 400 });
+		await expect(POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		await expect(batch.POST(mkEvent({ body: { entities: [body] } }))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(entities)).toEqual([entity]);
+	});
+
+	it.each(['GET', 'PATCH', 'DELETE'] as const)('rejects a malformed %s path ID', async method => {
+		await expect(idRoute[method](mkEvent({ params: { id: 'bad' }, body: {} }))).rejects.toMatchObject({ status: 400 });
+	});
+
+	it('rejects malformed move targets before deleting an act or moving its scene', async () => {
+		const [act] = await currentDb.insert(entities).values({ storyId: userId, type: 'Act', name: 'Act' }).returning();
+		const [scene] = await currentDb.insert(entities).values({ storyId: userId, type: 'Scene', name: 'S', parentId: act.id }).returning();
+		const url = new URL('http://localhost/api/entities/x?moveScenesTo=bad');
+		await expect(idRoute.DELETE(mkEvent({ params: { id: act.id }, url }))).rejects.toMatchObject({ status: 400 });
+		await expect(idRoute.PATCH(mkEvent({ params: { id: scene.id }, body: { parentId: 'bad' } })))
+			.rejects.toMatchObject({ status: 400 });
+	});
+
+	it('returns the unchanged row for an empty PATCH', async () => {
+		const [entity] = await currentDb.insert(entities).values({ storyId: userId, name: 'Ellie', type: 'Character' }).returning();
+		const res = await idRoute.PATCH(mkEvent({ params: { id: entity.id }, body: {} }));
+		expect(await res.json()).toEqual(JSON.parse(JSON.stringify(entity)));
+		expect(await currentDb.select().from(entities)).toEqual([entity]);
+	});
+
 	it('creates a Character entity with valid input', async () => {
 		const res = await POST(mkEvent({ body: { type: 'Character', name: 'Ellie' } }));
 		expect(res.status).toBe(201);
@@ -108,6 +163,93 @@ describe('/api/entities POST', () => {
 				storyId: story.id, type: 'note_of', fromId: note.id, toId: character.id
 			}));
 		}
+	});
+
+	it.each(['Kate', 'Renamed'])('never restores a deleted note on a draft retry as %s', async name => {
+		const body = {
+			draftId: crypto.randomUUID(), type: 'Character', name: 'Kate',
+			notes: [{ name: 'Clue', body: 'East' }, { name: 'Other', body: 'West' }]
+		};
+		await POST(mkEvent({ body }));
+		const [clue] = await currentDb.select().from(entities).where(eq(entities.name, 'Clue'));
+		expect((await idRoute.DELETE(mkEvent({ params: { id: clue.id } }))).status).toBe(204);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(relationships).orderBy(relationships.fromId)
+		]);
+		const before = await snapshot();
+		expect(before[1]).toHaveLength(1);
+		await expect(POST(mkEvent({ body: { ...body, name } }))).rejects.toMatchObject({
+			status: 409, body: { message: expect.stringMatching(/already saved.*changed/i) }
+		});
+		expect(await snapshot()).toEqual(before);
+	});
+
+	it('applies safe character edits once but refuses ambiguous note changes on retry', async () => {
+		const note = { name: ' Clue ', body: 'East' };
+		const other = { name: 'Other', body: 'West' };
+		const body = {
+			draftId: crypto.randomUUID(), type: 'Character', name: ' Jane ',
+			data: { bio: 'Writer', age: 24 }, notes: [note, note, other]
+		};
+		const save = (changes: Partial<typeof body>) => POST(mkEvent({ body: { ...body, ...changes } }));
+		expect((await save({})).status).toBe(201);
+		const snapshot = () => Promise.all([
+			currentDb.select().from(entities).orderBy(entities.id),
+			currentDb.select().from(relationships).orderBy(relationships.fromId)
+		]);
+		const before = await snapshot();
+		expect((await save({ data: { age: 24, bio: 'Writer' }, notes: [other, note, note] })).status).toBe(200);
+		expect(await snapshot()).toEqual(before);
+		const changed = { name: 'Lead', body: 'North' };
+		for (const notes of [[...body.notes, changed], [note, other], [note, changed, other]]) {
+			await expect(save({ notes })).rejects.toMatchObject({ status: 409 });
+			expect(await snapshot()).toEqual(before);
+		}
+		const notes = body.notes;
+		const retry = { name: 'Jo', data: { bio: 'Pilot', age: 24 }, notes };
+		const result = await save(retry);
+		expect(result.status).toBe(200);
+		expect(await result.json()).toMatchObject({ id: body.draftId, name: 'Jo', data: retry.data });
+		const after = await snapshot();
+		const saved = after[0].filter(row => row.type === 'Note');
+		expect(saved.map(n => [n.name, n.data.body]).sort()).toEqual(notes.map(n => [n.name.trim(), n.body]).sort());
+		expect(saved).toContainEqual(before[0].find(n => n.name === 'Other'));
+		expect(after[1].map(edge => [edge.fromId, edge.toId])).toEqual(saved.map(n => [n.id, body.draftId]));
+		expect((await save(retry)).status).toBe(200);
+		await expect(save({})).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(after);
+	});
+
+	it.each(['Character', 'Note'] as const)('protects later edits to the saved %s on draft retry', async type => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		await POST(mkEvent({ body }));
+		const [row] = await currentDb.select().from(entities).where(eq(entities.type, type));
+		await idRoute.PATCH(mkEvent({ params: { id: row.id }, body: { name: 'Edited elsewhere' } }));
+		const snapshot = () => currentDb.select().from(entities).orderBy(entities.id);
+		const before = await snapshot();
+		await expect(POST(mkEvent({ body: { ...body, name: 'Jo', notes: [] } }))).rejects.toMatchObject({ status: 409 });
+		expect(await snapshot()).toEqual(before);
+	});
+
+	it('keeps omitted character data and notes on a name-only draft retry', async () => {
+		const draftId = crypto.randomUUID();
+		const body = { draftId, type: 'Character', name: 'Jane' };
+		await POST(mkEvent({ body: { ...body, data: { bio: 'Pilot' }, notes: [{ name: 'Clue', body: 'East' }] } }));
+		const response = await POST(mkEvent({ body: { ...body, name: 'Jo' } }));
+		expect(await response.json()).toMatchObject({ id: draftId, name: 'Jo', data: { bio: 'Pilot' } });
+		expect(await currentDb.select().from(entities).where(eq(entities.type, 'Note')))
+			.toMatchObject([{ name: 'Clue', data: { body: 'East' } }]);
+	});
+
+	it('does not cascade-delete new work under a draft note on retry', async () => {
+		const body = { draftId: crypto.randomUUID(), type: 'Character', name: 'Jane', notes: [{ name: 'Clue', body: 'East' }] };
+		await POST(mkEvent({ body }));
+		const [note] = await currentDb.select().from(entities).where(eq(entities.type, 'Note'));
+		await POST(mkEvent({ body: { type: 'Note', name: 'New work', parentId: note.id } }));
+		const before = await currentDb.select().from(entities).orderBy(entities.id);
+		await expect(POST(mkEvent({ body: { ...body, notes: [] } }))).rejects.toMatchObject({ status: 409 });
+		expect(await currentDb.select().from(entities).orderBy(entities.id)).toEqual(before);
 	});
 
 	it('coalesces two saves of one draft and never replays it in another story', async () => {
@@ -210,8 +352,11 @@ describe('/api/entities POST', () => {
 
 	it('accepts all valid entity types', async () => {
 		const types = ['Character', 'Location', 'Event', 'Act', 'Scene', 'Note'];
+		let actId: string | undefined;
 		for (const type of types) {
-			const res = await POST(mkEvent({ body: { type, name: `${type}-1` } }));
+			const parentId = type === 'Scene' ? actId : undefined;
+			const res = await POST(mkEvent({ body: { type, name: `${type}-1`, parentId } }));
+			if (type === 'Act') actId = (await res.json()).id;
 			expect(res.status).toBe(201);
 		}
 	});
