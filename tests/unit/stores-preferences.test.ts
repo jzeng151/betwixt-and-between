@@ -331,6 +331,19 @@ describe('preferences deepMerge primitive', () => {
 });
 
 describe('PREFERENCES_DEFAULTS immutability', () => {
+	it('never shares nested defaults between fresh, partially saved or fallback settings', () => {
+		const partial = makeStubStorage();
+		partial.setItem(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: PREFERENCES_CODE_MAX_VERSION }));
+		for (const prefs of [get(preferences), loadFromStorage(null), loadFromStorage(partial)]) {
+			expect(prefs.appearance).not.toBe(PREFERENCES_DEFAULTS.appearance);
+			expect(prefs.editor).not.toBe(PREFERENCES_DEFAULTS.editor);
+			expect(prefs.graph).not.toBe(PREFERENCES_DEFAULTS.graph);
+			expect(prefs.windows.defaults).not.toBe(PREFERENCES_DEFAULTS.windows.defaults);
+			prefs.editor.linkPreviewEnabled = false;
+			expect(loadFromStorage(null).editor.linkPreviewEnabled).toBe(true);
+		}
+	});
+
 	it('is frozen — direct mutation throws in strict mode (silently no-ops in sloppy)', () => {
 		// Reading is always safe.
 		expect(PREFERENCES_DEFAULTS.schemaVersion).toBe(PREFERENCES_CODE_MAX_VERSION);

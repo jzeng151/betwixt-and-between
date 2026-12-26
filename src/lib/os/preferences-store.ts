@@ -178,7 +178,7 @@ function safeParse(raw: string | null): unknown {
  * shape back over the server's data). A failed step must also stop writes.
  */
 export function migrateAndMerge(parsed: unknown): Preferences {
-	if (!isPlainObject(parsed)) return { ...PREFERENCES_DEFAULTS };
+	if (!isPlainObject(parsed)) return structuredClone(PREFERENCES_DEFAULTS);
 
 	const storedVersion =
 		typeof parsed.schemaVersion === 'number' ? (parsed.schemaVersion as number) : 0;
@@ -207,7 +207,7 @@ export function migrateAndMerge(parsed: unknown): Preferences {
 		reachedVersion = v + 1;
 	}
 
-	const merged = deepMerge(PREFERENCES_DEFAULTS as Preferences, current);
+	const merged = deepMerge(structuredClone(PREFERENCES_DEFAULTS), current);
 	return { ...merged, schemaVersion: reachedVersion };
 }
 
@@ -223,7 +223,7 @@ export function loadFromStorage(storage: StorageLike | null = _storage): Prefere
 }
 
 function readStorage(storage: StorageLike | null): Preferences {
-	if (!storage) return { ...PREFERENCES_DEFAULTS };
+	if (!storage) return structuredClone(PREFERENCES_DEFAULTS);
 	const raw = (() => {
 		try {
 			return storage.getItem(STORAGE_KEY);
@@ -256,7 +256,7 @@ function initialLoad(storage: StorageLike | null = _storage) {
 		return { prefs: readStorage(storage), error: null };
 	} catch (e) {
 		const error = e instanceof PreferencesVersionError ? e : new PreferencesMigrationError();
-		return { prefs: { ...PREFERENCES_DEFAULTS }, error };
+		return { prefs: structuredClone(PREFERENCES_DEFAULTS), error };
 	}
 }
 

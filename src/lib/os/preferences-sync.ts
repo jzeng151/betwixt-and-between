@@ -483,7 +483,7 @@ export async function onAuthChange(kind: 'logout' | 'switch'): Promise<void> {
 	// against defaults and PATCH them into the new account's freshly-created row
 	// (cross-user write, codex). Resetting to defaults makes that diff empty; the
 	// new user's own row (if initialized) overwrites this on hydrate.
-	preferences.set({ ...PREFERENCES_DEFAULTS });
+	preferences.set(structuredClone(PREFERENCES_DEFAULTS));
 	await hydratePreferences();
 }
 
