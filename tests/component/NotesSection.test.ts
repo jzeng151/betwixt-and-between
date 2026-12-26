@@ -1,3 +1,4 @@
+import { deletePreview } from './delete-preview.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deletionChecks, entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
@@ -42,7 +43,7 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   vi.stubGlobal('fetch', vi.fn(async (url, init) => {
     if (url === '/api/relationships') return Response.json([{ id: 'rel', fromId: note.id, toId: 'host', type: 'note_of' }]);
     if (url === '/api/entities') return Response.json([note]);
-    if (url === '/api/intervals') return Response.json([]);
+    if (url.includes('deletePreview')) return deletePreview(note.name);
     if (init?.method === 'PATCH') {
       names.push(JSON.parse(init.body).name);
       if (names.length === 1) return new Response('', { status: 503 });
@@ -73,6 +74,7 @@ async function openRemoval(outcome: string | Promise<Response> = 'ok') {
   const note = { id: 'rain', type: 'Note', name: 'Rainfall', data: { body: 'Keep this.' } };
   const deletes: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url.includes('deletePreview')) return deletePreview(note.name);
     if (init?.method === 'PATCH') return new Response(null, { status: 503 });
     if (init?.method === 'DELETE') {
       deletes.push(url);
@@ -105,7 +107,7 @@ it('warns before removing a character note from the notebook even if editing is 
   await fireEvent.click(remove);
   await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
   await fireEvent.click(ui.getByText('Delete'));
-  expect(deletes).toEqual(['/api/entities/rain']);
+  expect(deletes).toEqual(['/api/entities/rain?deleteToken=delete']);
   expect(await ui.findByText('No notes yet.')).toBeVisible();
   expect(ui.getByText('+ Add note')).toHaveFocus();
 });
@@ -114,7 +116,7 @@ it.each(['refused', 'lost'])('retains the note on a %s reply when the server sti
   const { ui, deletes } = await openRemoval(outcome);
   await fireEvent.click(ui.getByText('Delete'));
   expect(await ui.findByRole('alert')).toHaveTextContent(/check|try again/i);
-  expect(deletes).toEqual(['/api/entities/rain']);
+  expect(deletes).toEqual(['/api/entities/rain?deleteToken=delete']);
   expect(ui.getByText('Rainfall')).toBeVisible();
 });
 

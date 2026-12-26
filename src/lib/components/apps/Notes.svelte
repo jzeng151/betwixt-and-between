@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { hasUnsavedChanges } from '../DeleteQuestion.svelte';
+  import DeleteQuestion, { hasUnsavedChanges } from '../DeleteQuestion.svelte';
   import { deletionChecks } from '$lib/stores/entities.js';
   import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
@@ -34,8 +34,6 @@
   // Tweak 2: Context menu
   let contextMenu = $state<{ folderId: string; x: number; y: number } | null>(null);
   let confirmDeleteEntryId = $state<string | null>(null);
-  let deletingEntry = $state(false);
-  let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
   let preview = $state.raw<FolderPreview | null>(null);
   let countError = $state('');
@@ -222,21 +220,6 @@
       entryCreateError = true;
     } finally {
       creatingEntry = false;
-    }
-  }
-
-  async function removeEntry(id: string) {
-    if (deletingEntry) return;
-    deletingEntry = true;
-    deleteError = false;
-    try {
-      await notesStore.deleteEntry(id);
-      confirmDeleteEntryId = null;
-      if (selectedEntryId === id) selectedEntryId = null;
-    } catch {
-      deleteError = true;
-    } finally {
-      deletingEntry = false;
     }
   }
 
@@ -454,12 +437,7 @@
         <span class="entries-list-title">{selectedFolderName}</span>
         <button class="icon-btn" onclick={() => selectedFolderId && addEntryInFolder(selectedFolderId)} title="New note" disabled={creatingEntry}>+</button>
       </div>
-      <div class="content-entry-list" role="presentation" onkeydown={event => {
-        if (event.key !== 'Escape' || !confirmDeleteEntryId || deletingEntry) return;
-        event.stopPropagation();
-        event.currentTarget.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();
-        confirmDeleteEntryId = null;
-      }}>
+      <div class="content-entry-list">
         {#each folderEntries as entry (entry.id)}
           <div
             class="content-entry-item"
@@ -468,7 +446,6 @@
             <button
               id={`note-name-${entry.id}`}
               class="content-entry-name"
-              disabled={deletingEntry && confirmDeleteEntryId === entry.id}
               onclick={() => selectEntry(entry.id)}
             >{entry.name}</button>
             <button
@@ -477,21 +454,14 @@
               aria-label="Delete entry"
               aria-describedby={`note-name-${entry.id}`}
               aria-expanded={confirmDeleteEntryId === entry.id}
-              disabled={deletingEntry}
-              onclick={() => { deleteError = false; confirmDeleteEntryId = entry.id; }}
+              disabled={deletionChecks.has(entry.id)}
+              onclick={() => { confirmDeleteEntryId = entry.id; }}
             >&times;</button>
           </div>
           {#if confirmDeleteEntryId === entry.id}
-            {@const name = notesStore.drafts.get(entry.id)?.name ?? entry.name}
-            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${name}?`}>
-              <span>Delete "{name}"?{name !== entry.name ? ` It is saved as "${entry.name}".` : ''}</span>
-              {#if hasUnsavedChanges(entry.id)}<span>This includes unsaved changes.</span>{/if}
-              <div class="confirm-delete-actions">
-                <button class="confirm-btn cancel" disabled={deletingEntry} onclick={() => (confirmDeleteEntryId = null)}>Cancel</button>
-                <button class="confirm-btn delete" disabled={deletingEntry} onclick={() => removeEntry(entry.id)}>Delete</button>
-              </div>
-            </div>
-            {#if deleteError}<div role="alert">Couldn't delete the note. Try again.</div>{/if}
+            <DeleteQuestion notebook entity={{ id: entry.id, name: entry.name, type: 'Note' }}
+              onCancel={() => confirmDeleteEntryId = null}
+              onDeleted={() => { confirmDeleteEntryId = null; if (selectedEntryId === entry.id) selectedEntryId = null; }} />
           {/if}
         {/each}
       </div>

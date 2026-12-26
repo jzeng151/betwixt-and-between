@@ -1,3 +1,4 @@
+import { deletePreview } from './delete-preview.js';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { get } from 'svelte/store';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -49,6 +50,7 @@ it('counts the scenes in the act editor and offers to move or delete them', asyn
 	let rows = [act, next, scene('Hidden'), scene('River')];
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger', rows);
 		if (init?.method === 'DELETE') {
 			deletes.push(url);
 			rows = [next, ...rows.slice(2).map(row => ({ ...row, parentId: next.id }))];
@@ -66,7 +68,7 @@ it('counts the scenes in the act editor and offers to move or delete them', asyn
 	expect(await within(question()).findByRole('combobox')).toHaveDisplayValue('Move to Bridge');
 	await confirm();
 	await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
-	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=Hidden,River&moveScenesTo=b']);
+	expect(deletes).toEqual(['/api/entities/a?deleteToken=move&moveScenesTo=b']);
 	expect(get(entities).filter(row => row.parentId === next.id)).toHaveLength(2);
 });
 
@@ -74,9 +76,10 @@ it('asks again after a scene arrives elsewhere, without deleting on the stale an
 	const rows = [act, next];
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger', rows);
 		if (init?.method === 'DELETE') {
 			deletes.push(url);
-			if (deletes.length === 1) return new Response(null, { status: 409 });
+			if (deletes.length === 1) return deletePreview('Ledger', rows, 409);
 			rows.splice(0, rows.length, next);
 		}
 		return Response.json(url === '/api/entities' ? rows : []);
@@ -93,18 +96,18 @@ it('asks again after a scene arrives elsewhere, without deleting on the stale an
 	await reviewChangedCount();
 	expect(question()).toHaveAccessibleDescription(/1 scene/);
 	expect(question()).toHaveTextContent('Nothing was deleted');
-	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=']);
+	expect(deletes).toEqual(['/api/entities/a?deleteToken=delete']);
 	expect(onClose).not.toHaveBeenCalled();
-	expect(get(entities)).toEqual(rows);
+	await waitFor(() => expect(get(entities)).toEqual(rows));
 	await fireEvent.change(within(question()).getByRole('combobox'), { target: { value: '' } });
 	await confirm();
 	await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
-	expect(deletes[1]).toBe('/api/entities/a?expectedSceneIds=Mirage');
+	expect(deletes[1]).toBe('/api/entities/a?deleteToken=deleteMirage');
 });
 
 it.each([409, 403])('does not block story switching after dismissing a %i', async status => {
-	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => init?.method === 'DELETE'
-		? new Response(null, { status }) : Response.json(url === '/api/entities' ? [act] : []));
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.includes('deletePreview') ? deletePreview('Ledger') : init?.method === 'DELETE'
+		? deletePreview('Ledger', [], status) : Response.json(url === '/api/entities' ? [act] : []));
 	await edit(act.id, /Delete act/);
 	await confirm();
 	await within(question()).findByRole('alert');
@@ -115,6 +118,7 @@ it.each([409, 403])('does not block story switching after dismissing a %i', asyn
 
 it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', async outcome => {
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') {
 			if (outcome === 'lost') throw new TypeError('offline');
 			return new Response(null, { status: 403 });
@@ -131,6 +135,7 @@ it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', as
 it.each([204, 404])('removes only what the %i confirms when refresh fails', async status => {
 	let attempts = 0;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger', [act, scene('River')]);
 		if (init?.method === 'DELETE') {
 			if (++attempts === 1 && status === 404) throw new TypeError('lost reply');
 			return new Response(null, { status });
@@ -155,6 +160,7 @@ it('moves the scenes locally on a late act deletion even if refresh fails', asyn
 	const pending = new Promise<Response>(resolve => { answer = resolve; });
 	let deleting = false;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger', [act, next, scene('River')]);
 		if (init?.method === 'DELETE') { deleting = true; return pending; }
 		if (deleting) throw new TypeError('refresh failed');
 		return Response.json(url === '/api/entities' ? [act, next, scene('River')] : []);
@@ -177,13 +183,14 @@ const preview = { notes: ['Ships', 'Crews'], folders: ['Port'], others: [], revi
 it.each([{ value: 'false' }, { value: 'unknown' }, { value: [1] }])('deletes a legacy note with isFolder $value as a note', async ({ value }) => {
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') deletes.push(url);
 		return Response.json(url === '/api/entities' ? [{ ...folder, data: { isFolder: value } }] : []);
 	});
 	await edit(folder.id, /Delete (note|folder)/);
-	expect(screen.queryByRole('dialog')).toBeNull();
-	await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-	expect(deletes).toEqual(['/api/entities/harbour']);
+	await waitFor(() => expect(within(question()).getByText('Delete')).toBeEnabled());
+	await confirm();
+	expect(deletes).toEqual(['/api/entities/harbour?deleteToken=delete']);
 });
 
 it('recognizes the same true values as the folder route', async () => {
@@ -196,6 +203,7 @@ it('recognizes the same true values as the folder route', async () => {
 it.each([true, false])('returns focus after deleting an act in the Wiki (empty: %s)', async empty => {
 	let gone = false;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') gone = true;
 		return Response.json(url === '/api/entities' ? [...(gone ? [] : [act]), ...(empty ? [] : [next])] : []);
 	});
@@ -206,7 +214,7 @@ it.each([true, false])('returns focus after deleting an act in the Wiki (empty: 
 	await within(question()).findByText(/This act contains/);
 	await confirm();
 	expect(screen.queryByRole('dialog')).toBeNull();
-	expect(empty ? screen.getByText('Create a character') : screen.getByRole('searchbox')).toHaveFocus();
+	await waitFor(() => expect(empty ? screen.getByText('Create a character') : screen.getByRole('searchbox')).toHaveFocus());
 });
 
 it('names the folder from Home and rechecks its notes on a stale answer', async () => {
@@ -247,6 +255,7 @@ it('names the folder from Home and rechecks its notes on a stale answer', async 
 it.each(['refused', 'lost'])('checks the notebook after a %s folder delete reply', async outcome => {
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') {
 			deletes.push(url);
 			if (outcome === 'lost') throw new TypeError('offline');
@@ -273,6 +282,7 @@ it.each(['refused', 'lost'])('checks the notebook after a %s folder delete reply
 it.each([act, folder])('returns focus after Escape in the $name question', async entry => {
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') deletes.push(url);
 		return Response.json(url === '/api/entities' ? [entry] : entry === folder ? preview : []);
 	});
@@ -287,6 +297,7 @@ it.each([act, folder])('returns focus after Escape in the $name question', async
 it('asks before discarding a local draft note without sending a delete', async () => {
 	const deletes: string[] = [];
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger');
 		if (init?.method === 'DELETE') deletes.push(url);
 		return Response.json([]);
 	});
@@ -312,9 +323,10 @@ it.each(['node', 'menu'])('checks which scenes the Story Graph %s will delete', 
 	const rows = [act, scene('River')];
 	vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.includes('deletePreview')) return deletePreview('Ledger', rows);
 		if (init?.method === 'DELETE') {
 			deletes.push(url);
-			return new Response(null, { status: 409 });
+			return deletePreview('Ledger', rows, 409);
 		}
 		return Response.json(url === '/api/entities' ? rows : []);
 	});
@@ -331,7 +343,7 @@ it.each(['node', 'menu'])('checks which scenes the Story Graph %s will delete', 
 	expect(await within(question()).findByText(/1 (child )?scene/i)).toBeVisible();
 	rows.push(scene('Hidden'));
 	await fireEvent.click(within(question()).getByRole('button', { name: /^Delete/ }));
-	expect(deletes).toEqual(['/api/entities/a?expectedSceneIds=River']);
+	expect(deletes).toEqual(['/api/entities/a?deleteToken=deleteRiver']);
 	await waitFor(() => expect(question()).toHaveTextContent('2 scenes'));
-	expect(get(entities)).toEqual(rows);
+	await waitFor(() => expect(get(entities)).toEqual(rows));
 });

@@ -1,3 +1,4 @@
+import StoryGraph from '$lib/features/graph/StoryGraph.svelte';
 import { drizzle } from 'drizzle-orm/pglite';
 import { webcrypto } from 'node:crypto';
 import { eq } from 'drizzle-orm';
@@ -10,13 +11,13 @@ import { createTestDb, seedActs, seedTestUser, type TestDb } from '../helpers/te
 import * as schema from '$lib/server/db/schema.js';
 import * as entry from '../../src/routes/api/entities/[id]/+server.js';
 import { GET as list } from '../../src/routes/api/entities/+server.js';
-import { GET as edges } from '../../src/routes/api/relationships/+server.js';
+import { GET as edges, POST as link } from '../../src/routes/api/relationships/+server.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { GET as folderPreview } from '../../src/routes/api/notes/folders/[id]/+server.js';
-import { PATCH as saveNote } from '../../src/routes/api/notes/entries/[id]/+server.js';
+import { PATCH as saveNote, DELETE as deleteNote } from '../../src/routes/api/notes/entries/[id]/+server.js';
 import { GET as entries } from '../../src/routes/api/notes/entries/+server.js';
 import { GET as folders } from '../../src/routes/api/notes/folders/+server.js';
-import { GET as spans } from '../../src/routes/api/intervals/+server.js';
+import { GET as spans, POST as addInterval } from '../../src/routes/api/intervals/+server.js';
 import { entities } from '$lib/stores/entities.js';
 import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { relationships } from '$lib/stores/relationships.js';
@@ -32,10 +33,10 @@ const reads = new Set<Promise<Response>>();
 async function route(path: string, init: RequestInit = {}) {
 	const url = new URL(path, 'http://localhost');
 	const method = init.method ?? 'GET';
-	const handler = path === '/api/entities' ? list : path === '/api/relationships' ? edges
+	const handler = path === '/api/entities' ? list : path === '/api/relationships' ? method === 'POST' ? link : edges
 		: url.pathname === '/api/notes/entries' ? entries : path === '/api/notes/folders' ? folders
-		: path.startsWith('/api/notes/folders/') ? folderPreview : path.startsWith('/api/notes/entries/') ? saveNote
-		: path === '/api/intervals' ? spans : method === 'DELETE' ? entry.DELETE : method === 'PATCH' ? entry.PATCH : entry.GET;
+		: path.startsWith('/api/notes/folders/') ? folderPreview : path.startsWith('/api/notes/entries/') ? method === 'DELETE' ? deleteNote : saveNote
+		: path === '/api/intervals' ? method === 'POST' ? addInterval : spans : method === 'DELETE' ? entry.DELETE : method === 'PATCH' ? entry.PATCH : entry.GET;
 	try {
 		return await handler({ url, request: new Request(url, init), params: { id: url.pathname.split('/').at(-1) },
 			locals: { db, user: { id: storyId } } } as never);
@@ -170,7 +171,8 @@ it.each(['rename', 'body only', 'folder', 'Home'])('identifies an unsaved notebo
 		} else {
 			await fireEvent.click(folderName);
 			await fireEvent.click(await ui.findByTitle('Delete entry'));
-			const question = ui.getByRole('group');
+			const question = ui.getByRole('dialog');
+			await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
 			expect(question).toHaveTextContent(choice === 'rename'
 				? 'Delete "Final chapter outline"? It is saved as "Discarded scraps".' : 'Delete "Discarded scraps"?');
 			expect(question).toHaveTextContent('This includes unsaved changes.');
@@ -246,17 +248,17 @@ it.each([true, false])('matches actual removed links and intervals when deleting
 	expect(cascade).toEqual([3, 2]);
 });
 
-it.each(['/api/intervals', '/api/relationships'])('waits for both counts without moving focus: last %s', async last => {
+it('waits for both counts from a single preview without moving focus', async () => {
 	await attach(act, 'Log');
 	const [writer] = await db.insert(schema.entities).values({ storyId, type: 'Character', name: 'Cinders' }).returning();
 	await db.insert(schema.intervals).values({ storyId, entityId: writer.id, startActId: act, endActId: act,
 		startPosition: 0, endPosition: 1 });
 	expect(get(intervals)).toHaveLength(0);
 	expect(get(relationships)).toHaveLength(0);
-	const hold = gate();
+	const hold = gate(), started = gate();
 	send = async (url, init) => {
 		const reply = await route(url, init);
-		if (url === last) await hold.ready;
+		if (url.includes('deletePreview')) { started.release(); await hold.ready; }
 		return reply;
 	};
 	await fireEvent.click(edit(act).getByText('Delete act'));
@@ -266,7 +268,7 @@ it.each(['/api/intervals', '/api/relationships'])('waits for both counts without
 	cancel.focus();
 	try {
 		expect(dialog).toHaveTextContent('Counting…');
-		await waitFor(() => expect(last === '/api/intervals' ? get(relationships) : get(intervals)).toHaveLength(1));
+		await started.ready;
 		expect(dialog).not.toHaveTextContent(/intervals affected|Relationships removed/);
 		expect(getByText('Delete')).toBeDisabled();
 	} finally { hold.release(); }
@@ -280,7 +282,7 @@ it.each(['failure', 'timeout', 'cancel'])('does not allow a partial act count: %
 	const hold = gate();
 	send = async (url, init) => {
 		const reply = await route(url, init);
-		if (url === '/api/intervals') {
+		if (url.includes('deletePreview')) {
 			if (outcome === 'failure') throw new TypeError('lost reply');
 			await hold.ready;
 		}
@@ -524,4 +526,106 @@ it('rejects an obsolete token before any cascade and locks story, entry, scenes 
 		'stories', 'entities', 'entities', 'relationships', 'intervals'
 	]);
 	expect(queries.some(q => /^delete/i.test(q))).toBe(false);
+});
+
+const changedMessage = 'This changed since you opened the question. Nothing was deleted.';
+
+it.each(['Wiki', 'free note', 'attached note', 'act scene', 'Graph menu', 'Graph node'])('refuses an old question in %s after a second tab writes', async surface => {
+	let id = scene;
+	if (surface === 'free note') {
+		const [folder] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Scraps', data: { isFolder: true } }).returning();
+		const [note] = await db.insert(schema.entities).values({ storyId, type: 'Note', name: 'Plan', parentId: folder.id }).returning();
+		id = note.id;
+		render(Notes);
+		await fireEvent.click(await screen.findByText('Scraps'));
+		await fireEvent.click(await screen.findByTitle('Delete entry'));
+	} else if (surface === 'attached note') {
+		id = (await questionFor(true, false)).id;
+	} else if (surface === 'act scene') {
+		const dialog = await openAct();
+		await fireEvent.change(dialog.getByRole('combobox'), { target: { value: '' } });
+	} else {
+		const [place] = await db.insert(schema.entities).values({ storyId, type: 'Location', name: 'Gullspine' }).returning();
+		id = place.id;
+		await entities.load();
+		if (surface === 'Wiki') await fireEvent.click(edit(id).getByText('Delete location'));
+		else {
+			vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+			send = (url, init) => url.startsWith('/api/entities') || url === '/api/intervals' ? route(url, init) : Promise.resolve(Response.json([]));
+			render(StoryGraph);
+			const node = await screen.findByRole('button', { name: /Open Gullspine/ });
+			node.focus();
+			if (surface === 'Graph menu') {
+				await fireEvent.contextMenu(node);
+				await fireEvent.click(await screen.findByText('Delete…'));
+			} else await fireEvent.click(await screen.findByRole('button', { name: 'Delete node' }));
+		}
+	}
+	const button = () => screen.getByRole('button', { name: /^Delete( Location)?$/ });
+	await waitFor(() => expect(button()).toBeEnabled());
+	const saved = surface === 'free note' ? await route(`/api/notes/entries/${id}`, {
+		method: 'PATCH', body: JSON.stringify({ name: 'New heading', body: 'Keep this page' })
+	}) : await patchEntry(id, { name: 'New heading', data: { body: 'Keep this page' } });
+	expect(saved.status).toBe(200);
+	await fireEvent.click(button());
+	await Promise.allSettled(reads);
+	const survivor = await route(`/api/entities/${id}`);
+	expect(survivor.status).toBe(200);
+	expect((await survivor.json()).data.body).toBe('Keep this page');
+	const dialog = await screen.findByRole('dialog');
+	expect(dialog).toHaveTextContent(changedMessage);
+	expect(dialog).toHaveTextContent('New heading');
+	expect(within(dialog).getByText('Cancel')).toHaveFocus();
+	expect(button()).toBeDisabled();
+	await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+	expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('renews the preview twice for a new link then a range before allowing the reviewed delete', async () => {
+	const [person] = await db.insert(schema.entities).values({ storyId, type: 'Character', name: 'Cinders' }).returning();
+	const dialog = await openAct();
+	const confirm = dialog.getByText('Delete');
+	for (const [path, body, line] of [
+		['relationships', { type: 'other', fromId: act, toId: person.id }, 'Relationships removed: 1.'],
+		['intervals', { entityId: person.id, startActId: act, endActId: act }, 'Timeline intervals affected: 1.']
+	] as const) {
+		const added = await route(`/api/${path}`, { method: 'POST', body: JSON.stringify(body) });
+		expect(added.status).toBe(201);
+		await fireEvent.click(confirm);
+		await Promise.allSettled(reads);
+		expect((await route(`/api/entities/${act}`)).status).toBe(200);
+		expect(await dialog.findByText(line)).toBeVisible();
+		expect(dialog.getByText(changedMessage)).toBeVisible();
+		expect(dialog.getByText('Cancel')).toHaveFocus();
+		expect(confirm).toBeDisabled();
+		await waitFor(() => expect(confirm).toBeEnabled(), { timeout: 2000 });
+	}
+	await fireEvent.click(confirm);
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect((await route(`/api/entities/${act}`)).status).toBe(404);
+});
+
+it('waits for this tab’s pending text save before previewing an act', async () => {
+	const editor = edit(act);
+	const hold = gate(), started = gate();
+	let previews = 0;
+	send = async (url, init) => {
+		if (init?.method === 'PATCH') { started.release(); await hold.ready; }
+		if (url.includes('deletePreview')) previews++;
+		return route(url, init);
+	};
+	const body = editor.getByPlaceholderText(/Tell Act 0/);
+	await fireEvent.input(body, { target: { value: 'My latest sentence' } });
+	await fireEvent.blur(body);
+	await started.ready;
+	try {
+		await fireEvent.click(editor.getByText('Delete act'));
+		expect(previews).toBe(0);
+		expect(editor.getByText('Delete')).toBeDisabled();
+	} finally { hold.release(); }
+	await waitFor(() => expect(editor.getByText('Delete')).toBeEnabled());
+	expect(previews).toBe(1);
+	await fireEvent.click(editor.getByText('Delete'));
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect((await route(`/api/entities/${act}`)).status).toBe(404);
 });

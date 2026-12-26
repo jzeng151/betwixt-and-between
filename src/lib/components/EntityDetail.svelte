@@ -22,8 +22,7 @@
   the universal Body field replaced its sole responsibility.
 
   Title is inline-editable in the panel header (single rename surface per
-  D10). Footer has a Delete button with the inline-confirmation pattern
-  matching ActsHeader's delete-confirm.
+  D10). Footer has a Delete button with the shared delete question.
 
 -->
 
@@ -42,10 +41,10 @@
 	import { onDestroy } from 'svelte';
 	import { deletionChecks, entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
-	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
+	import { entityField } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import ActEditor from './ActEditor.svelte';
-	import DeleteQuestion, { hasUnsavedChanges, isFolder, protectDraft } from './DeleteQuestion.svelte';
+	import DeleteQuestion, { isFolder, protectDraft } from './DeleteQuestion.svelte';
 	let questionFor = $state<string>();
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
@@ -210,9 +209,6 @@
 	const titleId = $derived(entity?.id);
 	const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
-	let confirmingDelete = $state(false);
-	let deleting = $state(false);
-	let deleteError = $state<string | null>(null);
 	let saving = $state(false);
 	let saveError = $state('');
 	let savedCharacterId = $state<string>();
@@ -266,23 +262,6 @@
 		}
 	}
 
-	async function confirmDelete() {
-		if (!entity) return;
-		deleting = true;
-		deleteError = null;
-		try {
-			const id = entity.id;
-			await persistedEntities.deleteEntity(id);
-			retireEntryDrafts(persistedEntities, id);
-			confirmingDelete = false;
-			onClose?.();
-		} catch (err) {
-			deleteError = (err as Error).message;
-		} finally {
-			deleting = false;
-		}
-	}
-
 	const eyebrowFor = (e: Entity): string => {
 		if (e.type === 'Act') return 'Editing Act';
 		if (e.type === 'Event') return 'Editing Event';
@@ -318,7 +297,6 @@
 							class="mode-cancel"
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => draft ? onClose?.() : cancelEdit()}
-							disabled={deleting}
 						>Cancel</button>
 					{/if}
 					<button
@@ -326,7 +304,6 @@
 						class="mode-toggle"
 						aria-label={mode === 'view' ? 'Edit' : 'Done editing'}
 						title={mode === 'view' ? 'Edit' : 'Done editing'}
-						disabled={deleting}
 						onclick={finishEdit}
 					>
 						{saving ? 'Saving…' : mode === 'view' ? 'Edit' : 'Done'}
@@ -445,39 +422,9 @@
 
 		{#if mode !== 'view' && !draft}
 		<div class="entity-detail-footer">
-			{#if entity.type === 'Act' || (entity.type === 'Note' && isFolder(entity.data.isFolder))}
-				<button type="button" class="btn-delete" aria-disabled={deletionChecks.has(entity.id)} onclick={() => !deletionChecks.has(entity.id) && (questionFor = entity.id)}>Delete {entity.type === 'Act' ? 'act' : 'folder'}</button>
-				{#if questionFor === entity.id}
-					<DeleteQuestion {entity} onCancel={() => questionFor = undefined} onDeleted={() => onClose?.()} />
-				{/if}
-			{:else if confirmingDelete}
-				<div class="delete-confirm">
-					<span class="delete-confirm-msg">
-						Delete <strong>{entity.name}</strong>?
-						{#if hasUnsavedChanges(entity.id)}This includes unsaved changes.{/if}
-					</span>
-					<div class="delete-confirm-btns">
-						<button
-							type="button"
-							class="btn-cancel"
-							disabled={deleting}
-							onclick={() => (confirmingDelete = false)}
-						>Cancel</button>
-						<button
-							type="button"
-							class="btn-danger"
-							disabled={deleting}
-							onclick={confirmDelete}
-						>{deleting ? '…' : 'Delete'}</button>
-					</div>
-					{#if deleteError}<div class="delete-error">{deleteError}</div>{/if}
-				</div>
-			{:else}
-				<button
-					type="button"
-					class="btn-delete"
-					onclick={() => (confirmingDelete = true)}
-				>Delete {entity.type.toLowerCase()}</button>
+			<button type="button" class="btn-delete" aria-disabled={deletionChecks.has(entity.id)} onclick={() => !deletionChecks.has(entity.id) && (questionFor = entity.id)}>Delete {entity.type === 'Note' && isFolder(entity.data.isFolder) ? 'folder' : entity.type.toLowerCase()}</button>
+			{#if questionFor === entity.id}
+				<DeleteQuestion {entity} onCancel={() => questionFor = undefined} onDeleted={() => onClose?.()} />
 			{/if}
 		</div>
 		{/if}
@@ -658,45 +605,5 @@
 	}
 	.btn-delete:hover {
 		border-color: var(--color-danger);
-	}
-	.delete-confirm {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-	}
-	.delete-confirm-msg {
-		font-size: 13px;
-	}
-	.delete-confirm-btns {
-		display: flex;
-		gap: 8px;
-		justify-content: flex-end;
-	}
-	.btn-danger {
-		background: var(--color-danger-solid);
-		color: var(--color-on-danger);
-		border: none;
-		border-radius: 4px;
-		padding: 6px 12px;
-		font-size: 12px;
-		cursor: pointer;
-	}
-	.btn-danger:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-	.btn-cancel {
-		background: transparent;
-		border: 1px solid var(--color-border, #2a2d35);
-		color: var(--color-text-muted, #6b7280);
-		border-radius: 4px;
-		padding: 6px 12px;
-		font-size: 12px;
-		cursor: pointer;
-	}
-	.delete-error {
-		color: var(--color-danger);
-		font-size: 11px;
 	}
 </style>

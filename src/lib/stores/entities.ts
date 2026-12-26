@@ -366,7 +366,7 @@ function createEntityStore() {
 		return refreshRelated();
 	}
 
-	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity, confirmRemoval };
+	return { subscribe, waitForSave: (id: string) => enqueue(id, async () => {}), confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity, confirmRemoval };
 }
 
 export const entities = createEntityStore();

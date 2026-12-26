@@ -23,13 +23,12 @@
 	import { onMount, tick } from 'svelte';
 	import { get } from 'svelte/store';
 	import { focusTrap } from '$lib/actions/focus-trap.js';
-	import { intervals } from '$lib/features/timeline/intervals-store.js';
-	import { relationships } from '$lib/stores/relationships.js';
+	import { loadDeletePreview, deleteWithToken, type DeletePreview } from '$lib/delete-entry.js';
 	import { trackWrite } from '$lib/stores/pending-writes.js';
 	import { storyFetch } from '$lib/story-fetch.js';
 
-	const { entity, onCancel, onDeleted, draft = false, renaming = false }: {
-		entity: Entity; draft?: boolean; renaming?: boolean; onCancel: () => void; onDeleted: () => void;
+	const { entity, onCancel, onDeleted, draft = false, notebook = false, renaming = false }: {
+		entity: Pick<Entity, 'id' | 'name' | 'type'> & { data?: Entity['data'] }; notebook?: boolean; draft?: boolean; renaming?: boolean; onCancel: () => void; onDeleted: () => void;
 	} = $props();
 	const title = $props.id();
 	let cancel = $state<HTMLButtonElement>();
@@ -37,16 +36,17 @@
 	let retry = $state(false);
 	let busy = $state(false);
 	let error = $state('');
-	const folder = $derived(entity.type === 'Note' && isFolder(entity.data.isFolder));
+	const folder = $derived(entity.type === 'Note' && isFolder(entity.data?.isFolder));
 	let preview = $state<FolderPreview>();
-	let counted = $state(false);
-	const blocked = $derived(busy || reviewing || (folder ? !preview : !draft && !counted));
-	let scenes = $state<string[]>([]);
+	let current = $state.raw<DeletePreview>();
+	const blocked = $derived(busy || reviewing || (folder ? !preview : !draft && !current));
+	const scenes = $derived(current?.scenes.map(row => row.id) ?? []);
 	let targets = $state<Entity[]>([]);
 	let moveTo = $state('');
 	const removed = $derived(new Set(moveTo ? [entity.id] : [entity.id, ...scenes]));
-	const spans = $derived($intervals.filter(i => removed.has(i.entityId) || i.startActId === entity.id || i.endActId === entity.id).length);
-	const links = $derived($relationships.filter(r => removed.has(r.fromId) || removed.has(r.toId)).length);
+	const impact = $derived(moveTo ? current?.move : current?.cascade);
+	const saved = $derived(current?.name ?? entity.name);
+	const name = $derived(notebook ? notesStore.drafts.get(entity.id)?.name ?? saved : renaming ? entity.name : saved);
 
 	// Freeze the choice and membership together, even if another window refreshes the store.
 	function count() {
@@ -56,14 +56,11 @@
 				.catch(() => error = "Couldn't count the notes. Cancel and try again.");
 		}
 		if (draft) return;
-		counted = false;
-		const rows = entity.type === 'Act' ? get(entities) : [];
-		scenes = rows.filter(e => e.type === 'Scene' && e.parentId === entity.id).map(e => e.id);
-		targets = rows.filter(e => e.type === 'Act' && e.id !== entity.id);
-		moveTo = scenes.length ? targets[0]?.id ?? '' : '';
-		return bounded(() => Promise.all([intervals.load(), relationships.load()])).then(result => {
-			if (result) counted = true;
-			else error = "Couldn't count what goes with it. Cancel and try again.";
+		return bounded(signal => loadDeletePreview(entity.id, signal)).then(result => {
+			if (!result) { error = "Couldn't count what goes with it. Cancel and try again."; return; }
+			current = result;
+			targets = get(entities).filter(e => e.type === 'Act' && e.id !== entity.id);
+			moveTo = result.scenes.length ? targets[0]?.id ?? '' : '';
 		});
 	}
 	onMount(() => { void count(); });
@@ -90,7 +87,6 @@
 			if (result !== 'deleted') return result;
 		} else if (!draft) {
 			const target = moveTo, ids = scenes;
-			const query = type === 'Act' ? `?expectedSceneIds=${ids.join(',')}` + (target ? `&moveScenesTo=${target}` : '') : '';
 			const path = `/api/entities/${id}`, locked = removed;
 			const pending = { get check() { return busy ? undefined : check; } };
 			const unlock = () => locked.forEach(key => { if (deletionChecks.get(key) === pending) deletionChecks.delete(key); });
@@ -100,14 +96,17 @@
 				if (reply?.ok || reply?.status === 404) unlock();
 			}
 			for (const key of locked) deletionChecks.set(key, pending);
-			const res = await storyFetch(path + query, { method: 'DELETE', signal }, { required: false });
-			if (res.status < 500) unlock();
-			if (res.status === 409 && type === 'Act') {
-				await entities.refreshAfterMutation();
+			const result = await deleteWithToken(id, current!, target, signal);
+			if (result.status !== 'unknown') unlock();
+			if (result.status === 'changed') {
+				current = result.preview;
+				if (!current.scenes.length) moveTo = '';
+				if (type === 'Act') void entities.refreshAfterMutation().catch(() => {});
 				return 'changed';
 			}
-			if (!res.ok && res.status !== 404) return 'present';
-			void entities.confirmRemoval(id, type, res.ok ? { scenes: ids, moveTo: target } : {});
+			if (result.status === 'present' || result.status === 'unknown') return 'present';
+			if (notebook) notesStore.removeLocalEntry(id);
+			void entities.confirmRemoval(id, type, result.status === 'deleted' ? { scenes: ids, moveTo: target } : {});
 		}
 		if (cancel?.isConnected) onDeleted();
 		return 'deleted';
@@ -123,9 +122,10 @@
 		if (result === 'deleted') return;
 		if (result === 'changed') {
 			retry = false;
-			error = `${folder ? 'Folder contents' : 'The scenes'} changed. Nothing was deleted. Review the new count.`;
+			error = folder ? 'Folder contents changed. Nothing was deleted. Review the new count.'
+				: 'This changed since you opened the question. Nothing was deleted.';
 			reviewing = true;
-			await count();
+			if (folder) await count();
 			await tick();
 			cancel?.focus();
 			setTimeout(() => reviewing = false, 1_000);
@@ -137,34 +137,37 @@
 </script>
 
 <div class="shade">
-	<div role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details {title}-impact" tabindex="-1"
+	<div class="delete-modal" role="dialog" aria-modal="true" aria-labelledby={title} aria-describedby="{title}-details {title}-impact" tabindex="-1"
 		use:focusTrap={{ onEscape: close }}>
-		<strong id={title}>Delete {folder ? 'folder ' : ''}{entity.name}?</strong>
+		<strong id={title}>Delete {folder ? 'folder ' : ''}{notebook ? `"${name}"` : name}?{name !== saved ? ` It is saved as "${saved}".` : ''}</strong>
 		{#if folder}
 			{#if preview}
 				<p id="{title}-details">Also deleted: {preview.notes.length} note{preview.notes.length === 1 ? '' : 's'}.
 					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
 					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
 			{:else if !error}<p id="{title}-details">Counting notes…</p>{/if}
-		{:else if !draft && !counted}
+		{:else if !draft && !current}
 			{#if !error}<p id="{title}-details" role="status">Counting…</p>{/if}
-		{:else if entity.type === 'Note'}
+		{:else if entity.type === 'Note' && !notebook}
 			<p id="{title}-details">{draft ? 'This removes the note from this draft.' : 'This deletes the note from the notebook too.'}
 				Cancel in the editor won’t restore it.</p>
-		{:else}
+		{:else if entity.type === 'Act'}
 			<p id="{title}-details">This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
+			{#if current?.scenes.length}<p>Scenes: {current.scenes.map(row => row.name).join(', ')}</p>{/if}
 			{#if scenes.length && targets.length}
 				<select aria-label="Scenes" bind:value={moveTo} disabled={busy || retry}>
 					{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
 					<option value="">Delete scenes too</option>
 				</select>
 			{:else if scenes.length}<p>The scenes will be deleted too.</p>{/if}
+		{:else}<p id="{title}-details">This cannot be undone.</p>
 		{/if}
 		<div id="{title}-impact" aria-live="polite">
-			{#if counted && spans}<p>Timeline intervals affected: {spans}.</p>{/if}
-			{#if counted && links}<p>Relationships removed: {links}.</p>{/if}
+			{#if impact?.spans}<p>Timeline intervals affected: {impact.spans}.</p>{/if}
+			{#if impact?.links}<p>Relationships removed: {impact.links}.</p>{/if}
+			{#if impact?.rescoped}<p>Relationships affected by timing changes: {impact.rescoped}.</p>{/if}
 			{#if draft || renaming || hasUnsavedChanges(entity.id) || preview?.notes.some(hasUnsavedChanges)}<p>This includes unsaved changes.</p>{/if}
-			{#each $entities.filter(row => row.type === 'Scene' && removed.has(row.id) && hasUnsavedChanges(row.id)) as scene}
+			{#each current?.scenes.filter(row => removed.has(row.id) && hasUnsavedChanges(row.id)) ?? [] as scene}
 				<p>Unsaved changes in "{scene.name}" are deleted too.</p>
 			{/each}
 		</div>

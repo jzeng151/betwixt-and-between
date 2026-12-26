@@ -1,3 +1,4 @@
+import { deletePreview } from './delete-preview.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
@@ -34,6 +35,7 @@ beforeEach(() => {
       saved = { ...saved, name: draft.name?.trim() ?? saved.name, data: { body: draft.body ?? saved.data.body } };
       return Response.json(saved);
     }
+    if (String(url).includes('deletePreview')) return deletePreview(saved.name);
     if (url === '/api/notes/entries/note') return Response.json(saved);
     if (url === '/api/notes/folders/drafts') return Response.json({ notes: [saved.id], folders: [], others: [] });
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
@@ -1015,6 +1017,7 @@ it.each(['saved', 'deleted', 'deleted elsewhere'])('ignores a late New note repl
     expect(ui.queryByText('Untitled')).toBeNull();
   } else {
     await fireEvent.click(ui.getByTitle('Delete entry'));
+    await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
     await fireEvent.click(ui.getByText('Delete'));
     await waitFor(() => expect(ui.queryByText('Untitled')).toBeNull());
   }

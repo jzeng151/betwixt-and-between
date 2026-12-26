@@ -37,3 +37,30 @@ for (const kind of ['act', 'folder'] as const) {
 		expect(rows.filter(row => row.parentId === parent.id).map(row => row.name).sort()).toEqual(['Hidden', 'River']);
 	});
 }
+
+test('a second tab’s saved prose survives a question already open in the first', async ({ page, context, request }) => {
+	const act = await (await request.post('/api/entities', { data: { type: 'Act', name: 'Gullspine', position: 0 } })).json();
+	const other = await context.newPage();
+	for (const tab of [page, other]) {
+		await tab.goto('/app');
+		await tab.getByRole('button', { name: /Gullspine/ }).click();
+		await tab.locator('.entity-detail-host').getByRole('button', { name: 'Edit', exact: true }).click();
+	}
+	await page.getByRole('button', { name: 'Delete act', exact: true }).click();
+	const dialog = page.getByRole('dialog');
+	const remove = dialog.getByRole('button', { name: 'Delete', exact: true });
+	await expect(remove).toBeEnabled();
+	const body = other.getByPlaceholder(/Tell Gullspine/);
+	await body.fill('New writing in the second tab');
+	const saved = other.waitForResponse(r => r.url().includes(act.id) && r.request().method() === 'PATCH');
+	await body.blur();
+	expect((await saved).status()).toBe(200);
+	const reply = page.waitForResponse(r => r.request().method() === 'DELETE');
+	await remove.click();
+	expect((await reply).status()).toBe(409);
+	await expect(dialog).toContainText('This changed since you opened the question. Nothing was deleted.');
+	await expect(dialog.getByText('Cancel')).toBeFocused();
+	await page.keyboard.press('Escape');
+	const kept = await request.get(`/api/entities/${act.id}`);
+	expect((await kept.json()).data.body).toBe('New writing in the second tab');
+});

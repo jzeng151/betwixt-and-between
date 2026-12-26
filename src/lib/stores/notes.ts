@@ -520,6 +520,8 @@ function createNotesStore() {
 		conflicts,
 		resolveConflict,
 		recoverDraft,
+		removeLocalEntry,
+		waitForSave: (id: string) => saving.get(id) ?? (!saveErrors.has(id) && drafts.has(id) ? flushDrafts(id) : undefined),
 		flushDrafts,
 		loadFolders,
 		loadEntries,

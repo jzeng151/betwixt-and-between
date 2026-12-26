@@ -38,7 +38,6 @@
   import AliasModal from '$lib/components/AliasModal.svelte';
   import Legend from '$lib/features/graph/Legend.svelte';
   import DeleteQuestion from '$lib/components/DeleteQuestion.svelte';
-  import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
   import {
     buildEntityIntervalMap,
     buildActIndexById,
@@ -73,8 +72,6 @@
   let saving = $state(false);
   let pending = $state<{ fromId: string; toId: string; sx: number; sy: number; submitted: boolean } | null>(null);
 
-  // First × click arms delete; second click on same node confirms.
-  let confirmDeleteId = $state<string | null>(null);
 
   // Right-click context menu state (nodes).
   let contextMenu = $state<{ entityId: string; x: number; y: number } | null>(null);
@@ -530,78 +527,16 @@
     }
   }
 
-  // ── Delete (second-click confirms) ─────────────────────────────────────────
+  // ── Delete confirmation ─────────────────────────────────────────
   function focusAfterDelete(id: string): string {
     const index = graphNodes.findIndex((node) => node.id === id);
     return graphNodes[index + 1]?.id ?? graphNodes[index - 1]?.id ?? id;
   }
 
-  async function onDeleteClick(e: MouseEvent, id: string) {
-    e.stopPropagation();
-    if ($entities.some(e => e.id === id && e.type === 'Act')) return openDeleteConfirm(id);
-    if (confirmDeleteId === id) {
-      const focusId = focusAfterDelete(id);
-      await entities.deleteEntity(id);
-      confirmDeleteId = null;
-      await restoreGraphFocus(focusId);
-    } else {
-      confirmDeleteId = id;
-    }
-  }
-
-  // ── Delete confirmation (right-click path) ────────────────────────────────
-  // Right-click Delete is a destructive cascade: the entity goes, plus every
-  // relationship involving it, every interval involving it, and (for Acts)
-  // every child Scene. Single-click destruction is too easy to misfire on,
-  // so the menu's "Delete…" entry opens a modal listing the exact blast
-  // radius before the user confirms. Cancel closes; Delete actually runs.
-  let actQuestion = $state<{ entity: (typeof $entities)[number]; focus: string }>();
-  let deleteConfirm = $state<{
-    id: string;
-    name: string;
-    type: string;
-    relCount: number;
-    intervalCount: number;
-  } | null>(null);
-  let deleting = $state(false);
-  let deleteError = $state('');
-
+  let question = $state<{ entity: (typeof $entities)[number]; focus: string }>();
   function openDeleteConfirm(id: string) {
-    const entity = $entities.find((e) => e.id === id);
-    if (!entity) return;
-    if (entity.type === 'Act') { actQuestion = { entity, focus: focusAfterDelete(id) }; return; }
-    const relCount = $relationships.filter(
-      (r) => r.fromId === id || r.toId === id
-    ).length;
-    const intervalCount = $intervalsStore.filter(
-      (iv) => iv.entityId === id || iv.startActId === id || iv.endActId === id
-    ).length;
-    deleteConfirm = {
-      id,
-      name: entity.name,
-      type: entity.type,
-      relCount,
-      intervalCount
-    };
-    deleting = false;
-    deleteError = '';
-  }
-
-  async function confirmDelete() {
-    if (!deleteConfirm) return;
-    const id = deleteConfirm.id;
-    const focusId = focusAfterDelete(id);
-    deleting = true;
-    deleteError = '';
-    try {
-      await entities.deleteEntity(id);
-      deleteConfirm = null;
-      await restoreGraphFocus(focusId);
-    } catch {
-      deleteError = "Couldn't delete. The server rejected the request.";
-    } finally {
-      deleting = false;
-    }
+    const entity = $entities.find(row => row.id === id);
+    if (entity) question = { entity, focus: focusAfterDelete(id) };
   }
 
   // ── Alias position swap ────────────────────────────────────────────────────
@@ -792,9 +727,8 @@
       >◉</button>
       <button
         class="delete-btn gc-no-drag"
-        class:armed={confirmDeleteId === id}
-        title={confirmDeleteId === id ? 'Click again to confirm delete' : 'Delete'}
-        onclick={(e) => onDeleteClick(e, id)}
+        title="Delete"
+        onclick={(e) => { e.stopPropagation(); openDeleteConfirm(id); }}
         aria-label="Delete node"
       >×</button>
     </div>
@@ -1042,30 +976,10 @@
   />
 {/if}
 
-{#if actQuestion}
-  {@const target = actQuestion}
-  <DeleteQuestion entity={target.entity} onCancel={() => actQuestion = undefined}
-    onDeleted={() => { actQuestion = undefined; void restoreGraphFocus(target.focus); }} />
-{:else if deleteConfirm}
-  {@const dc = deleteConfirm}
-  {@const impacts = [
-    { parts: [`The ${dc.type} `, { bold: dc.name }] },
-    ...(dc.relCount > 0
-      ? [{ parts: [`${dc.relCount} relationship${dc.relCount === 1 ? '' : 's'} involving it (allies, rivals, mentors, locations, POVs, etc.)`] }]
-      : []),
-    ...(dc.intervalCount > 0
-      ? [{ parts: [`${dc.intervalCount} timeline interval${dc.intervalCount === 1 ? '' : 's'} involving it (presence on the timeline disappears)`] }]
-      : [])
-  ] satisfies DeleteImpact[]}
-  <DeleteConfirmDialog
-    name={dc.name}
-    {impacts}
-    confirmLabel={`Delete ${dc.type}`}
-    {deleting}
-    error={deleteError}
-    onConfirm={confirmDelete}
-    onCancel={() => (deleteConfirm = null)}
-  />
+{#if question}
+  {@const target = question}
+  <DeleteQuestion entity={target.entity} onCancel={() => question = undefined}
+    onDeleted={() => { question = undefined; void restoreGraphFocus(target.focus); }} />
 {/if}
 
 {/if}
@@ -1120,11 +1034,6 @@
     border-color: var(--color-rel-rival);
   }
 
-  .delete-btn.armed {
-    background: var(--color-rel-rival);
-    color: white;
-    border-color: var(--color-rel-rival);
-  }
 
   /* Top-right control bar: legend toggle + layout-settings gear in a
      horizontal row, with the settings panel hanging below the gear.
