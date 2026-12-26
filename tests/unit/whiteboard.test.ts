@@ -244,6 +244,23 @@ it('applies a confirmed reload after a pending retry fails without a new edit', 
   await flushPendingWrites();
 });
 
+it('recovers a lost save reply on retry and uses the saved revision for the next edit', async () => {
+  const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
+  const document = { ...board.document, elements: [element({ text: 'Key' })] };
+  const saved = { ...board, revision: 2, document: { elements: document.elements, viewport: document.viewport, version: 1 } };
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json(board)).mockRejectedValueOnce(new Error('Interrupted'))
+    .mockResolvedValueOnce(Response.json({}, { status: 409 })).mockResolvedValueOnce(Response.json(saved))
+    .mockResolvedValueOnce(Response.json({ ...saved, name: 'Next', revision: 3 }));
+  vi.stubGlobal('fetch', fetcher);
+  await loadBoard(id); editBoard(id, document);
+  expect(await saveBoard(id)).toBe(false);
+  expect(await saveBoard(id)).toBe(true);
+  expect(get(boardDrafts)[id]).toMatchObject({ ...saved, dirty: false, conflict: false, undo: [{ document: board.document }] });
+  await flushPendingWrites();
+  editBoard(id, document, 'Next'); await flushBoards();
+  expect(JSON.parse(fetcher.mock.calls[4][1].body)).toEqual({ name: 'Next', document, revision: 2 });
+});
+
 it('blocks leaving without resending a conflicting draft until the writer reloads the saved board', async () => {
   const id = crypto.randomUUID(), board = { id, name: 'Clues', revision: 1, document: emptyDocument() };
   const latest = { ...board, name: 'Other tab', revision: 2 };
@@ -258,9 +275,11 @@ it('blocks leaving without resending a conflicting draft until the writer reload
   editBoard(id, board.document, 'My draft');
   expect(await saveBoard(id)).toBe(false);
   editBoard(id, board.document, 'Keep me');
-  await expect(flushBoards()).rejects.toThrow(/whiteboard/i);
+  expect(get(boardDrafts)[id].error).not.toMatch(/another tab/i);
+  await expect(flushBoards()).rejects.toThrow(/whiteboard.*newer revision/i);
   expect(await saveBoard(id)).toBe(false);
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'PUT', 'GET']);
   expect(get(boardDrafts)[id]).toMatchObject({ name: 'Keep me', revision: 1, dirty: true, error: expect.stringMatching(/download.*reload/i) });
   await expect(flushPendingWrites()).rejects.toThrow('Some changes failed');
   boardList.set([{ id, name: board.name }]);
@@ -269,7 +288,7 @@ it('blocks leaving without resending a conflicting draft until the writer reload
   expect(get(boardDrafts)[id]).toMatchObject({ ...latest, dirty: false, error: '', undo: [] });
   await flushPendingWrites();
   editBoard(id, board.document, 'Next'); await flushBoards();
-  expect(JSON.parse(fetcher.mock.calls[3][1].body)).toMatchObject({ name: 'Next', revision: 2 });
+  expect(JSON.parse(fetcher.mock.calls[4][1].body)).toMatchObject({ name: 'Next', revision: 2 });
 });
 
 it('keeps a deleted board in the picker until its unsaved draft can be recovered', async () => {

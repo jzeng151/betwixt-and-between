@@ -87,7 +87,7 @@ test('offers download and confirmed reload instead of retrying over a newer boar
   const latest = await request.put(path, { data: { name: 'Other tab', revision: board.revision, document: board.document } });
   expect(latest.ok()).toBe(true);
   await title.fill('My draft'); await title.press('Tab');
-  await expect(app.getByRole('alert')).toContainText('another tab');
+  await expect(app.getByRole('alert')).toContainText('newer revision');
   await expect(app.getByRole('button', { name: 'Retry save' })).toHaveCount(0);
   await expect(title).toHaveValue('My draft');
   const download = page.waitForEvent('download');

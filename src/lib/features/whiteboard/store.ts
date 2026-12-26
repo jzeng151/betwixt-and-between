@@ -105,11 +105,18 @@ export function saveBoard(id: string): Promise<boolean> {
       while (get(boardDrafts)[id]?.dirty) {
         const submitted = get(boardDrafts)[id];
         const response = await storyFetch(`/api/whiteboards/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: submitted.name, revision: submitted.revision, document: submitted.document }) }, { retryKey: key(id) });
+        let saved: Board;
         if (response.status === 409) {
-          patch(id, { conflict: true, error: 'This board changed in another tab. Download your draft, then reload the saved board to continue.' });
-          return false;
-        }
-        const saved: Board = await responseData(response);
+          // A previous save may have succeeded without its reply reaching us.
+          const latest: Board | null = await storyFetch(`/api/whiteboards/${id}`).then(responseData).catch(() => null);
+          if (!latest || latest.id !== id || latest.revision <= submitted.revision || latest.name !== submitted.name ||
+              writeRetryKey(id, latest.document) !== writeRetryKey(id, submitted.document)) {
+            patch(id, { conflict: true, error: 'This board has a newer revision. Download your draft, then reload the saved board to continue.' });
+            return false;
+          }
+          saved = latest;
+          failedWrites.update(all => all.filter(f => f.retryKey !== key(id)));
+        } else saved = await responseData(response);
         const current = get(boardDrafts)[id];
         patch(id, { revision: saved.revision, dirty: current.document !== submitted.document || current.name !== submitted.name });
         boardList.update(all => all.map(b => b.id === id ? { id, name: saved.name } : b));
@@ -151,7 +158,7 @@ export async function flushBoards() {
   const uploaded = await Promise.allSettled([...uploads]);
   const results = await Promise.all(Object.values(get(boardDrafts)).filter(b => b.dirty).map(b => saveBoard(b.id)));
   if (uploaded.some(result => result.status === 'rejected')) throw new Error('An image could not be uploaded. Retry the upload before leaving.');
-  if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard changed in another tab. Download your draft and reload the saved board before leaving.');
+  if (Object.values(get(boardDrafts)).some(b => b.conflict)) throw new Error('A whiteboard has a newer revision. Download your draft and reload the saved board before leaving.');
   if (results.some(ok => !ok)) throw new Error('Save or download your whiteboard drafts before leaving.');
 }
 export async function deleteBoard(id: string) {

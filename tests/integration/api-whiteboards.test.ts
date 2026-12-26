@@ -44,7 +44,7 @@ it('leaves the saved board untouched when a tab submits revision 1 after revisio
   const document = { ...emptyDocument(), viewport: { x: 12, y: 34, zoom: 2 } };
   const latest = await (await PUT(event(id, { name: 'Act II', revision: 1, document }))).json();
   expect(latest).toMatchObject({ name: 'Act II', revision: 2, document });
-  await expect(PUT(event(id, { name: 'Stale', revision: 1, document: first.document }))).rejects.toMatchObject({ status: 409 });
+  await expect(PUT(event(id, { name: 'Stale', revision: 1, document: first.document }))).rejects.toMatchObject({ status: 409, body: { message: expect.stringMatching(/newer revision/i) } });
   expect(await (await GET(event(id))).json()).toEqual(latest);
 });
 it('accepts a map from this story but rejects a map from another story', async () => {
