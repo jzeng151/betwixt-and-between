@@ -56,6 +56,86 @@ describe('/api/relationships POST (non-hijack)', () => {
 		bob = b.id;
 	});
 
+	it.each([
+		['type', 'unknown'], ['type', null], ['startActId', 'bad'], ['endActId', 4],
+		['startSceneId', 'bad'], ['endSceneId', false],
+		['revealedAtPosition', '1.5'], ['revealedAtPosition', false], ['revealedAtPosition', Infinity]
+	] as const)('PATCH returns a plain 400 for invalid %s (%s) without changing the link', async (field, value) => {
+		const acts = await seedActs(currentDb, userId);
+		const [rel] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: alice, toId: bob, type: 'rivals'
+		}).returning();
+		const body = { startActId: acts.act0, endActId: acts.act1, [field]: value };
+		await expect(relIdRoute.PATCH(mkEvent({ params: { id: rel.id }, body }))).rejects.toMatchObject({
+			status: 400, body: { message: expect.not.stringMatching(/query|params:|select |insert |update /i) }
+		});
+		expect(await currentDb.select().from(relationships)).toEqual([rel]);
+	});
+
+	it.each(['fromId', 'toId', 'startActId', 'endActId', 'revealedAtPosition'])('POST returns 400 for malformed %s', async field => {
+		const { act0, act1 } = await seedActs(currentDb, userId);
+		const body = { fromId: alice, toId: bob, type: 'rivals', startActId: act0, endActId: act1, [field]: 'bad' };
+		await expect(relRoute.POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(relationships)).toEqual([]);
+	});
+
+	it.each(['PATCH', 'DELETE'] as const)('%s rejects malformed relationship IDs', async method => {
+		await expect(relIdRoute[method](mkEvent({ params: { id: 'bad' }, body: { label: 'New' } })))
+			.rejects.toMatchObject({ status: 400, body: { message: 'Invalid relationship ID.' } });
+	});
+
+	it('saves a zero reveal position, moves it, and clears it', async () => {
+		const body = { fromId: alice, toId: bob, type: 'rivals', revealedAtPosition: 0 };
+		const created = await readJson(await relRoute.POST(mkEvent({ body })));
+		expect(created.revealedAtPosition).toBe(0);
+		for (const revealedAtPosition of [1.5, null]) {
+			await relIdRoute.PATCH(mkEvent({ params: { id: created.id }, body: { revealedAtPosition } }));
+			expect(await currentDb.select().from(relationships)).toMatchObject([{ revealedAtPosition }]);
+		}
+	});
+
+	it('rejects an empty PATCH body without changing the link', async () => {
+		const [rel] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: alice, toId: bob, type: 'rivals'
+		}).returning();
+		await expect(relIdRoute.PATCH(mkEvent({ params: { id: rel.id }, body: null })))
+			.rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(relationships)).toEqual([rel]);
+	});
+
+	it('checks note attachments on create and type change', async () => {
+		const body = { fromId: alice, toId: bob, type: 'note_of' } as const;
+		await expect(relRoute.POST(mkEvent({ body }))).rejects.toMatchObject({ status: 400 });
+		const [rel] = await currentDb.insert(relationships).values({ storyId: userId, ...body, type: 'other' }).returning();
+		await expect(relIdRoute.PATCH(mkEvent({
+			params: { id: rel.id }, body: { type: 'note_of' }
+		}))).rejects.toMatchObject({ status: 400 });
+		expect(await currentDb.select().from(relationships)).toEqual([rel]);
+	});
+
+	it.each(['part_of', 'note_of'] as const)('loads legacy %s links and still edits their labels', async type => {
+		const [legacy] = await currentDb.insert(relationships).values({
+			storyId: userId, fromId: alice, toId: bob, type
+		}).returning();
+		expect(await readJson(await relRoute.GET(mkEvent()))).toContainEqual(expect.objectContaining({ id: legacy.id }));
+		const edited = await relIdRoute.PATCH(mkEvent({
+			params: { id: legacy.id }, body: { type: legacy.type, label: 'Old label revised' }
+		}));
+		expect(await readJson(edited)).toMatchObject({ id: legacy.id, label: 'Old label revised' });
+	});
+
+	it('keeps note attachments available but excludes notes from graph-only types', async () => {
+		const [note] = await currentDb.insert(entities).values({ storyId: userId, type: 'Note', name: 'Details' }).returning();
+		const body = { fromId: note.id, toId: alice };
+		const created = await relRoute.POST(mkEvent({ body: { ...body, type: 'note_of' } }));
+		expect(created.status).toBe(201);
+		const { id } = await readJson(created);
+		await expect(relIdRoute.PATCH(mkEvent({ params: { id }, body: { type: 'rivals' } })))
+			.rejects.toMatchObject({ status: 400 });
+		const edited = await relIdRoute.PATCH(mkEvent({ params: { id }, body: { type: 'other' } }));
+		expect(await readJson(edited)).toMatchObject({ id, type: 'other' });
+	});
+
 	it('creates a rivals relationship', async () => {
 		const res = await relRoute.POST(
 			mkEvent({ body: { fromId: alice, toId: bob, type: 'rivals' } })

@@ -32,6 +32,7 @@ import { entities, intervals, relationships, mapAnchors, mapEvents, worldMaps } 
 import { actRange, sceneRange } from '$lib/features/timeline/timeline-helpers.js';
 import {
 	POSITION_EPSILON,
+	TimelineInputError,
 	type Db,
 	type ComputeIntervalPositionsInput,
 	type ComputeIntervalPositionsResult,
@@ -103,12 +104,12 @@ export async function actIndexOf(db: Db, actId: string, storyId: string): Promis
 	if (idx === -1) {
 		// Differentiate "not an Act" from "Act with parent_id set" for better errors.
 		const [maybe] = await db.select().from(entities).where(and(eq(entities.id, actId), eq(entities.storyId, storyId)));
-		if (!maybe) throw new Error(`Act not found: ${actId}`);
+		if (!maybe) throw new TimelineInputError(`Act not found: ${actId}`);
 		if (maybe.type !== 'Act')
-			throw new Error(
+			throw new TimelineInputError(
 				`Entity ${actId} has type='${maybe.type}', expected 'Act' for actIndexOf`
 			);
-		throw new Error(`Act ${actId} has parent_id set; only root-level Acts are indexed`);
+		throw new TimelineInputError(`Act ${actId} has parent_id set; only root-level Acts are indexed`);
 	}
 	return idx;
 }
@@ -125,15 +126,15 @@ export async function sceneIndexOf(
 	storyId: string
 ): Promise<{ sceneIndex: number; sceneCount: number; parentActId: string }> {
 	const [scene] = await db.select().from(entities).where(and(eq(entities.id, sceneId), eq(entities.storyId, storyId)));
-	if (!scene) throw new Error(`Scene not found: ${sceneId}`);
+	if (!scene) throw new TimelineInputError(`Scene not found: ${sceneId}`);
 	if (scene.type !== 'Scene')
-		throw new Error(`Entity ${sceneId} has type='${scene.type}', expected 'Scene'`);
-	if (!scene.parentId) throw new Error(`Scene ${sceneId} has no parent_id`);
+		throw new TimelineInputError(`Entity ${sceneId} has type='${scene.type}', expected 'Scene'`);
+	if (!scene.parentId) throw new TimelineInputError(`Scene ${sceneId} has no parent_id`);
 
 	const [parent] = await db.select().from(entities).where(and(eq(entities.id, scene.parentId), eq(entities.storyId, storyId)));
-	if (!parent) throw new Error(`Scene ${sceneId} parent ${scene.parentId} not found`);
+	if (!parent) throw new TimelineInputError(`Scene ${sceneId} parent ${scene.parentId} not found`);
 	if (parent.type !== 'Act')
-		throw new Error(
+		throw new TimelineInputError(
 			`Scene ${sceneId} parent ${scene.parentId} has type='${parent.type}', expected 'Act'`
 		);
 
@@ -144,7 +145,7 @@ export async function sceneIndexOf(
 		.orderBy(entities.position, entities.createdAt);
 
 	const k = siblings.findIndex((row) => row.id === sceneId);
-	if (k === -1) throw new Error(`Scene ${sceneId} not found in siblings of Act ${scene.parentId}`);
+	if (k === -1) throw new TimelineInputError(`Scene ${sceneId} not found in siblings of Act ${scene.parentId}`);
 	return { sceneIndex: k, sceneCount: siblings.length, parentActId: scene.parentId };
 }
 
@@ -183,7 +184,7 @@ export async function computeIntervalPositions(
 	if (input.startSceneId) {
 		const { sceneIndex, sceneCount, parentActId } = await lookupScene(input.startSceneId);
 		if (parentActId !== input.startActId) {
-			throw new Error(
+			throw new TimelineInputError(
 				`start_scene_id ${input.startSceneId} parent ${parentActId} does not match start_act_id ${input.startActId}`
 			);
 		}
@@ -202,7 +203,7 @@ export async function computeIntervalPositions(
 				input.startPosition < range.start - POSITION_EPSILON ||
 				input.startPosition > range.end - POSITION_EPSILON
 			) {
-				throw new Error(
+				throw new TimelineInputError(
 					`start_position ${input.startPosition} outside act range [${range.start}, ${range.end}) for start_act_id ${input.startActId}`
 				);
 			}
@@ -215,7 +216,7 @@ export async function computeIntervalPositions(
 	if (input.endSceneId) {
 		const { sceneIndex, sceneCount, parentActId } = await lookupScene(input.endSceneId);
 		if (parentActId !== input.endActId) {
-			throw new Error(
+			throw new TimelineInputError(
 				`end_scene_id ${input.endSceneId} parent ${parentActId} does not match end_act_id ${input.endActId}`
 			);
 		}
@@ -233,7 +234,7 @@ export async function computeIntervalPositions(
 				input.endPosition < range.start + POSITION_EPSILON ||
 				input.endPosition > range.end + POSITION_EPSILON
 			) {
-				throw new Error(
+				throw new TimelineInputError(
 					`end_position ${input.endPosition} outside act range (${range.start}, ${range.end}] for end_act_id ${input.endActId}`
 				);
 			}
@@ -244,7 +245,7 @@ export async function computeIntervalPositions(
 	}
 
 	if (startPosition >= endPosition) {
-		throw new Error(
+		throw new TimelineInputError(
 			`Derived start_position ${startPosition} >= end_position ${endPosition}; interval would have zero or negative extent`
 		);
 	}
@@ -640,7 +641,7 @@ export async function resolveRelationshipBounds(
 
 	// Both act anchors required when either is set — caller must provide both.
 	if (!input.startActId || !input.endActId) {
-		throw new Error(
+		throw new TimelineInputError(
 			'resolveRelationshipBounds: startActId and endActId must both be set or both be null'
 		);
 	}

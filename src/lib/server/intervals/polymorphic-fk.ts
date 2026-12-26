@@ -14,7 +14,7 @@
 import { eq, and } from 'drizzle-orm';
 import { entities } from '../db/schema.js';
 import type * as schema from '../db/schema.js';
-import type { Db } from './types.js';
+import { TimelineInputError, type Db } from './types.js';
 import type { WriteIntervalInput } from './types.js';
 
 /**
@@ -32,9 +32,9 @@ async function assertEntityType(
 		.select({ id: entities.id, type: entities.type })
 		.from(entities)
 		.where(and(eq(entities.id, id), eq(entities.storyId, storyId)));
-	if (!row) throw new Error(`Entity not found: ${id}`);
+	if (!row) throw new TimelineInputError(`Entity not found: ${id}`);
 	if (row.type !== expected) {
-		throw new Error(
+		throw new TimelineInputError(
 			`Polymorphic FK violation: entity ${id} has type='${row.type}', expected '${expected}'`
 		);
 	}
@@ -59,7 +59,7 @@ export async function validateFKTypes(
 		.select({ id: entities.id })
 		.from(entities)
 		.where(and(eq(entities.id, input.entityId), eq(entities.storyId, storyId)));
-	if (!entity) throw new Error(`entity_id not found: ${input.entityId}`);
+	if (!entity) throw new TimelineInputError(`entity_id not found: ${input.entityId}`);
 
 	await assertEntityType(db, input.startActId, 'Act', storyId);
 	await assertEntityType(db, input.endActId, 'Act', storyId);
