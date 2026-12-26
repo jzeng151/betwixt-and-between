@@ -208,6 +208,21 @@ it.each(['/api/entities', '/api/intervals'])('shows the saved deletion and repar
 	expect(view.getByRole('button', { name: 'Refresh timeline' })).toBeEnabled();
 });
 
+it('warns when deleting the only act will also delete its scenes', async () => {
+	const list = [...entries.filter(row => row.id !== 'b'), { id: 's3', type: 'Scene', name: 'Clue', parentId: 'a' }];
+	vi.stubGlobal('fetch', vi.fn(async url => Response.json(url === '/api/entities' ? list : [])));
+	const view = await openTimeline();
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+	expect(view.container.querySelector('.delete-confirm-msg')).toHaveTextContent('Its 3 scenes will be deleted too.');
+});
+
+it('counts affected time ranges without promising deletion when scenes can move', async () => {
+	const view = await openTimeline();
+	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));
+	expect(view.getByRole('radio', { name: 'Return' })).toBeChecked();
+	expect(view.container.querySelector('.delete-confirm-msg')).toHaveTextContent('2 time ranges are affected.');
+});
+
 it('keeps the act and its prompt after a failed delete', async () => {
 	const view = await openTimeline();
 	await fireEvent.click(view.getByRole('button', { name: 'Delete Setup' }));

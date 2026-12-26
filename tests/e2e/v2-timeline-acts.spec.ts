@@ -83,7 +83,7 @@ test.describe('Timeline — delete act', () => {
 		// Inline confirmation appears showing the cascade count
 		const confirm = win.locator('.delete-confirm');
 		await expect(confirm).toBeVisible();
-		await expect(confirm).toContainText(/1 interval/);
+		await expect(confirm).toContainText('1 time range is affected.');
 
 		await confirm.locator('button.btn-danger').press('Enter');
 		await expect(win.getByRole('button', { name: 'Act B', exact: true })).toBeFocused();

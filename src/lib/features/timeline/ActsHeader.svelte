@@ -874,8 +874,11 @@
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{deletingAct.name}</strong>?
+						{#if deletingSceneCount && !reparentCandidates.length}
+							Its {deletingSceneCount} scene{deletingSceneCount === 1 ? '' : 's'} will be deleted too.
+						{/if}
 						{#if deleteCount > 0}
-							This removes {deleteCount} interval{deleteCount === 1 ? '' : 's'}.
+							{deleteCount} time {deleteCount === 1 ? 'range is' : 'ranges are'} affected.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}
