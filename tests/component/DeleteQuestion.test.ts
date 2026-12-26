@@ -95,3 +95,63 @@ it.each(['refused', 'lost'])('keeps the act visible after a %s delete reply', as
 	expect(onClose).not.toHaveBeenCalled();
 	expect(get(entities)).toEqual([act]);
 });
+
+const folder = { id: 'harbour', type: 'Note', name: 'Harbour', data: { isFolder: true } };
+const preview = { notes: ['Ships', 'Crews'], folders: ['Port'], others: [], revisions: ['1', '2'] };
+
+it('names the folder from Home and rechecks its notes on a stale answer', async () => {
+	let current = preview;
+	const deleted: unknown[] = [];
+	let gone = false;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities') return Response.json(gone ? [] : [folder]);
+		if (url === '/api/notes/folders/harbour') {
+			if (init?.method !== 'DELETE') return Response.json(current);
+			deleted.push(JSON.parse(String(init.body)));
+			if (init.body !== JSON.stringify(current)) return new Response(null, { status: 409 });
+			gone = true;
+		}
+		return Response.json([]);
+	});
+	const { onClose } = await edit(folder.id, /Delete (note|folder)/);
+	await waitFor(() => expect(document.body).toHaveTextContent('2 notes'));
+	expect(question()).toHaveTextContent(/folder.*Harbour/i);
+	expect(question()).toHaveTextContent(/1 subfolder/);
+	current = { ...preview, notes: [...preview.notes, 'Wharf'], revisions: ['1', '2', '3'] };
+	await confirm();
+	await waitFor(() => expect(question()).toHaveTextContent('3 notes'));
+	expect(question()).toHaveTextContent('Nothing was deleted');
+	expect(deleted).toEqual([preview]);
+	expect(gone).toBe(false);
+	expect(onClose).not.toHaveBeenCalled();
+	await confirm();
+	await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+	expect(deleted).toEqual([preview, current]);
+	expect(get(entities)).toEqual([]);
+});
+
+it.each(['refused', 'lost'])('checks the notebook after a %s folder delete reply', async outcome => {
+	const deletes: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE') {
+			deletes.push(url);
+			if (outcome === 'lost') throw new TypeError('offline');
+			return new Response(null, { status: 403 });
+		}
+		if (url === '/api/notes/folders/harbour') return Response.json(preview);
+		if (url === '/api/notes/entries') return Response.json([]);
+		return Response.json(outcome === 'lost' && deletes.length ? [] : [folder]);
+	});
+	const { onClose } = await edit(folder.id, /Delete (note|folder)/);
+	await waitFor(() => expect(question()).toHaveTextContent('2 notes'));
+	await confirm();
+	if (outcome === 'lost') {
+		await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+		expect(get(entities)).toEqual([]);
+	} else {
+		expect(await within(question()).findByRole('alert')).toHaveTextContent(/check|try again/i);
+		expect(onClose).not.toHaveBeenCalled();
+		expect(get(entities)).toEqual([folder]);
+	}
+	expect(deletes).toEqual(['/api/notes/folders/harbour']);
+});

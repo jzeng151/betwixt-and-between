@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { notesStore, type FolderPreview } from '$lib/stores/notes.js';
 	import { get } from 'svelte/store';
 	import { focusTrap } from '$lib/actions/focus-trap.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
@@ -13,6 +14,8 @@
 	const title = $props.id();
 	let busy = $state(false);
 	let error = $state('');
+	const folder = $derived(entity.type === 'Note');
+	let preview = $state<FolderPreview>();
 	let scenes = $state<string[]>([]);
 	let targets = $state<Entity[]>([]);
 	let moveTo = $state('');
@@ -20,6 +23,12 @@
 
 	// Freeze the choice and membership together, even if another window refreshes the store.
 	function count() {
+		if (folder) {
+			preview = undefined;
+			void notesStore.previewFolder(entity.id).then(result => preview = result)
+				.catch(() => error = "Couldn't count the notes. Cancel and try again.");
+			return;
+		}
 		const rows = get(entities);
 		scenes = rows.filter(e => e.type === 'Scene' && e.parentId === entity.id).map(e => e.id);
 		targets = rows.filter(e => e.type === 'Act' && e.id !== entity.id);
@@ -32,6 +41,14 @@
 		busy = true;
 		error = '';
 		try {
+			if (folder) {
+				if (!preview) return;
+				const result = await notesStore.deleteFolder(entity.id, preview);
+				if (result === 'deleted') return onDeleted();
+				error = result === 'changed' ? 'Folder contents changed. Nothing was deleted. Review the new count.'
+					: "Couldn't delete the folder. Check the count and try again.";
+				return count();
+			}
 			const query = `expectedSceneIds=${scenes.join(',')}` + (moveTo ? `&moveScenesTo=${moveTo}` : '');
 			const res = await storyFetch(`/api/entities/${entity.id}?${query}`, { method: 'DELETE' },
 				{ retryKey: `delete-act:${entity.id}` });
@@ -58,19 +75,27 @@
 <div class="shade">
 	<div role="dialog" aria-modal="true" aria-labelledby={title} tabindex="-1"
 		use:focusTrap={{ onEscape: () => !busy && onCancel() }}>
-		<strong id={title}>Delete {entity.name}?</strong>
-		<p>This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
-		{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
-		{#if scenes.length && targets.length}
-			<select aria-label="Scenes" bind:value={moveTo} disabled={busy}>
-				{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
-				<option value="">Delete scenes too</option>
-			</select>
-		{:else if scenes.length}<p>The scenes will be deleted too.</p>{/if}
+		<strong id={title}>Delete {folder ? 'folder ' : ''}{entity.name}?</strong>
+		{#if folder}
+			{#if preview}
+				<p>Also deleted: {preview.notes.length} note{preview.notes.length === 1 ? '' : 's'}.
+					{#if preview.folders.length}{preview.folders.length} subfolder{preview.folders.length === 1 ? '' : 's'}.{/if}
+					{#if preview.others.length}Other items: {preview.others.length}.{/if}</p>
+			{:else if !error}<p>Counting notes…</p>{/if}
+		{:else}
+			<p>This act contains {scenes.length} scene{scenes.length === 1 ? '' : 's'}.</p>
+			{#if spans}<p>Timeline intervals affected: {spans}.</p>{/if}
+			{#if scenes.length && targets.length}
+				<select aria-label="Scenes" bind:value={moveTo} disabled={busy}>
+					{#each targets as act}<option value={act.id}>Move to {act.name}</option>{/each}
+					<option value="">Delete scenes too</option>
+				</select>
+			{:else if scenes.length}<p>The scenes will be deleted too.</p>{/if}
+		{/if}
 		{#if error}<p role="alert">{error}</p>{/if}
 		<div>
 			<button type="button" disabled={busy} onclick={onCancel}>Cancel</button>
-			<button type="button" disabled={busy} onclick={confirm}>Delete</button>
+			<button type="button" disabled={busy || (folder && !preview)} onclick={confirm}>Delete</button>
 		</div>
 	</div>
 </div>
