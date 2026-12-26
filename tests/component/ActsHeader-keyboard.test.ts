@@ -437,7 +437,7 @@ describe('ActsHeader keyboard controls', () => {
 		expect(patches[1]).toEqual({ url: '/api/entities/act-3', position: 0 });
 	});
 
-	it('cancels an act width drag without saving it or blocking the keyboard', async () => {
+	it.each(['pointercancel', 'lostpointercapture', 'blur', 'Escape'])('cancels an act drag on %s and allows later edits', async (reason) => {
 		const acts = ['One', 'Two'].map((name) => ({ id: name, type: 'Act', name })) as Entity[];
 		const onWeightPreview = vi.fn();
 		const onWeightCommit = vi.fn();
@@ -452,9 +452,17 @@ describe('ActsHeader keyboard controls', () => {
 		await fireEvent.pointerMove(slider, { pointerId: 1, clientX: 60 });
 		expect(onWeightPreview).toHaveBeenCalledWith({ One: 1.2, Two: 0.8 });
 		await view.rerender({ ...props, weights: [1.2, 0.8] });
-		await fireEvent.pointerCancel(slider, { pointerId: 1 });
+		if (reason === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
+		else if (reason === 'blur') await fireEvent.blur(window);
+		else await fireEvent(slider, new PointerEvent(reason, { pointerId: 1 }));
 		expect(onWeightPreview).toHaveBeenLastCalledWith({ One: 1, Two: 1 });
+		await fireEvent.pointerUp(slider, { pointerId: 1 });
+		expect(onWeightCommit).not.toHaveBeenCalled();
 		await view.rerender(props);
+		await fireEvent.pointerDown(slider, { pointerId: 2, clientX: 0 });
+		await fireEvent.pointerMove(slider, { pointerId: 2, clientX: 30 });
+		expect(onWeightPreview).toHaveBeenLastCalledWith({ One: 1.1, Two: 0.9 });
+		await fireEvent.pointerCancel(slider, { pointerId: 2 });
 		await fireEvent.keyDown(slider, { key: 'ArrowRight' });
 		await waitFor(() => expect(onWeightCommit).toHaveBeenCalledOnce());
 		expect(onWeightCommit).toHaveBeenCalledWith({ One: 1.05, Two: 0.95 });

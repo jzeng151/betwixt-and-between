@@ -13,6 +13,7 @@
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
 	import { trackWrite } from '$lib/stores/pending-writes.js';
+	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onMount, tick } from 'svelte';
 	import { entities } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
@@ -534,6 +535,8 @@
 	   Total weight is preserved so other acts don't reflow. */
 	let widthDrag: {
 		pointerId: number;
+		handle: HTMLElement;
+		stopWatching: () => void;
 		idx: number;
 		startX: number;
 		startWeights: number[];
@@ -544,13 +547,16 @@
 		flushKeyboardWeightCommit();
 		e.preventDefault();
 		e.stopPropagation();
+		const handle = e.currentTarget as HTMLElement;
+		handle.setPointerCapture(e.pointerId);
 		widthDrag = {
 			pointerId: e.pointerId,
+			handle,
+			stopWatching: watchResizeInterruption(() => cancelWidthDrag()),
 			idx,
 			startX: e.clientX,
 			startWeights: [...weights]
 		};
-		(e.target as HTMLElement).setPointerCapture(e.pointerId);
 	}
 
 	/* Pixel floor that matches the CSS min-width on .act-col-header and
@@ -579,10 +585,18 @@
 		});
 	}
 
-	function cancelWidthDrag(e: PointerEvent) {
-		if (!widthDrag || e.pointerId !== widthDrag.pointerId) return;
-		const { idx, startWeights } = widthDrag;
+	function clearWidthDrag() {
+		if (!widthDrag) return;
+		const { handle, pointerId, stopWatching } = widthDrag;
 		widthDrag = null;
+		stopWatching();
+		if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+	}
+
+	function cancelWidthDrag(e?: PointerEvent) {
+		if (!widthDrag || (e && e.pointerId !== widthDrag.pointerId)) return;
+		const { idx, startWeights } = widthDrag;
+		clearWidthDrag();
 		onWeightPreview?.({
 			[acts[idx].id]: startWeights[idx],
 			[acts[idx + 1].id]: startWeights[idx + 1]
@@ -599,8 +613,7 @@
 		if (Math.abs(weights[i + 1] - widthDrag.startWeights[i + 1]) > 1e-6) {
 			updates[acts[i + 1].id] = weights[i + 1];
 		}
-		widthDrag = null;
-		(e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+		clearWidthDrag();
 		if (Object.keys(updates).length > 0) {
 			commitWeights(updates);
 		}
@@ -647,6 +660,7 @@
 		} };
 		registerDirtyField(handle);
 		return () => {
+			clearWidthDrag();
 			unregisterDirtyField(handle);
 			flushKeyboardWeightCommit();
 		};
@@ -718,6 +732,7 @@
 						onpointermove={moveWidthDrag}
 						onpointerup={endWidthDrag}
 						onpointercancel={cancelWidthDrag}
+						onlostpointercapture={cancelWidthDrag}
 						onkeydown={(e) => resizeActWithKeyboard(e, actIdx)}
 					></div>
 			{/if}

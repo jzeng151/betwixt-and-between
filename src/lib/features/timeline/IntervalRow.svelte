@@ -8,6 +8,7 @@
 -->
 
 <script lang="ts">
+	import { watchResizeInterruption } from './resize-interruption.js';
 	import { onDestroy, tick } from 'svelte';
 	import IntervalBar from '$lib/features/timeline/IntervalBar.svelte';
 	import { tooltip } from '$lib/actions/tooltip.js';
@@ -282,7 +283,9 @@
 			}
 		}
 
+		const stopWatching = watchResizeInterruption(() => onCancel());
 		function detach() {
+			stopWatching();
 			window.removeEventListener('pointermove', onMove);
 			window.removeEventListener('pointerup', onUp);
 			window.removeEventListener('pointercancel', onCancel);

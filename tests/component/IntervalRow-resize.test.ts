@@ -114,7 +114,7 @@ describe('IntervalRow resize handles', () => {
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
-	it('discards a canceled resize, releases the lock and accepts the next keyboard edit', async () => {
+	it.each(['pointercancel', 'blur', 'Escape'])('discards a resize on %s, releases the lock and accepts the next keyboard edit', async (reason) => {
 		const act = { id: 'act-1', type: 'Act', name: 'Act One' } as Entity;
 		const interval = {
 			id: 'interval-1', entityId: 'character-1', startActId: act.id, endActId: act.id,
@@ -139,7 +139,9 @@ describe('IntervalRow resize handles', () => {
 		await fireEvent.pointerDown(start, { pointerId: 1, clientX: 0 });
 		await fireEvent.pointerMove(window, { pointerId: 1, clientX: 25 });
 		expect(bar).toHaveStyle({ left: '25%' });
-		await fireEvent.pointerCancel(window, { pointerId: 1 });
+		if (reason === 'Escape') await fireEvent.keyDown(window, { key: 'Escape' });
+		else if (reason === 'blur') await fireEvent.blur(window);
+		else await fireEvent.pointerCancel(window, { pointerId: 1 });
 		expect(onLockRelease).toHaveBeenCalledOnce();
 		expect(bar).toHaveStyle({ left: '0%' });
 		await fireEvent.pointerUp(window, { pointerId: 1 });
