@@ -22,6 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
+  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -486,6 +487,15 @@
         });
 
         if (newPositions.length === 0) return;
+        // Reserve pins and time-filtered cards, not former neighbors still in the position cache.
+        const movingIds = new Set(newPositions.map(p => p.id));
+        const occupied = displayEntities.flatMap(({ id }) => {
+          if (movingIds.has(id)) return [];
+          const position = canvas?.getPosition(id);
+          return position ? [position] : [];
+        });
+        shiftClearOfOccupied(newPositions, occupied);
+
         const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
