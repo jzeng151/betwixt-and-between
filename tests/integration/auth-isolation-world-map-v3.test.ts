@@ -262,8 +262,18 @@ describe('auth isolation: World Map v3 endpoints', () => {
 			.values({ storyId: userB, type: 'Event', name: 'B coronation' })
 			.returning();
 
+		const savedRows = () => Promise.all([entities, mapEvents, mapAnchors, worldMaps, factions]
+			.map(table => currentDb.select().from(table)));
+		async function postAndCheckRows(event: Parameters<typeof eventsRoute.POST>[0]) {
+			const before = await savedRows();
+			try {
+				return await eventsRoute.POST(event);
+			} finally {
+				expect(await savedRows()).toEqual(before);
+			}
+		}
 		await expect(
-			eventsRoute.POST(
+			postAndCheckRows(
 				mkEvent(userA, {
 					params: { id: aMapId },
 					body: {
