@@ -16,11 +16,14 @@
  * Tests are RED until the implementation lands.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { eq, and, asc } from 'drizzle-orm';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
 import { entities, intervals } from '../../src/lib/server/db/schema.js';
+import * as timeline from '../../src/lib/server/intervals.js';
 import { writeInterval, moveSceneToAct } from '../../src/lib/server/intervals.js';
+
+const { PATCH } = await import('../../src/routes/api/entities/[id]/+server.js');
 
 type Db = Awaited<ReturnType<typeof createTestDb>>;
 
@@ -215,20 +218,39 @@ describe('moveSceneToAct — T3-pulled-in', () => {
 		expect(damienRow?.endPosition).toBeCloseTo(3.0, 9);
 	});
 
-	it('atomic in db.transaction: failure rolls back parent_id update', async () => {
-		const [s] = await db
-			.insert(entities)
-			.values({ storyId: userId, type: 'Scene', name: 'S', parentId: acts.act1, position: 0 })
-			.returning();
-
-		// Pass an invalid newActId — should throw without persisting parent_id.
-		await expect(
-			moveSceneToAct(db, s.id, 'no-such-act', 0, userId)
-		).rejects.toThrow();
-
-		const [unchanged] = await db.select().from(entities).where(eq(entities.id, s.id));
-		expect(unchanged.parentId).toBe(acts.act1);
-		expect(unchanged.position).toBe(0);
+	it('rolls back a scene move after updating the target siblings and interval', async () => {
+		const [scene] = await db.insert(entities).values([
+			{ storyId: userId, type: 'Scene', name: 'Moved', parentId: acts.act1, position: 0 },
+			{ storyId: userId, type: 'Scene', name: 'Existing', parentId: acts.act0, position: 0 }
+		]).returning();
+		await writeInterval(db, {
+			entityId: ellie, startActId: acts.act1, startSceneId: scene.id,
+			endActId: acts.act1, endSceneId: scene.id
+		}, userId);
+		const snapshot = () => Promise.all([
+			db.select().from(entities).orderBy(entities.id),
+			db.select().from(intervals).orderBy(intervals.id)
+		]);
+		const before = await snapshot();
+		const original = timeline.moveSceneToAct;
+		let sawChange = false;
+		const spy = vi.spyOn(timeline, 'moveSceneToAct').mockImplementationOnce(async (...args) => {
+			await original(...args);
+			const rows = await args[0].select().from(intervals);
+			sawChange = rows[0].endPosition === 0.5;
+			throw new Error('after writes');
+		});
+		try {
+			await expect(PATCH({
+				locals: { db, user: { id: userId } },
+				params: { id: scene.id },
+				request: { json: async () => ({ parentId: acts.act0, position: 0 }) }
+			} as unknown as Parameters<typeof PATCH>[0])).rejects.toMatchObject({ status: 400, body: { message: 'after writes' } });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(sawChange).toBe(true);
+		expect(await snapshot()).toEqual(before);
 	});
 
 	it('rejects when newActId points to a non-Act entity', async () => {
