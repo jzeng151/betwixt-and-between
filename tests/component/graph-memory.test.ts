@@ -52,6 +52,18 @@ afterEach(async () => {
 });
 
 for (const graph of ['story', 'focused']) {
+	it(`${graph}: clicking an unmoved card does not save its fallback position`, async () => {
+		if (graph === 'story') render(StoryGraph);
+		else render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+		const card = await screen.findByRole('button', { name: /Open Brine/ });
+		card.setPointerCapture = vi.fn();
+		const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+		await fireEvent.pointerDown(card, pointer);
+		await fireEvent.pointerUp(card, pointer);
+		await flushPositions();
+		expect(writes).toEqual([]);
+	});
+
 	it.each([true, false])(`${graph}: moving Brine remembers separated Cinder (first save fails: %s)`, async refused => {
 		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
 		const open = async () => {
