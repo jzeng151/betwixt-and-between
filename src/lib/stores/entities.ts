@@ -323,7 +323,9 @@ function createEntityStore() {
 		const finish = list.begin(id);
 		deleting.add(id);
 		const removed = current[index];
-		update((all) => all.filter((e) => e.id !== id));
+		// An act disappearing tells open maps to reload their dated history.
+		const remove = () => update((all) => all.filter((e) => e.id !== id));
+		if (removed?.type !== 'Act') remove();
 		try {
 			const res = await storyFetch(`/api/entities/${id}`, { method: 'DELETE' });
 			if (!res.ok) throw new Error(await res.text());
@@ -336,6 +338,7 @@ function createEntityStore() {
 			throw err;
 		}
 		deleting.delete(id);
+		if (removed?.type === 'Act') remove();
 		list.remove(id);
 		// The server cascades the delete even if a dependent POST response
 		// has not arrived yet. A later refresh alone cannot fence that reply.

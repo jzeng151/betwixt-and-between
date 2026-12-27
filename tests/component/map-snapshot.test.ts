@@ -17,13 +17,17 @@ import { windowStore } from '$lib/os/windows-store.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { fillStroke } from '../helpers/map-test-harness.js';
 
+const timeline = vi.hoisted(() => ({ change: (_ids: string[]) => {} }));
 vi.mock('$lib/stores/entities.js', async () => {
-	const { readable } = await import('svelte/store');
-	return { entities: readable([
-		{ type: 'Act', id: 'act', name: 'Crossing' },
+	const { writable, get } = await import('svelte/store');
+	const entities = writable([
+		{ type: 'Act', id: 'act', name: 'Crossing', position: 0 },
 		{ type: 'Scene', parentId: 'act', name: 'Departure', position: 0 },
 		{ type: 'Scene', parentId: 'act', name: 'Landfall', position: 1 }
-	]) };
+	]);
+	const initial = get(entities);
+	timeline.change = ids => entities.set(ids.length ? ids.map((id, position) => ({ type: 'Act', id, name: id, position })) : initial);
+	return { entities: { ...entities, refreshAfterMutation: async () => {} } };
 });
 
 vi.mock('$lib/features/map/PixiStage.svelte', () => ({ default: () => {} }));
@@ -188,6 +192,14 @@ const maps = {
 
 type MapId = keyof typeof maps;
 
+it('explains how to choose another moment when a snapshot would be after the ending', async () => {
+	const message = 'This moment is after the end of the story. Choose a moment on the Timeline and try again.';
+	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error(`Failed to create anchor: ${message}`));
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	expect(await view.findByRole('alert')).toHaveTextContent(message);
+});
+
 it('keeps unexpected snapshot failure details in the console', async () => {
 	const error = new Error('internal database error: private text');
 	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -198,6 +210,166 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 	expect(message).toContain("Couldn't save the snapshot for story time 2.25. Try again.");
 	expect(message).not.toContain(error.message);
 	expect(log).toHaveBeenCalledWith(expect.any(String), error);
+});
+
+it.each(['second edit', 'switch', 'close', 'another window already open', 'another window opened during refresh'])('drops a late history read after %s without waiting for another save', async (action) => {
+	const pending = Promise.withResolvers<void>();
+	const delayed = Promise.withResolvers<void>();
+	const started = vi.fn();
+	let actOrder = 'act';
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part] = url.split('/');
+		const data = maps[map as MapId];
+		const order = actOrder;
+		if (order === 'first,act' && part === 'events' && map === 'map-a') {
+			started();
+			await delayed.promise;
+		}
+		return Response.json(part ? { actOrder: order, rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: 'map-a' } } });
+	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	const openSecond = () => render(WorldMap, { props: {
+		windowId: windowStore.open('world-map', 'town'), mapTarget: { id: 'map-b' }
+	} });
+	const alreadyOpen = action === 'another window already open';
+	if (alreadyOpen) {
+		openSecond();
+		await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+	}
+	const saving = trackWrite(pending.promise);
+	try {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(Date.now() + 60_000);
+		actOrder = 'first,act';
+		timeline.change(actOrder.split(','));
+		if (!alreadyOpen) {
+			await vi.waitFor(() => expect(started).toHaveBeenCalled());
+			expect(mapEventsStore.actOrder).toBe('act');
+		}
+		expect(view.container.querySelector('.map-loading-overlay')).toBeNull();
+		if (action.startsWith('another window')) {
+			if (!alreadyOpen) openSecond();
+			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
+			expect(get(mapEventsStore)).toEqual(maps['map-b'].events);
+		} else if (action === 'second edit') {
+			actOrder = 'act,first';
+			timeline.change(actOrder.split(','));
+			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
+		} else if (action === 'switch') {
+			await view.rerender({ mapTarget: { id: 'map-b' } });
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+		} else view.unmount();
+		const current = get(mapEventsStore);
+		delayed.resolve();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(get(mapEventsStore)).toBe(current);
+		if (action.startsWith('another window')) expect(get(mapAnchorsStore)).toEqual(maps['map-b'].anchors);
+		if (alreadyOpen) expect(started).not.toHaveBeenCalled();
+		expect(mapEventsStore.actOrder).toBe(action === 'close' ? 'act' : actOrder);
+	} finally {
+		vi.useRealTimers();
+		pending.resolve();
+		delayed.resolve();
+		await saving;
+		cleanup();
+		timeline.change([]);
+	}
+});
+
+it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return'])('shared map history on close: %s', async action => {
+	const delayed = Promise.withResolvers<void>();
+	const reads: string[] = [];
+	let fail = false;
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part, command] = url.split('/');
+		const data = maps[map as MapId];
+		if (command === 'undo') return Response.json([data.events.at(-1)]);
+		if (part === 'events') {
+			reads.push(map);
+			if (fail) return new Response(null, { status: 503 });
+			if (action === 'during load' && map === 'map-b') await delayed.promise;
+			if (action === 'slow return' && map === 'map-a' && reads.length > 1) await delayed.promise;
+		}
+		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	function open(id: MapId, windowId: string) {
+		const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
+		return { view, close() { view.unmount(); windowStore.close(windowId); } };
+	}
+	const atlas = open('map-a', 'world-map');
+	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	try {
+		if (action === 'last window') {
+			atlas.close();
+			await tick();
+			expect(mapEventsStore.loadedMapId).toBeNull();
+			expect(get(mapAnchorsStore)).toEqual([]);
+			open('map-a', windowStore.open('world-map'));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			expect(reads).toEqual(['map-a', 'map-a']);
+			return;
+		}
+		if (action === 'retry') {
+			fail = true;
+			timeline.change(['first', 'act']);
+			await atlas.view.findByRole('button', { name: 'Try again' });
+			fail = false;
+		}
+		if (action === 'during load') await mapEventsStore.undo('map-a');
+		const id = action === 'same map' ? 'map-a' : 'map-b';
+		const previous = get(mapEventsStore);
+		const second = open(id, windowStore.open('world-map', 'town'));
+		await vi.waitFor(() => expect(reads.slice(-2)).toEqual(['map-a', id]));
+		if (action === 'during load') {
+			second.close();
+			delayed.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1));
+			expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+			return;
+		}
+		await vi.waitFor(() => expect(get(mapEventsStore)).not.toBe(previous));
+		expect(get(mapEventsStore)).toEqual(maps[id].events);
+		if (action === 'retry') {
+			await fireEvent.click(atlas.view.getByRole('button', { name: 'Try again' }));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			expect(get(mapAnchorsStore)).toEqual(maps['map-a'].anchors);
+			expect(reads.at(-1)).toBe('map-a');
+			return;
+		}
+		if (action === 'slow return') {
+			second.close();
+			await vi.waitFor(() => expect(reads.at(-1)).toBe('map-a'));
+			open('map-b', windowStore.open('world-map', 'town'));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			delayed.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			expect(mapEventsStore.loadedMapId).toBe('map-b');
+			return;
+		}
+		await mapEventsStore.undo(id);
+		const before = get(mapEventsStore);
+		atlas.close();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(reads).toEqual(['map-a', id]);
+		expect(get(mapEventsStore)).toBe(before);
+		expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+	} finally {
+		delayed.resolve();
+		cleanup();
+		timeline.change([]);
+	}
 });
 
 it('closing a window cannot stall another map’s paint behind a geometry GET', async () => {
@@ -243,7 +415,7 @@ it('closing a window cannot stall another map’s paint behind a geometry GET', 
 	}
 });
 
-it.each(['story write', 'brush command between chunks'])('refuses a pending %s', async (kind) => {
+it.each(['story write', 'brush command between chunks'])('only a pending map command blocks snapshots: %s', async (kind) => {
 	const chunk = Promise.withResolvers<void>();
 	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
 	vi.stubGlobal('fetch', async () => ({ ok: true, json: () => chunk.promise.then(() => maps['map-b'].events[0]) }));
@@ -253,6 +425,10 @@ it.each(['story write', 'brush command between chunks'])('refuses a pending %s',
 	await snapshot();
 	chunk.resolve();
 	await task;
+	if (kind === 'story write') {
+		expect(save).toHaveBeenCalledOnce();
+		return;
+	}
 	expect(save).not.toHaveBeenCalled();
 	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
 });

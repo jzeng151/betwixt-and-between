@@ -1,3 +1,4 @@
+import { historyRows, type HistoryRows } from './history-page.js';
 import { storyFetch } from '$lib/story-fetch.js';
 // map_anchors store. Scoped per world_map — load(mapId) replaces the
 // current list. Mutations write-through and update locally.
@@ -16,6 +17,7 @@ export type MapAnchor = {
 };
 
 export type AnchorInput = {
+	actOrder?: string;
 	tPosition: number;
 	stateJsonb?: AnchorState;
 };
@@ -36,59 +38,22 @@ function createMapAnchorsStore() {
 	// and only commits if it is still the latest.
 	let loadToken = 0;
 
-	// Pages through /api/maps/[id]/anchors until next_cursor is null.
-	// Projection requires the complete ordered stream so loadAll-on-mount
-	// is the correct semantic. The lastLoadedMapId guard remains across
-	// every page fetch — if the user switches maps mid-pagination, we
-	// abandon the in-progress load (Codex P1 on PR #55).
-	async function load(mapId: string): Promise<void> {
+	let actOrder: string | undefined;
+	const prefetch = (id: string) => historyRows<MapAnchor>(id, 'anchors');
+	async function load(mapId: string, resync = false): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
-		const stale = () => lastLoadedMapId !== mapId || token !== loadToken;
-		const collected: MapAnchor[] = [];
-		let cursor: string | null = null;
-		do {
-			const url = cursor
-				? `/api/maps/${mapId}/anchors?after=${encodeURIComponent(cursor)}`
-				: `/api/maps/${mapId}/anchors`;
-			const res = await storyFetch(url);
-			if (stale()) return;
-			if (!res.ok) throw new Error(`Failed to load anchors: ${await errorMessage(res)}`);
-			const body = (await res.json()) as { rows: MapAnchor[]; next_cursor: string | null };
-			if (stale()) return;
-			collected.push(...body.rows);
-			cursor = body.next_cursor;
-		} while (cursor != null);
-		if (stale()) return;
-		store.set(collected);
+		const rows = await prefetch(mapId);
+		// A background checkpoint read cannot advance the timeline without events.
+		if (token === loadToken && lastLoadedMapId === mapId && (!resync || rows.actOrder === actOrder)) {
+			applyPrefetched(mapId, rows);
+		}
 	}
-
-	// Cycle staged-prefetch (Codex PR #72 #505). `prefetch` pages a map's anchors
-	// WITHOUT touching the store, so the between-map cycling driver can buffer a
-	// target map's full context and apply it all atomically on commit — no
-	// half-loaded flash (old-map markers over the new map). No stale guard: the
-	// caller (WorldMap's cycle-generation token) owns staleness. `applyPrefetched`
-	// installs a buffered set as the canonical state, recording lastLoadedMapId +
-	// bumping the load token so any load() still in flight for another map no-ops.
-	async function prefetch(mapId: string): Promise<MapAnchor[]> {
-		const collected: MapAnchor[] = [];
-		let cursor: string | null = null;
-		do {
-			const url = cursor
-				? `/api/maps/${mapId}/anchors?after=${encodeURIComponent(cursor)}`
-				: `/api/maps/${mapId}/anchors`;
-			const res = await storyFetch(url);
-			if (!res.ok) throw new Error(`Failed to load anchors: ${await errorMessage(res)}`);
-			const body = (await res.json()) as { rows: MapAnchor[]; next_cursor: string | null };
-			collected.push(...body.rows);
-			cursor = body.next_cursor;
-		} while (cursor != null);
-		return collected;
-	}
-	function applyPrefetched(mapId: string, rows: MapAnchor[]): void {
+	function applyPrefetched(mapId: string, rows: HistoryRows<MapAnchor>): void {
+		actOrder = rows.actOrder;
 		lastLoadedMapId = mapId;
 		++loadToken;
-		store.set(rows);
+		store.set(rows.slice());
 	}
 
 	// Codex P1 on PR #55 (commit be1f09c): mutation responses must also
@@ -109,20 +74,21 @@ function createMapAnchorsStore() {
 	// snapshot until the next reload, so swallow rather than fail the mutation.
 	// Event POSTs also use this when a new automatic checkpoint was created.
 	function resyncAfterWrite(mapId: string): void {
-		void load(mapId).catch((err) => {
+		void load(mapId, true).catch((err) => {
 			console.error('anchor resync after write failed; projection may be stale until reload', err);
 		});
 	}
 
 	async function create(mapId: string, input: AnchorInput): Promise<MapAnchor> {
+		const order = input.actOrder ?? actOrder;
 		const res = await storyFetch(`/api/maps/${mapId}/anchors`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(input)
+			body: JSON.stringify({ ...input, actOrder: order })
 		});
 		if (!res.ok) throw new Error(`Failed to create anchor: ${await errorMessage(res)}`);
 		const created = (await res.json()) as MapAnchor;
-		if (lastLoadedMapId !== mapId) return created;
+		if (lastLoadedMapId !== mapId || order !== actOrder) return created;
 		store.update((rows) =>
 			[...rows, created].sort((a, b) => a.tPosition - b.tPosition || a.id.localeCompare(b.id))
 		);
@@ -135,14 +101,15 @@ function createMapAnchorsStore() {
 		anchorId: string,
 		patch: Partial<AnchorInput>
 	): Promise<MapAnchor> {
+		const order = patch.actOrder ?? actOrder;
 		const res = await storyFetch(`/api/maps/${mapId}/anchors/${anchorId}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(patch)
+			body: JSON.stringify({ ...patch, actOrder: order })
 		});
 		if (!res.ok) throw new Error(`Failed to update anchor: ${await errorMessage(res)}`);
 		const updated = (await res.json()) as MapAnchor;
-		if (lastLoadedMapId !== mapId) return updated;
+		if (lastLoadedMapId !== mapId || order !== actOrder) return updated;
 		store.update((rows) =>
 			rows
 				.map((r) => (r.id === anchorId ? updated : r))

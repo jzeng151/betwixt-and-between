@@ -74,6 +74,7 @@
 	// persist the old map's points onto the newly-active map. null when idle.
 	let gestureMapId: string | null = null;
 	let gestureTPosition = 0;
+	let gestureOrder: string | undefined;
 	// Recorded path in normalized [0,1] coords.
 	let points: Array<{ x: number; y: number }> = [];
 
@@ -188,7 +189,7 @@
 					kind: 'paint_stroke',
 					payloadJsonb: payload,
 					commandId: localStrokeId
-				});
+				}, gestureOrder);
 				onStrokeComplete?.(mapId, tPosition);
 			} catch (err) {
 				// F17: don't swallow — the preview is already cleared, so a silent
@@ -214,6 +215,7 @@
 			activePointerId = e.pointerId;
 			gestureMapId = activeMap?.id ?? null;
 			gestureTPosition = get(playhead) ?? 0;
+			gestureOrder = mapEventsStore.actOrder;
 			strokeId = crypto.randomUUID();
 			points = [n];
 			drawPreview();

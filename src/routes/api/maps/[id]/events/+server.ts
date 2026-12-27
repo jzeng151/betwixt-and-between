@@ -1,7 +1,7 @@
 import { json } from '@sveltejs/kit';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
-import { createMapEvent, listMapEvents } from '$lib/server/world-map-v3.js';
+import { createMapEvent, listMapEvents, mapHistoryPage } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async (event) => {
@@ -10,7 +10,7 @@ export const GET: RequestHandler = async (event) => {
 	const after = event.url.searchParams.get('after');
 	const limitRaw = event.url.searchParams.get('limit');
 	const limit = limitRaw != null ? Number(limitRaw) : null;
-	return json(await listMapEvents(db, storyId, event.params.id, { after, limit }));
+	return json(await mapHistoryPage(db, storyId, tx => listMapEvents(tx, storyId, event.params.id, { after, limit })));
 };
 
 export const POST: RequestHandler = async (event) => {
@@ -19,6 +19,7 @@ export const POST: RequestHandler = async (event) => {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
 	const created = await createMapEvent(db, storyId, event.params.id, {
+		actOrder: body.actOrder,
 		tPosition: body.tPosition,
 		kind: body.kind,
 		payloadJsonb: body.payloadJsonb,

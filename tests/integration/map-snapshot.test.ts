@@ -7,6 +7,7 @@ import { mapEventsStore, type MapEvent } from '$lib/features/map/map-events-stor
 import { worldMapStore } from '$lib/features/map/store.js';
 import { projectState } from '$lib/features/map/projection.js';
 import { entities, mapAnchors, mapEvents, stories } from '$lib/server/db/schema.js';
+import { POST as createEntity } from '../../src/routes/api/entities/+server.js';
 import { POST as faction } from '../../src/routes/api/factions/+server.js';
 import { POST as createMap } from '../../src/routes/api/maps/+server.js';
 import { GET as geometry, PATCH as resize } from '../../src/routes/api/maps/[id]/+server.js';
@@ -16,12 +17,18 @@ import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server
 import { POST as draw } from '../../src/routes/api/maps/[id]/regions/+server.js';
 import { PATCH as edit, DELETE as remove } from '../../src/routes/api/maps/[id]/regions/[rid]/+server.js';
 import { fillStroke, mkEvent, type TestCtx } from '../helpers/map-test-harness.js';
-import { createTestDb, seedTestUser } from '../helpers/test-db.js';
+import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
+import { DELETE as deleteAct, PATCH as moveAct } from '../../src/routes/api/entities/[id]/+server.js';
+import { PATCH as editSnapshot } from '../../src/routes/api/maps/[id]/anchors/[anchorId]/+server.js';
 
 let ctx: TestCtx;
 beforeAll(async () => {
 	const db = await createTestDb();
 	ctx = { db, userId: (await seedTestUser(db)).id };
+	// Snapshot and Redo fixtures use dates through 3.5.
+	await db.insert(entities).values([0, 1, 2, 3].map(position => ({
+		storyId: ctx.userId, type: 'Act' as const, name: `Act ${position}`, position
+	})));
 });
 afterAll(async () => { await ctx.db.$client.close(); });
 
@@ -504,4 +511,203 @@ it('returns 404 for another story’s map and leaves its rows untouched', async 
 	event.url.searchParams.set('story', other.id);
 	await expect(snapshot(event)).rejects.toMatchObject({ status: 404 });
 	expect(await history(id)).toEqual(before);
+});
+
+it.each([false, true])('requires the exact undone id before story start (inherited snapshot: %s)', async (covered) => {
+	const id = await freshMap(), other = await newMap();
+	const act = await (await createEntity(mkEvent(ctx, { body: { type: 'Act', name: 'First', position: 0 } }))).json();
+	await paint(request(other, stroke(0.5)));
+	await open(id);
+	const live = await mapEventsStore.create(id, stroke(0.5));
+	const original = await mapEventsStore.create(id, stroke(0.5));
+	if (covered) await mapAnchorsStore.create(id, { tPosition: 0.5 });
+	expect((await deleteAct(request(act.id))).status).toBe(204);
+	await open(id);
+	const edit = stroke(-0.5);
+	const [foreign] = await (await undo(request(other))).json();
+	expect(foreign).toMatchObject(edit);
+	expect(await mapEventsStore.undo(id)).toMatchObject({ ...edit, id: original.id });
+	const rows = () => ctx.db.select().from(mapEvents).orderBy(mapEvents.id);
+	const before = await rows(), screen = shown(0);
+	expect(screen.strokes).toHaveLength(covered ? 2 : 1);
+	// Both wrong IDs have identical content at exactly the right time.
+	for (const redoOf of [live.id, foreign.id]) {
+		await expect.soft(paint(request(id, { ...edit, redoOf }))).rejects.toMatchObject({ status: covered ? 409 : 400 });
+	}
+	await expect.soft(mapEventsStore.create(id, edit)).rejects.toThrow(covered ? /snapshot.*Timeline/i : /before the story starts/);
+	expect(await rows()).toEqual(before);
+	expect(get(mapEventsStore)).toMatchObject([{ ...edit, id: live.id }]);
+	expect(shown(0)).toEqual(screen);
+	await checkReload(id);
+	expect(await mapEventsStore.redo(id)).toMatchObject(edit);
+	expect(get(mapEventsStore)).toHaveLength(2);
+	expect(shown(0).strokes).toHaveLength(2);
+	await checkReload(id);
+});
+
+it('replays only edits captured in an inherited snapshot and rejects a stale redo after the next cut', async () => {
+	const id = await freshMap();
+	const { act0, act1 } = await seedActs(ctx.db, ctx.userId);
+	const [cause] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Event', name: 'Rain' }).returning();
+	async function cut(act: string) {
+		expect((await deleteAct(request(act))).status).toBe(204);
+		await mapAnchorsStore.load(id);
+		await mapEventsStore.load(id);
+	}
+	await open(id);
+	await mapEventsStore.create(id, { ...stroke(0.25), sourceEventId: cause.id });
+	await mapEventsStore.create(id, { ...grid, tPosition: 0.5 });
+	await mapEventsStore.create(id, stroke(0.5, 0.1));
+	const excluded = await mapEventsStore.undo(id);
+	await mapAnchorsStore.create(id, { tPosition: 0.5 });
+	await cut(act0);
+	expect(get(mapEventsStore.redoStack)).toEqual([]);
+	expect(get(mapAnchorsStore).at(-1)?.tPosition).toBe(-0.5);
+	await expect(paint(request(id, { ...stroke(-0.5, 0.1), redoOf: excluded?.id }))).rejects.toMatchObject({ status: 409 });
+	expect(await mapEventsStore.undo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
+	expect(await mapEventsStore.redo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
+	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
+	await checkReload(id);
+
+	const stale = await mapEventsStore.undo(id);
+	const earlier = await mapEventsStore.undo(id);
+	expect(earlier).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
+	// No snapshot at this date: the replay must still match the original cause.
+	await expect(paint(request(id, { ...stroke(-0.75), redoOf: earlier?.id }))).rejects.toMatchObject({ status: 400 });
+	expect(await mapEventsStore.redo(id)).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
+	expect(get(mapEventsStore.redoStack)).toMatchObject([{ id: stale?.id, tPosition: -0.5 }]);
+	await cut(act1);
+	expect(await mapEventsStore.redo(id)).toBeNull();
+	await expect(paint(request(id, { ...grid, tPosition: -0.5, redoOf: stale?.id }))).rejects.toMatchObject({ status: 400 });
+	expect(get(mapEventsStore)).toMatchObject([stroke(-1.75)]);
+	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
+	await checkReload(id);
+});
+
+async function freshMap() {
+	ctx = { db: ctx.db, userId: (await seedTestUser(ctx.db)).id };
+	return newMap();
+}
+
+it.each([0, 2])('accepts the ending at %i but refuses later paint, Redo and snapshots with a current order', async end => {
+	const id = await freshMap();
+	if (end) {
+		const { act0 } = await seedActs(ctx.db, ctx.userId);
+		expect((await deleteAct(request(act0))).status).toBe(204);
+	}
+	const { actOrder } = await (await events(request(id))).json();
+	const late = end + 0.697;
+	// Older clients can still save beyond the ending. Even a real Undo of that edit cannot authorize its date.
+	const old = await (await paint(request(id, stroke(late)))).json();
+	await open(id);
+	expect((await mapEventsStore.undo(id))?.id).toBe(old.id);
+	const before = await history(id);
+	const refused = { status: 409, body: { message: 'This moment is after the end of the story. Choose a moment on the Timeline and try again.' } };
+	await expect(paint(request(id, { ...stroke(late), actOrder }))).rejects.toMatchObject(refused);
+	await expect(paint(request(id, { ...stroke(late), actOrder, redoOf: old.id }))).rejects.toMatchObject(refused);
+	await expect(snapshot(request(id, { tPosition: late, actOrder }))).rejects.toMatchObject(refused);
+	expect(await history(id)).toEqual(before);
+	await mapEventsStore.create(id, stroke(end));
+	const saved = await mapAnchorsStore.create(id, { tPosition: end });
+	await expect(editSnapshot(mkEvent(ctx, { params: { id, anchorId: saved.id }, body: { actOrder, tPosition: late } }))).rejects.toMatchObject(refused);
+	await checkReload(id);
+	expect(shown(end).strokes).toHaveLength(1);
+});
+
+it.each(['first', 'insert', 'append', 'move', 'delete'])('refuses dated writes from before an act change: %s', async (action) => {
+	const id = await freshMap();
+	const acts = action === 'first' ? null : await seedActs(ctx.db, ctx.userId);
+	const anchor = await save(id, 0.5);
+	const { actOrder } = await (await events(request(id))).json();
+	expect(actOrder).toBeTypeOf('string');
+	expect((await (await anchors(request(id))).json()).actOrder).toBe(actOrder);
+	const change = action === 'delete' ? deleteAct(request(acts!.act0))
+		: action === 'move' ? moveAct(request(acts!.act1, { position: 0 }))
+		: createEntity(mkEvent(ctx, { body: { type: 'Act', name: action, position: action === 'append' ? 3 : 0 } }));
+	expect((await change).ok).toBe(true);
+	const before = await history(id);
+	const stale = { tPosition: 1.25, actOrder };
+	const refused = { status: 409, body: { message: expect.stringMatching(/acts changed.*reload/i) } };
+	await expect(paint(request(id, { ...stroke(1.25), actOrder }))).rejects.toMatchObject(refused);
+	await expect(snapshot(request(id, stale))).rejects.toMatchObject(refused);
+	await expect(editSnapshot(mkEvent(ctx, { params: { id, anchorId: anchor.id }, body: stale }))).rejects.toMatchObject(refused);
+	expect(await history(id)).toEqual(before);
+	// An older tab does not send the order.
+	expect((await paint(request(id, stroke(1.25)))).status).toBe(201);
+});
+
+it('round trips the server order through cycle prefetch even with tied position and creation time', async () => {
+	const id = await freshMap();
+	await ctx.db.insert(entities).values(['A', 'B', 'C'].map(name => ({ name, position: 1, type: 'Act' as const, storyId: ctx.userId })));
+	const staged = await mapEventsStore.prefetch(id);
+	mapEventsStore.applyPrefetched(id, staged);
+	await mapEventsStore.create(id, stroke(1.25));
+	await mapEventsStore.undo(id);
+	await mapEventsStore.redo(id);
+	expect((await history(id)).e).toMatchObject([stroke(1.25)]);
+	await createEntity(mkEvent(ctx, { body: { type: 'Act', name: 'First', position: 0 } }));
+	await expect(mapEventsStore.create(id, stroke(1.25))).rejects.toThrow(/acts changed/i);
+	mapEventsStore.applyPrefetched(id, await mapEventsStore.prefetch(id));
+	await mapEventsStore.create(id, stroke(1.25));
+	expect((await history(id)).e).toHaveLength(2);
+});
+
+it.each(['slow DELETE', 'slow Redo POST', 'snapshot', 'second tab'])('does not write the old date: %s', async (action) => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	await mapEventsStore.create(id, stroke(0.1));
+	await mapEventsStore.create(id, stroke(1.25));
+	await mapEventsStore.undo(id);
+	const cut = () => deleteAct(request(act0));
+	const statuses: number[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST') return dispatch(url, init);
+		if (action === 'slow Redo POST') expect((await cut()).status).toBe(204);
+		const response = await dispatch(url, init);
+		statuses.push(response.status);
+		return response;
+	});
+	if (action !== 'slow Redo POST') expect((await cut()).status).toBe(204);
+	const write = action === 'snapshot' ? mapAnchorsStore.create(id, { tPosition: 1.25 })
+		: action === 'second tab' ? mapEventsStore.create(id, stroke(1.25)) : mapEventsStore.redo(id);
+	await expect(write).rejects.toThrow(/acts changed.*reload/i);
+	expect(statuses).toEqual([409]);
+	await open(id);
+	expect((await history(id)).e).toMatchObject([stroke(-0.9)]);
+	expect(shown(0).strokes).toHaveLength(1);
+	expect((await history(id)).a.every(a => a.tPosition < 0)).toBe(true);
+});
+
+it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo removes it', async () => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	const commandId = crypto.randomUUID();
+	const cells = Array.from({ length: 300 }, (_, i) => ({ ...grass, x: i % 20, y: Math.floor(i / 20) }));
+	const chunks = [cells.slice(0, 256), cells.slice(256)].map((cells, i) => ({
+		tPosition: 1.25, commandId, kind: 'paint_cells' as const, payloadJsonb: { cells, command_complete: i === 1 }
+	}));
+	const statuses: number[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (init?.method === 'POST' && url.endsWith('/events')) {
+			statuses.push(response.status);
+			if (statuses.length === 1) expect((await deleteAct(request(act0))).status).toBe(204);
+		}
+		return response;
+	});
+	await expect(mapEventsStore.createCommand(id, chunks)).rejects.toThrow(/part of the stroke.*Undo/i);
+	expect(statuses).toEqual([201, 409]);
+	const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
+	expect(anchors.actOrder).toBe(events.actOrder);
+	mapAnchorsStore.applyPrefetched(id, anchors);
+	mapEventsStore.applyPrefetched(id, events);
+	expect(shown(0.25).cells).toHaveLength(256);
+	await checkReload(id, () => shown(0.25));
+	expect(shown(1.25).cells).toHaveLength(256);
+	expect((await history(id)).e).toMatchObject([{ commandId, tPosition: 0.25 }]);
+	await mapEventsStore.undo(id);
+	expect(shown(1.25).cells).toEqual([]);
+	await checkReload(id);
 });
