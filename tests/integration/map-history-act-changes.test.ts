@@ -71,7 +71,7 @@ describe('Map history across act changes', () => {
 		await db.insert(mapEvents).values(paint(0, 1));
 		const queries: string[] = [];
 		const logged = drizzle(db.$client, { schema, logger: { logQuery: q => queries.push(q) } });
-		const change = async (handler: typeof POST, id: string, body?: unknown) => {
+		const change = async (handler: typeof POST | typeof PATCH, id: string, body?: unknown) => {
 			queries.length = 0;
 			const event = mkEvent({ db: logged, userId: storyId }, { params: { id }, body });
 			const response = await handler(event);

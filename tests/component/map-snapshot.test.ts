@@ -17,13 +17,17 @@ import { windowStore } from '$lib/os/windows-store.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { fillStroke } from '../helpers/map-test-harness.js';
 
+const timeline = vi.hoisted(() => ({ change: (_ids: string[]) => {} }));
 vi.mock('$lib/stores/entities.js', async () => {
-	const { readable } = await import('svelte/store');
-	return { entities: readable([
+	const { writable, get } = await import('svelte/store');
+	const entities = writable([
 		{ type: 'Act', id: 'act', name: 'Crossing' },
 		{ type: 'Scene', parentId: 'act', name: 'Departure', position: 0 },
 		{ type: 'Scene', parentId: 'act', name: 'Landfall', position: 1 }
-	]) };
+	]);
+	const initial = get(entities);
+	timeline.change = ids => entities.set(ids.length ? ids.map((id, position) => ({ type: 'Act', id, name: id, position })) : initial);
+	return { entities };
 });
 
 vi.mock('$lib/features/map/PixiStage.svelte', () => ({ default: () => {} }));
@@ -198,6 +202,57 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 	expect(message).toContain("Couldn't save the snapshot for story time 2.25. Try again.");
 	expect(message).not.toContain(error.message);
 	expect(log).toHaveBeenCalledWith(expect.any(String), error);
+});
+
+it.each(['second edit', 'switch', 'close'])('drops a late history read after %s without waiting for another save', async (action) => {
+	const pending = Promise.withResolvers<void>();
+	const delayed = Promise.withResolvers<void>();
+	const started = vi.fn();
+	let actOrder = 'act';
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part] = url.split('/');
+		const data = maps[map as MapId];
+		const order = actOrder;
+		if (order === 'first,act' && part === 'events' && map === 'map-a') {
+			started();
+			await delayed.promise;
+		}
+		return Response.json(part ? { actOrder: order, rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: 'map-a' } } });
+	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	const saving = trackWrite(pending.promise);
+	try {
+		actOrder = 'first,act';
+		timeline.change(actOrder.split(','));
+		await vi.waitFor(() => expect(started).toHaveBeenCalled());
+		expect(view.container.querySelector('.map-loading-overlay')).toBeNull();
+		expect(mapEventsStore.actOrder).toBe('act');
+		if (action === 'second edit') {
+			actOrder = 'act,first';
+			timeline.change(actOrder.split(','));
+			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
+		} else if (action === 'switch') {
+			await view.rerender({ mapTarget: { id: 'map-b' } });
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+		} else view.unmount();
+		const current = get(mapEventsStore);
+		delayed.resolve();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(get(mapEventsStore)).toBe(current);
+		expect(mapEventsStore.actOrder).toBe(action === 'close' ? 'act' : actOrder);
+	} finally {
+		pending.resolve();
+		delayed.resolve();
+		await saving;
+		cleanup();
+		timeline.change([]);
+	}
 });
 
 it('closing a window cannot stall another map’s paint behind a geometry GET', async () => {

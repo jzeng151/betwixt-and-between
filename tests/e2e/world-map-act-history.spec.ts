@@ -55,9 +55,12 @@ for (const status of [409, 503]) {
 	test(`Entity detail: refused delete (${status}) keeps the picture and Redo`, async ({ page, request }) => {
 		const { maps, timeline, first, redo, events } = await openHistory(page, request, false, [0.1, 1.25], true);
 		await page.route(`**/api/entities/${first.id}*`, route => route.fulfill({ status, body: 'Delete refused' }));
-		await page.getByRole('button', { name: 'Delete act', exact: true }).click();
-		await page.getByRole('button', { name: 'Delete', exact: true }).click();
-		await expect(page.getByText('Delete refused', { exact: true })).toBeVisible();
+		const detail = page.getByRole('dialog', { name: 'First', exact: true });
+		await detail.getByRole('button', { name: 'Edit', exact: true }).click();
+		await detail.getByRole('button', { name: 'Delete act', exact: true }).click();
+		const refused = page.waitForResponse(r => r.request().method() === 'DELETE' && r.url().includes(first.id));
+		await detail.getByRole('button', { name: 'Delete', exact: true }).click();
+		expect((await refused).status()).toBe(status);
 		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
 		await expect(redo).toBeEnabled();
 		await expect(maps.getByRole('alert')).toHaveCount(0);
@@ -156,6 +159,7 @@ for (const action of ['delete', 'move', 'delete with two windows']) {
 			await expect(headers).toHaveCount(1);
 		}
 		const win = maps.last();
+		await expect(redo.first()).toBeDisabled();
 		for (const window of await maps.all()) await expect(window.locator('.map-loading-overlay')).toBeHidden();
 		expect.soft(reads).toEqual(expect.arrayContaining([`${path}/anchors`, `${path}/events`]));
 		const snap = await snapshot(page, win, path);
@@ -209,8 +213,8 @@ test('inserting an act drains a pending undo before reloading history', async ({
 		await first.locator('.insert-input').fill('Prologue');
 		await first.locator('.insert-input').press('Enter');
 		await expect(first).toContainText('Prologue');
-		await expect(map.locator('.map-loading-overlay')).toBeVisible();
-		await expect(redo).toBeDisabled();
+		await expect(map.locator('.map-loading-overlay')).toBeHidden();
+		await expect(redo).toBeEnabled();
 	} finally { release(); }
 	await expect(map.locator('.map-loading-overlay')).toBeHidden();
 	await expect(redo).toBeDisabled();
