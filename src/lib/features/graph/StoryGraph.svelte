@@ -1,7 +1,7 @@
 <script module lang="ts">
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
-  // All Story Graph windows write the same export. Coalesce in move order,
+  // All Story Graph windows share one layout. Coalesce in move order,
   // not the order the windows happen to flush when leaving.
   const pendingMoves = new Map<string, NodePosition>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;

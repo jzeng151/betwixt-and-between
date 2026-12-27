@@ -299,6 +299,10 @@
   let currentPositions = $state<Record<string, NodePosition>>({});
 
   const repairs = new Map<string, NodePosition>();
+  const confirmed = new Map<string, SavedCard>();
+  // Closing removes the window from the store before its last save runs.
+  let members = new Set<string>();
+  $effect(() => { if (win) members = displayEntityIds; });
   let layoutKey = $state('');
   let readFailed = $state(false);
   let winMapLoaded = $state(false);
@@ -339,6 +343,7 @@
     }
     if (rows.length) {
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
+      for (const row of rows) confirmed.set(row.entityId, row);
       initialPositions = restoreLayout(rows, repairs);
       currentPositions = { ...initialPositions };
       radialSeeded = true;
@@ -385,7 +390,7 @@
     const layout = retry === 'layout';
     const byId = new Map(changes.map(row => [row.entityId, row]));
     for (const [entityId, { x, y }] of repairs) {
-      if (!byId.has(entityId) && displayEntityIds.has(entityId)) byId.set(entityId, { entityId, x, y });
+      if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
     }
     if (!byId.size) return true;
     const batch = layout || byId.size > 1;
@@ -397,7 +402,10 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(batch ? rows : rows[0])
     }, `${layoutKey}:${retry}`, layout);
-    if (saved) for (const id of byId.keys()) repairs.delete(id);
+    if (saved) for (const row of rows) {
+      repairs.delete(row.entityId);
+      confirmed.set(row.entityId, row);
+    }
     return saved;
   }
 
@@ -471,10 +479,26 @@
         const rows = await readPositions();
         layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
         if (!rows) return;
+        // A move already saved in another window wins over this stale view.
+        const changed = new Set<string>();
+        const pins = new Set(pinnedSet);
+        for (const row of rows) {
+          const id = row.entityId;
+          const prior = confirmed.get(id);
+          if (row.x !== prior?.x || row.y !== prior?.y) {
+            changed.add(id);
+            repairs.delete(id);
+          }
+          if (lastMove.get(id) === atClick.get(id)) {
+            if (row.pinned) pins.add(id);
+            else pins.delete(id);
+          }
+        }
+        pinnedSet = pins;
         // A filter change doesn't change this Apply. Leaving the graph or
         // moving a card before the batch goes out takes it out of the layout.
         const candidates = visibleAtClick.filter(({ id }) =>
-          displayEntityIds.has(id) && lastMove.get(id) === atClick.get(id)
+          members.has(id) && !changed.has(id) && lastMove.get(id) === atClick.get(id)
         );
         // Over-estimate per-node rendered width: name @ ~9px/char +
         // 100px constant covers padding, gap, and the type-tag suffix.
@@ -500,9 +524,9 @@
         // Reset changes only the canvas. Reserve both positions for pins and
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
-        const fixed = rows.filter(r => displayEntityIds.has(r.entityId) && !movingIds.has(r.entityId))
+        const fixed = rows.filter(r => members.has(r.entityId) && !movingIds.has(r.entityId))
           .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
-        const occupied = displayEntities.flatMap(({ id }) => {
+        const occupied = [...members].flatMap(id => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
           return position ? [position] : [];
@@ -511,6 +535,7 @@
 
         const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })));
         if (!res) return;
+        for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.
         const updates: Record<string, NodePosition> = {};
         for (const { id, x, y } of [...fixed, ...newPositions]) {
