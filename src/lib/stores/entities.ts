@@ -204,7 +204,7 @@ function createEntityStore() {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(body)
 			}, { retryKey: options?.retryKey });
-			if (!res.ok) throw new Error(await res.text());
+			if (!res.ok) throw new Error(await res.text(), { cause: res.status });
 			const created: Entity = await res.json();
 			if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
 			siblings = installCreations([created], removed);
@@ -241,7 +241,7 @@ function createEntityStore() {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ entities: items })
 			});
-			if (!res.ok) throw new Error(await res.text());
+			if (!res.ok) throw new Error(await res.text(), { cause: res.status });
 			const created: Entity[] = await res.json();
 			if (created.some((entity) => entity.type === 'Note')) notesStore.invalidateEntries();
 			siblings = installCreations(created, removed);

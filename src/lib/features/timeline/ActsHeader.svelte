@@ -8,19 +8,21 @@
 -->
 
 <script lang="ts">
-	import { storyFetch } from '$lib/story-fetch.js';
+	import { changeOrder, changingOrder, guardTimeline, orderWarning, unchecked, writeOrder } from './range-edits.js';
 
 	import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
-	import { trackWrite } from '$lib/stores/pending-writes.js';
-	import { onMount, onDestroy, tick } from 'svelte';
-	import { entities } from '$lib/stores/entities.js';
+	import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+	import { watchResizeInterruption } from './resize-interruption.js';
+	import { onMount, tick } from 'svelte';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
-	import { refreshTimelineStores } from '$lib/features/timeline/loaders.js';
-	import { createAutoDismiss } from '$lib/features/timeline/auto-dismiss.js';
-	import type { Entity } from '$lib/stores/entities.js';
+	import { refreshTimelineStores, showSavedChange } from '$lib/features/timeline/loaders.js';
+	import { entities, type Entity } from '$lib/stores/entities.js';
+
+	const busy = $derived(changingOrder.size > 0);
 
 	interface Props {
 		acts: Entity[];
+		loadRanges?: () => Promise<void>;
 		scenesByActId: Map<string, Entity[]>;
 		/** Currently selected entity id (Act or Scene). Used to render the
 		 *  amber top-border on the selected act column header. (D2/2B-i) */
@@ -44,6 +46,7 @@
 	}
 	let {
 		acts,
+		loadRanges = intervalsStore.load,
 		scenesByActId,
 		selectedEntityId = null,
 		weights,
@@ -55,13 +58,39 @@
 		onWeightCommit
 	}: Props = $props();
 
+	let needsRefresh = $state(false);
+	let refreshing = $state(false);
+
+	async function refreshAfterSave() {
+		refreshing = true;
+		try {
+			await refreshTimelineStores(loadRanges);
+			needsRefresh = false;
+		} catch {
+			needsRefresh = true;
+		} finally {
+			refreshing = false;
+		}
+	}
+
 	// ── Break into scenes state ───────────────────────────────────────────────
 	let expandingActId: string | null = $state(null);
 	let sceneNamesInput = $state('');
 	let savingScenes = $state(false);
 	let sceneError: string | null = $state(null);
 
+	// A dropped reply is not proof that the batch rolled back. No client IDs
+	// identify these rows, so show what exists instead of guessing by name.
+	let uncertainBatch = $state(false);
+	const cannotBreak = $derived(busy || (uncertainBatch && expandingActId !== null));
+	const found = $derived(scenesByActId.get(expandingActId ?? '') ?? []);
+	const checkScenesOnly = $derived(uncertainBatch && (unchecked.has('order') || found.length > 0));
+	const sceneCheck = $derived(!uncertainBatch || unchecked.has('order') ? '' : found.length
+		? `This act now contains: ${found.map(scene => scene.name).join(', ')}. Compare the list with your draft before closing it.`
+		: 'No scenes found yet. The save may still be in progress. Check the names before trying again.');
+
 	function openSceneForm(actId: string) {
+		uncertainBatch = false;
 		expandingActId = actId;
 		sceneNamesInput = '';
 		sceneError = null;
@@ -73,8 +102,12 @@
 		sceneError = null;
 	}
 
-	async function saveScenes() {
-		if (!expandingActId) return;
+	$effect(() => {
+		if (expandingActId && !acts.some((act) => act.id === expandingActId)) cancelSceneForm();
+	});
+
+	const saveScenes = guardTimeline('order', async () => {
+		if (!expandingActId || savingScenes) return;
 		const actId = expandingActId;
 		const names = sceneNamesInput
 			.split('\n')
@@ -88,29 +121,25 @@
 		savingScenes = true;
 		sceneError = null;
 		try {
-			// Create scenes sequentially so positions are stable.
-			for (let i = 0; i < names.length; i++) {
-				await storyFetch('/api/entities', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ type: 'Scene', name: names[i], parentId: actId, position: i })
-				}).then(async (res) => {
-					if (!res.ok) throw new Error(await res.text());
-				});
+			if (uncertainBatch) {
+				const checking = checkScenesOnly;
+				await refreshTimelineStores(loadRanges);
+				await tick();
+				if (checking || checkScenesOnly) return;
 			}
-			// Scene insert changes scene count m → server's recomputeIntervalsForAct
-			// rewrites every interval anchored to scenes in this act, so the intervals
-			// store needs to refresh too. The other 4 mutation sites in this file use
-			// refreshTimelineStores() for the same reason.
-			await refreshTimelineStores();
-			expandingActId = null;
-			sceneNamesInput = '';
-		} catch (err) {
-			sceneError = (err as Error).message;
+			await writeOrder(entities.createEntities(names.map((name, position) => ({
+				type: 'Scene', name, parentId: actId, position
+			}))));
+		} catch (error) {
+			uncertainBatch = error instanceof Error && !error.cause;
+			sceneError = uncertainBatch ? orderWarning : 'Could not save the scenes. Check the names and try again.';
+			return;
 		} finally {
 			savingScenes = false;
 		}
-	}
+		cancelSceneForm();
+		await refreshAfterSave();
+	});
 
 	// ── Act-delete state ──────────────────────────────────────────────────────
 	let deletingActId: string | null = $state(null);
@@ -121,23 +150,34 @@
 	// Reparent target — '__delete__' = cascade-delete scenes; otherwise an actId.
 	let reparentTarget: string = $state('__delete__');
 
-	const deletingSceneCount = $derived(
-		deletingActId ? scenesByActId.get(deletingActId)?.length ?? 0 : 0
-	);
+	// The confirmation covers only the scenes shown when this prompt opened.
+	let expectedSceneIds = $state<string[]>([]);
+	const deletingSceneCount = $derived(expectedSceneIds.length);
+	let stalePrompt = $state(false);
+	let reviewingChanges = $state(false);
+	$effect(() => {
+		if (!reviewingChanges) return;
+		// A double-click must not confirm a new set of scenes.
+		const timer = setTimeout(() => { reviewingChanges = false; }, 1000);
+		return () => clearTimeout(timer);
+	});
+
 	// Other root acts the user could move scenes into.
 	const reparentCandidates = $derived(
 		deletingActId ? acts.filter((a) => a.id !== deletingActId) : []
 	);
 
-	function openDeleteConfirm(act: Entity) {
+	function openDeleteConfirm(act: Entity, refreshed = false) {
+		reviewingChanges = refreshed;
+		stalePrompt = false;
+		expectedSceneIds = (scenesByActId.get(act.id) ?? []).map((scene) => scene.id);
 		deletingAct = act;
 		deletingActId = act.id;
 		deleteError = null;
 		// Default: if scenes exist and there are other acts, prefer the next
 		// sibling as the reparent target. Otherwise default to delete.
-		const sceneCount = scenesByActId.get(act.id)?.length ?? 0;
 		const others = acts.filter((a) => a.id !== act.id);
-		if (sceneCount > 0 && others.length > 0) {
+		if (deletingSceneCount > 0 && others.length > 0) {
 			const idx = acts.findIndex((a) => a.id === act.id);
 			reparentTarget = (acts[idx + 1] ?? acts[idx - 1] ?? others[0]).id;
 		} else {
@@ -148,33 +188,108 @@
 		).length;
 	}
 
+	function clearDeleteFailure(id: string) {
+		failedWrites.update(errors => errors.filter(error => error.retryKey !== `delete-act:${id}`));
+	}
+
 	function cancelDelete() {
+		if (deletingActId) clearDeleteFailure(deletingActId);
 		deletingActId = null;
 		deletingAct = null;
 		deleteError = null;
 	}
 
-	async function confirmDelete() {
+	async function refreshDeletePrompt() {
 		if (!deletingActId) return;
+		const id = deletingActId;
+		const message = deleteError;
 		deletingInProgress = true;
-		deleteError = null;
 		try {
-			const url =
-				deletingSceneCount > 0 && reparentTarget !== '__delete__'
-					? `/api/entities/${deletingActId}?moveScenesTo=${reparentTarget}`
-					: `/api/entities/${deletingActId}`;
-			const res = await storyFetch(url, { method: 'DELETE' });
-			if (!res.ok) throw new Error(await res.text());
-			// Reload both stores; interval CASCADE happens server-side.
-			await refreshTimelineStores();
-			deletingActId = null;
-			deletingAct = null;
-		} catch (err) {
-			deleteError = (err as Error).message;
+			await refreshTimelineStores(loadRanges);
+			await tick();
+			const current = acts.find((act) => act.id === id);
+			if (!current) {
+				cancelDelete();
+				return;
+			}
+			openDeleteConfirm(current, true);
+			deleteError = message;
+		} catch {
+			stalePrompt = true;
 		} finally {
 			deletingInProgress = false;
 		}
 	}
+
+	// Read the focused item's old index before Svelte removes its DOM node.
+	let header: HTMLDivElement;
+	$effect.pre(() => {
+		const currentActs = acts;
+		const currentScenes = scenesByActId;
+		const focused = document.activeElement;
+		if (!header || !focused) return;
+		const scene = focused.closest<HTMLElement>('.scene-cell');
+		if (scene && scene.closest('.scenes-row') === header.nextElementSibling) {
+			const group = scene.parentElement!;
+			const actId = group.dataset.actId!;
+			if ([...currentScenes.values()].some((list) => list.some((row) => row.id === scene.dataset.entityId))) return;
+			const index = [...group.children].indexOf(scene);
+			void tick().then(() => {
+				if (!header || document.activeElement !== document.body) return;
+				const cells = group.querySelectorAll<HTMLElement>('.scene-cell');
+				const parent = [...header.querySelectorAll<HTMLElement>('.act-col-header')]
+					.find((column) => column.dataset.entityId === actId);
+				(cells[index] ?? cells[cells.length - 1] ?? parent?.querySelector<HTMLButtonElement>('.act-name') ?? addControl())?.focus();
+			});
+			return;
+		}
+		const column = focused.closest<HTMLElement>('.act-col-header');
+		if (column && header.contains(column) && !currentActs.some((row) => row.id === column.dataset.entityId)) {
+			void focusAct([...header.children].indexOf(column));
+		}
+	});
+
+	function addControl() {
+		return header?.closest('.timeline')?.querySelector<HTMLButtonElement>('.act-add-btn');
+	}
+
+	async function focusAct(index: number) {
+		await tick();
+		if (!header || document.activeElement !== document.body) return;
+		const names = header.querySelectorAll<HTMLButtonElement>('.act-name');
+		(names[index] ?? names[names.length - 1] ?? addControl())?.focus();
+	}
+
+	const confirmDelete = guardTimeline('order', async (event: MouseEvent) => {
+		if (!deletingActId || deletingInProgress || stalePrompt || reviewingChanges) return;
+		const id = deletingActId;
+		const restoreFocus = document.activeElement === event.currentTarget || document.activeElement === document.body;
+		const index = acts.findIndex((act) => act.id === id);
+		const moveScenesTo = deletingSceneCount > 0 && reparentTarget !== '__delete__' ? reparentTarget : null;
+		const query = new URLSearchParams({ expectedSceneIds: expectedSceneIds.join(',') });
+		if (moveScenesTo) query.set('moveScenesTo', moveScenesTo);
+		deletingInProgress = true;
+		deleteError = null;
+		try {
+			await changeOrder('DELETE', `/${id}?${query}`, undefined, `delete-act:${id}`);
+		} catch (error) {
+			if (error instanceof Error && error.cause === 409) {
+				deleteError = error.message || 'Nothing was deleted. Review the act and try again.';
+				clearDeleteFailure(id);
+				await refreshDeletePrompt();
+			} else if (error instanceof Error && !error.cause) {
+				reorderError = orderWarning;
+				deletingActId = null;
+			} else deleteError = 'Could not delete the act. Check the timeline and try again.';
+			return;
+		} finally {
+			deletingInProgress = false;
+		}
+		cancelDelete();
+		showSavedChange({ kind: 'delete', id, moveScenesTo });
+		if (restoreFocus) void focusAct(index);
+		await refreshAfterSave();
+	});
 
 	// ── Insert-between state ──────────────────────────────────────────────────
 	// `insertingAtIdx` is the position the new Act will get. Server-side
@@ -184,38 +299,47 @@
 	let savingInsert = $state(false);
 	let insertError: string | null = $state(null);
 
-	function openInsertAt(idx: number) {
+	let uncertainInsert = $state<{ name: string; ids: string[] } | null>(null);
+	$effect(() => {
+		if (insertingAtIdx == null || insertError || (savingInsert && !unchecked.has('order'))) return;
+		const row = acts[insertingAtIdx];
+		if (row && uncertainInsert && row.name === uncertainInsert.name && insertName.trim() === row.name &&
+			!uncertainInsert.ids.includes(row.id)) {
+			void focusAct(insertingAtIdx);
+			cancelInsert();
+		}
+	});
+	function openInsertAt(idx: number | null) {
+		uncertainInsert = null;
 		insertingAtIdx = idx;
 		insertName = '';
 		insertError = null;
 	}
-	function cancelInsert() {
-		insertingAtIdx = null;
-		insertName = '';
-		insertError = null;
-	}
-	async function commitInsert() {
+	function cancelInsert() { openInsertAt(null); }
+	const commitInsert = guardTimeline('order', async () => {
 		if (insertingAtIdx == null) return;
 		const name = insertName.trim();
 		if (!name || savingInsert) return;
 		savingInsert = true;
 		insertError = null;
+		const position = insertingAtIdx;
+		uncertainInsert = { name, ids: acts.map(act => act.id) };
+		reorderError = null;
 		try {
-			const res = await storyFetch('/api/entities', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ type: 'Act', name, position: insertingAtIdx })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			insertingAtIdx = null;
-			insertName = '';
-		} catch (err) {
-			insertError = (err as Error).message;
+			const created = await writeOrder(entities.createEntity('Act', name, { position }));
+			if (!$entities.some(row => row.id === created.id)) return;
+			showSavedChange({ kind: 'act', id: created.id, position });
+			cancelInsert();
+			void focusAct(position);
+		} catch (error) {
+			if (error instanceof Error && !error.cause) reorderError = orderWarning;
+			else insertError = 'Could not confirm the insert. Check the act list before trying again.';
+			return;
 		} finally {
 			savingInsert = false;
 		}
-	}
+		await refreshAfterSave();
+	});
 	function handleInsertKey(e: KeyboardEvent) {
 		if (e.key === 'Enter') commitInsert();
 		if (e.key === 'Escape') cancelInsert();
@@ -227,14 +351,8 @@
 
 	let dragActId: string | null = $state(null);
 	let actDropTarget: { idx: number; actId: string; side: 'left' | 'right' } | null = $state(null);
-	let keyboardActOrder: string[] | null = $state(null);
-	let keyboardActPending = 0;
-	let keyboardActTail: Promise<void> = Promise.resolve();
+	let previewOrder: string[] | null = $state(null);
 	let reorderError: string | null = $state(null);
-	const reorderErrorToast = createAutoDismiss((msg) => {
-		reorderError = msg;
-	});
-	onDestroy(() => reorderErrorToast.cancel());
 
 	function actDragStart(e: DragEvent, actId: string) {
 		if (!e.dataTransfer) return;
@@ -255,47 +373,42 @@
 		const side: 'left' | 'right' = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
 		actDropTarget = { idx, actId: acts[idx].id, side };
 	}
-	async function moveAct(actId: string, targetPos: number) {
-		const movedFromIdx = acts.findIndex((act) => act.id === actId);
-		if (movedFromIdx < 0) return;
-		try {
-			const res = await storyFetch(`/api/entities/${actId}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ position: targetPos })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
-			throw err;
+	const saveMove = guardTimeline('order', async (id: string, move: { position: number; parentId?: string }) => {
+		reorderError = null;
+		const kind = move.parentId === undefined ? 'act' : 'scene';
+		if (kind === 'act') {
+			previewOrder = acts.map(act => act.id);
+			previewOrder.splice(move.position, 0, ...previewOrder.splice(previewOrder.indexOf(id), 1));
 		}
-	}
+		try {
+			await changeOrder('PATCH', `/${id}`, move);
+		} catch (err) {
+			const detail = err instanceof Error && err.cause === 409 ? err.message.trim() : '';
+			if (err instanceof Error && !err.cause) {
+				reorderError = err.message;
+			} else if (detail.includes('world-map variants')) {
+				reorderError = 'This move would make two maps of the same location overlap in time. Try a different order.';
+			} else if (detail.includes('duplicate temporal bounds')) {
+				reorderError = 'This move would create duplicate time ranges. Try a different order.';
+			} else {
+				reorderError = detail || `Could not move the ${kind}. Check the order and try again.`;
+			}
+			return;
+		} finally {
+			previewOrder = null;
+		}
+		showSavedChange(move.parentId === undefined
+			? { kind: 'act', id, position: move.position }
+			: { kind: 'scene', id, parentId: move.parentId, position: move.position });
+		await refreshAfterSave();
+	});
+
 	function moveActWithKeyboard(e: KeyboardEvent, actId: string) {
 		if (e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
 		e.preventDefault();
-		const initializedOrder = keyboardActOrder === null;
-		const order = keyboardActOrder ??= acts.map((act) => act.id);
-		const from = order.indexOf(actId);
-		if (from < 0) {
-			if (initializedOrder) keyboardActOrder = null;
-			return;
-		}
-		const target = Math.max(0, Math.min(acts.length - 1, from + (e.key === 'ArrowLeft' ? -1 : 1)));
-		if (target === from) {
-			if (initializedOrder) keyboardActOrder = null;
-			return;
-		}
-		order.splice(target, 0, order.splice(from, 1)[0]);
-		keyboardActPending++;
-		const request = keyboardActTail.then(() => moveAct(actId, target));
-		keyboardActTail = request;
-		void request.catch(() => {}).finally(() => {
-			if (--keyboardActPending === 0) {
-				keyboardActOrder = null;
-				keyboardActTail = Promise.resolve();
-			}
-		});
+		const from = acts.findIndex(act => act.id === actId);
+		const position = from + (e.key === 'ArrowLeft' ? -1 : 1);
+		if (from >= 0 && acts[position]) void saveMove(actId, { position });
 	}
 	async function actDrop(e: DragEvent, idx: number) {
 		if (!e.dataTransfer?.types.some((t) => t.toLowerCase() === ACT_MIME)) return;
@@ -305,36 +418,18 @@
 		actDropTarget = null;
 		dragActId = null;
 		if (!movedId) return;
-		const order = keyboardActOrder ??= acts.map((act) => act.id);
-		const movedFromIdx = order.indexOf(movedId);
-		if (movedFromIdx < 0) return;
-		// Convert (idx, side) into a target position. When moving rightward,
-		// removal of the moved item from the front shifts indices by one.
-		const targetIdx = order.indexOf(target.actId);
-		if (targetIdx < 0) return;
-		let targetPos = target.side === 'left' ? targetIdx : targetIdx + 1;
-		if (movedFromIdx < targetPos) targetPos -= 1;
-		if (targetPos === movedFromIdx) {
-			if (keyboardActPending === 0) keyboardActOrder = null;
-			return;
-		}
-		order.splice(targetPos, 0, order.splice(movedFromIdx, 1)[0]);
-		keyboardActPending++;
-		const request = keyboardActTail.then(() => moveAct(movedId, targetPos));
-		keyboardActTail = request;
-		await request.catch(() => {});
-		if (--keyboardActPending === 0) {
-			keyboardActOrder = null;
-			keyboardActTail = Promise.resolve();
-		}
+		const order = acts.map(act => act.id);
+		const from = order.indexOf(movedId);
+		const to = order.indexOf(target.actId);
+		if (from < 0 || to < 0) return;
+		let position = target.side === 'left' ? to : to + 1;
+		if (from < position) position--;
+		if (position !== from) await saveMove(movedId, { position });
 	}
 
 	// ── Scene drag-reorder + cross-act move ──────────────────────────────────
 	let dragSceneId: string | null = $state(null);
 	let sceneDropTarget: { actId: string; idx: number; beforeSceneId: string | null } | null = $state(null);
-	let keyboardSceneOrder: Map<string, string[]> | null = $state(null);
-	let keyboardScenePending = 0;
-	let keyboardSceneTail: Promise<void> = Promise.resolve();
 
 	function sceneDragStart(e: DragEvent, sceneId: string) {
 		if (!e.dataTransfer) return;
@@ -364,25 +459,14 @@
 			document.activeElement.dataset.entityId === sceneId
 			? document.activeElement
 			: null;
-		try {
-			const res = await storyFetch(`/api/entities/${sceneId}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ parentId: targetActId, position: targetPos })
-			});
-			if (!res.ok) throw new Error(await res.text());
-			await refreshTimelineStores();
-			if (focusOwner) {
-				await tick();
-				if (document.activeElement === document.body || document.activeElement === focusOwner) {
-					[...document.querySelectorAll<HTMLElement>('.scene-cell')]
-						.find((element) => element.dataset.entityId === sceneId)
-						?.focus();
-				}
+		await saveMove(sceneId, { parentId: targetActId, position: targetPos });
+		if (focusOwner) {
+			await tick();
+			if (header?.nextElementSibling && (document.activeElement === document.body || document.activeElement === focusOwner)) {
+				[...header.nextElementSibling.querySelectorAll<HTMLElement>('.scene-cell')]
+					.find((element) => element.dataset.entityId === sceneId)
+					?.focus();
 			}
-		} catch (err) {
-			reorderErrorToast.show((err as Error).message);
-			throw err;
 		}
 	}
 	function onSceneKeydown(e: KeyboardEvent, scene: Entity) {
@@ -393,55 +477,18 @@
 		}
 		if (!e.altKey || e.ctrlKey || e.metaKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
 		e.preventDefault();
-		const initializedOrder = keyboardSceneOrder === null;
-		const order = keyboardSceneOrder ??= new Map(
-			acts.map((act) => [act.id, (scenesByActId.get(act.id) ?? []).map((item) => item.id)])
-		);
-		const currentActIdx = acts.findIndex((act) => order.get(act.id)?.includes(scene.id));
-		const source = order.get(acts[currentActIdx]?.id) ?? [];
-		const currentSceneIdx = source.indexOf(scene.id);
-		if (currentActIdx < 0 || currentSceneIdx < 0) {
-			if (initializedOrder) keyboardSceneOrder = null;
-			return;
-		}
-		let targetActIdx = currentActIdx;
-		let targetSceneIdx = currentSceneIdx;
+		if (busy) return;
+		const current = acts.findIndex(act => act.id === scene.parentId);
+		const siblings = scenesByActId.get(scene.parentId ?? '') ?? [];
+		const index = siblings.findIndex(row => row.id === scene.id);
+		if (current < 0 || index < 0) return;
 		if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-			targetSceneIdx = Math.max(0, Math.min(source.length - 1, currentSceneIdx + (e.key === 'ArrowLeft' ? -1 : 1)));
+			const position = index + (e.key === 'ArrowLeft' ? -1 : 1);
+			if (siblings[position]) void moveScene(scene.id, acts[current].id, position, true);
 		} else {
-			targetActIdx = currentActIdx + (e.key === 'ArrowUp' ? -1 : 1);
-			const targetAct = acts[targetActIdx];
-			if (!targetAct) {
-				if (initializedOrder) keyboardSceneOrder = null;
-				return;
-			}
-			targetSceneIdx = Math.min(currentSceneIdx, order.get(targetAct.id)?.length ?? 0);
+			const target = acts[current + (e.key === 'ArrowUp' ? -1 : 1)];
+			if (target) void moveScene(scene.id, target.id, Math.min(index, scenesByActId.get(target.id)?.length ?? 0), true);
 		}
-		if (targetActIdx === currentActIdx && targetSceneIdx === currentSceneIdx) {
-			if (initializedOrder) keyboardSceneOrder = null;
-			return;
-		}
-		source.splice(currentSceneIdx, 1);
-		const targetActId = acts[targetActIdx].id;
-		(order.get(targetActId) ?? source).splice(targetSceneIdx, 0, scene.id);
-		keyboardSceneOrder = new Map(order);
-		keyboardScenePending++;
-		const request = keyboardSceneTail.then(() => moveScene(scene.id, targetActId, targetSceneIdx, true));
-		keyboardSceneTail = request;
-		void request.catch(() => {}).finally(() => {
-			if (--keyboardScenePending === 0) {
-				keyboardSceneOrder = null;
-				keyboardSceneTail = Promise.resolve();
-			}
-		});
-	}
-	function scenePositionLabel(scene: Entity): string {
-		const order = keyboardSceneOrder;
-		const actIdx = acts.findIndex((act) => (order?.get(act.id) ?? scenesByActId.get(act.id) ?? []).some((item) =>
-			typeof item === 'string' ? item === scene.id : item.id === scene.id
-		));
-		const siblings = order?.get(acts[actIdx]?.id) ?? (scenesByActId.get(acts[actIdx]?.id) ?? []).map((item) => item.id);
-		return `${acts[actIdx]?.name ?? 'Unknown act'}, scene ${siblings.indexOf(scene.id) + 1} of ${siblings.length}`;
 	}
 	async function sceneActDrop(e: DragEvent, actId: string) {
 		if (!e.dataTransfer?.types.some((t) => t.toLowerCase() === SCENE_MIME)) return;
@@ -451,38 +498,13 @@
 		sceneDropTarget = null;
 		dragSceneId = null;
 		if (!movedId) return;
-		const order = keyboardSceneOrder ??= new Map(
-			acts.map((act) => [act.id, (scenesByActId.get(act.id) ?? []).map((item) => item.id)])
-		);
-		const sourceEntry = [...order].find(([, ids]) => ids.includes(movedId));
-		if (!sourceEntry) return;
-		const [sourceActId, source] = sourceEntry;
-		const targetOrder = order.get(target.actId) ?? [];
-		let targetPos = target.beforeSceneId == null
-			? targetOrder.length
-			: targetOrder.indexOf(target.beforeSceneId);
-		if (targetPos < 0) targetPos = targetOrder.length;
-		if (sourceActId === target.actId) {
-			// Same-act reorder: account for the moved scene being removed
-			// from its current position before reinsertion.
-			const fromIdx = source.indexOf(movedId);
-			if (fromIdx >= 0 && fromIdx < targetPos) targetPos -= 1;
-			if (targetPos === fromIdx) {
-				if (keyboardScenePending === 0) keyboardSceneOrder = null;
-				return;
-			}
-		}
-		source.splice(source.indexOf(movedId), 1);
-		(order.get(target.actId) ?? source).splice(targetPos, 0, movedId);
-		keyboardSceneOrder = new Map(order);
-		keyboardScenePending++;
-		const request = keyboardSceneTail.then(() => moveScene(movedId, target.actId, targetPos));
-		keyboardSceneTail = request;
-		await request.catch(() => {});
-		if (--keyboardScenePending === 0) {
-			keyboardSceneOrder = null;
-			keyboardSceneTail = Promise.resolve();
-		}
+		if (![...scenesByActId.values()].some(rows => rows.some(row => row.id === movedId))) return;
+		const siblings = scenesByActId.get(target.actId) ?? [];
+		const from = siblings.findIndex(row => row.id === movedId);
+		let position = siblings.findIndex(row => row.id === target.beforeSceneId);
+		if (position < 0) position = siblings.length;
+		if (from >= 0 && from < position) position--;
+		if (position !== from) await moveScene(movedId, target.actId, position);
 	}
 
 	// ── Act-width resize ─────────────────────────────────────────────────────
@@ -490,22 +512,29 @@
 	   flex weight from the right neighbor to this act (or vice versa).
 	   Total weight is preserved so other acts don't reflow. */
 	let widthDrag: {
+		pointerId: number;
+		handle: HTMLElement;
+		stopWatching: () => void;
 		idx: number;
 		startX: number;
 		startWeights: number[];
 	} | null = $state(null);
 
 	function startWidthDrag(e: PointerEvent, idx: number) {
-		if (!weights || idx >= weights.length - 1) return;
+		if (widthDrag || !weights || idx >= weights.length - 1) return;
 		flushKeyboardWeightCommit();
 		e.preventDefault();
 		e.stopPropagation();
+		const handle = e.currentTarget as HTMLElement;
+		handle.setPointerCapture(e.pointerId);
 		widthDrag = {
+			pointerId: e.pointerId,
+			handle,
+			stopWatching: watchResizeInterruption(() => cancelWidthDrag()),
 			idx,
 			startX: e.clientX,
 			startWeights: [...weights]
 		};
-		(e.target as HTMLElement).setPointerCapture(e.pointerId);
 	}
 
 	/* Pixel floor that matches the CSS min-width on .act-col-header and
@@ -516,7 +545,7 @@
 	const MIN_ACT_PX = 60;
 
 	function moveWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights || trackWidthPx === 0) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights || trackWidthPx === 0) return;
 		const dx = e.clientX - widthDrag.startX;
 		const totalWeight = widthDrag.startWeights.reduce((a, b) => a + b, 0);
 		// One pixel of drag = totalWeight / trackWidthPx in weight units.
@@ -534,8 +563,26 @@
 		});
 	}
 
+	function clearWidthDrag() {
+		if (!widthDrag) return;
+		const { handle, pointerId, stopWatching } = widthDrag;
+		widthDrag = null;
+		stopWatching();
+		if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+	}
+
+	function cancelWidthDrag(e?: PointerEvent) {
+		if (!widthDrag || (e && e.pointerId !== widthDrag.pointerId)) return;
+		const { idx, startWeights } = widthDrag;
+		clearWidthDrag();
+		onWeightPreview?.({
+			[acts[idx].id]: startWeights[idx],
+			[acts[idx + 1].id]: startWeights[idx + 1]
+		});
+	}
+
 	function endWidthDrag(e: PointerEvent) {
-		if (!widthDrag || !weights) return;
+		if (!widthDrag || e.pointerId !== widthDrag.pointerId || !weights) return;
 		const i = widthDrag.idx;
 		const updates: Record<string, number> = {};
 		if (Math.abs(weights[i] - widthDrag.startWeights[i]) > 1e-6) {
@@ -544,8 +591,7 @@
 		if (Math.abs(weights[i + 1] - widthDrag.startWeights[i + 1]) > 1e-6) {
 			updates[acts[i + 1].id] = weights[i + 1];
 		}
-		widthDrag = null;
-		(e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+		clearWidthDrag();
 		if (Object.keys(updates).length > 0) {
 			commitWeights(updates);
 		}
@@ -592,13 +638,28 @@
 		} };
 		registerDirtyField(handle);
 		return () => {
+			clearWidthDrag();
 			unregisterDirtyField(handle);
 			flushKeyboardWeightCommit();
 		};
 	});
 </script>
 
-<div class="acts-header">
+{#if needsRefresh}
+	<div class="reorder-error">
+		<div role="alert">Your change was saved, but the timeline did not refresh.</div>
+		<button type="button" onclick={refreshAfterSave} disabled={refreshing}>Refresh timeline</button>
+	</div>
+{/if}
+
+{#if reorderError && !unchecked.has('order')}
+	<div class="reorder-error">
+		<div role="alert">{reorderError}</div>
+		<button type="button" onclick={() => reorderError = null}>Dismiss</button>
+	</div>
+{/if}
+
+<div class="acts-header" bind:this={header}>
 	{#each acts as act, actIdx (act.id)}
 		{@const sceneCount = scenesByActId.get(act.id)?.length ?? 0}
 		{@const totalWeight = weights?.reduce((sum, weight) => sum + weight, 0) ?? 0}
@@ -628,7 +689,7 @@
 			onclick={(e) => {
 				/* Don't hijack clicks on inner buttons, inputs, textareas, the drag grip, or width-resize handle. */
 				const t = e.target as HTMLElement;
-				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle')) return;
+				if (t.closest('button, input, textarea, .act-grip, .insert-overlay, .width-handle, .delete-confirm')) return;
 				onSelectAct?.(act.id);
 			}}
 		>
@@ -648,6 +709,8 @@
 						onpointerdown={(e) => startWidthDrag(e, actIdx)}
 						onpointermove={moveWidthDrag}
 						onpointerup={endWidthDrag}
+						onpointercancel={cancelWidthDrag}
+						onlostpointercapture={cancelWidthDrag}
 						onkeydown={(e) => resizeActWithKeyboard(e, actIdx)}
 					></div>
 			{/if}
@@ -662,17 +725,19 @@
 						bind:value={insertName}
 						onkeydown={handleInsertKey}
 						onblur={() => { if (!savingInsert && !insertName.trim()) cancelInsert(); }}
-						disabled={savingInsert}
+						aria-disabled={busy} disabled={savingInsert}
 						autofocus
 						aria-label="Insert act before {act.name}"
 					/>
-					{#if insertError}<div class="insert-error">{insertError}</div>{/if}
+					{#if insertError}<div class="insert-error" role="alert">{insertError}</div>{/if}
 				{:else}
 					<button
 						class="insert-btn"
+						aria-disabled={busy}
+						disabled={busy}
 						aria-label="Insert act before {act.name}"
 						title="Insert act before {act.name}"
-						onclick={(e) => { e.stopPropagation(); openInsertAt(actIdx); }}
+						onclick={(e) => { e.stopPropagation(); if (!busy) openInsertAt(actIdx); }}
 					>+</button>
 				{/if}
 			</div>
@@ -688,9 +753,10 @@
 						aria-orientation="horizontal"
 						aria-valuemin={1}
 						aria-valuemax={acts.length}
-						aria-valuenow={(keyboardActOrder?.indexOf(act.id) ?? actIdx) + 1}
+						aria-valuenow={(previewOrder?.indexOf(act.id) ?? actIdx) + 1}
+						aria-disabled={busy}
 						title="Drag or use arrow keys to reorder"
-						draggable="true"
+						draggable={!busy}
 						ondragstart={(e) => actDragStart(e, act.id)}
 						ondragend={actDragEnd}
 						onkeydown={(e) => moveActWithKeyboard(e, act.id)}
@@ -700,7 +766,9 @@
 						class="act-delete-btn"
 						aria-label="Delete {act.name}"
 						title="Delete act"
-						onclick={() => openDeleteConfirm(act)}
+						aria-disabled={busy || deletingInProgress}
+						disabled={busy || deletingInProgress}
+						onclick={() => { if (!busy) openDeleteConfirm(act); }}
 					>×</button>
 				</div>
 
@@ -708,8 +776,11 @@
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
 						Delete <strong>{deletingAct.name}</strong>?
+						{#if deletingSceneCount && !reparentCandidates.length}
+							Its {deletingSceneCount} scene{deletingSceneCount === 1 ? '' : 's'} will be deleted too.
+						{/if}
 						{#if deleteCount > 0}
-							This removes {deleteCount} interval{deleteCount === 1 ? '' : 's'}.
+							{deleteCount} time {deleteCount === 1 ? 'range is' : 'ranges are'} affected.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}
@@ -745,11 +816,15 @@
 						<button
 							class="btn-danger"
 							onclick={confirmDelete}
-							disabled={deletingInProgress}
+							aria-disabled={busy || deletingInProgress || stalePrompt || reviewingChanges}
+							disabled={busy || deletingInProgress || stalePrompt || reviewingChanges}
 						>{deletingInProgress ? '…' : 'Delete'}</button>
 						<button class="btn-cancel" onclick={cancelDelete} disabled={deletingInProgress}>Cancel</button>
 					</div>
-					{#if deleteError}<div class="scene-error">{deleteError}</div>{/if}
+					{#if deleteError}<div class="scene-error" role="alert">{deleteError}</div>{/if}
+					{#if stalePrompt}
+						<button onclick={refreshDeletePrompt} disabled={deletingInProgress}>Refresh prompt</button>
+					{/if}
 				</div>
 			{:else if expandingActId === act.id}
 				<div class="scene-form">
@@ -760,10 +835,10 @@
 						rows="3"
 						disabled={savingScenes}
 					></textarea>
-					{#if sceneError}<div class="scene-error">{sceneError}</div>{/if}
+					{#if (sceneError || sceneCheck) && !unchecked.has('order')}<div class="scene-error" role="alert">{sceneError ?? ''} {sceneCheck}</div>{/if}
 					<div class="scene-form-btns">
-						<button class="btn-save" onclick={saveScenes} disabled={savingScenes}>
-							{savingScenes ? 'Saving…' : 'Save scenes'}
+						<button class="btn-save" onclick={saveScenes} aria-disabled={busy} disabled={busy}>
+							{savingScenes ? 'Working…' : checkScenesOnly ? 'Check scenes' : 'Save scenes'}
 						</button>
 						<button class="btn-cancel" onclick={cancelSceneForm} disabled={savingScenes}>Cancel</button>
 					</div>
@@ -773,7 +848,7 @@
 					{#if sceneCount > 0}
 						{sceneCount} scene{sceneCount === 1 ? '' : 's'}
 					{:else}
-						<button class="break-btn" onclick={() => openSceneForm(act.id)}>
+						<button class="break-btn" aria-disabled={cannotBreak} disabled={cannotBreak} onclick={() => { if (!cannotBreak) openSceneForm(act.id); }}>
 							Break into scenes
 						</button>
 					{/if}
@@ -810,12 +885,13 @@
 							class="scene-cell"
 							role="button"
 							tabindex="0"
-							aria-label="Select {scene.name}. {scenePositionLabel(scene)}. Alt plus left and right reorders; Alt plus up and down moves between acts."
+							aria-disabled={busy}
+							aria-label="Select {scene.name}. {act.name}, scene {k + 1} of {scenesByActId.get(act.id)!.length}. Alt plus left and right reorders; Alt plus up and down moves between acts."
 							data-entity-id={scene.id}
 							class:scene-cell--selected={selectedEntityId === scene.id}
 							class:scene-cell--dragging={dragSceneId === scene.id}
 							title={scene.name}
-							draggable="true"
+							draggable={!busy}
 							ondragstart={(e) => sceneDragStart(e, scene.id)}
 							ondragend={sceneDragEnd}
 							onclick={() => onSelectScene?.(scene.id)}
@@ -828,10 +904,6 @@
 			</div>
 		{/each}
 	</div>
-{/if}
-
-{#if reorderError}
-	<div class="reorder-error" role="alert">{reorderError}</div>
 {/if}
 
 <style>
@@ -1284,17 +1356,26 @@
 	}
 
 	.reorder-error {
-		position: fixed;
-		bottom: 16px;
-		left: 50%;
-		transform: translateX(-50%);
-		background: #ef4444;
-		color: #fff;
-		font-size: 12px;
-		padding: 6px 12px;
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
+		justify-content: space-between;
+		flex: none;
+		max-height: 35%;
+		overflow: auto;
+		overflow-wrap: anywhere;
+		background: var(--color-danger-solid);
+		color: var(--color-on-danger);
+		font-size: 13px;
+		padding: 8px 12px;
+	}
+	.reorder-error button {
+		flex: none;
+		cursor: pointer;
+		color: inherit;
+		background: transparent;
+		border: 1px solid currentColor;
 		border-radius: 4px;
-		z-index: 100;
-		pointer-events: none;
 	}
 
 	.scene-name { display: none; }

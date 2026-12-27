@@ -82,9 +82,10 @@ describe('presenceLabel', () => {
 });
 
 describe('colorFor', () => {
-	it('returns EVENT_COLOR for Event entities (custom color ignored)', () => {
+	it('uses a valid event color and falls back to grey otherwise', () => {
 		expect(colorFor({ type: 'Event', data: {} }, 0)).toBe(EVENT_COLOR);
-		expect(colorFor({ type: 'Event', data: { color: '#ff0000' } }, 0)).toBe(EVENT_COLOR);
+		expect(colorFor({ type: 'Event', data: { color: 'red' } }, 0)).toBe(EVENT_COLOR);
+		expect(colorFor({ type: 'Event', data: { color: '#ff0000' } }, 0)).toBe('#ff0000');
 	});
 	it('returns custom hex color for Character with valid data.color', () => {
 		expect(colorFor({ type: 'Character', data: { color: '#abcdef' } }, 5)).toBe('#abcdef');

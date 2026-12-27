@@ -3,12 +3,14 @@ import { worldMaps } from '$lib/server/db/schema.js';
 import { squareGridCounts } from '$lib/features/map/grid-dims.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { uploadImage } from '$lib/server/image-upload.js';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 
 	// Verify map exists AND belongs to user.
 	const [map] = await db
