@@ -273,9 +273,13 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			if (prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
 			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
-		cancel() { if (drafts.get(key)?.owner === owner) cancel(); },
-		discardForUndo() {
+		// Standalone fields have no session; an entry's Escape only cancels its own input.
+		cancel() { if (!onSaved || drafts.get(key)?.owner === owner) cancel(); },
+		discardForUndo(recover: Array<() => void>) {
 			const draft = drafts.get(key);
+			if (draft && draft.state.kind !== 'saving') recover.push(() => {
+				if (!drafts.has(key)) setDraft(key, draft);
+			});
 			if (draft?.state.kind === 'failed') onSaved?.({ text: field ? draft.state.sent : draft.state.sent.trim(), prior: draft.base, emptyPrior: draft.state.emptyPrior, unconfirmedBase: draft.base });
 			cancel();
 		},
@@ -353,30 +357,39 @@ export function entityForm(entities: EntityStore, id: string) {
 
 	const restoreKey = `entity:${id}:restore`;
 	let changed = false;
+	// A shared note belongs to its writer until this editor types or retries.
+	function discardable(f: ReturnType<typeof entityField>) {
+		const d = f.draft;
+		if (!d || f.owned) return d;
+		return row()?.type !== 'Note' && (d.owner.released ?? inherited.has(d.edit)) ? d : undefined;
+	}
 	async function restore() {
+		if (!row()) return; // Leave missing drafts available to copy in Wiki.
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
-		const pending: Promise<void>[] = [];
-		// A shared note belongs to its writer until this editor types or retries.
-		const entry = row();
-		if (!entry) return; // Leave missing drafts available to copy in Wiki.
-		const inherit = entry.type !== 'Note';
+		const pending: Promise<void>[] = [], recover: Array<() => void> = [];
 		for (const f of fields.values()) {
-			if (!f.draft || !(f.owned || (inherit && (f.draft.owner.released ?? inherited.has(f.draft.edit))))) continue;
-			const { state, edit } = f.draft;
+			const draft = discardable(f);
+			if (!draft) continue;
+			const { state, edit } = draft;
 			changed ||= state.kind === 'conflict';
-			f.discardForUndo();
+			f.discardForUndo(recover);
 			if (state.kind !== 'saving') continue;
 			cancelling.add(edit);
 			pending.push(state.done.catch(() => {}).then(() => {
 				cancelling.delete(edit);
-				if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(); }
+				if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(recover); }
 			}));
 		}
 		if (pending.length) await Promise.all(pending);
 		const undo = new Map(written);
 		if (undo.size && 'refreshAfterMutation' in entities) await entities.refreshAfterMutation();
 		const latest = row();
-		if (!latest) { written.clear(); return; }
+		if (!latest) {
+			// The read just revealed a deletion. Keep unsaved text in Wiki, not on the missing row.
+			for (const restoreDraft of recover) restoreDraft();
+			written.clear();
+			return;
+		}
 		const data = { ...latest.data };
 		let name: string | undefined;
 		const expected: Record<string, string> = {};
@@ -424,7 +437,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		if (!row()) return false;
 		const body = fields.get('body');
 		const receipt = written.get('body');
-		const state = body?.owned ? body.draft?.state : undefined;
+		const state = body && discardable(body)?.state;
 		return state?.kind === 'saving' || state?.kind === 'failed' ||
 			(receipt && receipt.text !== receipt.prior && (receipt.unconfirmedBase !== undefined || receipt.text === stored('body')));
 	}
