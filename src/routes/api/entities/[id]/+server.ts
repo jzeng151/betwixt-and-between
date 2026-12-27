@@ -58,7 +58,8 @@ export const PATCH: RequestHandler = async (event) => {
 	// Validate scalar inputs before touching anything: a non-string name used
 	// to reach name.trim() (TypeError → 500), and a float/NaN position reaches
 	// an integer column + the sibling-bump math.
-	if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
+	const blankTitle = name === '' && body.expected !== undefined;
+	if (!blankTitle && name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
 		error(400, 'name must be a non-empty string');
 	}
 	validateFields(body);
@@ -119,6 +120,8 @@ export const PATCH: RequestHandler = async (event) => {
 		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId));
 		const [entity] = await tx.select().from(entities).where(where);
 		if (!entity) error(404, 'Entity not found');
+		// Only a compared edit can put back a blank title from Notes.
+		if (blankTitle && (entity.type !== 'Note' || entity.data.isFolder)) error(400, 'name must be a non-empty string');
 
 		const updates: Record<string, unknown> = {};
 		if (name !== undefined) updates.name = name.trim();

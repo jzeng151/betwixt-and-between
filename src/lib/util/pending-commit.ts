@@ -394,8 +394,8 @@ export function entityForm(entities: EntityStore, id: string) {
 			expected[key] = text;
 		}
 		const keys = Object.keys(expected);
-		if (keys.length || name) {
-			const title = name && undo.get('');
+		if (keys.length || name !== undefined) {
+			const title = name !== undefined && undo.get('');
 			await entities.updateEntity(id, { name, data: keys.length ? data : undefined }, undefined, keys,
 				{ name: title ? title.text : undefined, data: keys.length ? expected : undefined });
 			if (title) field().restored(title.text, title.prior);
