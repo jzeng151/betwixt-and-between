@@ -243,7 +243,7 @@ it('closing a window cannot stall another map’s paint behind a geometry GET', 
 	}
 });
 
-it.each(['story write', 'brush command between chunks'])('refuses a pending %s', async (kind) => {
+it.each(['story write', 'brush command between chunks'])('only a pending map command blocks snapshots: %s', async (kind) => {
 	const chunk = Promise.withResolvers<void>();
 	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
 	vi.stubGlobal('fetch', async () => ({ ok: true, json: () => chunk.promise.then(() => maps['map-b'].events[0]) }));
@@ -253,6 +253,10 @@ it.each(['story write', 'brush command between chunks'])('refuses a pending %s',
 	await snapshot();
 	chunk.resolve();
 	await task;
+	if (kind === 'story write') {
+		expect(save).toHaveBeenCalledOnce();
+		return;
+	}
 	expect(save).not.toHaveBeenCalled();
 	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
 });

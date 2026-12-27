@@ -68,6 +68,7 @@
 	let strokeId: string | null = null;
 	let gestureMapId: string | null = null;
 	let gestureTPosition = 0;
+	let gestureOrder: string | undefined;
 	let gestureGridType: WorldMap['gridType'] = 'square';
 	let gestureGridCellsX = 0;
 	let gestureGridCellsY = 0;
@@ -200,7 +201,7 @@
 						command_complete: i === chunks.length - 1
 					},
 					commandId: localStrokeId
-				})));
+				})), gestureOrder);
 				onStrokeComplete?.(mapId, totalCells, tPosition);
 			} catch (err) {
 				// A permanent commit failure (400 after the grid changed,
@@ -233,6 +234,7 @@
 			painting = true;
 			gestureMapId = activeMap!.id;
 			gestureTPosition = get(playhead) ?? 0;
+			gestureOrder = mapEventsStore.actOrder;
 			gestureGridType = activeMap!.gridType;
 			gestureGridCellsX = activeMap!.gridCellsX;
 			gestureGridCellsY = activeMap!.gridCellsY;

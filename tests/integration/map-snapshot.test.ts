@@ -18,7 +18,8 @@ import { POST as draw } from '../../src/routes/api/maps/[id]/regions/+server.js'
 import { PATCH as edit, DELETE as remove } from '../../src/routes/api/maps/[id]/regions/[rid]/+server.js';
 import { fillStroke, mkEvent, type TestCtx } from '../helpers/map-test-harness.js';
 import { createTestDb, seedActs, seedTestUser } from '../helpers/test-db.js';
-import { DELETE as deleteAct } from '../../src/routes/api/entities/[id]/+server.js';
+import { DELETE as deleteAct, PATCH as moveAct } from '../../src/routes/api/entities/[id]/+server.js';
+import { PATCH as editSnapshot } from '../../src/routes/api/maps/[id]/anchors/[anchorId]/+server.js';
 
 let ctx: TestCtx;
 beforeAll(async () => {
@@ -576,5 +577,104 @@ it('replays only edits captured in an inherited snapshot and rejects a stale red
 	await expect(paint(request(id, { ...grid, tPosition: -0.5, redoOf: stale?.id }))).rejects.toMatchObject({ status: 400 });
 	expect(get(mapEventsStore)).toMatchObject([stroke(-1.75)]);
 	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
+	await checkReload(id);
+});
+
+async function freshMap() {
+	ctx = { db: ctx.db, userId: (await seedTestUser(ctx.db)).id };
+	return newMap();
+}
+
+it.each(['first', 'insert', 'append', 'move', 'delete'])('refuses dated writes from before an act change: %s', async (action) => {
+	const id = await freshMap();
+	const acts = action === 'first' ? null : await seedActs(ctx.db, ctx.userId);
+	const anchor = await save(id, 0.5);
+	const { actOrder } = await (await events(request(id))).json();
+	expect(actOrder).toBeTypeOf('string');
+	expect((await (await anchors(request(id))).json()).actOrder).toBe(actOrder);
+	const change = action === 'delete' ? deleteAct(request(acts!.act0))
+		: action === 'move' ? moveAct(request(acts!.act1, { position: 0 }))
+		: createEntity(mkEvent(ctx, { body: { type: 'Act', name: action, position: action === 'append' ? 3 : 0 } }));
+	expect((await change).ok).toBe(true);
+	const before = await history(id);
+	const stale = { tPosition: 1.25, actOrder };
+	const refused = { status: 409, body: { message: expect.stringMatching(/acts changed.*reload/i) } };
+	await expect(paint(request(id, { ...stroke(1.25), actOrder }))).rejects.toMatchObject(refused);
+	await expect(snapshot(request(id, stale))).rejects.toMatchObject(refused);
+	await expect(editSnapshot(mkEvent(ctx, { params: { id, anchorId: anchor.id }, body: stale }))).rejects.toMatchObject(refused);
+	expect(await history(id)).toEqual(before);
+	// An older tab does not send the order.
+	expect((await paint(request(id, stroke(1.25)))).status).toBe(201);
+});
+
+it('round trips the server order through cycle prefetch even with tied position and creation time', async () => {
+	const id = await freshMap();
+	await ctx.db.insert(entities).values(['A', 'B', 'C'].map(name => ({ name, position: 1, type: 'Act' as const, storyId: ctx.userId })));
+	const staged = await mapEventsStore.prefetch(id);
+	mapEventsStore.applyPrefetched(id, staged);
+	await mapEventsStore.create(id, stroke(1.25));
+	await mapEventsStore.undo(id);
+	await mapEventsStore.redo(id);
+	expect((await history(id)).e).toMatchObject([stroke(1.25)]);
+	await createEntity(mkEvent(ctx, { body: { type: 'Act', name: 'First', position: 0 } }));
+	await expect(mapEventsStore.create(id, stroke(1.25))).rejects.toThrow(/acts changed/i);
+	mapEventsStore.applyPrefetched(id, await mapEventsStore.prefetch(id));
+	await mapEventsStore.create(id, stroke(1.25));
+	expect((await history(id)).e).toHaveLength(2);
+});
+
+it.each(['slow DELETE', 'slow Redo POST', 'snapshot', 'second tab'])('does not write the old date: %s', async (action) => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	await mapEventsStore.create(id, stroke(0.1));
+	await mapEventsStore.create(id, stroke(1.25));
+	await mapEventsStore.undo(id);
+	const cut = () => deleteAct(request(act0));
+	const statuses: number[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST') return dispatch(url, init);
+		if (action === 'slow Redo POST') expect((await cut()).status).toBe(204);
+		const response = await dispatch(url, init);
+		statuses.push(response.status);
+		return response;
+	});
+	if (action !== 'slow Redo POST') expect((await cut()).status).toBe(204);
+	const write = action === 'snapshot' ? mapAnchorsStore.create(id, { tPosition: 1.25 })
+		: action === 'second tab' ? mapEventsStore.create(id, stroke(1.25)) : mapEventsStore.redo(id);
+	await expect(write).rejects.toThrow(/acts changed.*reload/i);
+	expect(statuses).toEqual([409]);
+	await open(id);
+	expect((await history(id)).e).toMatchObject([stroke(-0.9)]);
+	expect(shown(0).strokes).toHaveLength(1);
+	expect((await history(id)).a.every(a => a.tPosition < 0)).toBe(true);
+});
+
+it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo removes it', async () => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	const commandId = crypto.randomUUID();
+	const cells = Array.from({ length: 300 }, (_, i) => ({ ...grass, x: i % 20, y: Math.floor(i / 20) }));
+	const chunks = [cells.slice(0, 256), cells.slice(256)].map((cells, i) => ({
+		tPosition: 1.25, commandId, kind: 'paint_cells' as const, payloadJsonb: { cells, command_complete: i === 1 }
+	}));
+	const statuses: number[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (init?.method === 'POST' && url.endsWith('/events')) {
+			statuses.push(response.status);
+			if (statuses.length === 1) expect((await deleteAct(request(act0))).status).toBe(204);
+		}
+		return response;
+	});
+	await expect(mapEventsStore.createCommand(id, chunks)).rejects.toThrow(/part of the stroke.*Undo/i);
+	expect(statuses).toEqual([201, 409]);
+	await open(id);
+	expect(shown(0.25).cells).toHaveLength(256);
+	expect(shown(1.25).cells).toHaveLength(256);
+	expect((await history(id)).e).toMatchObject([{ commandId, tPosition: 0.25 }]);
+	await mapEventsStore.undo(id);
+	expect(shown(1.25).cells).toEqual([]);
 	await checkReload(id);
 });

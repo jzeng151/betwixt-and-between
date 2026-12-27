@@ -26,6 +26,8 @@ import {
 import { assertSourceEventIdIsEvent } from './intervals/polymorphic-fk.js';
 import { assertMapId } from './world-maps.js';
 import type { Db } from './intervals.js';
+import { orderedActIds } from './intervals/recompute.js';
+
 import {
 	ANCHOR_MAX_STROKES,
 	ANCHOR_MAX_TOTAL_POINTS,
@@ -51,6 +53,20 @@ import {
 	type StoredStroke,
 	type TransferRegionPayload
 } from '$lib/features/map/projection.js';
+
+// Both reads must see the same timeline, including on an empty page.
+export function mapHistoryPage<T>(db: Db, storyId: string, read: (tx: Db) => Promise<T>) {
+	return db.transaction(async tx => ({
+		...await read(tx), actOrder: (await orderedActIds(tx, storyId)).join(',')
+	}), { isolationLevel: 'repeatable read' });
+}
+
+// Check after locking the map: an act edit may have committed while we waited.
+async function checkActOrder(tx: Db, storyId: string, order?: string) {
+	if (order !== undefined && order !== (await orderedActIds(tx, storyId)).join(',')) {
+		error(409, 'The acts changed since this map was loaded. Reload the page before editing again.');
+	}
+}
 
 // Re-export the shared event-payload type so callers that only depend on the
 // server module don't have to reach across into projection.ts.
@@ -515,6 +531,7 @@ async function validateAnchorStateOwnership(
 // ── Anchor CRUD ─────────────────────────────────────────────────────────────
 
 export type AnchorInput = {
+	actOrder?: string;
 	tPosition: number;
 	stateJsonb?: AnchorState;
 };
@@ -627,6 +644,7 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		await checkActOrder(tx, storyId, input.actOrder);
 		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
 		if (!supplied) {
 			// Geometry and links are current even when the prior snapshot only recorded owners.
@@ -734,6 +752,7 @@ export async function updateMapAnchor(
 	try {
 		row = await db.transaction(async (tx) => {
 			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
+			await checkActOrder(tx, storyId, patch.actOrder);
 			// Allow an inherited snapshot to be saved in place, not backdated.
 			if (patch.tPosition !== undefined && patch.tPosition < 0 && patch.tPosition !== oldT) {
 				error(400, 'tPosition must be a finite number >= 0');
@@ -792,6 +811,7 @@ export async function deleteMapAnchor(
 // ── Event CRUD ──────────────────────────────────────────────────────────────
 
 export type EventInput = {
+	actOrder?: string;
 	tPosition: number;
 	kind: EventKind;
 	payloadJsonb: unknown;
@@ -1239,6 +1259,8 @@ export async function createMapEvent(
 		// upstream already restricts to user-owned maps, so this is only a
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+
+		await checkActOrder(tx, storyId, input.actOrder);
 
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;

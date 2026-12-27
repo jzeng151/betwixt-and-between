@@ -39,7 +39,7 @@
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';
 	import { entities, type Entity } from '$lib/stores/entities.js';
-	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
+
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { pointInPolygon } from './point-in-polygon.js';
 	import type { MapRegion, ProvenanceResult } from './types.js';
@@ -267,23 +267,23 @@
 		const acts = getActs($entities);
 		const moment = snapshotMoment(tPosition, acts);
 		const snapshotMapId = mapId;
+		const actOrder = mapEventsStore.actOrder;
 		const nextStep = acts.length
 			? 'Choose a different moment on the Timeline to save another.'
 			: 'Add an act to choose a different moment.';
 		const conflict = `A snapshot already exists for ${moment}. ${nextStep}`;
 		snapshotPending = true;
 		try {
-			// Both queues start on the next microtask when idle. A prior failed
-			// write is settled; a brush command between POSTs is still busy.
+			// A brush command between POSTs is still busy. Unrelated saves don't block the map.
 			let brushIdle = false;
 			void mapEventsStore.enqueue(async () => { brushIdle = true; });
-			const pending = await Promise.race([flushPendingWrites(), true]).catch(() => false);
+			await Promise.resolve();
 			if (destroyed || mapId !== snapshotMapId) return;
-			if (pending || !brushIdle || dataLoading) {
+			if (!brushIdle || dataLoading) {
 				actionError = 'Still saving your changes. Try again in a moment.';
 				return;
 			}
-			const saved = await mapAnchorsStore.create(snapshotMapId, { tPosition });
+			const saved = await mapAnchorsStore.create(snapshotMapId, { tPosition, actOrder });
 			if (destroyed || mapId !== snapshotMapId) return;
 			const savedRegions = saved.stateJsonb.regions ?? [];
 			const count = savedRegions.length;
@@ -296,6 +296,8 @@
 			// Another tab may have saved at this moment since the map loaded.
 			if (err instanceof Error && err.message.includes('An anchor already exists at this t_position')) {
 				actionError = conflict;
+			} else if (err instanceof Error && err.message.includes('The acts changed')) {
+				actionError = err.message;
 			} else {
 				console.error('Failed to save map snapshot:', err);
 				actionError = `Couldn't save the snapshot for ${moment}. Try again.`;
