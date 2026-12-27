@@ -38,34 +38,32 @@ export const PUT: RequestHandler = async (event) => {
 	const { entityId, x, y, width, height, pinned } = body as Record<string, unknown>;
 
 	if (!isUuid(entityId)) error(400, 'entityId must be a uuid');
-	if (typeof x !== 'number' || typeof y !== 'number') error(400, 'x and y must be numbers');
-
-	// Verify entity belongs to user.
-	const [entity] = await db
-		.select({ id: entities.id })
-		.from(entities)
+	const [entity] = await db.select({ id: entities.id }).from(entities)
 		.where(and(eq(entities.id, entityId as string), eq(entities.storyId, storyId)));
 	if (!entity) error(400, 'Entity not found');
 
-	const row = {
-		windowId,
-		storyId,
-		entityId: entityId as string,
-		x: Math.trunc(x),
-		y: Math.trunc(y),
+	const pin = { pinned: coercePinned(pinned) };
+	if (pinned !== undefined && x === undefined && y === undefined) {
+		const [saved] = await db.update(windowCanvasState).set(pin).where(and(
+			eq(windowCanvasState.storyId, storyId), eq(windowCanvasState.windowId, windowId),
+			eq(windowCanvasState.entityId, entity.id)
+		)).returning();
+		if (!saved) error(404, 'Card position not found');
+		return json(saved);
+	}
+	if (typeof x !== 'number' || typeof y !== 'number') error(400, 'x and y must be numbers');
+	const position = {
+		x: Math.trunc(x), y: Math.trunc(y),
 		width: typeof width === 'number' ? Math.trunc(width) : 160,
-		height: typeof height === 'number' ? Math.trunc(height) : 80,
-		pinned: coercePinned(pinned)
+		height: typeof height === 'number' ? Math.trunc(height) : 80
 	};
-
-	const [upserted] = await db
-		.insert(windowCanvasState)
-		.values(row)
+	const [upserted] = await db.insert(windowCanvasState)
+		.values({ windowId, storyId, entityId: entity.id, ...position, ...pin })
 		.onConflictDoUpdate({
 			target: [windowCanvasState.windowId, windowCanvasState.entityId],
-			set: { x: row.x, y: row.y, width: row.width, height: row.height, pinned: pinned === undefined ? undefined : row.pinned }
-		})
-		.returning();
+			// A first pin can race a move that already created the row.
+			set: pinned === undefined ? position : body.initial === true ? pin : { ...position, ...pin }
+		}).returning();
 
 	return json(upserted);
 };

@@ -283,24 +283,12 @@
     return [...edges.filter((e) => e.ghostMode), ...edges.filter((e) => !e.ghostMode)];
   });
 
-  // Reference to the canvas for out-of-band position updates (reseed) +
-  // refit calls after layout-by-type mutates positions. Set via bind:this.
   let canvas: GraphCanvas | undefined = $state();
-
-  // ── Position seed (per-window first, per-entity fallback) ─────────────────
   let initialPositions = $state<Record<string, NodePosition>>({});
-  // Pinned set: ids whose pinned column is 1 in this window's
-  // window_canvas_state. Drives both the pin/unpin menu state and C5
-  // layout-by-type (pinned nodes stay put).
   let pinnedSet = $state<Set<string>>(new Set());
-  // Live mirror of current node positions. The canvas owns nodePos
-  // internally, but C5 needs to read centroid-of-pinned to compute the
-  // shift step. Mirrors via onNodePositionChange + the initial seed.
-  let currentPositions = $state<Record<string, NodePosition>>({});
-
   const repairs = new Map<string, NodePosition>();
-  const confirmed = new Map<string, SavedCard & { applied?: boolean }>();
-  const unsaved = new Map<string, SavedCard>();
+  const confirmed = new Map<string, SavedCard>();
+  let sending = new Set<string>();
   // Closing removes the window from the store before its last save runs.
   let members = new Set<string>();
   $effect(() => { if (win) members = displayEntityIds; });
@@ -339,7 +327,6 @@
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
       for (const row of rows) confirmed.set(row.entityId, row);
       initialPositions = restoreLayout(rows, repairs, displaySet);
-      currentPositions = { ...initialPositions };
       radialSeeded = true;
     }
     winMapLoaded = true;
@@ -347,11 +334,8 @@
 
   // Seed new graphs once, with the focal cards at the centre instead of on a grid.
   $effect(() => {
-    if (radialSeeded || !winMapLoaded) return;
-    if (displayEntityIds.size === 0) return;
-    const positions = radialLayout(focalSetIds, [...displayEntityIds]);
-    initialPositions = positions;
-    currentPositions = { ...positions };
+    if (radialSeeded || !winMapLoaded || !displayEntityIds.size) return;
+    initialPositions = radialLayout(focalSetIds, [...displayEntityIds]);
     radialSeeded = true;
   });
 
@@ -372,9 +356,15 @@
     };
   });
 
+  function write(body: object, layout = false) {
+    const batch = Array.isArray(body);
+    return positionRequest(`/api/canvas-positions/window/${layoutKey}${batch ? '/batch' : ''}`, {
+      method: batch ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }, `${layoutKey}:`, layout);
+  }
+
   async function saveCards(changes: SavedCard[], kind: 'move' | 'pin' | 'layout') {
     const layout = kind === 'layout';
-    if (kind === 'move') unsaved.set(changes[0].entityId, changes[0]);
     const byId = new Map(changes.map(row => [row.entityId, row]));
     const extras = kind === 'move' && repairs.size
       ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas) : repairs;
@@ -386,32 +376,30 @@
     const rows = [...byId.values()].map(({ x, y, ...row }) => ({
       ...row, x: Math.round(x), y: Math.round(y), width: NODE_W, height: NODE_H
     }));
-    const saved = await positionRequest(`/api/canvas-positions/window/${layoutKey}${batch ? '/batch' : ''}`, {
-      method: batch ? 'POST' : 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(batch ? rows : rows[0])
-    }, `${layoutKey}:`, layout);
+    const saved = await write(batch ? rows : rows[0], layout);
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
-      unsaved.delete(row.entityId);
-      confirmed.set(row.entityId, { ...row, applied: layout });
+      confirmed.set(row.entityId, row);
     }
     return saved;
   }
 
-  const lastMove = new Map<string, NodePosition>();
+  const lastMove = new Map<string, { move?: { p: NodePosition; failed: boolean }; pin?: symbol }>();
   function onNodePositionChange(id: string, p: NodePosition) {
     flushOtherMoves(flushMoves);
     rememberPartners([id], trades, repairs, confirmed, canvas);
-    lastMove.set(id, p);
+    const move = { p, failed: false };
+    lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
+    sending.delete(id);
     if (repairs.has(id)) repairs.set(id, p);
-    // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
-    currentPositions = { ...currentPositions, [id]: p };
+    initialPositions[id] = p;
     const existing = saveTimers.get(id);
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }], 'move'));
+      return queuePositions(layoutKey, async () => {
+        move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }], 'move').catch(() => null);
+      });
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
@@ -426,32 +414,45 @@
     }
     showPin(newPinned);
     flushMoves();
-    const p = { ...(canvas?.getPosition(id) ?? currentPositions[id]) };
-    const before = confirmed.get(id);
+    const p = canvas?.getPosition(id) ?? initialPositions[id];
+    const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
     rememberPartners([id], trades, repairs, confirmed, canvas);
-    lastMove.set(id, p);
+    const press = { pin: Symbol(), move: lastMove.get(id)?.move };
+    lastMove.set(id, press);
     void queuePositions(layoutKey, async () => {
       try {
-        const rows = await readPositions(layoutKey);
-        layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
-        if (!rows) throw new Error(layoutReadError);
-        if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
-        const fresh = rows.find(row => row.entityId === id);
-        const local = confirmed.get(id);
-        // A pin during our own Apply keeps the place clicked, never a Reset or another window's old place.
-        const duringApply = local?.applied && before !== local && before?.x === p.x && before?.y === p.y
-          && local.x === fresh?.x && local.y === fresh?.y;
-        const { x, y } = unsaved.get(id) ?? repairs.get(id) ?? (duringApply ? p : fresh ?? p);
-        const res = await saveCards([{ entityId: id, x, y, pinned: newPinned ? 1 : 0 }], 'pin');
-        if (!res) throw new Error('Pin change timed out');
-        if (lastMove.get(id) === p) {
-          currentPositions[id] = { ...p, x, y };
-          canvas?.reseed({ [id]: currentPositions[id] }, { fit: false });
+        if (repairs.has(id)) {
+          const rows = await readPositions(layoutKey);
+          layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
+          if (!rows) throw new Error(layoutReadError);
+          checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
+        }
+        const key = `${layoutKey}:${id}`;
+        const retry = press.move?.failed && (timeoutWarning(key) || get(failedWrites).some(f => f.fields?.includes(key)));
+        const point = retry ? press.move!.p : before ?? repairs.get(id);
+        const pin = { entityId: id, pinned: Number(newPinned) };
+        if (point) {
+          const kind = repairs.has(id) ? 'pin' : 'move';
+          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], kind)) throw new Error('Pin change timed out');
+        } else {
+          const row = await write(confirmed.has(id) ? pin : {
+            ...pin, initial: true, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
+          });
+          if (!row) throw new Error('Pin change timed out');
+          confirmed.set(id, row);
+        }
+        if (lastMove.get(id) === press) {
+          const { x, y } = confirmed.get(id)!;
+          initialPositions[id] = { ...p, x, y };
+          canvas?.reseed({ [id]: initialPositions[id] }, { fit: x !== p.x || y !== p.y });
         }
       } catch (err) {
-        showPin(!newPinned);
+        if (lastMove.get(id)?.pin === press.pin) showPin(!newPinned);
         console.warn('FocusedGraph: pin toggle failed, rolling back', err);
+        return;
       }
+      // A pin-only PUT cannot carry corrections for other cards.
+      if (repairs.size) await saveCards([], 'move');
     });
   }
 
@@ -507,7 +508,7 @@
         }));
         // Ignore stale positions from earlier views when centering on the pins.
         const layoutIds = new Set(layoutNodes.map((e) => e.id));
-        const positionsForCentroid = Object.entries(currentPositions)
+        const positionsForCentroid = Object.entries(initialPositions)
           .filter(([id]) => layoutIds.has(slot(id)))
           .map(([id, p]) => ({ id: slot(id), x: p.x, y: p.y }));
 
@@ -532,6 +533,7 @@
         });
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
+        sending = movingIds;
         const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), 'layout');
         if (!res) return;
         for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
@@ -540,12 +542,12 @@
         for (const { id, x, y } of [...fixed, ...newPositions]) {
           if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
         }
-        currentPositions = { ...currentPositions, ...updates };
         initialPositions = { ...initialPositions, ...updates };
         canvas?.reseed(updates);
       } catch (err) {
         console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {
+        sending.clear();
         layoutQueueDepth--;
       }
     });
@@ -735,7 +737,6 @@
       onclick={() => {
         // Session only: rebuild the radial seed, not the saved positions.
         initialPositions = {};
-        currentPositions = {};
         radialSeeded = false;
         canvas?.resetPositions();
       }}

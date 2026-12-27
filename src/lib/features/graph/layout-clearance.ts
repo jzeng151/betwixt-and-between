@@ -32,7 +32,7 @@ export function rememberPartners(ids: string[], trades: ReadonlyMap<string, stri
 
 // A repair is not an edit. Never let one undo a newer move in another window.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
-	stored: ReadonlyMap<string, Point>, moved: ReadonlyMap<string, Point>, canvas?: GraphCanvas) {
+	stored: ReadonlyMap<string, Point>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas) {
 	if (!rows) return [] as [string, NodePosition][];
 	const current = new Map(rows.map(r => [r.entityId, r]));
 	for (const id of repairs.keys()) {

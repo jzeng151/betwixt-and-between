@@ -62,7 +62,8 @@ export function positionRequest(url: string, init?: RequestInit, graph?: string,
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
-		timer = setTimeout(() => { resolve(null); controller.abort(); }, 30_000);
+		// Leave a second to send the move before sign-out if its correction read stalls.
+		timer = setTimeout(() => { resolve(null); controller.abort(); }, init ? 30_000 : 28_000);
 	});
 	const request = storyFetch(url, { ...init, signal: controller.signal }, { required: false }).then(async response => {
 		if (!response.ok) throw new Error('Could not save graph positions. Try moving the cards again.');
