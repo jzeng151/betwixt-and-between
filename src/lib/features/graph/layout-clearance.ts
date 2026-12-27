@@ -1,4 +1,26 @@
 import { NODE_H, NODE_W } from './defaults.js';
+import type { NodePosition } from './radial-layout.js';
+
+export type SavedCard = { entityId: string; x: number; y: number; pinned?: number };
+
+// Keep the original spots reserved too: separating a pile must not displace
+// an unrelated card later in the list. Persist repairs only with a writer's save.
+export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePosition>) {
+	const positions: Record<string, NodePosition> = {};
+	const occupied: Point[] = [...rows];
+	const kept: Point[] = [];
+	for (const { entityId, x, y } of rows.sort((a, b) =>
+		(b.pinned ?? 0) - (a.pinned ?? 0) || a.entityId.localeCompare(b.entityId))) {
+		const p = { x, y, w: NODE_W, h: NODE_H };
+		if (kept.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2)) {
+			shiftClearOfOccupied([p], occupied);
+			occupied.push(p);
+			repairs.set(entityId, p);
+		} else kept.push(p);
+		positions[entityId] = p;
+	}
+	return positions;
+}
 
 interface Point {
 	x: number;

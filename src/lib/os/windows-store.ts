@@ -41,6 +41,7 @@ type WindowState = {
 	// whole window object so mutation through the store helpers below
 	// is safe; component-local mirrors must follow the same rule.
 	focalSet?: string[];
+	layoutKey?: string;
 	viewMode?: FocusedGraphMode;
 	typeOrder?: EntityType[];
 	// When true, the window renders with a boosted z-index that keeps it
@@ -163,6 +164,7 @@ function readSessionWindow(value: unknown): WindowState | null {
 			? clampOpenGeom(w.restoreBounds.x, w.restoreBounds.y, w.restoreBounds.width, w.restoreBounds.height)
 			: null,
 		...(w.appId === 'focused-graph' ? {
+			layoutKey: typeof w.layoutKey === 'string' && /^fg-[a-zA-Z0-9,-]+$/.test(w.layoutKey) ? w.layoutKey : undefined,
 			focalSet: Array.isArray(w.focalSet) ? [...new Set(w.focalSet.filter(validId))] : [],
 			viewMode: w.viewMode === 'shared' || w.viewMode === 'reachable' ? w.viewMode : 'their_worlds' as const,
 			typeOrder: Array.isArray(w.typeOrder) ? [...new Set(w.typeOrder.filter((t) => typeof t === 'string' && Object.hasOwn(ENTITY_APP, t)))] : undefined
@@ -317,7 +319,8 @@ function createWindowStore() {
 		viewMode: FocusedGraphMode = 'their_worlds'
 	): string {
 		const windowId = open('focused-graph', null);
-		patchWindow(windowId, { focalSet: [...focalSet], viewMode });
+		const layoutKey = `fg-${[...new Set(focalSet)].sort().join(',')}`;
+		patchWindow(windowId, { focalSet: [...focalSet], viewMode, layoutKey });
 		return windowId;
 	}
 
@@ -353,15 +356,10 @@ function createWindowStore() {
 	}
 
 	function close(id: string) {
-		// Fire-and-forget cleanup for focused-graph windows: drop the per-
-		// window canvas rows so they don't orphan in window_canvas_state.
-		// Lane A's DELETE endpoint accepts the windowId and removes ALL
-		// rows for it. Tab close / page reload won't go through this path
-		// — user expects state preserved on those — so cleanup only fires
-		// on explicit close (X button or Ctrl-W).
 		const w = get({ subscribe }).find((x) => x.id === id);
 		if (w?.draftSaving) return;
-		if (w?.appId === 'focused-graph' && typeof fetch !== 'undefined') {
+		// Only legacy windows own their rows. New layouts outlive the window.
+		if (w?.appId === 'focused-graph' && !w.layoutKey && typeof fetch !== 'undefined') {
 			void queuePositions(id, () => positionRequest(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }));
 		}
 		update((all) => all.filter((w) => w.id !== id));

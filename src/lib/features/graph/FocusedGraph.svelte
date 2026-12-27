@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -298,6 +298,8 @@
   // shift step. Mirrors via onNodePositionChange + the initial seed.
   let currentPositions = $state<Record<string, NodePosition>>({});
 
+  const repairs = new Map<string, NodePosition>();
+  let layoutKey = $state('');
   let readFailed = $state(false);
   let winMapLoaded = $state(false);
   let radialSeeded = $state(false);
@@ -315,7 +317,7 @@
 
   async function readPositions() {
     type WinRow = { entityId: string; x: number; y: number; pinned: number };
-    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
+    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${layoutKey}`).catch(() => null);
     // Only a successful empty read permits a fresh layout.
     if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
       (r.pinned !== 0 && r.pinned !== 1))) return null;
@@ -324,7 +326,12 @@
 
   async function loadPositions() {
     readFailed = false;
-    await positionsSaved(windowId);
+    layoutKey = win?.layoutKey ?? windowId;
+    if (layoutKey.length > 200) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(layoutKey));
+      layoutKey = 'fg-' + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+    }
+    await positionsSaved(layoutKey);
     const rows = await readPositions();
     if (!rows) {
       readFailed = true;
@@ -332,7 +339,7 @@
     }
     if (rows.length) {
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
-      initialPositions = Object.fromEntries(rows.map(r => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }]));
+      initialPositions = restoreLayout(rows, repairs);
       currentPositions = { ...initialPositions };
       radialSeeded = true;
     }
@@ -369,39 +376,42 @@
     const unregister = registerMoves(flushMoves);
     return () => {
       unregister();
-      // Closing removes this window's rows. On other unmounts the window
-      // can return, so include the queued save in the sign-out barrier.
-      if (get(windowStore).some(w => w.id === windowId)) {
-        flushMoves();
-      } else {
-        for (const { timer } of saveTimers.values()) clearTimeout(timer);
-        saveTimers.clear();
-      }
+      if (layoutKey !== windowId || get(windowStore).some(w => w.id === windowId)) flushMoves();
+      else for (const { timer } of saveTimers.values()) clearTimeout(timer);
     };
   });
+
+  async function saveCards(changes: SavedCard[], retry = 'layout') {
+    const layout = retry === 'layout';
+    const byId = new Map(changes.map(row => [row.entityId, row]));
+    for (const [entityId, { x, y }] of repairs) {
+      if (!byId.has(entityId) && displayEntityIds.has(entityId)) byId.set(entityId, { entityId, x, y });
+    }
+    if (!byId.size) return true;
+    const batch = layout || byId.size > 1;
+    const rows = [...byId.values()].map(({ x, y, ...row }) => ({
+      ...row, x: Math.round(x), y: Math.round(y), width: NODE_W, height: NODE_H
+    }));
+    const saved = await positionRequest(`/api/canvas-positions/window/${layoutKey}${batch ? '/batch' : ''}`, {
+      method: batch ? 'POST' : 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch ? rows : rows[0])
+    }, `${layoutKey}:${retry}`, layout);
+    if (saved) for (const id of byId.keys()) repairs.delete(id);
+    return saved;
+  }
+
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
     lastMove.set(id, p);
+    if (repairs.has(id)) repairs.set(id, p);
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
     currentPositions = { ...currentPositions, [id]: p };
     const existing = saveTimers.get(id);
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(windowId, () => positionRequest(`/api/canvas-positions/window/${windowId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          entityId: id,
-          x: Math.round(p.x),
-          y: Math.round(p.y),
-          width: Math.round(p.w),
-          height: Math.round(p.h),
-          // Preserve pin state when persisting a drag — dragging a pinned
-          // node updates its position but should NOT unpin it.
-          pinned: pinnedSet.has(id) ? 1 : 0
-        })
-      }, `${windowId}:${id}`));
+      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }], id));
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
@@ -419,20 +429,9 @@
     lastMove.set(id, { ...p });
     const newPinned = !wasPinned;
 
-    void queuePositions(windowId, async () => {
+    void queuePositions(layoutKey, async () => {
       try {
-        const res = await positionRequest(`/api/canvas-positions/window/${windowId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            entityId: id,
-            x: Math.round(p.x),
-            y: Math.round(p.y),
-            width: Math.round(p.w),
-            height: Math.round(p.h),
-            pinned: newPinned ? 1 : 0
-          })
-        }, `${windowId}:${id}`);
+        const res = await saveCards([{ entityId: id, x: p.x, y: p.y, pinned: newPinned ? 1 : 0 }], id);
         if (!res) throw new Error('Pin change timed out');
       } catch (err) {
         // Roll back the local pin state so the UI matches the server.
@@ -466,7 +465,7 @@
     const pinsAtClick = pinnedSet;
     const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
     layoutQueueDepth++;
-    return queuePositions(windowId, async () => {
+    return queuePositions(layoutKey, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
         const rows = await readPositions();
@@ -502,7 +501,7 @@
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
         const fixed = rows.filter(r => displayEntityIds.has(r.entityId) && !movingIds.has(r.entityId))
-          .map(({ entityId: id, x, y }) => ({ id, x, y }));
+          .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
         const occupied = displayEntities.flatMap(({ id }) => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
@@ -510,20 +509,7 @@
         });
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
-        const res = !newPositions.length || await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(
-            newPositions.map((np) => ({
-              entityId: np.id,
-              x: Math.round(np.x),
-              y: Math.round(np.y),
-              width: NODE_W,
-              height: NODE_H,
-              pinned: pinnedSet.has(np.id) ? 1 : 0
-            }))
-          )
-        }, `${windowId}:layout`, true);
+        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })));
         if (!res) return;
         // Show only saved positions, never over a move made since Apply.
         const updates: Record<string, NodePosition> = {};
@@ -696,7 +682,7 @@
   let edgeLabelsVisible = $state(true);
   const currentTypeOrder = $derived<EntityType[]>(win?.typeOrder ?? DEFAULT_TYPE_ORDER);
   let graphMenu = $state<{ x: number; y: number } | null>(null);
-  const positionError = $derived(timeoutWarning(`${windowId}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${windowId}:`))?.message);
+  const positionError = $derived(timeoutWarning(`${layoutKey}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${layoutKey}:`))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
@@ -771,15 +757,11 @@
     <button class="fg-settings-btn graph-send" aria-label="Send graph to whiteboard" title="Send graph to whiteboard" disabled={!graphNodes.length} onclick={event => { const rect = event.currentTarget.getBoundingClientRect(); graphMenu = { x: rect.left, y: rect.bottom }; }}>Whiteboard…</button>
     <button
       class="fg-settings-btn"
-      title="Reset view (discard layout, return to default)"
+      title="Reload brings back your saved layout."
       aria-label="Reset view"
       disabled={!winMapLoaded}
       onclick={() => {
-        // Clear local + canvas positions and the radial-seeded flag.
-        // The radial-seed $effect then re-runs and lays focals at
-        // the canvas center with peripherals on a ring around it —
-        // the FG's "default" unstructured state. Session-scoped:
-        // server keeps the user's last-saved positions for reload.
+        // Session only: rebuild the radial seed, not the saved positions.
         initialPositions = {};
         currentPositions = {};
         radialSeeded = false;
@@ -997,6 +979,11 @@
     background: var(--color-surface);
   }
 
+  button[aria-label="Reset view"]:focus-visible { position: relative; }
+  button[aria-label="Reset view"]:focus-visible::after {
+    content: attr(title); position: absolute; top: 100%; right: 0; width: max-content; z-index: 2;
+    background: var(--color-surface); color: var(--color-text); padding: 4px;
+  }
   .fg-header {
     display: flex;
     align-items: center;

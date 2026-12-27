@@ -11,7 +11,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -31,7 +31,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -294,11 +294,29 @@
   // Layout and relationship writes must target actual nodes on the canvas.
   const visibleEntityIds = $derived(new Set(graphNodes.map(node => node.id)));
 
-  // Story Graph always opens on a fresh grid. Save the writer's arrangement
-  // for account export, not as the seed for the next window.
   let initialPositions = $state<Record<string, NodePosition>>({});
+  let loadState = $state<'loading' | 'failed' | 'ready'>('loading');
+  const repairs = new Map<string, NodePosition>();
+  const stored = new Map<string, NodePosition>();
+
+  async function loadPositions() {
+    loadState = 'loading';
+    await positionsSaved('story');
+    const rows: SavedCard[] | null = await positionRequest('/api/canvas-positions').catch(() => null);
+    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y))) {
+      loadState = 'failed';
+      return;
+    }
+    initialPositions = restoreLayout(rows, repairs);
+    for (const [id, p] of Object.entries(initialPositions)) stored.set(id, p);
+    loadState = 'ready';
+  }
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
+    if (repairs.size) {
+      const ids = new Set($entities.map(e => e.id));
+      entries = [...new Map([...repairs, ...entries])].filter(([id]) => ids.has(id));
+    }
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
       const batch = entries.slice(i, i + MAX_POSITION_BATCH);
       const rows = batch.map(([entityId, p]) => ({
@@ -311,6 +329,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
       }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`, !!atClick).catch(() => null);
+      if (saved) for (const [id, p] of batch) {
+        stored.set(id, p);
+        repairs.delete(id);
+      }
       if (saved && atClick) {
         // Only this batch was confirmed. A newer drag still owns its card.
         const updates = Object.fromEntries(batch.filter(([id]) => lastMove.get(id) === atClick.get(id)));
@@ -330,6 +352,7 @@
   }
 
   onMount(() => {
+    void loadPositions();
     const unregister = registerMoves(flushMoves);
     return () => {
       unregister();
@@ -340,6 +363,7 @@
   function onNodePositionChange(id: string, p: NodePosition) {
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
+    if (repairs.has(id)) repairs.set(id, p);
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
   }
@@ -390,7 +414,8 @@
         const occupied = displayEntities.flatMap(({ id }) => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
-          return position ? [position] : [];
+          const saved = stored.get(id);
+          return [...(position ? [position] : []), ...(saved ? [saved] : [])];
         });
         shiftClearOfOccupied(newPositions, occupied);
 
@@ -713,7 +738,7 @@
 {/if}
 <GraphCanvas
   bind:this={canvas}
-  nodes={graphNodes}
+  nodes={loadState === 'ready' ? graphNodes : []}
   edges={graphEdges}
   dimmedNodes={outOfScope}
   {initialPositions}
@@ -727,7 +752,13 @@
   showEdgeLabels={edgeLabelsVisible}
 >
   {#snippet emptyState()}
-    {#if connectedOnly && hasEntities}
+    {#if loadState === 'failed'}
+      <div class="empty-overlay"><p role="alert">Couldn't load card positions.
+        <button style:pointer-events="auto" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
+      </p></div>
+    {:else if loadState === 'loading'}
+      <div class="empty-overlay" role="status">Loading positions…</div>
+    {:else if connectedOnly && hasEntities}
       <div class="empty-overlay"><p>No visible connections. Turn off “Connected only” to see all entries.</p></div>
     {:else if !hasEntities}
       <div class="empty-overlay">
@@ -781,15 +812,11 @@
     <button
       type="button"
       class="sg-icon-btn"
-      title="Reset view (discard layout, return to default)"
+      title="Reload brings back your saved layout."
       aria-label="Reset view"
+      disabled={loadState !== 'ready'}
       onclick={() => {
-        // Clear local + canvas positions. GraphCanvas's auto-place
-        // $effect will re-fill from scratch with the grid fallback.
-        // This intentionally does NOT persist — server keeps the
-        // user's last-saved positions; reload restores them. Reset
-        // is a "show me the unstructured state in this session"
-        // affordance, not a destructive purge.
+        // Session only; keep the stored positions for the next Apply.
         initialPositions = {};
         canvas?.resetPositions();
       }}
@@ -800,6 +827,7 @@
       class:open={settingsOpen}
       title="Layout settings"
       aria-label="Toggle layout settings"
+      disabled={loadState !== 'ready'}
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
     ><Settings size={16} /></button>
@@ -1105,6 +1133,10 @@
     align-items: flex-end;
     gap: 6px;
     pointer-events: auto;
+  }
+  button[aria-label="Reset view"]:focus-visible::after {
+    content: attr(title); position: absolute; top: 100%; right: 0; width: max-content;
+    background: var(--color-surface); color: var(--color-text); padding: 4px;
   }
   .sg-controls-row {
     display: flex; max-width: calc(100cqw - 24px); flex-wrap: wrap; justify-content: flex-end;
