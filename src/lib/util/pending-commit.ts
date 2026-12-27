@@ -357,7 +357,9 @@ export function entityForm(entities: EntityStore, id: string) {
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
 		const pending: Promise<void>[] = [];
 		// A shared note belongs to its writer until this editor types or retries.
-		const inherit = row()?.type !== 'Note';
+		const entry = row();
+		if (!entry) return; // Leave missing drafts available to copy in Wiki.
+		const inherit = entry.type !== 'Note';
 		for (const f of fields.values()) {
 			if (!f.draft || !(f.owned || (inherit && (f.draft.owner.released ?? inherited.has(f.draft.edit))))) continue;
 			const { state, edit } = f.draft;
@@ -373,7 +375,9 @@ export function entityForm(entities: EntityStore, id: string) {
 		if (pending.length) await Promise.all(pending);
 		const undo = new Map(written);
 		if (undo.size && 'refreshAfterMutation' in entities) await entities.refreshAfterMutation();
-		const data = { ...row()?.data };
+		const latest = row();
+		if (!latest) { written.clear(); return; }
+		const data = { ...latest.data };
 		let name: string | undefined;
 		const expected: Record<string, string> = {};
 		for (const [key, receipt] of undo) {
@@ -417,6 +421,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		return result;
 	}
 	function needsQuestion() {
+		if (!row()) return false;
 		const body = fields.get('body');
 		const receipt = written.get('body');
 		const state = body?.owned ? body.draft?.state : undefined;
@@ -428,12 +433,13 @@ export function entityForm(entities: EntityStore, id: string) {
 		if (!field(key).draft) replay.delete(key);
 	}
 	function done() {
-		for (const [key, { text, prior }] of replay) if (!field(key).draft) field(key).edit(text, prior);
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
+		if (!row()) return;
+		for (const [key, { text, prior }] of replay) if (!field(key).draft) field(key).edit(text, prior);
 		save();
 	}
 	return { name: () => row()?.name, field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
-		get owned() { return [...fields.values()].some(f => f.owned); },
+		get owned() { return !!row() && [...fields.values()].some(f => f.owned); },
 		get pending() {
 			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
 		},
