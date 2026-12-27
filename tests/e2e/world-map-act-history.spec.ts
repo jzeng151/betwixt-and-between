@@ -4,7 +4,7 @@ import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
 
-async function openHistory(page: Page, request: APIRequestContext, twoWindows = false, times = [0.5, 1.25, 1.75], detail = false, thirdAct = false) {
+async function openHistory(page: Page, request: APIRequestContext, twoWindows: boolean | 'distinct' = false, times = [0.5, 1.25, 1.75], detail = false, thirdAct = false) {
 	await clearAll(request);
 	async function post(path: string, data: unknown) {
 		const res = await request.post(path, { data });
@@ -15,11 +15,16 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	await post('/api/entities', { type: 'Act', name: 'Second', position: 1 });
 	if (thirdAct) await post('/api/entities', { type: 'Act', name: 'Third', position: 2 });
 	const place = await post('/api/entities', { type: 'Location', name: 'Coast' });
-	const map = await post('/api/maps', { name: 'Estuary' });
-	const path = `/api/maps/${map.id}`;
-	expect((await request.patch(path, { data: {
-		locationId: place.id, baseImageUrl: 'about:blank', width: 640, height: 480
-	} })).ok()).toBe(true);
+	async function makeMap(name: string, locationId: string | null) {
+		const map = await post('/api/maps', { name, locationId });
+		const path = `/api/maps/${map.id}`;
+		expect((await request.patch(path, { data: {
+			baseImageUrl: 'about:blank', width: 640, height: 480
+		} })).ok()).toBe(true);
+		return path;
+	}
+	const secondPath = twoWindows === 'distinct' ? await makeMap('Second', place.id) : null;
+	const path = await makeMap('Atlas', secondPath ? null : place.id);
 	for (const [x, tPosition] of times.entries()) {
 		await post(`${path}/events`, { tPosition, kind: 'paint_cells', payloadJsonb: {
 			cells: [{ x, y: 0, biome: 'Grass' }]
@@ -41,15 +46,110 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	const maps = page.getByRole('dialog', { name: 'World Map', exact: true });
 	const timeline = page.getByRole('dialog', { name: 'Timeline', exact: true });
 	await expect(maps.first().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
+	const events = async () => (await (await request.get(`${path}/events`)).json()).rows;
+	const history = { maps, timeline, path, events, redo, first, secondPath };
+	if (secondPath) return history;
 	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 	await maps.first().getByRole('button', { name: 'Undo', exact: true }).click();
-	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
 	await expect(redo.first()).toBeEnabled();
-	const events = async () => (await (await request.get(`${path}/events`)).json()).rows;
-	return { maps, timeline, path, events, redo, first };
+	return history;
+}
+
+for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in Atlas']) {
+	test(`closing Second restores Atlas: ${action}`, async ({ page, request }) => {
+		const { maps, timeline, path, secondPath, events } = await openHistory(page, request, 'distinct', [0.1, 1.25]);
+		const loaded = page.waitForResponse(r => r.url().endsWith(`${secondPath}/events`));
+		await page.getByRole('button', { name: 'Open map', exact: true }).click();
+		expect((await loaded).ok()).toBe(true);
+		await expect(maps).toHaveCount(2);
+		const undo = maps.first().getByRole('button', { name: 'Undo', exact: true });
+		await expect(undo).toBeDisabled();
+		const second = maps.last();
+		const close = second.getByRole('button', { name: 'Close', exact: true });
+		async function brush(win: Locator) {
+			await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+			return win.locator('.pixi-stage canvas');
+		}
+		if (action === 'save in Second') {
+			const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+			await page.route(`**${secondPath}/events`, async route => {
+				sent.resolve();
+				await release.promise;
+				await route.continue();
+			}, { times: 1 });
+			const saved = page.waitForResponse(r => r.url().endsWith(`${secondPath}/events`));
+			try {
+				await (await brush(second)).click();
+				await sent.promise;
+				await close.click();
+			} finally { release.resolve(); }
+			expect((await saved).status()).toBe(201);
+			expect((await (await request.get(`${secondPath}/events`)).json()).rows).toMatchObject([{ kind: 'paint_stroke' }]);
+			await expect(undo).toBeEnabled();
+			expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
+			return;
+		}
+		if (action === 'draw in Atlas') {
+			const box = (await (await brush(maps.first())).boundingBox())!;
+			const move = (x: number) => page.mouse.move(box.x + box.width * x, box.y + box.height / 2, { steps: 8 });
+			const posts: number[] = [];
+			page.on('request', r => {
+				if (r.method() === 'POST' && r.url().endsWith(`${path}/events`)) posts.push(r.postDataJSON().payloadJsonb.path.length);
+			});
+			await move(0.5);
+			await page.mouse.down();
+			await move(0.6);
+			await close.evaluate((button: HTMLButtonElement) => button.click());
+			await expect(undo).toBeEnabled();
+			expect(posts).toEqual([]);
+			await move(0.7);
+			await page.mouse.up();
+			await expect.poll(events).toHaveLength(3);
+			expect(posts).toHaveLength(1);
+			expect(posts[0]).toBeGreaterThan(9);
+			return;
+		}
+		await close.click();
+		await expect(maps).toHaveCount(1);
+		if (action === 'Undo') {
+			await expect(undo).toBeEnabled();
+			await undo.click();
+			await expect.poll(events).toMatchObject([{ tPosition: 0.1 }]);
+			return;
+		}
+		let failing = false;
+		if (action === 'Try again') {
+			await expect(undo).toBeEnabled();
+			failing = true;
+			await page.route(`**${path}/events`, route => failing ? route.fulfill({ status: 503 }) : route.continue());
+		}
+		const first = timeline.locator('.act-col-header').first();
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(first).toContainText('Prologue');
+		const retry = maps.getByRole('button', { name: 'Try again' });
+		if (action === 'Try again') {
+			await expect(retry).toBeVisible();
+			failing = false;
+			const read = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.ok());
+			await retry.click();
+			await read;
+			await expect(retry).toBeHidden();
+		}
+		const canvas = await brush(maps);
+		const saved = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+		await canvas.click();
+		expect((await saved).status()).toBe(201);
+		await expect(undo).toBeEnabled();
+		expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
+	});
 }
 
 for (const status of [409, 503]) {
