@@ -248,6 +248,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		set mounted(value: boolean) {
 			owner.released = !value;
 			const draft = drafts.get(key);
+			if (value && draft && row()?.type === 'Note') return;
 			if (value && draft?.owner.released) { owner.name = draft.owner.name; setDraft(key, { ...draft, owner }); }
 		},
 		get changed() {
@@ -275,11 +276,9 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		},
 		// Standalone fields have no session; an entry's Escape only cancels its own input.
 		cancel() { if (!onSaved || drafts.get(key)?.owner === owner) cancel(); },
-		discardForUndo(recover: Array<() => void>) {
+		discardForUndo(recover: Map<string, Draft>) {
 			const draft = drafts.get(key);
-			if (draft && draft.state.kind !== 'saving') recover.push(() => {
-				if (!drafts.has(key)) setDraft(key, draft);
-			});
+			if (draft && draft.state.kind !== 'saving') recover.set(key, draft);
 			if (draft?.state.kind === 'failed') onSaved?.({ text: field ? draft.state.sent : draft.state.sent.trim(), prior: draft.base, emptyPrior: draft.state.emptyPrior, unconfirmedBase: draft.base });
 			cancel();
 		},
@@ -358,15 +357,16 @@ export function entityForm(entities: EntityStore, id: string) {
 	const restoreKey = `entity:${id}:restore`;
 	let changed = false;
 	// A shared note belongs to its writer until this editor types or retries.
-	function discardable(f: ReturnType<typeof entityField>) {
-		const d = f.draft;
-		if (!d || f.owned) return d;
+	function discardable(f?: ReturnType<typeof entityField>) {
+		const d = f?.draft;
+		if (!d || f?.owned) return d;
 		return row()?.type !== 'Note' && (d.owner.released ?? inherited.has(d.edit)) ? d : undefined;
 	}
 	async function restore() {
 		if (!row()) return; // Leave missing drafts available to copy in Wiki.
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
-		const pending: Promise<void>[] = [], recover: Array<() => void> = [];
+		const pending: Promise<void>[] = [];
+		const recover = new Map<string, Draft>();
 		for (const f of fields.values()) {
 			const draft = discardable(f);
 			if (!draft) continue;
@@ -386,7 +386,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		const latest = row();
 		if (!latest) {
 			// The read just revealed a deletion. Keep unsaved text in Wiki, not on the missing row.
-			for (const restoreDraft of recover) restoreDraft();
+			for (const [key, draft] of recover) if (!drafts.has(key)) setDraft(key, draft);
 			written.clear();
 			return;
 		}
@@ -435,9 +435,8 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 	function needsQuestion() {
 		if (!row()) return false;
-		const body = fields.get('body');
 		const receipt = written.get('body');
-		const state = body && discardable(body)?.state;
+		const state = discardable(fields.get('body'))?.state;
 		return state?.kind === 'saving' || state?.kind === 'failed' ||
 			(receipt && receipt.text !== receipt.prior && (receipt.unconfirmedBase !== undefined || receipt.text === stored('body')));
 	}
@@ -456,10 +455,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		get pending() {
 			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
 		},
-		set mounted(value: boolean) {
-			if (value && row()?.type === 'Note') return;
-			for (const f of fields.values()) f.mounted = value;
-		}
+		set mounted(value: boolean) { for (const f of fields.values()) f.mounted = value; }
 	};
 }
 
