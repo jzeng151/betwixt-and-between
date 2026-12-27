@@ -15,7 +15,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	const id = $derived(target());
 	const active = $derived(editing());
 	const current = $derived.by(() => ({
-		id, active,
+		id, active, closed: false,
 		rows: new Map<string, ReturnType<typeof entityForm>>(),
 		cancelling: undefined as Promise<boolean> | undefined,
 		kept: new SvelteMap<string, string>(),
@@ -36,6 +36,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		if (!edit.active) return;
 		untrack(() => { for (const form of edit.rows.values()) form.mounted = true; });
 		return () => {
+			edit.closed = true;
 			const release = () => { for (const form of edit.rows.values()) form.mounted = false; };
 			if (edit.cancelling) void edit.cancelling.then(release);
 			else { for (const form of edit.rows.values()) form.save(); release(); }
@@ -44,7 +45,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	async function undo(edit: typeof current) {
 		const rows = [...edit.rows.values()];
 		const results = await Promise.allSettled(rows.map(form => form.cancel()));
-		if (current !== edit) return false;
+		if (edit.closed || current !== edit) return false;
 		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name() ?? 'missing entry'] : []);
 		if (failures.length) {
 			notice = rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
@@ -82,18 +83,18 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 			edit.cancelling = trackWrite(undo(edit));
 			const ok = await edit.cancelling;
 			edit.cancelling = undefined;
-			if (ok && current === edit && before === revision) view();
+			if (ok && !edit.closed && current === edit && before === revision) view();
 		},
 		async done() {
 			const edit = current;
 			if (edit.cancelling) await edit.cancelling;
-			if (current !== edit) return;
+			if (edit.closed || current !== edit) return;
 			const before = revision;
 			for (const form of edit.rows.values()) form.done();
 			const notes = [...edit.rows].filter(([key]) => key !== edit.id);
 			if (notes.length) {
 				await Promise.allSettled(notes.flatMap(([, form]) => form.pending));
-				if (current !== edit || before !== revision || edit.cancelling) return;
+				if (edit.closed || current !== edit || before !== revision || edit.cancelling) return;
 				const failed = notes.find(([, form]) => form.owned);
 				if (failed) { checkNote = { id: failed[0] }; return; }
 			}
