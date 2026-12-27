@@ -14,7 +14,8 @@ import {
 	BULK_UPDATE_CHUNK
 } from '$lib/server/intervals.js';
 import { intervals as intervalsTable, relationships as relationshipsTable } from '$lib/server/db/schema.js';
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, not, or, sql } from 'drizzle-orm';
+import { isFolder } from '../../notes/_folder.server.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isExclusionViolation, isPgError, isUniqueViolation } from '$lib/server/pg-errors.js';
 import {
@@ -117,11 +118,12 @@ export const PATCH: RequestHandler = async (event) => {
 	let conflict = false;
 	const updated = await db.transaction(async (tx) => {
 		if (parentId !== undefined || position !== undefined) await lockStory(tx, storyId);
-		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId));
-		const [entity] = await tx.select().from(entities).where(where);
-		if (!entity) error(404, 'Entity not found');
 		// Only a compared edit can put back a blank title from Notes.
-		if (blankTitle && (entity.type !== 'Note' || entity.data.isFolder)) error(400, 'name must be a non-empty string');
+		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId),
+			blankTitle ? and(eq(entities.type, 'Note'), not(isFolder)) : undefined);
+		const [entity] = await tx.select().from(entities).where(where);
+		if (!entity && blankTitle) error(400, 'name must be a non-empty string');
+		if (!entity) error(404, 'Entity not found');
 
 		const updates: Record<string, unknown> = {};
 		if (name !== undefined) updates.name = name.trim();
