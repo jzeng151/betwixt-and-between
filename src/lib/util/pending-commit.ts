@@ -273,7 +273,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			if (prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
 			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
-		cancel,
+		cancel() { if (drafts.get(key)?.owner === owner) cancel(); },
 		discardForUndo() {
 			const draft = drafts.get(key);
 			if (draft?.state.kind === 'failed') onSaved?.({ text: field ? draft.state.sent : draft.state.sent.trim(), prior: draft.base, emptyPrior: draft.state.emptyPrior, unconfirmedBase: draft.base });
@@ -356,8 +356,10 @@ export function entityForm(entities: EntityStore, id: string) {
 	async function restore() {
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
 		const pending: Promise<void>[] = [];
+		// A shared note belongs to its writer until this editor types or retries.
+		const inherit = row()?.type !== 'Note';
 		for (const f of fields.values()) {
-			if (!f.draft || !(f.owned || (f.draft.owner.released ?? inherited.has(f.draft.edit)))) continue;
+			if (!f.draft || !(f.owned || (inherit && (f.draft.owner.released ?? inherited.has(f.draft.edit))))) continue;
 			const { state, edit } = f.draft;
 			changed ||= state.kind === 'conflict';
 			f.discardForUndo();
@@ -435,7 +437,10 @@ export function entityForm(entities: EntityStore, id: string) {
 		get pending() {
 			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
 		},
-		set mounted(value: boolean) { for (const f of fields.values()) f.mounted = value; }
+		set mounted(value: boolean) {
+			if (value && row()?.type === 'Note') return;
+			for (const f of fields.values()) f.mounted = value;
+		}
 	};
 }
 
