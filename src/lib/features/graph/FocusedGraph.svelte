@@ -22,6 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
+  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -312,14 +313,20 @@
     void loadPositions();
   });
 
-  async function loadPositions() {
-    readFailed = false;
-    await positionsSaved(windowId);
+  async function readPositions() {
     type WinRow = { entityId: string; x: number; y: number; pinned: number };
     const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
     // Only a successful empty read permits a fresh layout.
     if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
-      (r.pinned !== 0 && r.pinned !== 1))) {
+      (r.pinned !== 0 && r.pinned !== 1))) return null;
+    return rows;
+  }
+
+  async function loadPositions() {
+    readFailed = false;
+    await positionsSaved(windowId);
+    const rows = await readPositions();
+    if (!rows) {
       readFailed = true;
       return;
     }
@@ -447,6 +454,7 @@
   //      the user sees their click "do nothing".
   //   2. Between click #1's finally (sets false) and click #2's body
   //      (sets true), the indicator flickered off for a microtask.
+  let layoutReadError = $state('');
   let layoutQueueDepth = $state(0);
   const isLayingOut = $derived(layoutQueueDepth > 0);
 
@@ -454,39 +462,55 @@
     if (!winMapLoaded) return;
     flushMoves();
     const atClick = new Map(lastMove);
+    const visibleAtClick = graphNodes;
+    const pinsAtClick = pinnedSet;
+    const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
     layoutQueueDepth++;
     return queuePositions(windowId, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
-        const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
-
-        // Build inputs from the current visible set. Notes excluded as in
-        // graphNodes; edges already filtered by displayEntityIds + Legend.
+        const rows = await readPositions();
+        layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
+        if (!rows) return;
+        // A filter change doesn't change this Apply. Leaving the graph or
+        // moving a card before the batch goes out takes it out of the layout.
+        const candidates = visibleAtClick.filter(({ id }) =>
+          displayEntityIds.has(id) && lastMove.get(id) === atClick.get(id)
+        );
         // Over-estimate per-node rendered width: name @ ~9px/char +
         // 100px constant covers padding, gap, and the type-tag suffix.
-        const layoutNodes = graphNodes.map((e) => ({
+        const layoutNodes = candidates.map((e) => ({
           id: e.id,
           type: e.type,
           width: Math.max(180, e.name.length * 9 + 100),
           height: NODE_H
         }));
-        // Only include currently-visible entities. currentPositions accumulates
-        // stale entries from prior display states; stale pinned positions skew
-        // pinnedCentroid and shift the unpinned cluster away from visible pins.
-        const displayEntityIdSet = new Set(graphNodes.map((e) => e.id));
+        // Ignore stale positions from earlier views when centering on the pins.
+        const layoutIds = new Set(layoutNodes.map((e) => e.id));
         const positionsForCentroid = Object.entries(currentPositions)
-          .filter(([id]) => displayEntityIdSet.has(id))
+          .filter(([id]) => layoutIds.has(id))
           .map(([id, p]) => ({ id, x: p.x, y: p.y }));
 
         const newPositions = runLayout({
           nodes: layoutNodes,
-          pinnedIds: pinnedSet,
+          pinnedIds: new Set([...pinsAtClick, ...pinnedSet]),
           currentPositions: positionsForCentroid,
           typeOrder
         });
 
-        if (newPositions.length === 0) return;
-        const res = await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
+        // Reset changes only the canvas. Reserve both positions for pins and
+        // hidden cards, but neither for former neighbors.
+        const movingIds = new Set(newPositions.map(p => p.id));
+        const fixed = rows.filter(r => displayEntityIds.has(r.entityId) && !movingIds.has(r.entityId))
+          .map(({ entityId: id, x, y }) => ({ id, x, y }));
+        const occupied = displayEntities.flatMap(({ id }) => {
+          if (movingIds.has(id)) return [];
+          const position = canvas?.getPosition(id);
+          return position ? [position] : [];
+        });
+        shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
+
+        const res = !newPositions.length || await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(
@@ -503,7 +527,7 @@
         if (!res) return;
         // Show only saved positions, never over a move made since Apply.
         const updates: Record<string, NodePosition> = {};
-        for (const { id, x, y } of newPositions) {
+        for (const { id, x, y } of [...fixed, ...newPositions]) {
           if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
         }
         currentPositions = { ...currentPositions, ...updates };
@@ -902,7 +926,9 @@
   </div>
 </div>
 
-{#if exportError || positionError}<div class="graph-export-error" role="alert">{exportError || positionError}</div>{/if}
+{#if exportError || positionError || layoutReadError}
+  <div class="graph-export-error" role="alert">{exportError || positionError || layoutReadError}</div>
+{/if}
 {#if graphMenu}<ContextMenu items={graphMenuItems} x={graphMenu.x} y={graphMenu.y} onClose={() => (graphMenu = null)} />{/if}
 
 {#if contextMenu}
