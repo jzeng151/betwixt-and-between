@@ -282,7 +282,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	let fail = false;
@@ -299,6 +299,7 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('share
 			reads.push(map);
 			if (fail) return new Response(null, { status: 503 });
 			if (action === 'during load' && map === 'map-b') await delayed.promise;
+			if (action === 'slow return' && map === 'map-a' && reads.length > 1) await delayed.promise;
 		}
 		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
 	});
@@ -345,6 +346,16 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('share
 			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
 			expect(get(mapAnchorsStore)).toEqual(maps['map-a'].anchors);
 			expect(reads.at(-1)).toBe('map-a');
+			return;
+		}
+		if (action === 'slow return') {
+			second.close();
+			await vi.waitFor(() => expect(reads.at(-1)).toBe('map-a'));
+			open('map-b', windowStore.open('world-map', 'town'));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			delayed.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			expect(mapEventsStore.loadedMapId).toBe('map-b');
 			return;
 		}
 		await mapEventsStore.undo(id);

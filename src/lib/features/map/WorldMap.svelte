@@ -571,7 +571,7 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
-		const view = { get id() { return activeMapId; }, reload: () => retryHistory++ };
+		const view = { get id() { return activeMapId; }, reload: () => handoff++ };
 		historyViews.add(view);
 		return () => {
 			historyViews.delete(view);
@@ -650,6 +650,7 @@
 	let previousActOrder: string | undefined;
 	let previousMapId: string | null = null;
 	let refreshFailed = $state(false);
+	let handoff = $state(0);
 	let retryHistory = $state(0), lastRetry = 0;
 	async function refreshHistory() {
 		if (historyError.includes('The acts changed since')) historyError = '';
@@ -673,6 +674,7 @@
 		});
 	}
 	$effect(() => {
+		void handoff;
 		const retry = lastRetry !== retryHistory;
 		lastRetry = retryHistory;
 		const id = activeMapId;
@@ -701,8 +703,7 @@
 			anchorsEventsSettled = false;
 			return;
 		}
-		// commitCycle already installed healthy history and layer preferences.
-		// Consume this once; a later switch or retry must read again.
+		// Skip only this commitCycle load; a later switch or retry must read again.
 		if (id === cyclePreloadedMapId) {
 			cyclePreloadedMapId = null;
 			return;
