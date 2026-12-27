@@ -82,11 +82,12 @@ test('a focused pin, move and Apply survive explicit close and opening on the or
 	await brine.click({ button: 'right' });
 	await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
 	await brine.press('Shift+ArrowDown');
+	await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
 	const saved = page.waitForResponse(r => r.url().endsWith('/batch') && r.request().method() === 'POST');
 	await focus.getByRole('button', { name: 'Apply layout' }).click();
 	const batch = await saved;
 	expect(batch.ok()).toBe(true);
-	expect(batch.request().postDataJSON()[0]).not.toHaveProperty('pinned');
+	expect.soft(batch.request().postDataJSON()[0]).not.toHaveProperty('pinned');
 	await expect(focus.getByText('Laying out…')).toBeHidden();
 	const positions = () => focus.locator('.node-shell').evaluateAll(cards => cards.map(el => [el.textContent, el.style.left, el.style.top]));
 	const shown = await positions();

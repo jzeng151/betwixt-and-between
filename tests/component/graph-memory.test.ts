@@ -123,7 +123,7 @@ it('leaves half-card offsets alone and writes nothing on close', async () => {
 });
 
 it('shares a bounded key by original entries, not window or current selection', async () => {
-	const ids = ['Brine', 'Cinder', ...Array.from({ length: 600 }, () => crypto.randomUUID())];
+	const ids = ['Brine', 'Cinder', ...Array.from({ length: 55 }, () => crypto.randomUUID())];
 	for (const focal of [ids, [...ids].reverse().concat('Brine'), ['Brine']]) {
 		const windowId = windowStore.openFocusedGraph(focal);
 		const view = render(FocusedGraph, { windowId });

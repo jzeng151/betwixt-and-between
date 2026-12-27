@@ -43,7 +43,7 @@ afterEach(async () => {
 	vi.unstubAllGlobals();
 });
 
-it('does not recreate positions after closing a moved graph before the debounce fires', async () => {
+it('saves the final move when closed before the debounce fires', async () => {
 	const windowId = windowStore.openFocusedGraph(['A']);
 	const view = render(FocusedGraph, { windowId });
 	const card = await screen.findByRole('button', { name: /Open A/ });
@@ -56,7 +56,7 @@ it('does not recreate positions after closing a moved graph before the debounce 
 	view.unmount();
 	await drainPendingCommit(true);
 	await vi.runAllTimersAsync();
-	expect(writes).toEqual(['PUT', 'DELETE']);
+	expect(writes).toEqual(['PUT', 'PUT']);
 });
 
 function workspace() {
@@ -155,9 +155,13 @@ it('names the two-hop view and stops before a third connection', async () => {
 	expect(screen.getByRole('button', { name: /Open C/ })).toBeVisible();
 	expect(screen.queryByRole('button', { name: /Open D/ })).toBeNull();
 });
+function layoutKey(id: string) {
+	return get(windowStore).find(w => w.id === id)!.layoutKey ?? id;
+}
+
 function holdFirstMove(id: string) {
 	const respond = fetch;
-	const path = `/api/canvas-positions/window/${id}`;
+	const path = `/api/canvas-positions/window/${layoutKey(id)}`;
 	const sent: number[] = [];
 	const stored = { entityId: 'A', x: 320, y: 200, pinned: 0 };
 	let release!: () => void;
@@ -208,7 +212,7 @@ it('saves the newer move last when minimized, and restores it even if reopened d
 	expect(screen.getByRole('button', { name: /Open A/ }).parentElement!.style.left).toBe('336px');
 });
 
-it('deletes closed positions after the running save without holding up another graph', async () => {
+it('waits for a closed graph’s save on reopen without holding up another graph', async () => {
 	const windowId = windowStore.openFocusedGraph(['A']);
 	const { release } = holdFirstMove(windowId);
 	const view = render(FocusedGraph, { windowId });
@@ -221,14 +225,19 @@ it('deletes closed positions after the running save without holding up another g
 	await vi.advanceTimersByTimeAsync(550);
 	windowStore.close(windowId);
 	view.unmount();
+	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['A']) });
 	await fireEvent.keyDown(second, { key: 'ArrowLeft' });
 	await vi.advanceTimersByTimeAsync(500);
 	const before = [...writes];
+	const stale = screen.queryByRole('button', { name: /Open A/ });
 	release();
 	await flushPositions();
 	await flushPendingWrites();
+	await vi.advanceTimersByTimeAsync(0);
 	expect(before).toEqual(['PUT', 'PUT']);
-	expect(writes).toEqual(['PUT', 'PUT', 'DELETE']);
+	expect(stale).toBeNull();
+	expect(writes).toEqual(['PUT', 'PUT']);
+	expect(left(graphButton(/Open A/))).toBe(328);
 });
 
 it.each(['request', 'body'])('a stalled %s cannot hold a story switch past 30 seconds', async phase => {
@@ -288,7 +297,8 @@ it('can leave after sign-out times out while the mounted graph save is stalled',
 });
 
 it('keeps a new move of the same card when an old window delete is still running', async () => {
-	const old = windowStore.openFocusedGraph(['A']);
+	const old = windowStore.open('focused-graph');
+	windowStore.setFocalSet(old, ['A']);
 	const first = render(FocusedGraph, { windowId: old });
 	await screen.findByRole('button', { name: /Open A/ });
 	const respond = fetch;
@@ -311,8 +321,8 @@ it('keeps a new move of the same card when an old window delete is still running
 	await fireEvent.keyDown(card, { key: 'ArrowRight' });
 	const expected = Math.round(parseFloat(card.parentElement!.style.left));
 	const saving = drainPendingCommit(true);
-	await positionsSaved(windowId);
-	const path = `/api/canvas-positions/window/${windowId}`;
+	await positionsSaved(layoutKey(windowId));
+	const path = `/api/canvas-positions/window/${layoutKey(windowId)}`;
 	const during = saved.get(path);
 	release();
 	await saving;
@@ -334,7 +344,7 @@ it('recovers the same card after a refused save without hiding failures in anoth
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method === 'PUT') {
 			const { x } = JSON.parse(String(init.body));
-			if (url.endsWith(first)) moves.push(x);
+			if (url.endsWith(layoutKey(first))) moves.push(x);
 			if (moves.length < 2) return new Response('Rejected', { status: 400 });
 		}
 		return respond(url, init);
@@ -473,7 +483,7 @@ it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves
 
 it.each(['refused', 'stalled'])('blocks layout and edits until retry restores a %s position read', async outcome => {
 	const windowId = windowStore.openFocusedGraph(['A']);
-	const path = `/api/canvas-positions/window/${windowId}`;
+	const path = `/api/canvas-positions/window/${layoutKey(windowId)}`;
 	const respond = fetch;
 	const stored = { entityId: 'A', x: 320, y: 200, pinned: 1 };
 	let reads = 0;
@@ -539,7 +549,7 @@ async function pendingLayout(graph: string, pinned = 0, stall = false) {
 			layouts.push(rows);
 			if (layouts.length === 1 && !await held) return new Response('Rejected', { status: 400 });
 		} else moves.push(...rows);
-		if (!init.signal?.aborted) for (const row of rows) stored.set(row.entityId, row);
+		if (!init.signal?.aborted) for (const row of rows) stored.set(row.entityId, { pinned: 0, ...stored.get(row.entityId), ...row });
 		return Response.json(rows);
 	});
 	const windowId = graph === 'focused' ? windowStore.openFocusedGraph(['A']) : '';
