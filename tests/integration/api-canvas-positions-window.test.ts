@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
-import { entities, windowCanvasState } from '../../src/lib/server/db/schema.js';
+import { entities, stories, windowCanvasState } from '../../src/lib/server/db/schema.js';
 import { eq } from 'drizzle-orm';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -89,6 +89,30 @@ describe('/api/canvas-positions/window/[windowId] PUT', () => {
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
 		entityId = await makeEntity('Ellie');
+	});
+
+	it('changes only the pin and returns the current position, including after an old full PUT', async () => {
+		const params = { windowId: 'focused' };
+		const put = (body: object) => route.PUT(mkEvent({ params, body: { entityId, ...body } }));
+		await expect(put({ pinned: 1 })).rejects.toMatchObject({ status: 404 });
+		expect(await readJson(await route.GET(mkEvent({ params })))).toEqual([]);
+		const old = { x: -270, y: 32, width: 142, height: 42, pinned: 0 };
+		expect(await readJson(await put(old))).toMatchObject(old);
+		expect(await readJson(await put({ pinned: true }))).toMatchObject({ ...old, pinned: 1 });
+		await expect(put({ x: 12, pinned: 0 })).rejects.toMatchObject({ status: 400 });
+		await Promise.all([put({ pinned: false }), put({ x: 135, y: 47 })]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toMatchObject([{ entityId, x: 135, y: 47, pinned: 0 }]);
+		expect(await readJson(await put({ ...old, pinned: 1 }))).toMatchObject({ ...old, pinned: 1 });
+	});
+
+	it('refuses a pin on another story’s card, even for the same writer and layout key', async () => {
+		const params = { windowId: 'focused' };
+		const [other] = await currentDb.insert(stories).values({ userId, name: 'Elsewhere' }).returning();
+		await route.PUT(mkEvent({ params, body: { entityId, x: 120, y: 0, pinned: 0 } }));
+		const event = mkEvent({ params, body: { entityId, pinned: 1 } });
+		event.url.searchParams.set('story', other.id);
+		await expect(route.PUT(event)).rejects.toMatchObject({ status: 400, body: { message: 'Entity not found' } });
+		expect(await readJson(await route.GET(mkEvent({ params })))).toMatchObject([{ x: 120, pinned: 0 }]);
 	});
 
 	it('keeps pins on moves and in mixed batches unless explicitly changed', async () => {

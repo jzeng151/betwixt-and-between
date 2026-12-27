@@ -550,7 +550,7 @@ async function pendingLayout(graph: string, pinned = 0, stall = false) {
 			if (layouts.length === 1 && !await held) return new Response('Rejected', { status: 400 });
 		} else moves.push(...rows);
 		if (!init.signal?.aborted) for (const row of rows) stored.set(row.entityId, { pinned: 0, ...stored.get(row.entityId), ...row });
-		return Response.json(rows);
+		return Response.json(Array.isArray(body) ? rows : stored.get(body.entityId));
 	});
 	const windowId = graph === 'focused' ? windowStore.openFocusedGraph(['A']) : '';
 	const view = windowId ? render(FocusedGraph, { windowId }) : render(StoryGraph);

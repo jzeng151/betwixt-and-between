@@ -41,7 +41,8 @@ beforeEach(async () => {
 		writes.push(sent);
 		if (fail) return new Response('Refused', { status: 400 });
 		for (const row of sent) rows.set(row.entityId, { pinned: 0, ...rows.get(row.entityId), ...row });
-		return Response.json(sent);
+		const saved = sent.map(row => rows.get(row.entityId));
+		return Response.json(init.method === 'PUT' && url.includes('/window/') ? saved[0] : saved);
 	});
 	await Promise.all([entities.load(), relationships.load()]);
 });
@@ -334,7 +335,7 @@ async function toggle(name: RegExp, pinned = false) {
 	await flushPositions();
 }
 
-it.each(['unpin', 'alias pin', 'Reset pin', 'failed read'])('uses the current saved slot for %s, including after reopening', async action => {
+it.each(['unpin', 'alias pin', 'Reset pin', 'refused pin'])('uses the current saved slot for %s, including after reopening', async action => {
 	const alias = action === 'alias pin';
 	const unpin = action === 'unpin';
 	const respond = fetch;
@@ -354,20 +355,22 @@ it.each(['unpin', 'alias pin', 'Reset pin', 'failed read'])('uses the current sa
 		await flushPositions();
 		first.unmount();
 	} else if (action === 'Reset pin') await fireEvent.click(button('Reset view'));
-	else vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.startsWith('/api/canvas-positions') && !init?.method
-		? new Response('Unavailable', { status: 503 }) : respond(url, init));
+	else fail = true;
+	const before = reads.length;
 	const expected = alias ? 152 : unpin ? -88 : -120;
 	const id = alias ? 'Brine' : 'Cinder';
 	expect(rows.get(id)?.x).toBe(expected);
 	await toggle(alias ? /Open Brine/ : /Open Cinder/, unpin);
-	if (action === 'failed read') {
-		expect(writes).toEqual([]);
-		expect(screen.getByRole('alert')).toHaveTextContent(/pin/i);
+	if (action === 'refused pin') {
+		expect(rows.get(id)?.pinned).toBe(0);
+		expect(screen.getByRole('alert')).toHaveTextContent(/save/i);
 		expect(screen.queryByLabelText('Pinned')).toBeNull();
-		vi.stubGlobal('fetch', respond);
+		fail = false;
 		await toggle(/Open Cinder/);
 		expect(screen.queryByRole('alert')).toBeNull();
 	}
+	expect(reads).toHaveLength(before);
+	expect(writes.at(-1)).toEqual([{ entityId: id, pinned: Number(!unpin) }]);
 	expect(rows.get(id)).toMatchObject({ x: expected, y: 0, pinned: Number(!unpin) });
 	expect(position('Cinder')).toEqual([expected, 0]);
 	second.unmount();
@@ -417,6 +420,161 @@ it('a pin retries a refused move from this window rather than restoring the old 
 	focused();
 	await screen.findByRole('button', { name: /Open Brine/ });
 	expect(position('Brine')).toEqual([128, 0]);
+});
+
+async function pressPin(card: HTMLElement, unpin = false) {
+	await fireEvent.keyDown(card, { key: 'ContextMenu' });
+	await fireEvent.click(screen.getByRole('menuitem', { name: unpin ? 'Unpin from canvas' : 'Pin to canvas' }));
+}
+
+async function reopenCinder(view: ReturnType<typeof focused>, expected: number[], pinned = true) {
+	view.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	expect(position('Cinder')).toEqual(expected);
+	expect(!!screen.queryByLabelText('Pinned')).toBe(pinned);
+}
+
+it.each(['direct', 'after Apply', 'concurrent'])('keeps a second window’s newer move when pinning: %s', async scenario => {
+	rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: 0 });
+	const a = focused();
+	const first = await screen.findByRole('button', { name: /Open Cinder/ });
+	const b = focused();
+	await vi.waitFor(() => expect(screen.getAllByRole('button', { name: /Open Cinder/ })).toHaveLength(2));
+	const second = screen.getAllByRole('button', { name: /Open Cinder/ })[1];
+	const held = Promise.withResolvers<void>();
+	const respond = fetch;
+	if (scenario === 'concurrent') {
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (init?.method === 'PUT') await held.promise;
+			return respond(url, init);
+		});
+	} else {
+		fail = true;
+		await fireEvent.keyDown(first, { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+	}
+	try {
+		await fireEvent.keyDown(second, { key: 'ArrowDown', shiftKey: true });
+		b.unmount();
+		if (scenario !== 'concurrent') {
+			await flushPositions();
+			expect(get(failedWrites)).toEqual([]);
+		}
+		if (scenario === 'after Apply') {
+			await fireEvent.click(button('Toggle layout settings'));
+			await fireEvent.click(button('Apply layout'));
+			await flushPositions();
+			expect(position('Cinder')).toEqual([-120, 32]);
+		}
+		await pressPin(first);
+	} finally { held.resolve(); }
+	await flushPositions();
+	expect(rows.get('Cinder')).toMatchObject({ x: -120, y: 32, pinned: 1 });
+	expect(writes.at(-1)).toEqual([{ entityId: 'Cinder', pinned: 1 }]);
+	await reopenCinder(a, [-120, 32]);
+});
+
+it.each(['pin', 'unpin', 'refused pin', 'fractional drag'])('preserves the correct slot through Apply: %s', async action => {
+	const sending = action === 'fractional drag';
+	const unpin = action === 'unpin';
+	rows.set('Brine', { entityId: 'Brine', x: 300, y: 0, pinned: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: -300, y: 0, pinned: Number(unpin) });
+	const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+	const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(420);
+	const view = focused();
+	const held = Promise.withResolvers<void>();
+	let entered = false;
+	const respond = fetch;
+	try {
+		const card = await screen.findByRole('button', { name: /Open Cinder/ });
+		if (sending) {
+			card.setPointerCapture = vi.fn();
+			const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+			await fireEvent.pointerDown(card, pointer);
+			await fireEvent.pointerMove(card, { ...pointer, clientX: 32 });
+			await fireEvent.pointerUp(card, pointer);
+			await flushPositions();
+			expect(position('Cinder')[0]).toBeCloseTo(-269.86, 1);
+			expect(rows.get('Cinder')?.x).toBe(-270);
+		}
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (url.startsWith('/api/canvas-positions') && (sending ? init?.method === 'POST' : !init?.method)) {
+				entered = true;
+				await held.promise;
+			}
+			if (init?.method === 'PUT' && action === 'refused pin') return new Response(null, { status: 400 });
+			return respond(url, init);
+		});
+		await fireEvent.click(button('Toggle layout settings'));
+		await fireEvent.click(button('Apply layout'));
+		await vi.waitFor(() => expect(entered).toBe(true));
+		await pressPin(card, unpin);
+	} finally {
+		held.resolve();
+		width.mockRestore();
+		height.mockRestore();
+	}
+	await flushPositions();
+	const expected = sending ? -270 : -300;
+	const pinned = !unpin && action !== 'refused pin';
+	expect(rows.get('Cinder')).toMatchObject({ x: expected, pinned: Number(pinned) });
+	if (!sending) expect(writes[0].map(row => row.entityId)).toEqual(['Brine']);
+	if (action === 'refused pin') expect(screen.getByRole('alert')).toBeVisible();
+	else if (!sending) expect(writes.at(-1)).toEqual([{ entityId: 'Cinder', pinned: Number(pinned) }]);
+	expect(position('Cinder')).toEqual([expected, 0]);
+	await reopenCinder(view, [expected, 0], pinned);
+});
+
+it.each(['missing', 'correction', 'timeout'])('includes the position on pin and reopens it: %s', async action => {
+	if (action !== 'missing') rows.set('Cinder', { entityId: 'Cinder', x: 0, y: 0, pinned: 0 });
+	if (action === 'correction') rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned: 0 });
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Cinder/ });
+	if (action === 'timeout') {
+		const respond = fetch;
+		vi.stubGlobal('fetch', () => new Promise<Response>(() => {}));
+		vi.useFakeTimers();
+		try {
+			await fireEvent.keyDown(card, { key: 'ArrowRight' });
+			await vi.advanceTimersByTimeAsync(30_500);
+			expect(screen.getByRole('alert')).toHaveTextContent(/confirm/);
+		} finally { vi.useRealTimers(); vi.stubGlobal('fetch', respond); }
+	}
+	const expected = position('Cinder').map(Math.round);
+	const before = reads.length;
+	await toggle(/Open Cinder/);
+	expect(writes.at(-1)?.[0]).toMatchObject({ x: expected[0], y: expected[1], pinned: 1 });
+	expect(reads.length - before).toBe(Number(action === 'correction'));
+	expect(screen.queryByRole('alert')).toBeNull();
+	await reopenCinder(view, expected);
+});
+
+it('keeps the last badge when the first of three rapid pin presses fails', async () => {
+	rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: 0 });
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Cinder/ });
+	const held = Promise.withResolvers<void>();
+	const respond = fetch;
+	let first = true;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (first && init?.method === 'PUT') {
+			first = false;
+			await held.promise;
+			return new Response(null, { status: 400 });
+		}
+		return respond(url, init);
+	});
+	try {
+		await pressPin(card);
+		await pressPin(card, true);
+		await pressPin(card);
+	} finally { held.resolve(); }
+	await flushPositions();
+	expect(screen.getByLabelText('Pinned')).toBeVisible();
+	await reopenCinder(view, [-120, 0]);
 });
 
 it('keeps the later focused move when the second window closes before debounce', async () => {
