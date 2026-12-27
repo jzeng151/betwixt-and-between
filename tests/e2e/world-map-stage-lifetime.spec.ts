@@ -1,0 +1,137 @@
+import { expect, test, type Locator } from '@playwright/test';
+import { clearAll } from './helpers/db.js';
+import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
+
+test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
+
+// Read the live drawing buffer after Pixi's frame, not the window chrome or a brush preview.
+async function pixels(canvas: Locator) {
+	return canvas.evaluate(async (source: HTMLCanvasElement) => {
+		await new Promise<number>(resolve => requestAnimationFrame(resolve));
+		const copy = document.createElement('canvas');
+		copy.width = source.width;
+		copy.height = source.height;
+		const ctx = copy.getContext('2d')!;
+		ctx.drawImage(source, 0, 0);
+		function color(x: number, y: number) {
+			const [r, g, b, a] = ctx.getImageData(x, y, 1, 1).data;
+			return a && g > 180 && r < 80 ? 'grass' : a && b > 180 ? 'sea' : a && r > 180 ? 'icon' : 'blank';
+		}
+		return { old: color(150, 110), paint: color(310, 230), again: color(410, 230), background: color(50, 50),
+			tile: color(90, 90), symbol: color(490, 350) };
+	});
+}
+
+for (const action of ['different maps', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init']) {
+	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
+		await clearAll(request);
+		async function post(url: string, data: unknown) {
+			const res = await request.post(url, { data });
+			expect(res.ok(), await res.text()).toBe(true);
+			return res.json();
+		}
+		const shared = action === 'shared textures';
+		const place = await post('/api/entities', { type: 'Location', name: 'Coast' });
+		async function makeMap(name: string, locationId: string | null) {
+			const { id } = await post('/api/maps', { name, locationId });
+			expect((await request.patch(`/api/maps/${id}`, { data: {
+				baseImageUrl: shared ? '/sea.png' : 'about:blank', width: 640, height: 480
+			} })).ok()).toBe(true);
+			return id;
+		}
+		if (action === 'different maps') await makeMap('Second', place.id);
+		const id = await makeMap('Atlas', action === 'different maps' ? null : place.id);
+		const events = `/api/maps/${id}/events`;
+		await post(events, { tPosition: 0, kind: 'paint_stroke', payloadJsonb: {
+			path: [{ x: 0.2, y: 110 / 480 }, { x: 0.3, y: 110 / 480 }],
+			brushSize: 0.04, softness: 0.5, mode: 'fill', textureKey: 'Grass'
+		} });
+		if (shared) {
+			await post(events, { tPosition: 0, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 4, y: 4, biome: 'Grass' }] } });
+			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
+			await post('/api/map-placements', { placeableId: hero.id, locationId: place.id, mapId: id, x: 490 / 640, y: 350 / 480 });
+		}
+		// Distinct solid PNGs make the real sprite, tile and brush paths observable even without the licensed pack.
+		for (const [name, color] of [['grass_01_tile_256_01', 'lime'], ['sea', 'blue'], ['scout', 'red']]) {
+			const png = await page.evaluate(fill => {
+				const c = document.createElement('canvas');
+				c.width = c.height = 32;
+				const ctx = c.getContext('2d')!;
+				ctx.fillStyle = fill;
+				ctx.fillRect(0, 0, 32, 32);
+				return c.toDataURL().split(',')[1];
+			}, color);
+			await page.route(`**/${name}.png`, route => route.fulfill({ contentType: 'image/png', body: Buffer.from(png, 'base64') }));
+		}
+		await page.addInitScript(({ userId, locationId }) => {
+			localStorage.setItem('tutorial-dismissed', 'true');
+			sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+				{ id: 'world-map', appId: 'world-map', entityId: null, x: 1110, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 },
+				{ id: `entity-detail-${locationId}`, appId: 'entity-detail', entityId: locationId, x: 80, y: 10, width: 600, height: 730, minimized: false, maximized: false, zIndex: 101 }
+			] }));
+		}, { userId: E2E_USER_ID, locationId: place.id });
+		await page.goto('/app');
+		const maps = page.getByRole('dialog', { name: 'World Map', exact: true });
+		const canvas = maps.locator('.pixi-stage canvas');
+		const picture = { old: 'grass', paint: shared ? 'sea' : 'blank',
+			...(shared ? { background: 'sea', tile: 'grass', symbol: 'icon' } : {}) };
+		await expect.poll(() => pixels(canvas)).toMatchObject(picture);
+		if (action === 'reopen' || action === 'minimize') {
+			await maps.getByRole('button', { name: action === 'reopen' ? 'Close' : 'Minimize', exact: true }).click();
+			await expect(page.locator('.pixi-stage')).toHaveCount(0);
+			await page.getByTitle('World Map', { exact: true }).click();
+		} else if (action === 'during init') {
+			// Pixi calls this hook inside Application.init, before PixiStage can append the view.
+			// Canvas renderers never request WebGL extensions or emit a context loss.
+			const startup = await page.evaluateHandle(() => {
+				const state = { renderer: '', disposed: () => false };
+				globalThis.__PIXI_APP_INIT__ = app => {
+					globalThis.__PIXI_APP_INIT__ = undefined;
+					if (!('stage' in app) || !(app.canvas instanceof HTMLCanvasElement)) return;
+					const { stage, canvas } = app;
+					if (canvas.parentNode) return;
+					state.renderer = app.renderer.name;
+					stage.once('destroyed', () => {
+						if (!canvas.parentNode) state.disposed = () => app.renderer === null;
+					});
+					const win = document.querySelector('.pixi-loading')?.closest('.window');
+					win?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click();
+				};
+				return state;
+			});
+			await page.getByRole('button', { name: 'Open map', exact: true }).click();
+			await expect.poll(() => startup.evaluate(s => s.disposed())).toBe(true);
+			console.log('Interrupted map renderer:', await startup.evaluate(s => s.renderer));
+			await startup.dispose();
+			await expect(maps).toHaveCount(1);
+			await expect(page.locator('.pixi-stage')).toHaveCount(1);
+		} else {
+			await page.getByRole('button', { name: 'Open map', exact: true }).click();
+			await expect(canvas).toHaveCount(2);
+			if (action === 'different maps') await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+			else await expect.poll(() => pixels(canvas.last())).toMatchObject(picture);
+			await (action === 'close first' ? maps.first() : maps.last()).getByRole('button', { name: 'Close', exact: true }).click();
+		}
+		async function paint(x: number) {
+			await expect(canvas).toHaveCount(1);
+			await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+			const saved = page.waitForResponse(r => r.url().endsWith(events) && r.request().method() === 'POST');
+			const box = (await canvas.boundingBox())!;
+			await canvas.click({ position: { x: box.width * x / 640, y: box.height * 230 / 480 } });
+			await page.mouse.move(0, 0);
+			expect((await saved).status()).toBe(201);
+		}
+		await paint(310);
+		await expect.poll(() => pixels(canvas)).toMatchObject({ ...picture, paint: 'grass' });
+		if (action === 'during init') {
+			await maps.getByRole('button', { name: 'Close', exact: true }).click();
+			await expect(page.locator('.pixi-stage')).toHaveCount(0);
+			await page.getByTitle('World Map', { exact: true }).click();
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', paint: 'grass', again: 'blank' });
+			await paint(410);
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', paint: 'grass', again: 'grass' });
+		}
+	});
+}

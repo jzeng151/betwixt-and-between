@@ -26,6 +26,8 @@ import {
 import { assertSourceEventIdIsEvent } from './intervals/polymorphic-fk.js';
 import { assertMapId } from './world-maps.js';
 import type { Db } from './intervals.js';
+import { orderedActIds } from './intervals/recompute.js';
+
 import {
 	ANCHOR_MAX_STROKES,
 	ANCHOR_MAX_TOTAL_POINTS,
@@ -51,6 +53,25 @@ import {
 	type StoredStroke,
 	type TransferRegionPayload
 } from '$lib/features/map/projection.js';
+
+// Both reads must see the same timeline, including on an empty page.
+export function mapHistoryPage<T>(db: Db, storyId: string, read: (tx: Db) => Promise<T>) {
+	return db.transaction(async tx => ({
+		...await read(tx), actOrder: (await orderedActIds(tx, storyId)).join(',')
+	}), { isolationLevel: 'repeatable read' });
+}
+
+// Check after locking the map: an act edit may have committed while we waited.
+async function checkActOrder(tx: Db, storyId: string, actOrder?: string, tPosition?: number) {
+	if (actOrder === undefined) return;
+	const acts = await orderedActIds(tx, storyId);
+	if (actOrder !== acts.join(',')) {
+		error(409, 'The acts changed since this map was loaded. Use Try again to reload the timeline and map.');
+	}
+	if (tPosition !== undefined && tPosition > acts.length) {
+		error(409, 'This moment is after the end of the story. Choose a moment on the Timeline and try again.');
+	}
+}
 
 // Re-export the shared event-payload type so callers that only depend on the
 // server module don't have to reach across into projection.ts.
@@ -515,6 +536,7 @@ async function validateAnchorStateOwnership(
 // ── Anchor CRUD ─────────────────────────────────────────────────────────────
 
 export type AnchorInput = {
+	actOrder?: string;
 	tPosition: number;
 	stateJsonb?: AnchorState;
 };
@@ -579,10 +601,7 @@ async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
 		// Note: '-Infinity' sentinel is created by the 0012 backfill, not by
 		// authored writes. App code must never write Infinity/-Infinity here.
-		// t >= 0 is load-bearing: the act-reorder cascade parks anchors at
-		// ANCHOR_PARK_BASE - i (recompute.ts) on the assumption that no
-		// authored t_position is negative — an authored negative t could
-		// collide with a parked row and abort the whole cascade.
+		// Negative dates are reserved for history inherited from deleted acts.
 		error(400, 'tPosition must be a finite number >= 0');
 	}
 	if (input.stateJsonb === undefined) return null;
@@ -630,6 +649,7 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
 		if (!supplied) {
 			// Geometry and links are current even when the prior snapshot only recorded owners.
@@ -706,8 +726,7 @@ export async function updateMapAnchor(
 
 	const updates: Record<string, unknown> = {};
 	if ('tPosition' in patch) {
-		// t >= 0: same parking-range invariant as createMapAnchor.
-		if (typeof patch.tPosition !== 'number' || !isFinite(patch.tPosition) || patch.tPosition < 0) {
+		if (typeof patch.tPosition !== 'number' || !isFinite(patch.tPosition)) {
 			error(400, 'tPosition must be a finite number >= 0');
 		}
 		updates.tPosition = patch.tPosition;
@@ -738,6 +757,11 @@ export async function updateMapAnchor(
 	try {
 		row = await db.transaction(async (tx) => {
 			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
+			await checkActOrder(tx, storyId, patch.actOrder, patch.tPosition);
+			// Allow an inherited snapshot to be saved in place, not backdated.
+			if (patch.tPosition !== undefined && patch.tPosition < 0 && patch.tPosition !== oldT) {
+				error(400, 'tPosition must be a finite number >= 0');
+			}
 			const affectedT = Math.min(oldT, patch.tPosition ?? oldT);
 			if (statePatch?.cells !== undefined) {
 				statePatch.cells = await snapshotCells(tx, worldMapId, statePatch.cells);
@@ -792,6 +816,7 @@ export async function deleteMapAnchor(
 // ── Event CRUD ──────────────────────────────────────────────────────────────
 
 export type EventInput = {
+	actOrder?: string;
 	tPosition: number;
 	kind: EventKind;
 	payloadJsonb: unknown;
@@ -1156,7 +1181,7 @@ async function validateMoveEntityPayload(
 
 // Undo refreshes grid dimensions even for legacy paints. Their current values
 // are checked under the map lock; compare everything else, including the cause.
-async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId: string) {
+async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId?: string) {
 	if (!input.redoOf) return false;
 	const stripGrid = input.kind === 'paint_cells' ? sql`- '{grid_type,grid_cells_x,grid_cells_y}'::text[]` : sql``;
 	const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
@@ -1164,7 +1189,9 @@ async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapsh
 		eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
 		eq(mapEvents.kind, input.kind),
 		sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
-		sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`,
+		snapshotId
+			? sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`
+			: sql`${mapEvents.undoneAt} IS NOT NULL`,
 		sql`${mapEvents.payloadJsonb} ${stripGrid} = ${JSON.stringify(input.payloadJsonb)}::jsonb ${stripGrid}`
 	)).limit(1);
 	return !!original;
@@ -1179,17 +1206,7 @@ export async function createMapEvent(
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
 	if (input.redoOf !== undefined) assertUuid(input.redoOf, 'Original edit ID');
-	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
-		// t >= 0 parity with createMapAnchor's A1 guard (the A1 audit added the
-		// bound to anchor writes but missed events — Codex). Load-bearing: a
-		// paint event's t becomes a synthetic anchor's t_position via
-		// maybeWriteAutoAnchor, and the act-reorder cascade parks anchors at
-		// ANCHOR_PARK_BASE - i (= -1_000_000 - i, recompute.ts). A crafted
-		// negative event t like -1_000_000 would surface as a synthetic anchor
-		// that collides with a parked row on the (world_map_id, t_position)
-		// unique index and abort the whole reorder/delete transaction.
-		error(400, 'tPosition must be a finite number >= 0');
-	}
+	if (!Number.isFinite(input.tPosition)) error(400, 'tPosition must be a finite number');
 	if (!EVENT_KINDS.includes(input.kind)) {
 		error(400, `Unknown event kind: ${input.kind}`);
 	}
@@ -1248,6 +1265,8 @@ export async function createMapEvent(
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
+
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;
 		// a concurrent PATCH /api/maps/:id that shrinks grid_cells_x/y can commit
@@ -1278,25 +1297,24 @@ export async function createMapEvent(
 
 		// Snapshots hide changes folded at the same time. Movement is replayed
 		// separately, and automatic checkpoints are invalidated below.
-		if (input.kind !== 'move_entity') {
-			const [authoredAtT] = await tx
-				.select({ id: mapAnchors.id })
-				.from(mapAnchors)
-				.where(
-					and(
-						eq(mapAnchors.worldMapId, worldMapId),
-						eq(mapAnchors.tPosition, input.tPosition),
-						eq(mapAnchors.isSynthetic, false)
-					)
-				)
-				.limit(1);
-			if (authoredAtT && !(await matchesUndo(tx, worldMapId, input, authoredAtT.id))) {
-				error(
-					409,
-					`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
-					'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
-				);
-			}
+		const [authoredAtT] = input.kind === 'move_entity' ? [] : await tx
+			.select({ id: mapAnchors.id })
+			.from(mapAnchors)
+			.where(and(
+				eq(mapAnchors.worldMapId, worldMapId),
+				eq(mapAnchors.tPosition, input.tPosition),
+				eq(mapAnchors.isSynthetic, false)
+			))
+			.limit(1);
+		// Only a cut can introduce negative dates. If it moved a snapshot too,
+		// replay still requires an undo after that snapshot was taken.
+		if ((authoredAtT || input.tPosition < 0) && !(await matchesUndo(tx, worldMapId, input, authoredAtT?.id))) {
+			if (!authoredAtT) error(400, 'Only an undone map edit can be replayed before the story starts.');
+			error(
+				409,
+				`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
+				'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
+			);
 		}
 
 		const [row] = await tx

@@ -1,0 +1,476 @@
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
+import { clearAll } from './helpers/db.js';
+import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
+
+test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
+
+async function openHistory(page: Page, request: APIRequestContext, twoWindows: boolean | 'distinct' = false, times = [0.5, 1.25, 1.75], detail = false, thirdAct = false) {
+	await clearAll(request);
+	async function post(path: string, data: unknown) {
+		const res = await request.post(path, { data });
+		expect(res.ok(), await res.text()).toBe(true);
+		return res.json();
+	}
+	const first = await post('/api/entities', { type: 'Act', name: 'First', position: 0 });
+	await post('/api/entities', { type: 'Act', name: 'Second', position: 1 });
+	if (thirdAct) await post('/api/entities', { type: 'Act', name: 'Third', position: 2 });
+	const place = await post('/api/entities', { type: 'Location', name: 'Coast' });
+	async function makeMap(name: string, locationId: string | null) {
+		const map = await post('/api/maps', { name, locationId });
+		const path = `/api/maps/${map.id}`;
+		expect((await request.patch(path, { data: {
+			baseImageUrl: 'about:blank', width: 640, height: 480
+		} })).ok()).toBe(true);
+		return path;
+	}
+	const secondPath = twoWindows === 'distinct' ? await makeMap('Second', place.id) : null;
+	const path = await makeMap('Atlas', secondPath ? null : place.id);
+	for (const [x, tPosition] of times.entries()) {
+		await post(`${path}/events`, { tPosition, kind: 'paint_cells', payloadJsonb: {
+			cells: [{ x, y: 0, biome: 'Grass' }]
+		} });
+	}
+	await page.addInitScript(({ userId, locationId }) => {
+		localStorage.setItem('tutorial-dismissed', 'true');
+		// Open a second view through the location once the desktop map is ready.
+		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+			{ id: 'world-map', appId: 'world-map', entityId: null,
+				x: locationId ? 1110 : 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 },
+			...(locationId ? [{ id: `entity-detail-${locationId}`, appId: 'entity-detail', entityId: locationId,
+				x: 80, y: 10, width: 600, height: 730, minimized: false, maximized: false, zIndex: 101 }] : []),
+			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
+				minimized: false, maximized: false, zIndex: 102 }
+		] }));
+	}, { userId: E2E_USER_ID, locationId: detail ? first.id : twoWindows ? place.id : null });
+	await page.goto('/app');
+	const maps = page.getByRole('dialog', { name: 'World Map', exact: true });
+	const timeline = page.getByRole('dialog', { name: 'Timeline', exact: true });
+	await expect(maps.first().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
+	const events = async () => (await (await request.get(`${path}/events`)).json()).rows;
+	const history = { maps, timeline, path, events, redo, first, secondPath };
+	if (secondPath) return history;
+	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
+	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
+	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
+	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	await maps.first().getByRole('button', { name: 'Undo', exact: true }).click();
+	await expect(redo.first()).toBeEnabled();
+	return history;
+}
+
+for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in Atlas']) {
+	test(`closing Second restores Atlas: ${action}`, async ({ page, request }) => {
+		const { maps, timeline, path, secondPath, events } = await openHistory(page, request, 'distinct', [0.1, 1.25]);
+		const loaded = page.waitForResponse(r => r.url().endsWith(`${secondPath}/events`));
+		await page.getByRole('button', { name: 'Open map', exact: true }).click();
+		expect((await loaded).ok()).toBe(true);
+		await expect(maps).toHaveCount(2);
+		const undo = maps.first().getByRole('button', { name: 'Undo', exact: true });
+		await expect(undo).toBeDisabled();
+		const second = maps.last();
+		const close = second.getByRole('button', { name: 'Close', exact: true });
+		async function brush(win: Locator) {
+			await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+			return win.locator('.pixi-stage canvas');
+		}
+		if (action === 'save in Second') {
+			const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+			await page.route(`**${secondPath}/events`, async route => {
+				sent.resolve();
+				await release.promise;
+				await route.continue();
+			}, { times: 1 });
+			const saved = page.waitForResponse(r => r.url().endsWith(`${secondPath}/events`));
+			try {
+				await (await brush(second)).click();
+				await sent.promise;
+				await close.click();
+			} finally { release.resolve(); }
+			expect((await saved).status()).toBe(201);
+			expect((await (await request.get(`${secondPath}/events`)).json()).rows).toMatchObject([{ kind: 'paint_stroke' }]);
+			await expect(undo).toBeEnabled();
+			expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
+			return;
+		}
+		if (action === 'draw in Atlas') {
+			const box = (await (await brush(maps.first())).boundingBox())!;
+			const move = (x: number) => page.mouse.move(box.x + box.width * x, box.y + box.height / 2, { steps: 8 });
+			const posts: number[] = [];
+			page.on('request', r => {
+				if (r.method() === 'POST' && r.url().endsWith(`${path}/events`)) posts.push(r.postDataJSON().payloadJsonb.path.length);
+			});
+			await move(0.5);
+			await page.mouse.down();
+			await move(0.6);
+			await close.evaluate((button: HTMLButtonElement) => button.click());
+			await expect(undo).toBeEnabled();
+			expect(posts).toEqual([]);
+			await move(0.7);
+			await page.mouse.up();
+			await expect.poll(events).toHaveLength(3);
+			expect(posts).toHaveLength(1);
+			expect(posts[0]).toBeGreaterThan(9);
+			return;
+		}
+		await close.click();
+		await expect(maps).toHaveCount(1);
+		if (action === 'Undo') {
+			await expect(undo).toBeEnabled();
+			await undo.click();
+			await expect.poll(events).toMatchObject([{ tPosition: 0.1 }]);
+			return;
+		}
+		let failing = false;
+		if (action === 'Try again') {
+			await expect(undo).toBeEnabled();
+			failing = true;
+			await page.route(`**${path}/events`, route => failing ? route.fulfill({ status: 503 }) : route.continue());
+		}
+		const first = timeline.locator('.act-col-header').first();
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(first).toContainText('Prologue');
+		const retry = maps.getByRole('button', { name: 'Try again' });
+		if (action === 'Try again') {
+			await expect(retry).toBeVisible();
+			failing = false;
+			const read = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.ok());
+			await retry.click();
+			await read;
+			await expect(retry).toBeHidden();
+		}
+		const canvas = await brush(maps);
+		const saved = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+		await canvas.click();
+		expect((await saved).status()).toBe(201);
+		await expect(undo).toBeEnabled();
+		// Idle paint reveals time zero. Scrub past the two moved edits to see all three.
+		expect(await events()).toMatchObject([{ kind: 'paint_stroke', tPosition: 0 }, { tPosition: 1.1 }, { tPosition: 2.25 }]);
+		await timeline.locator('.scrub-toggle').click();
+		const rows = (await timeline.locator('.rows').boundingBox())!;
+		await page.mouse.click(rows.x + rows.width * 0.94, rows.y + 25);
+		const picture = await snapshot(page, maps, path);
+		expect(picture.stateJsonb.cells).toHaveLength(2);
+		expect(picture.stateJsonb.strokes).toHaveLength(1);
+	});
+}
+
+for (const status of [409, 503]) {
+	test(`Entity detail: refused delete (${status}) keeps the picture and Redo`, async ({ page, request }) => {
+		const { maps, timeline, first, redo, events } = await openHistory(page, request, false, [0.1, 1.25], true);
+		await page.route(`**/api/entities/${first.id}*`, route => route.fulfill({ status, body: 'Delete refused' }));
+		const detail = page.getByRole('dialog', { name: 'First', exact: true });
+		await detail.getByRole('button', { name: 'Edit', exact: true }).click();
+		await detail.getByRole('button', { name: 'Delete act', exact: true }).click();
+		const refused = page.waitForResponse(r => r.request().method() === 'DELETE' && r.url().includes(first.id));
+		await detail.getByRole('button', { name: 'Delete', exact: true }).click();
+		expect((await refused).status()).toBe(status);
+		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		await expect(redo).toBeEnabled();
+		await expect(maps.getByRole('alert')).toHaveCount(0);
+		await redo.click();
+		await expect.poll(events).toMatchObject([{ tPosition: 0.1 }, { tPosition: 1.25 }]);
+	});
+}
+
+test('a failed history refresh preserves paint and Undo until Try again succeeds', async ({ page, request }) => {
+	const { maps, timeline, redo, path, events } = await openHistory(page, request, false, [0.2, 0.6, 1]);
+	await redo.click();
+	await expect.poll(events).toHaveLength(3);
+	await page.route(`**${path}/events`, route => route.fulfill({ status: 503 }), { times: 1 });
+	// The creation receipt arrives before the siblings' updated positions.
+	// Don't let that second notification recover the map before we can retry.
+	const siblings = Promise.withResolvers<void>();
+	await page.route('**/api/entities', async route => {
+		if (route.request().method() === 'GET') await siblings.promise;
+		await route.continue();
+	});
+	const first = timeline.locator('.act-col-header').first();
+	const retry = maps.getByRole('button', { name: 'Try again' });
+	try {
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(retry).toBeVisible();
+		await expect(maps.locator('.map-loading-overlay')).toBeHidden();
+		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+		await retry.click();
+	} finally {
+		siblings.resolve();
+	}
+	await expect(first).toContainText('Prologue');
+	await expect(retry).toBeHidden();
+	const saved = await snapshot(page, maps, path);
+	expect(saved.tPosition).toBe(2);
+	expect(saved.stateJsonb.cells).toHaveLength(3);
+});
+
+for (const before of [2.697, 1.6]) {
+	test(`paint after shortening the story at ${before} stays in the last act through append and reload`, async ({ page, request }) => {
+		const { maps, timeline, redo, events, path } = await openHistory(page, request, false, [0.1, 1.25], false, true);
+		await timeline.locator('.scrub-toggle').click();
+		const track = timeline.locator('.rows');
+		await track.click({ position: { x: await track.evaluate(el => el.clientWidth) * before / 3, y: 25 } });
+		const cursor = () => timeline.locator('.playhead').getAttribute('aria-valuenow').then(Number);
+		await expect.poll(cursor).toBeCloseTo(before, 1);
+		const start = await cursor();
+		await timeline.locator('.act-delete-btn').first().click({ force: true });
+		await timeline.locator('.delete-confirm .btn-danger').click();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		await expect(redo).toBeDisabled();
+		const expected = before > 2 ? 2 : start;
+		expect.soft(await cursor()).toBe(expected);
+		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		const painted = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/events`));
+		await maps.locator('.pixi-stage canvas').click();
+		expect((await painted).status()).toBe(201);
+		expect.soft((await events()).at(-1)).toMatchObject({ kind: 'paint_stroke', tPosition: expected });
+		await timeline.getByRole('button', { name: 'Add act', exact: true }).click();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(3);
+		await page.reload();
+		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+		const date = (await events()).at(-1).tPosition;
+		expect(date).toBeLessThan(2);
+		expect(date).toBeCloseTo(expected, 12);
+		const saved = await snapshot(page, maps, path);
+		expect(saved.tPosition).toBe(date);
+		expect(saved.stateJsonb.strokes).toHaveLength(1);
+	});
+}
+
+for (const slow of ['DELETE reply', 'Redo POST']) {
+	test(`Timeline: a slow ${slow} cannot move Redo into the following act`, async ({ page, request }) => {
+		const { maps, timeline, path, first, redo, events } = await openHistory(page, request, false, [0.1, 1.25], false, true);
+		const paused = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/events`));
+		const slowDelete = slow === 'DELETE reply';
+		await page.route(slowDelete ? `**/api/entities/${first.id}*` : `**${path}/events`, async route => {
+			const result = slowDelete ? await route.fetch() : null;
+			paused.resolve();
+			await release.promise;
+			if (result) await route.fulfill({ response: result });
+			else await route.continue();
+		}, { times: 1 });
+		try {
+			if (!slowDelete) {
+				await redo.click();
+				await paused.promise;
+			}
+			await timeline.locator('.act-delete-btn').first().click({ force: true });
+			await timeline.locator('.delete-confirm .btn-danger').click();
+			if (slowDelete) {
+				await paused.promise;
+				await redo.click();
+				await response;
+			} else await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		} finally { release.resolve(); }
+		expect((await response).status()).toBe(409);
+		await expect(maps.getByRole('alert').filter({ hasText: /acts changed since/i })).toBeVisible();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		expect(await events()).toMatchObject([{ tPosition: -0.9 }]);
+	});
+}
+
+test('a delete acknowledged mid-drag refuses one complete stroke, not a prefix', async ({ page, request }) => {
+	const { maps, timeline, first, path, redo, events } = await openHistory(page, request);
+	const release = Promise.withResolvers<void>();
+	const committed = Promise.withResolvers<void>();
+	await page.route(`**/api/entities/${first.id}*`, async route => {
+		const response = await route.fetch();
+		committed.resolve();
+		await release.promise;
+		await route.fulfill({ response });
+	});
+	const posts: number[] = [];
+	page.on('request', req => {
+		if (req.method() === 'POST' && req.url().endsWith(`${path}/events`)) posts.push(req.postDataJSON().payloadJsonb.path.length);
+	});
+	await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+	await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+	await timeline.locator('.act-delete-btn').first().click({ force: true });
+	await timeline.locator('.delete-confirm .btn-danger').click();
+	await committed.promise;
+	const box = (await maps.locator('.pixi-stage canvas').boundingBox())!;
+	const move = (ratio: number) => page.mouse.move(box.x + box.width * ratio, box.y + box.height / 2, { steps: 8 });
+	await move(0.3);
+	await page.mouse.down();
+	await move(0.4);
+	release.resolve();
+	await expect(timeline.locator('.act-col-header')).toHaveCount(1);
+	await expect(redo).toBeDisabled();
+	expect(posts).toEqual([]);
+	await move(0.65);
+	const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/events`));
+	await page.mouse.up();
+	expect((await response).status()).toBe(409);
+	await expect(maps.getByRole('alert').filter({ hasText: /Stroke failed:.*acts changed/ })).toBeVisible();
+	expect(posts).toHaveLength(1);
+	expect(posts[0]).toBeGreaterThan(8);
+	expect(await events()).toMatchObject([{ tPosition: -0.5 }, { tPosition: 0.25 }]);
+});
+
+test('a stale snapshot from a second tab can refresh the timeline without resending the write', async ({ page, request }) => {
+	const { maps, timeline, path, first, redo } = await openHistory(page, request);
+	const other = await page.context().newPage();
+	await other.addInitScript(userId => sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+		{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 10, width: 1100, height: 460, minimized: false, maximized: false, zIndex: 100 }
+	] })), E2E_USER_ID);
+	await other.goto('/app');
+	const otherTimeline = other.getByRole('dialog', { name: 'Timeline', exact: true });
+	await otherTimeline.locator('.act-delete-btn').first().click({ force: true });
+	await otherTimeline.locator('.delete-confirm .btn-danger').click();
+	await expect(otherTimeline.locator('.act-col-header')).toHaveCount(1);
+	await other.close();
+	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+	await snapshot(page, maps, path, 409);
+	const alert = maps.getByRole('alert').filter({ hasText: /acts changed since/i });
+	await expect(alert).toBeVisible();
+	await alert.getByRole('button', { name: 'Try again' }).click();
+	await expect(timeline.locator('.act-col-header')).toHaveCount(1);
+	await expect(timeline.locator('.act-col-header')).not.toContainText(first.name);
+	await expect(redo).toBeDisabled();
+	expect((await (await request.get(`${path}/anchors`)).json()).rows.filter((a: { tPosition: number }) => a.tPosition >= 0)).toEqual([]);
+	expect((await snapshot(page, maps, path)).tPosition).toBe(0.25);
+});
+
+async function snapshot(page: Page, win: Locator, path: string, expected = 201) {
+	await expect(win.locator('.map-loading-overlay')).toBeHidden();
+	const canvas = win.locator('.pixi-stage canvas');
+	await expect(canvas).toBeVisible();
+	const box = (await canvas.boundingBox())!;
+	await canvas.click({ button: 'right', position: { x: box.width / 2, y: box.height / 2 } });
+	const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/anchors`));
+	await page.getByText('Snapshot world state here', { exact: true }).click();
+	const result = await saved;
+	expect(result.status(), await result.text()).toBe(expected);
+	return result.json();
+}
+
+for (const action of ['delete', 'move', 'delete with two windows']) {
+	test(`${action}: snapshot, redo and paint use the new act order in an open map`, async ({ page, request }) => {
+		const { maps, timeline, path, events, redo } = await openHistory(page, request, action.includes('two'));
+		const headers = timeline.locator('.act-col-header');
+		const reads: string[] = [];
+		page.on('response', r => {
+			if (r.ok() && r.request().method() === 'GET' && r.url().includes(`${path}/`)) reads.push(new URL(r.url()).pathname);
+		});
+		if (action === 'move') {
+			await headers.first().locator('.act-grip').press('ArrowRight');
+			await expect(headers.last()).toContainText('First');
+		} else {
+			await headers.first().locator('.act-delete-btn').click({ force: true });
+			await timeline.locator('.delete-confirm .btn-danger').click();
+			await expect(headers).toHaveCount(1);
+		}
+		const win = maps.last();
+		await expect(redo.first()).toBeDisabled();
+		for (const window of await maps.all()) await expect(window.locator('.map-loading-overlay')).toBeHidden();
+		expect.soft(reads).toEqual(expect.arrayContaining([`${path}/anchors`, `${path}/events`]));
+		const snap = await snapshot(page, win, path);
+		expect.soft(snap.tPosition).toBe(action === 'move' ? 1.5 : 0.25);
+		expect.soft(snap.stateJsonb.cells.map((c: { x: number }) => c.x).sort()).toEqual([0, 1]);
+		await expect(maps.getByRole('alert').filter({ hasText: /Redo cleared because the acts changed/ }).first()).toBeVisible();
+		for (const button of await redo.all()) await expect(button).toBeDisabled();
+		await page.keyboard.press('Control+y');
+		// A brush command goes through the same queue, so it also drains any accidental redo.
+		await timeline.locator('.scrub-toggle').click();
+		const rows = (await timeline.locator('.rows').boundingBox())!;
+		await page.mouse.click(rows.x + rows.width * 0.94, rows.y + 25);
+		await expect.poll(async () => Number(await timeline.locator('.playhead').getAttribute('aria-valuenow')))
+			.toBeGreaterThan(action === 'move' ? 1.5 : 0.25);
+		await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		await expect(win.getByTestId('freeform-brush-palette')).toBeVisible();
+		const box = (await win.locator('.pixi-stage canvas').boundingBox())!;
+		await page.mouse.move(box.x + box.width * 0.3, box.y + box.height / 2);
+		await page.mouse.down();
+		await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 10 });
+		await page.mouse.up();
+		await expect.poll(async () => (await events()).at(-1)?.kind).toBe('paint_stroke');
+		const saved = await events();
+		expect(saved).toHaveLength(3);
+		await page.reload();
+		await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+		const reloaded = await snapshot(page, maps.first(), path);
+		expect(reloaded.tPosition).toBe(saved.at(-1).tPosition);
+		expect(reloaded.stateJsonb.cells).toEqual(snap.stateJsonb.cells);
+		expect(reloaded.stateJsonb.strokes).toHaveLength(1);
+	});
+}
+
+test('inserting an act drains a pending undo before reloading history', async ({ page, request }) => {
+	const { maps, timeline, path, events, redo } = await openHistory(page, request);
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	await page.route(`**${path}/events/undo`, async route => {
+		const response = await route.fetch();
+		await held;
+		await route.fulfill({ response });
+	});
+	const map = maps.first();
+	try {
+		await map.getByRole('button', { name: 'Undo', exact: true }).click();
+		await expect.poll(async () => (await events()).length).toBe(1);
+		const first = timeline.locator('.act-col-header').first();
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(first).toContainText('Prologue');
+		await expect(map.locator('.map-loading-overlay')).toBeHidden();
+		await expect(redo).toBeEnabled();
+	} finally { release(); }
+	await expect(map.locator('.map-loading-overlay')).toBeHidden();
+	await expect(redo).toBeDisabled();
+	expect((await snapshot(page, map, path)).tPosition).toBe(1.5);
+});
+
+test('one alert explains a refused redo and why the remaining redo was cleared', async ({ page, request }) => {
+	const { maps, timeline, path, redo, events } = await openHistory(page, request);
+	const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+	const undone = page.waitForResponse(r => r.url().endsWith(`${path}/events/undo`));
+	await undo.click();
+	expect(await (await undone).json()).toMatchObject([{ tPosition: 1.25 }]);
+	expect((await request.post(`${path}/anchors`, { data: { tPosition: 1.25 } })).status()).toBe(201);
+	await redo.click();
+	const alert = maps.getByRole('alert');
+	await expect(alert).toContainText(/Redo failed:.*snapshot.*Timeline/);
+	await expect(redo).toBeEnabled();
+	await timeline.locator('.act-delete-btn').first().click({ force: true });
+	await timeline.locator('.delete-confirm .btn-danger').click();
+	await expect(alert).toContainText(/Redo failed:.*snapshot.*remaining Redo entries were cleared because the acts changed/);
+	await expect(redo).toBeDisabled();
+	await expect(maps.locator('.map-loading-overlay')).toBeHidden();
+	const saved = await events();
+	expect(saved).toMatchObject([{ tPosition: -0.5 }]);
+	await alert.getByRole('button').click();
+	await expect(alert).toBeHidden();
+	await page.reload();
+	await expect(undo).toBeEnabled();
+	await expect(redo).toBeDisabled();
+	expect(await events()).toEqual(saved);
+});
+
+test('a refused deletion leaves the open map and its redo at the original date', async ({ page, request }) => {
+	const { timeline, first, redo, events } = await openHistory(page, request);
+	// Supply a stale scene list to exercise the real server refusal.
+	await page.route(`**/api/entities/${first.id}*`, route => {
+		const url = new URL(route.request().url());
+		url.searchParams.set('expectedSceneIds', first.id);
+		return route.continue({ url: url.href });
+	});
+	await timeline.locator('.act-delete-btn').first().click({ force: true });
+	const refused = page.waitForResponse(r => r.request().method() === 'DELETE' && r.url().includes(first.id));
+	await timeline.locator('.delete-confirm .btn-danger').click();
+	expect((await refused).status()).toBe(409);
+	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+	await redo.click();
+	await expect.poll(async () => (await events()).map((row: { tPosition: number }) => row.tPosition)).toEqual([0.5, 1.25, 1.75]);
+});

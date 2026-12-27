@@ -106,6 +106,11 @@ test('right-click → Snapshot world state here creates a new anchor', async ({
 test('Redo explains a refused edit and retries the next stroke after losing the connection', async ({ page, request }) => {
 	await clearAll(request);
 	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	// The stroke that should succeed on retry is in the fourth act.
+	for (const position of [0, 1, 2, 3]) {
+		const data = { type: 'Act', name: `Act ${position}`, position };
+		expect((await request.post('/api/entities', { data })).status()).toBe(201);
+	}
 	const map = await (await request.post('/api/maps', { data: { name: 'History' } })).json();
 	const path = `/api/maps/${map.id}`;
 	await request.patch(path, { data: { baseImageUrl: 'about:blank', width: 640, height: 480 } });

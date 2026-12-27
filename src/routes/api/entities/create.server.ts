@@ -6,6 +6,7 @@ import {
 	chunked, BULK_UPDATE_CHUNK
 } from '$lib/server/intervals.js';
 import { reserveTimelineSlot } from '$lib/server/intervals/crud.js';
+import { protectMapEndOnAppend } from '$lib/server/intervals/recompute.js';
 import { validateParents } from './input.server.js';
 
 // Serialize structural changes even when there are no siblings to lock yet.
@@ -46,6 +47,7 @@ export async function insertEntities(tx: Db, storyId: string, items: NewEntity[]
 			if (item.type === 'Act' && (slot.renumbered || position < slot.count)) shiftedActs = true;
 			if (rows.length && position < slot.count) refresh = true;
 		}
+		if (item.type === 'Act' && !shiftedActs) await protectMapEndOnAppend(tx, storyId);
 		const insert = tx.insert(entities).values({
 			id: draftId, storyId, type: item.type, name: item.name.trim(),
 			data: item.data ?? {}, parentId, position

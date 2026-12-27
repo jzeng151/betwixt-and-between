@@ -231,7 +231,7 @@ it('Cancel cannot roll back a later save made during its refresh', async () => {
 	expect((await saved()).data.role).toBe('After Cancel');
 });
 
-it('a failed Cancel refresh keeps both texts until Cancel succeeds', async () => {
+it('Cancel drops a conflict before a failed refresh and remembers why the saved text stayed', async () => {
 	const form = entityForm(entities, id);
 	form.edit('role', 'Scout');
 	await form.save();
@@ -240,10 +240,12 @@ it('a failed Cancel refresh keeps both texts until Cancel succeeds', async () =>
 	await entities.load();
 	await form.save();
 	beforeRead.mockRejectedValueOnce(new Error('Offline'));
-	await expect(form.cancel()).rejects.toThrow();
 	expect(form.field('motivation').conflict?.saved).toBe('Theirs');
-	expect(form.field('motivation').value).toBe('Mine');
-	await form.cancel();
+	const cancel = form.cancel();
+	expect(form.field('motivation').draft).toBeUndefined();
+	await expect(cancel).rejects.toThrow();
+	expect(form.field('motivation').value).toBe('Theirs');
+	expect(await form.cancel()).toMatch(/changed elsewhere/);
 	expect((await saved()).data).toEqual({ ...initial, motivation: 'Theirs' });
 	await flushPendingWrites();
 });

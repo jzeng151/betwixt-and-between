@@ -25,6 +25,7 @@
 	const draft = getCharacterDraft();
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
+	import { retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
 
@@ -100,6 +101,7 @@
 		try {
 			if (draft) draft.removeNote(id);
 			else await persistedEntities.deleteEntity(id);
+			retireEntryDrafts(entities, id);
 			renames.delete(id);
 			failedWrites.update(errors => errors.filter(failure => failure.retryKey !== `attached-title:${id}`));
 		} catch {

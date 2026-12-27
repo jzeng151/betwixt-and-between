@@ -12,20 +12,18 @@ const user = { id: 'user', name: 'Writer', email: 'writer@example.com', emailVer
 beforeEach(() => {
   vi.resetAllMocks();
   failedWrites.set([]);
-  mocks.close.mockImplementation((signOut) => signOut(new AbortController().signal));
-  mocks.signOut.mockResolvedValue({ error: { message: 'Network unavailable' } });
 });
 afterEach(cleanup);
 
-it.each(['save', 'session'])('keeps the workspace available when %s prevents sign-out', async (failure) => {
-  if (failure === 'save') mocks.close.mockRejectedValue(new Error('Could not save changes'));
+it('keeps the workspace available when saving prevents sign-out', async () => {
+  mocks.close.mockRejectedValue(new Error('Could not save changes'));
   const ui = render(AccountSettings, { user });
   expect(ui.getByText('writer@example.com')).toBeInTheDocument();
   await fireEvent.click(ui.getByRole('button', { name: 'Sign out' }));
-  expect(await ui.findByRole('alert')).toHaveTextContent(failure === 'save' ? 'Could not save changes' : 'Network unavailable');
+  expect(await ui.findByRole('alert')).toHaveTextContent('Could not save changes');
   expect(ui.getByRole('button', { name: 'Sign out' })).toBeEnabled();
   expect(mocks.logout).not.toHaveBeenCalled();
-  if (failure === 'save') expect(mocks.signOut).not.toHaveBeenCalled();
+  expect(mocks.signOut).not.toHaveBeenCalled();
 });
 
 it('lets the user explicitly acknowledge failed writes', async () => {

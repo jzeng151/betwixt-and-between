@@ -95,21 +95,150 @@ test('Cancel with a blurred edit and an attached note needs neither autosave nor
 	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
 });
 
-test('Close and reload drop the draft, its notes, and its window metadata', async ({ page, request }) => {
+test('Done after a failed Cancel keeps later text and lets the writer switch stories', async ({ page, request }) => {
+	const row = await (await request.post('/api/entities', { data: {
+		type: 'Character', name: 'Cass', data: { motivation: 'Home' }
+	} })).json();
+	const target = await (await request.post('/api/stories', { data: { name: 'Next story' } })).json();
+	await page.goto('/app');
+	await page.getByRole('button', { name: /Cass Character/ }).click();
+	const win = page.getByRole('dialog', { name: 'Cass', exact: true });
+	const edit = win.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	await win.getByLabel('Motivation').fill('First');
+	const saved = page.waitForResponse(r => r.url().endsWith(`/api/entities/${row.id}`) && r.request().method() === 'PATCH' && r.ok());
+	await win.getByLabel('Timeline snippet').focus();
+	await saved;
+	await page.route(`**/api/entities/${row.id}`, r => r.fulfill({ status: 503 }), { times: 1 });
+	await win.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(win.getByRole('alert')).toHaveText("Couldn't undo your changes. Press Cancel to try again, or Done to keep them.");
+	await win.getByLabel('Timeline snippet').fill('Mine');
+	await win.getByRole('button', { name: 'Done editing' }).click();
+	await expect(edit).toBeVisible();
+	await page.getByTitle('Settings', { exact: true }).click();
+	const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+	await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+	await settings.getByRole('button', { name: `Open ${target.name}`, exact: true }).click();
+	await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
+	expect(await (await request.get(`/api/entities/${row.id}`)).json()).toMatchObject({ data: { motivation: 'First', notes: 'Mine' } });
+});
+
+test('Tab through character controls to Cancel restores Motivation after a blur save', async ({ page, request }) => {
+	const row = await (await request.post('/api/entities', { data: {
+		type: 'Character', name: 'Aster', data: { motivation: 'Find home' }
+	} })).json();
+	await page.goto('/app');
+	await page.getByRole('button', { name: /Aster Character/ }).click();
+	const win = page.getByRole('dialog', { name: 'Aster', exact: true });
+	const edit = win.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	const motivation = win.getByLabel('Motivation');
+	const cancel = win.getByRole('button', { name: 'Cancel', exact: true });
+	await motivation.fill('Change of heart');
+	const saved = page.waitForResponse(response => response.url().endsWith(`/api/entities/${row.id}`)
+		&& response.request().method() === 'PATCH' && response.ok()
+		&& response.request().postDataJSON().data?.motivation === 'Change of heart');
+	await page.keyboard.press('Shift+Tab');
+	await saved;
+	await expect(cancel).not.toBeFocused();
+	for (let step = 0; step < 80 && !await cancel.evaluate(el => el === document.activeElement); step++) {
+		await page.keyboard.press('Shift+Tab');
+	}
+	await expect(cancel).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(edit).toBeVisible();
+	await expect(win.getByText('Find home', { exact: true })).toBeVisible();
+	await expect.poll(async () => {
+		const rows = await (await request.get('/api/entities')).json();
+		return rows.find((e: { id: string }) => e.id === row.id)?.data.motivation;
+	}).toBe('Find home');
+});
+
+test('Close offers to keep an unfinished character, but closes an untouched draft immediately', async ({ page, request }) => {
 	const { win, name, launcher, writes } = await openDraft(page);
+	const close = win.getByRole('button', { name: 'Close', exact: true });
 	await name.fill('Ephemeral');
 	await win.getByRole('button', { name: '+ Add note' }).click();
-	await win.getByRole('button', { name: 'Close', exact: true }).click();
+	const note = win.getByPlaceholder('Write the note…');
+	await note.fill('Do not lose me');
+	await close.focus();
+	await close.press('Enter');
+	const prompt = page.getByRole('alertdialog', { name: 'Discard this character draft?' });
+	const keep = prompt.getByRole('button', { name: 'Keep editing' });
+	await expect(prompt).toHaveAccessibleDescription('Your edits and any attached notes will be lost.');
+	await expect(keep).toBeFocused();
+	await page.keyboard.press('Escape');
+	await expect(close).toBeFocused();
+	await close.dispatchEvent('keydown', { key: 'w', ctrlKey: true, bubbles: true });
+	await keep.click();
+	await expect(name).toHaveValue('Ephemeral');
+	await expect(note).toHaveValue('Do not lose me');
+	await close.click();
+	await prompt.getByRole('button', { name: 'Discard draft' }).click();
 	await expect(launcher).toBeFocused();
 	await launcher.click();
 	await expect(name).toHaveValue('New Character');
 	await expect(win.getByText('No notes yet.')).toBeVisible();
+	await close.click();
+	await expect(launcher).toBeFocused();
 	await page.reload();
 	await expect(launcher).toBeVisible();
 	await expect(page.getByRole('dialog')).toHaveCount(0);
 	expect(writes).toEqual([]);
 	await expectEmpty(request);
 });
+
+test('leaving warns for an unblurred draft and a parked note, but not after Cancel', async ({ page, request }) => {
+	const { win, name, launcher, writes } = await openDraft(page);
+	const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+	expect(await warns()).toBe(false);
+	await name.fill('Aster');
+	expect(await warns()).toBe(true);
+	await win.getByRole('button', { name: 'Cancel' }).click();
+	await expect(launcher).toBeFocused();
+	expect(await warns()).toBe(false);
+	await launcher.click();
+	await win.getByRole('button', { name: '+ Add note' }).click();
+	expect(await warns()).toBe(true);
+	await win.getByPlaceholder('Write the note…').fill('Keep this too');
+	await win.getByRole('button', { name: 'Minimize' }).click();
+	await expect(win).toBeHidden();
+	expect(await warns()).toBe(true);
+	expect(writes).toEqual([]);
+	await expectEmpty(request);
+});
+
+for (const remote of [false, true]) {
+	test(`an unfinished character blocks sign-out in ${remote ? 'another tab' : 'this tab'}`, async ({ page, context, request }) => {
+		const { win, name, writes } = await openDraft(page);
+		await name.fill('Aster');
+		await win.getByRole('button', { name: 'Minimize' }).click();
+		const account = remote ? await context.newPage() : page;
+		if (remote) await account.goto('/app');
+		let revocations = 0;
+		await account.route('**/api/auth/sign-out', async route => {
+			revocations++;
+			await route.fulfill({ json: { success: true } });
+		});
+		await account.getByTitle('Settings', { exact: true }).click();
+		const settings = account.getByRole('dialog', { name: 'Settings', exact: true });
+		await settings.getByRole('button', { name: 'Account', exact: true }).click();
+		const signOut = settings.getByRole('button', { name: 'Sign out' });
+		await signOut.click();
+		await expect(settings.getByRole('alert')).toContainText('Finish or cancel your character draft');
+		await expect(signOut).toBeEnabled();
+		expect(revocations).toBe(0);
+		await page.getByTitle('Characters', { exact: true }).hover();
+		await page.getByRole('button', { name: /New Character.*Minimized/ }).click();
+		await expect(name).toHaveValue('Aster');
+		await win.getByRole('button', { name: 'Cancel' }).click();
+		await expect(win).toHaveCount(0);
+		expect(writes).toEqual([]);
+		await expectEmpty(request);
+		await signOut.click();
+		await expect.poll(() => revocations).toBe(1);
+	});
+}
 
 test('a minimized draft does not appear in another story or on return', async ({ page, request }) => {
 	const { win, name, launcher, writes } = await openDraft(page);
@@ -118,7 +247,12 @@ test('a minimized draft does not appear in another story or on return', async ({
 	await win.getByRole('button', { name: 'Minimize' }).click();
 	const original = page.url();
 	const other = await (await request.post('/api/stories', { data: { name: 'Isolated draft' } })).json();
-	await page.goto(`/app?story=${other.id}`);
+	const warning = page.waitForEvent('dialog');
+	const leaving = page.goto(`/app?story=${other.id}`);
+	const dialog = await warning;
+	expect(dialog.type()).toBe('beforeunload');
+	await dialog.accept();
+	await leaving;
 	await launcher.click();
 	await expect(name).toHaveValue('New Character');
 	await expect(win.getByText('No notes yet.')).toBeVisible();
@@ -154,6 +288,7 @@ test('failed Done retains fields and note; retry saves both and their link once'
 	await done.click();
 	const saved = page.getByRole('dialog', { name: 'Aster', exact: true });
 	await expect(saved.locator('summary.note-summary')).toContainText('Clue');
+	expect(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false);
 	await page.reload();
 	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Aster');
 	await expect(saved.getByText('The watch', { exact: true })).toBeVisible();
@@ -189,6 +324,38 @@ test('retry after a lost Done response returns the committed character without d
 	const note = rows.find((row: { type: string }) => row.type === 'Note');
 	expect(note.data.body).toBe('Only once.');
 	expect(await (await request.get('/api/relationships')).json()).toMatchObject([{ type: 'note_of', fromId: note.id, toId: originalId! }]);
+});
+
+test('Done offers the saved character if it changed after a lost response', async ({ page, request }) => {
+	const { win, name } = await openDraft(page);
+	await name.fill('Original');
+	await page.route('**/api/entities', async route => {
+		const committed = await route.fetch();
+		expect(committed.status()).toBe(201);
+		await route.abort('connectionreset');
+	}, { times: 1 });
+	const done = win.getByRole('button', { name: 'Done editing' });
+	await done.click();
+	await expect(win.getByRole('alert')).toContainText('Try Done again');
+	const [original] = await (await request.get('/api/entities')).json();
+	const rename = await request.patch(`/api/entities/${original.id}`, { data: { name: 'Renamed elsewhere' } });
+	expect(rename.ok()).toBe(true);
+	await name.fill('My revision');
+	const replay = page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/entities');
+	await done.click();
+	expect((await replay).status()).toBe(409);
+	await expect(win.getByRole('alert')).toContainText('already saved and has changed since');
+	await expect(name).toHaveValue('My revision');
+	await win.getByRole('button', { name: 'Open saved character' }).click();
+	const saved = page.getByRole('dialog', { name: 'Renamed elsewhere', exact: true });
+	await expect(saved.locator('.entity-detail-title-text')).toHaveText('Renamed elsewhere');
+	const draft = page.getByRole('dialog', { name: 'New Character', exact: true });
+	await expect(draft.locator('.entity-detail-title input')).toHaveValue('My revision');
+	await saved.getByRole('button', { name: 'Close', exact: true }).click();
+	await draft.getByRole('button', { name: 'Close', exact: true }).click();
+	await page.getByRole('alertdialog', { name: 'Discard this character draft?' }).getByRole('button', { name: 'Keep editing' }).click();
+	await expect(draft.locator('.entity-detail-title input')).toHaveValue('My revision');
+	expect(await (await request.get('/api/entities')).json()).toMatchObject([{ id: original.id, name: 'Renamed elsewhere' }]);
 });
 
 test('a refresh failure after Done is not a failed save', async ({ page, request }) => {

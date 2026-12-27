@@ -69,7 +69,7 @@
 		const data = { ...(placeable.data as Record<string, unknown>) };
 		if (v) delete data.is_asset; // default true
 		else data.is_asset = false;
-		await entities.updateEntity(placeable.id, { data }, `entity:${placeable.id}:data:is_asset`);
+		await entities.updateEntity(placeable.id, { data }, `entity:${placeable.id}:data:is_asset`, ['is_asset']);
 	}
 
 	$effect(() => {

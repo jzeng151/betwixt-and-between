@@ -23,8 +23,12 @@ vi.mock('pixi.js', () => {
 	}
 	return { Container, Graphics };
 });
+const history = vi.hoisted(() => ({ actOrder: 'A,B' }));
 vi.mock('$lib/features/map/map-events-store.js', () => ({
-	mapEventsStore: { create: vi.fn().mockResolvedValue({}), createCommand: vi.fn().mockResolvedValue(undefined) }
+	mapEventsStore: {
+		get actOrder() { return history.actOrder; },
+		create: vi.fn().mockResolvedValue({}), createCommand: vi.fn().mockResolvedValue(undefined)
+	}
 }));
 
 const map = { id: 'map-a', width: 100, height: 100, gridType: 'square', gridCellsX: 10, gridCellsY: 10 } as WorldMap;
@@ -54,12 +58,14 @@ describe.each([
 
 	it('saves at the story time where the gesture started even if playback advances', async () => {
 		const { viewport } = await setup();
+		history.actOrder = 'A,B';
 		playhead.scrubTo(0.25);
 		viewport.emit('pointerdown', pointer);
+		history.actOrder = 'B,A';
 		playhead.scrubTo(1.75);
 		viewport.emit('pointerup', pointer);
 		const expected = expect.objectContaining({ tPosition: 0.25, kind });
-		await waitFor(() => expect(save).toHaveBeenCalledWith('map-a', Brush === GridBrush ? [expected] : expected));
+		await waitFor(() => expect(save).toHaveBeenCalledWith('map-a', Brush === GridBrush ? [expected] : expected, 'A,B'));
 	});
 
 	it('does not save the old gesture onto a newly selected map', async () => {
@@ -68,9 +74,10 @@ describe.each([
 		await view.rerender({ active: true, activeMap: { ...map, id: 'map-b' } });
 		viewport.emit('pointerup', pointer);
 		expect(save).not.toHaveBeenCalled();
+		history.actOrder = 'B';
 		viewport.emit('pointerdown', pointer);
 		viewport.emit('pointerup', pointer);
 		const expected = expect.objectContaining({ kind });
-		await waitFor(() => expect(save).toHaveBeenCalledWith('map-b', Brush === GridBrush ? [expected] : expected));
+		await waitFor(() => expect(save).toHaveBeenCalledWith('map-b', Brush === GridBrush ? [expected] : expected, 'B'));
 	});
 });

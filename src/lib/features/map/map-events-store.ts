@@ -1,3 +1,4 @@
+import { historyRows, type HistoryRows } from './history-page.js';
 import { storyFetch } from '$lib/story-fetch.js';
 // map_events store. Append-only by design (no PATCH endpoint); "editing"
 // an event means delete + insert. Scoped per world_map like the anchors
@@ -82,34 +83,13 @@ function createMapEventsStore() {
 		return result;
 	}
 
-	// Pages through /api/maps/[id]/events until next_cursor is null. See
-	// map-anchors-store.ts for the lastLoadedMapId rationale (Codex P1 on
-	// PR #55).
+	let actOrder: string | undefined;
+	const prefetch = (id: string) => historyRows<MapEvent>(id, 'events');
 	async function load(mapId: string): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
-		const stale = () => lastLoadedMapId !== mapId || token !== loadToken;
-		// Switching maps invalidates the redo stack.
-		if (redoStackForMapId !== mapId) {
-			redoStackForMapId = mapId;
-			redoStore.set([]);
-		}
-		const collected: MapEvent[] = [];
-		let cursor: string | null = null;
-		do {
-			const url = cursor
-				? `/api/maps/${mapId}/events?after=${encodeURIComponent(cursor)}`
-				: `/api/maps/${mapId}/events`;
-			const res = await storyFetch(url);
-			if (stale()) return;
-			if (!res.ok) throw new Error(`Failed to load events: ${await errorMessage(res)}`);
-			const body = (await res.json()) as { rows: MapEvent[]; next_cursor: string | null };
-			if (stale()) return;
-			collected.push(...body.rows);
-			cursor = body.next_cursor;
-		} while (cursor != null);
-		if (stale()) return;
-		store.set(collected);
+		const rows = await prefetch(mapId);
+		if (lastLoadedMapId === mapId && token === loadToken) applyPrefetched(mapId, rows);
 	}
 
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55
@@ -124,15 +104,24 @@ function createMapEventsStore() {
 	// (the new one isn't live server-side yet) while the just-painted cell
 	// stayed. Serializing also keeps optimism instant: with the chain idle the
 	// task runs on the next microtask, so the optimistic insert is immediate.
-	function create(mapId: string, input: EventInput): Promise<MapEvent> {
-		return enqueue(() => createImpl(mapId, input));
+	function create(mapId: string, input: EventInput, order = actOrder): Promise<MapEvent> {
+		return enqueue(() => createImpl(mapId, input, order));
 	}
-	function createCommand(mapId: string, inputs: EventInput[]): Promise<void> {
+	function createCommand(mapId: string, inputs: EventInput[], order = actOrder): Promise<void> {
 		return enqueue(async () => {
-			for (const input of inputs) await createImpl(mapId, input);
+			let saved = 0;
+			try {
+				for (const input of inputs) {
+					await createImpl(mapId, input, order);
+					saved++;
+				}
+			} catch (err) {
+				if (!saved) throw err;
+				throw new Error(`Only part of the stroke was saved. Undo removes that part. ${err instanceof Error ? err.message : ''}`);
+			}
 		});
 	}
-	async function createImpl(mapId: string, input: EventInput): Promise<MapEvent> {
+	async function createImpl(mapId: string, input: EventInput, order?: string): Promise<MapEvent> {
 		// Optimistic insert: render the painted cells immediately instead of
 		// waiting for the POST round-trip. Without this the brush had a visible
 		// lag between releasing the gesture and the terrain appearing (the POST
@@ -158,7 +147,7 @@ function createMapEventsStore() {
 			res = await storyFetch(`/api/maps/${mapId}/events`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(input)
+				body: JSON.stringify({ ...input, actOrder: order })
 			});
 		} catch (err) {
 			// Network failure — roll back the optimistic row.
@@ -203,7 +192,7 @@ function createMapEventsStore() {
 		// response carries nothing, so refetch the anchor set to drop the stale
 		// synthetic snapshot — else projectState keeps rendering the deleted
 		// terrain/ownership until a reload. Best-effort (mirrors undo()).
-		void mapAnchorsStore.load(mapId).catch((err) => {
+		void mapAnchorsStore.load(mapId, true).catch((err) => {
 			console.error('anchor re-sync after event delete failed; projection may be stale until reload', err);
 		});
 	}
@@ -290,7 +279,7 @@ function createMapEventsStore() {
 		// visible until a full reload. load() honors lastLoadedMapId. Best
 		// effort — a failed re-sync only means the stale snapshot lingers
 		// until the next reload, so swallow rather than fail the undo.
-		void mapAnchorsStore.load(mapId).catch((err) => {
+		void mapAnchorsStore.load(mapId, true).catch((err) => {
 			console.error('anchor re-sync after undo failed; projection may be stale until reload', err);
 		});
 		// Push each undone row onto the redo stack individually. Grouped
@@ -352,6 +341,7 @@ function createMapEventsStore() {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
+					actOrder,
 					redoOf: poppedRow.id,
 					tPosition: poppedRow.tPosition,
 					kind: poppedRow.kind,
@@ -385,33 +375,15 @@ function createMapEventsStore() {
 		return created;
 	}
 
-	// Cycle staged-prefetch (Codex PR #72 #505) — see map-anchors-store.ts. `prefetch`
-	// pages a map's events without touching the store; `applyPrefetched` installs a
-	// buffered set as canonical (recording lastLoadedMapId so an in-flight load() of
-	// another map no-ops, and resetting the redo stack since switching maps does).
-	async function prefetch(mapId: string): Promise<MapEvent[]> {
-		const collected: MapEvent[] = [];
-		let cursor: string | null = null;
-		do {
-			const url = cursor
-				? `/api/maps/${mapId}/events?after=${encodeURIComponent(cursor)}`
-				: `/api/maps/${mapId}/events`;
-			const res = await storyFetch(url);
-			if (!res.ok) throw new Error(`Failed to load events: ${await errorMessage(res)}`);
-			const body = (await res.json()) as { rows: MapEvent[]; next_cursor: string | null };
-			collected.push(...body.rows);
-			cursor = body.next_cursor;
-		} while (cursor != null);
-		return collected;
-	}
-	function applyPrefetched(mapId: string, rows: MapEvent[]): void {
+	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>): void {
 		lastLoadedMapId = mapId;
-		++loadToken; // supersede any in-flight load (incl. a same-map A→B→A ABA load)
-		if (redoStackForMapId !== mapId) {
+		++loadToken;
+		if (actOrder !== rows.actOrder || redoStackForMapId !== mapId) {
 			redoStackForMapId = mapId;
 			redoStore.set([]);
 		}
-		store.set(rows);
+		actOrder = rows.actOrder;
+		store.set(rows.slice());
 	}
 
 	function reset(): void {
@@ -429,6 +401,9 @@ function createMapEventsStore() {
 
 	return {
 		subscribe: store.subscribe,
+		get loadedMapId() { return lastLoadedMapId; },
+		get actOrder() { return actOrder; },
+		get pending() { return opChain; },
 		load,
 		prefetch,
 		applyPrefetched,

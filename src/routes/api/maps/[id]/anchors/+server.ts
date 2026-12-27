@@ -1,7 +1,7 @@
 import { json } from '@sveltejs/kit';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
-import { createMapAnchor, listMapAnchors } from '$lib/server/world-map-v3.js';
+import { createMapAnchor, listMapAnchors, mapHistoryPage } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async (event) => {
@@ -10,7 +10,7 @@ export const GET: RequestHandler = async (event) => {
 	const after = event.url.searchParams.get('after');
 	const limitRaw = event.url.searchParams.get('limit');
 	const limit = limitRaw != null ? Number(limitRaw) : null;
-	const page = await listMapAnchors(db, storyId, event.params.id, { after, limit });
+	const page = await mapHistoryPage(db, storyId, tx => listMapAnchors(tx, storyId, event.params.id, { after, limit }));
 	// JSON turns -Infinity into null, which compares like time zero. Keep the
 	// baseline before all map history and the database value for the cursor.
 	return json({
@@ -25,6 +25,7 @@ export const POST: RequestHandler = async (event) => {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
 	const created = await createMapAnchor(db, storyId, event.params.id, {
+		actOrder: body.actOrder,
 		tPosition: body.tPosition,
 		stateJsonb: body.stateJsonb
 	});
