@@ -516,7 +516,7 @@ it.each(['refused', 'stalled'])('blocks layout and edits until retry restores a 
 	expect(loading).not.toBeNull();
 	expect(settings).toBeDisabled();
 	expect(fallback).toBeNull();
-	expect(screen.getByRole('alert')).toHaveTextContent(/load.*positions/i);
+	expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load this graph.");
 	await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
 	await vi.advanceTimersByTimeAsync(0);
 	expect(reads).toBe(2);

@@ -52,7 +52,7 @@ test('a failed read never shows a writable grid; retry restores the saved positi
 	page.on('request', r => { if (r.url().endsWith(url) && r.method() !== 'GET') writes.push(r.method()); });
 	await page.route(url, route => route.fulfill({ status: 503 }), { times: 1 });
 	const graph = await openStory(page);
-	await expect(graph.getByRole('alert')).toContainText(/load.*positions/i);
+	await expect(graph.getByRole('alert')).toContainText("Couldn't load this graph.");
 	await expect(graph.locator('.node')).toHaveCount(0);
 	await expect(graph.getByRole('button', { name: 'Toggle layout settings' })).toBeDisabled();
 	await graph.getByRole('button', { name: 'Try again' }).click();

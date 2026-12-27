@@ -189,7 +189,9 @@ for (const graph of ['story', 'focused']) {
 		} else await fireEvent.keyDown(button(new RegExp(`Open ${action}`)), { key: 'ArrowRight', shiftKey: true });
 		await flushPositions();
 		const shown = pair();
-		expect(writes.at(-1)!.map(row => row.entityId)).toEqual(expect.arrayContaining(['Brine', 'Cinder']));
+		const sent = writes.at(-1)!.map(row => row.entityId);
+		if (action === 'Apply') expect(sent).toEqual(expect.arrayContaining(['Brine', 'Cinder']));
+		else expect(sent).toEqual([action === 'Cinder' ? 'Brine' : 'Cinder']);
 		expect(rows.get('Brine')).toMatchObject({ x: shown[1][0], y: shown[1][1], pinned: 0 });
 		expect(rows.get('Cinder')).toMatchObject({ x: shown[0][0], y: shown[0][1], pinned: Number(action === 'pin') });
 		view.unmount();
@@ -245,7 +247,7 @@ for (const graph of ['story', 'focused']) {
 		await fireEvent.click(button('Reset view'));
 		expect(position('Brine')).not.toEqual([-120, 0]);
 		await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight', shiftKey: true });
-		const moved = position('Cinder');
+		const moved = position('Cinder').map(Math.round);
 		await flushPositions();
 		expect(writes[0].map(row => row.entityId)).toEqual(['Brine']);
 		view.unmount();
@@ -267,8 +269,10 @@ for (const graph of ['story', 'focused']) {
 		await fireEvent.pointerCancel(card, pointer);
 		await flushPositions();
 		expect(writes).toEqual([]);
-		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+		// Clear the half-card threshold of the corrected slot at (0,58).
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight', shiftKey: true });
 		await flushPositions();
+		expect(rows.get('Cinder')).toMatchObject({ x: 0, y: 58 });
 		view.unmount();
 		open();
 		await screen.findByRole('button', { name: /Open Cinder/ });
@@ -371,6 +375,23 @@ it.each(['unpin', 'alias pin', 'Reset pin', 'failed read'])('uses the current sa
 	await screen.findByRole('button', { name: /Open Cinder/ });
 	expect(position('Cinder')).toEqual([expected, 0]);
 	expect(!!screen.queryByLabelText('Pinned')).toBe(!unpin);
+});
+
+it('a pin retries a refused move from this window rather than restoring the old row', async () => {
+	rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Brine/ });
+	fail = true;
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await flushPositions();
+	expect(get(failedWrites)).toHaveLength(1);
+	fail = false;
+	await toggle(/Open Brine/);
+	expect(rows.get('Brine')).toMatchObject({ x: 128, pinned: 1 });
+	view.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	expect(position('Brine')).toEqual([128, 0]);
 });
 
 it('keeps the later focused move when the second window closes before debounce', async () => {
