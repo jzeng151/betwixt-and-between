@@ -22,6 +22,7 @@
 		readOnly: boolean;
 		iconPickerOpen: boolean;
 		onSaveAll: () => Promise<void>;
+		onTextKeydown: (event: KeyboardEvent) => void;
 		onToggleIconPicker: () => void;
 		onAvatarChange: (dataUrl: string) => Promise<void>;
 	}
@@ -34,6 +35,7 @@
 		readOnly,
 		iconPickerOpen,
 		onSaveAll,
+		onTextKeydown,
 		onToggleIconPicker,
 		onAvatarChange
 	}: Props = $props();
@@ -119,7 +121,7 @@
 	<div class="header-info">
 		<div class="header-meta">
 			{#if !readOnly}
-				<select class="hfield-select" aria-label="Character role" bind:value={role} onchange={onSaveAll}>
+				<select class="hfield-select" aria-label="Character role" bind:value={role} onchange={onSaveAll} onkeydown={onTextKeydown}>
 					{#each ROLE_OPTIONS as opt}
 						<option value={opt.value}>{opt.value || 'No role'}</option>
 					{/each}
@@ -134,6 +136,7 @@
 					class="hfield-input"
 					bind:value={affiliation}
 					onblur={onSaveAll}
+					onkeydown={onTextKeydown}
 					placeholder="Affiliation"
 				/>
 			{:else if affiliation}

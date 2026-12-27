@@ -1,6 +1,7 @@
 import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
 import { writable } from 'svelte/store';
+import { requireFinishedCharacter } from '$lib/features/character/draft-guard.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { flushBoards } from '$lib/features/whiteboard/store.js';
 import { flushPositions } from '$lib/features/graph/position-queue.js';
@@ -45,12 +46,14 @@ async function saveWorkspace(id: string) {
 	// Wait for every category even when one fails, so cancellation cannot expose
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([flushPositions(), notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
-	await flushPendingWrites();
-	for (const result of writes) {
+	const pending = await Promise.allSettled([flushPendingWrites()]);
+	requireFinishedCharacter();
+	// Name the unfinished entry before reporting a generic write failure.
+	requireSavedEntryDrafts();
+	for (const result of [...pending, ...writes]) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}
-	requireSavedEntryDrafts();
 	if (active && attempt === id) {
 		localStorage.setItem(workspaceId, id);
 		release?.();

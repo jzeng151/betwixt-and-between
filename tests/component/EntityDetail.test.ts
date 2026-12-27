@@ -1,4 +1,5 @@
 import { get } from 'svelte/store';
+import { windowStore } from '$lib/os/windows-store.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import EntityLink from '$lib/components/EntityLink.svelte';
@@ -719,7 +720,7 @@ it('updates a comparison when Notes saves again before Use saved text', async ()
   expect(patch).toHaveBeenCalledOnce();
 });
 
-it('on a conflicting Done retry shows the server message and opens only the saved character', async () => {
+it('on a conflicting Done retry shows the server message and opens the character without finishing the draft', async () => {
   const onDraftSaved = vi.fn();
   const message = 'This character was already saved and has changed since. Open the saved character to review your changes.';
   let savedId: string | undefined;
@@ -741,12 +742,14 @@ it('on a conflicting Done retry shows the server message and opens only the save
     vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/entities'
       ? Promise.resolve(Response.json([{ id: savedId, type: 'Character', name: 'Updated', data: {} }])) : original(url, init));
     await fireEvent.click(ui.getByRole('button', { name: 'Open saved character' }));
-    await waitFor(() => expect(onDraftSaved).toHaveBeenCalledOnce());
+    await waitFor(() => expect(windowStore.focusedWindow()?.entityId).toBe(savedId));
     expect(get(entities).find(e => e.id === savedId)?.name).toBe('Updated');
     expect(savedId).toBeTruthy();
-    expect(onDraftSaved).toHaveBeenCalledExactlyOnceWith(savedId);
+    expect(onDraftSaved).not.toHaveBeenCalled();
+    expect(done).toBeInTheDocument();
     expect(create).toHaveBeenCalledTimes(2);
   } finally {
+    if (savedId) windowStore.close(`entity-detail-${savedId}`);
     create.mockRestore();
   }
 });

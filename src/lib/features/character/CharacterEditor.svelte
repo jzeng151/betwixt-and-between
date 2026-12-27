@@ -8,7 +8,9 @@
   import { roleColor, initials } from '$lib/character-roles.js';
   import { entities } from '$lib/stores/entities.js';
   import { windowStore } from '$lib/os/windows-store.js';
+  import { entityField } from '$lib/util/pending-commit.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
+  import { characterSession } from './character-session.js';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
   // Characters now route to the unified 'entity-detail' window (Issue 19A,
@@ -36,7 +38,11 @@
       : characters
   );
 
-  async function createCharacter() {
+  let creating = $state(false);
+  async function createCharacter(event: MouseEvent) {
+    // A fast save can finish between clicks of the same pointer gesture.
+    if (creating || event.detail > 1) return;
+    creating = true;
     createError = '';
     try {
       const created = await entities.createEntity('Character', 'New Character');
@@ -56,6 +62,8 @@
       // network or 500 from the server — user gets a brief notice and can
       // retry. Self-clears on the next attempt.
       createError = "Couldn't create character.";
+    } finally {
+      creating = false;
     }
   }
 
@@ -121,7 +129,8 @@
   const entity = $derived($entities.find((e) => e.id === entityId));
 
   let mode = $state<'view' | 'edit'>('view');
-  let saveError = $state(''); // rename failures only — body owns its own save errors
+  const titleId = $derived(entityId);
+  const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
   // Mode reset only fires when entityId actually changes (real
   // navigation), not on every parent re-render. Window.svelte's root
@@ -147,36 +156,11 @@
     }
   });
 
-  // Cancel discards any in-flight body drafts: flipping `mode` to 'view'
-  // propagates `readOnly=true` to CharacterEditorBody, whose own
-  // readOnly-transition $effect calls syncFromEntity() to revert. The
-  // body's saveAll bails when readOnly is true, so a focus-shift blur
-  // from the Cancel button can't commit a draft just before the revert.
-  function cancelEdit() {
+  const session = characterSession(() => {
     confirmingDelete = false;
     deleteError = '';
     mode = 'view';
-  }
-
-  function toggleMode() {
-    if (mode === 'view') {
-      mode = 'edit';
-    } else {
-      // Going edit → view also clears any local confirmation state. The
-      // body resets its own transient pickers via its readOnly-transition
-      // $effect.
-      confirmingDelete = false;
-      deleteError = '';
-      mode = 'view';
-    }
-  }
-
-  async function rename(name: string) {
-    if (!entityId) return;
-    saveError = '';
-    try { await entities.updateEntity(entityId, { name }); }
-    catch { saveError = "Couldn't save."; }
-  }
+  });
 
   let confirmingDelete = $state(false);
   let deleting = $state(false);
@@ -228,7 +212,7 @@
         {/if}
       {:else}
         <button class="select-toggle-btn" onclick={() => (selecting = true)}>Select</button>
-        <button class="create-btn" onclick={createCharacter}>+ New</button>
+        <button class="create-btn" disabled={creating} onclick={createCharacter}>+ New</button>
       {/if}
     </div>
 
@@ -312,34 +296,44 @@
 
 {:else}
   <!-- ── Detail mode ── -->
-  <div class="char-detail" data-entity-id={entity.id} class:view-mode={mode === 'view'}>
+  <div class="char-detail" oninputcapture={session.typed} data-entity-id={entity.id} class:view-mode={mode === 'view'}>
     <div class="mode-row">
       {#if mode === 'edit'}
         <button
           type="button"
           class="mode-cancel"
-          onmousedown={() => (mode = 'view')}
-          onclick={cancelEdit}
+          onmousedown={(event) => event.preventDefault()}
+          use:session.mount
+          onclick={session.cancel}
         >Cancel</button>
       {/if}
       <button
         type="button"
         class="mode-toggle"
-        onclick={toggleMode}
+        onclick={() => mode === 'view' ? mode = 'edit' : session.done()}
       >{mode === 'view' ? 'Edit' : 'Done'}</button>
     </div>
 
     <h1 class="entity-name">
-      {#if mode === 'edit'}
-        <InlineEdit value={entity.name} onSave={rename} forceEditing />
+      {#if mode === 'edit' && title}
+        <InlineEdit value={entity.name} editor={title} forceEditing />
       {:else}
         <span>{entity.name}</span>
       {/if}
     </h1>
 
-    {#if saveError}<p class="save-error">{saveError}</p>{/if}
+    {#if title?.conflict}
+      <p class="save-error" role="alert">This name changed elsewhere. Choose which name to keep.</p>
+      <label>Saved name<input readonly value={title.conflict.saved} /></label>
+      <button type="button" onclick={title.conflict.useSaved}>Use saved name</button>
+      <button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
+    {:else if title?.failed}
+      <p class="save-error" role="alert">Couldn't save the name “{title.value}”.
+        <button type="button" onclick={() => title?.save(true)}>Retry</button>
+      </p>
+    {/if}
 
-    <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
+    <CharacterEditorBody {session} {entityId} readOnly={mode === 'view'} />
 
     <div class="detail-footer">
       {#if confirmingDelete}

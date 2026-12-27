@@ -1,31 +1,8 @@
-<!--
-  CharacterEditorBody — orchestrates the Character detail surface. Holds
-  the per-field draft state (role, affiliation, motivation, notes, avatar,
-  icon, color, timelineLabel) and owns the multi-field saveAll() commit.
-
-  Renders four section children:
-    - CharacterHeader (avatar + role + affiliation + icon-pick toggle)
-    - CharacterIconPicker (8-col icon grid, shown when iconPickerOpen)
-    - CharacterRelationshipsSection (REL_GROUPS chip rows + + picker)
-    - CharacterTimelinePrefs (color + show-on-timeline + snippet)
-  …plus the Motivation textarea inline.
-
-  Mounted by two wrappers:
-    - CharacterEditor.svelte's detail mode (chrome: name InlineEdit,
-      mode toggle, popout/close/delete)
-    - CharacterWikiEditor.svelte (used by EntityDetail, which provides
-      its own header/footer chrome)
-
-  Both wrappers control view/edit via the `readOnly` prop. When readOnly
-  transitions false → true (Cancel or Done), an effect re-syncs local
-  state from the entity so any unsaved drafts are discarded; saveAll()
-  bails when readOnly is true so a focus-shift blur from the Cancel
-  button cannot commit a draft just before the wrapper flips back to
-  view mode.
--->
-
 <script lang="ts">
-	import { failedWrites } from '$lib/stores/pending-writes.js';
+	import type { characterSession } from './character-session.js';
+	import { untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
+	import { entityForm } from '$lib/util/pending-commit.js';
 	import { editorEntities, getCharacterDraft } from './character-draft.js';
 	const entities = editorEntities();
 	const draft = getCharacterDraft();
@@ -38,142 +15,96 @@
 	interface Props {
 		entityId: string;
 		readOnly?: boolean;
+		session: ReturnType<typeof characterSession>;
 	}
-	const { entityId, readOnly = false }: Props = $props();
+	const { entityId, readOnly = false, session }: Props = $props();
 	const motivationId = $props.id();
 
-	function readData(data: Record<string, unknown> | undefined): Record<string, string> {
-		return (data ?? {}) as Record<string, string>;
-	}
-
-	const entity = $derived($entities.find((e) => e.id === entityId));
-
-	let saveError = $state('');
-	let role = $state('');
-	let affiliation = $state('');
-	let motivation = $state('');
-	let notes = $state('');
-	let avatar = $state('');
-	let icon = $state<string>('');
+	const entity = $derived($entities.find(e => e.id === entityId));
+	const labels = { role: 'Role', affiliation: 'Affiliation', motivation: 'Motivation', notes: 'Timeline snippet' };
+	const keys = Object.keys(labels) as (keyof typeof labels)[];
+	const id = $derived(entityId);
+	const editing = $derived(!readOnly);
+	const form = $derived.by(() => {
+		// Register inherited drafts once per session, not on every store emission.
+		const currentId = id;
+		const open = editing;
+		return untrack(() => {
+			const editor = entityForm(entities, currentId);
+			if (open) for (const key of keys) editor.field(key);
+			return editor;
+		});
+	});
+	const failed = $derived(keys.some(key => form.field(key).failed));
 	let iconPickerOpen = $state(false);
-	let color = $state<string | null>(null);
-	let timelineLabel = $state<TimelineLabelMode>({ mode: 'name-and-note' });
+	let saveError = $state('');
+	let notice = $state<string | false>('');
+	let cancelling: Promise<void | string | false> | undefined;
 
-	function syncFromEntity() {
-		if (!entity) return;
-		const d = readData(entity.data);
-		role = d.role ?? '';
-		affiliation = d.affiliation ?? '';
-		motivation = d.motivation ?? '';
-		notes = d.notes ?? '';
-		avatar = d.avatar ?? '';
-		icon = d.icon ?? '';
+	$effect(() => {
+		if (!editing) return;
+		const current = form;
+		untrack(() => { for (const key of keys) current.field(key).mounted = true; });
+		notice = saveError = '';
 		iconPickerOpen = false;
-		const rawColor = (d as Record<string, unknown>).color;
-		color = typeof rawColor === 'string' && HEX_COLOR_RE.test(rawColor) ? rawColor : null;
-		const rawLabel = (d as Record<string, unknown>).timelineLabel as TimelineLabelMode | undefined;
-		if (rawLabel && typeof rawLabel === 'object' && 'mode' in rawLabel) {
-			if (rawLabel.mode === 'name-only' || rawLabel.mode === 'name-and-note') {
-				timelineLabel = { mode: rawLabel.mode };
-			} else if (rawLabel.mode === 'custom') {
-				timelineLabel = { mode: 'custom', field: typeof rawLabel.field === 'string' ? rawLabel.field : '' };
-			} else {
-				timelineLabel = { mode: 'name-and-note' };
+		cancelling = undefined;
+		session.finish = async function finish(cancel) {
+			if (cancel && !cancelling) cancelling = current.cancel().catch(() => false as const);
+			if (cancelling) {
+				const message = await cancelling;
+				if (session.finish !== finish) return false;
+				cancelling = undefined;
+				notice = message ?? '';
 			}
-		} else {
-			timelineLabel = { mode: 'name-and-note' };
-		}
-	}
-
-	$effect(() => {
-		if (entity) syncFromEntity();
-	});
-
-	// Cancel-revert + transient-state-reset on edit → view transition.
-	// Tracking with a plain `let` (not $state) so the effect doesn't track
-	// it and avoids a redundant re-run cycle.
-	// svelte-ignore state_referenced_locally
-	let _prevReadOnly = readOnly;
-	$effect(() => {
-		const next = readOnly;
-		if (next && !_prevReadOnly) {
-			// Wrapper just flipped us into view (Done or Cancel). Discard
-			// any unsaved drafts, close the icon picker, and clear any
-			// stale save error — the draft that produced the error is
-			// gone, so the error message would mislead. The relationships
-			// section closes its own picker via the same readOnly
-			// transition.
-			syncFromEntity();
-			iconPickerOpen = false;
-			saveError = '';
-		}
-		_prevReadOnly = next;
-	});
-
-	let unconfirmed = new Set<string>();
-	const formKey = $derived(`entity:${entityId}:character-form`);
-	const formFailed = $derived($failedWrites.some((failure) => failure.retryKey === formKey));
-
-	async function saveAll() {
-		if (!entityId) return;
-		// Bail when in view mode. The wrapper Cancel button flips readOnly
-		// on mousedown, ahead of the focused input's blur. Without this
-		// guard, saveAll would PATCH the draft just before the cancel-revert
-		// $effect runs, leaving the discarded text in the entity store.
-		if (readOnly) return;
-		saveError = '';
-		const existing = entity ? readData(entity.data) : {};
-		const data: Record<string, unknown> = {
-			...existing,
-			role,
-			affiliation,
-			motivation,
-			notes,
-			avatar,
-			timelineLabel
+			if (cancel) return notice !== false && !keys.some(key => current.field(key).owned);
+			current.done();
+			notice = '';
+			return true;
 		};
-		if (color) {
-			data.color = color;
-		} else {
-			delete data.color;
+		return () => {
+			session.finish = undefined;
+			const release = () => { for (const key of keys) current.field(key).mounted = false; };
+			if (cancelling) void cancelling.then(release);
+			else { current.save(); release(); }
+		};
+	});
+
+	function onTextKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.isComposing || draft) return;
+		event.preventDefault();
+		event.stopPropagation();
+		session.cancel();
+	}
+
+	async function saveAll(event?: Event) {
+		if (readOnly) return;
+		const current = form, cancelButton = session.button;
+		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
+			cancelButton.addEventListener('blur', () => { if (current === form) void saveAll(); }, { once: true });
+			return;
 		}
-		if (icon) {
-			data.icon = icon;
-		} else {
-			delete data.icon;
-		}
-		// A second blur submits the whole outstanding form, not just the
-		// difference from the first blur's optimistic row.
-		const keys = new Set(unconfirmed);
-		for (const key of ['role', 'affiliation', 'motivation', 'notes', 'avatar', 'timelineLabel', 'color', 'icon']) {
-			if (JSON.stringify(existing[key]) !== JSON.stringify(data[key])) keys.add(key);
-		}
-		unconfirmed = keys;
+		if (cancelling) await cancelling;
+		if (current === form) await current.save();
+	}
+
+	const data = $derived(entity?.data ?? {});
+	const color = $derived(typeof data.color === 'string' && HEX_COLOR_RE.test(data.color) ? data.color : null);
+	const timelineLabel = $derived((data.timelineLabel ?? { mode: 'name-and-note' }) as TimelineLabelMode);
+	const appearance = new SvelteMap<string, { id: string; retry?: () => void }>();
+	async function changeAppearance(change: Record<string, unknown>) {
+		iconPickerOpen = false;
+		const keys = Object.keys(change);
+		const key = `entity:${id}:data:${'icon' in change ? 'icon' : keys[0]}`;
+		const attempt = { id };
+		appearance.set(key, attempt);
+		const next = { ...data, ...change };
+		for (const k of keys) if (!next[k]) delete next[k];
 		try {
-			await entities.updateEntity(entityId, { data }, formKey, [...keys]);
+			await entities.updateEntity(id, { data: next }, key, keys);
+			if (appearance.get(key) === attempt) appearance.delete(key);
 		} catch {
-			// The shared failure stays visible until retry or explicit discard.
-		} finally {
-			if (unconfirmed === keys) unconfirmed.clear();
+			if (appearance.get(key) === attempt) appearance.set(key, { ...attempt, retry: () => changeAppearance(change) });
 		}
-	}
-
-	async function onAvatarChange(dataUrl: string) {
-		avatar = dataUrl;
-		icon = '';
-		await saveAll();
-	}
-
-	async function pickIcon(id: string) {
-		icon = id;
-		avatar = '';
-		iconPickerOpen = false;
-		await saveAll();
-	}
-	async function clearIcon() {
-		icon = '';
-		iconPickerOpen = false;
-		await saveAll();
 	}
 </script>
 
@@ -181,26 +112,49 @@
 	<div class="char-detail" class:view-mode={readOnly}>
 		<CharacterHeader
 			entityName={entity.name}
-			{avatar}
-			{icon}
-			bind:role
-			bind:affiliation
+			avatar={String(data.avatar ?? '')}
+			icon={String(data.icon ?? '')}
+			bind:role={() => form.value('role'), value => form.edit('role', value)}
+			bind:affiliation={() => form.value('affiliation'), value => form.edit('affiliation', value)}
 			{readOnly}
 			{iconPickerOpen}
 			onSaveAll={saveAll}
+			{onTextKeydown}
 			onToggleIconPicker={() => (iconPickerOpen = !iconPickerOpen)}
-			{onAvatarChange}
+			onAvatarChange={avatar => changeAppearance({ avatar, icon: '' })}
 		/>
 
 		{#if iconPickerOpen && !readOnly}
 			<CharacterIconPicker
-				selectedIcon={icon}
-				onPick={pickIcon}
-				onClear={clearIcon}
+				selectedIcon={String(data.icon ?? '')}
+				onPick={icon => changeAppearance({ icon, avatar: '' })}
+				onClear={() => changeAppearance({ icon: '' })}
 			/>
 		{/if}
 
-		{#if saveError || formFailed}<p class="save-error">{saveError || "Couldn't save."}</p>{/if}
+		{#if notice === false}
+			<p class="save-error" role="alert">Couldn't undo your changes. Press Cancel to try again, or Done to keep them.</p>
+		{:else if notice}<p role="status">{notice}</p>{/if}
+		{#each appearance.values() as attempt}
+			{#if attempt.id === id && attempt.retry}
+				<p class="save-error" role="alert">Couldn't save the appearance. <button type="button" onclick={attempt.retry}>Retry</button></p>
+			{/if}
+		{/each}
+		{#if failed}
+			<p class="save-error" role="alert">Couldn't save these character details. Your edits are still here.
+				<button type="button" onclick={() => form.save(true)}>Retry</button>
+			</p>
+		{/if}
+		{#each keys as key}
+			{@const conflict = form.field(key).conflict}
+			{#if conflict}
+				<p role="alert">{labels[key]} {conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'} Choose which text to keep.</p>
+				<label>Saved text<textarea readonly value={conflict.saved}></textarea></label>
+				<button type="button" onclick={conflict.useSaved}>Use saved text</button>
+				<button type="button" onclick={conflict.keepDraft}>Save my draft</button>
+			{/if}
+		{/each}
+		{#if saveError}<p class="save-error">{saveError}</p>{/if}
 
 		{#if draft}
 			<p class="draft-hint">Choose Done to save this character and their notes. You can add relationships after saving.</p>
@@ -212,7 +166,11 @@
 
 		<div class="details">
 			{#snippet timelineFields()}
-				<CharacterTimelinePrefs {entityId} bind:color bind:timelineLabel bind:notes {readOnly} onSaveAll={saveAll} />
+				<CharacterTimelinePrefs {entityId} {readOnly} onSaveNotes={saveAll} {onTextKeydown}
+					bind:color={() => color, color => changeAppearance({ color })}
+					bind:timelineLabel={() => timelineLabel, timelineLabel => changeAppearance({ timelineLabel })}
+					bind:notes={() => form.value('notes'), value => form.edit('notes', value)}
+				/>
 			{/snippet}
 			{#if readOnly}
 				<details class="timeline-fields">
@@ -227,22 +185,19 @@
 				<label class="field-label" for={motivationId}>Motivation</label>
 				<textarea
 					id={motivationId}
+					onkeydown={onTextKeydown}
 					class="field-textarea"
 					placeholder="What drives this character?"
-					bind:value={motivation}
+					bind:value={() => form.value('motivation'), value => form.edit('motivation', value)}
 					onblur={saveAll}
 					rows="3"
 				></textarea>
 			{:else}
 				<span class="field-label">Motivation</span>
-				<p class="field-display" class:field-empty={!motivation}>
-					{motivation || 'Not set.'}
+				<p class="field-display" class:field-empty={!form.value('motivation')}>
+					{form.value('motivation') || 'Not set.'}
 				</p>
 			{/if}
-			<!-- saveError renders once near the top of the body (line ~187,
-			     above the relationships section) — second render dropped
-			     2026-05-21 to avoid the same error string appearing in two
-			     places simultaneously. -->
 		</div>
 	</div>
 {/if}

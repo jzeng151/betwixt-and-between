@@ -10,6 +10,8 @@ import { notesStore } from '$lib/stores/notes.js';
 export const entityLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 export const entitySnapshotReady = writable(false);
 
+export class CharacterRefreshFailed extends Error {}
+
 export type Entity = {
 	id: string;
 	type: EntityType;
@@ -198,7 +200,8 @@ function createEntityStore() {
 
 		const finish = list.begin();
 		let siblings = false;
-		return list.observe(async (removed) => {
+		let compared = false;
+		const result = await list.observe(async (removed) => {
 			const res = await storyFetch('/api/entities', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -207,6 +210,7 @@ function createEntityStore() {
 			if (!res.ok) throw new Error(await res.text(), { cause: res.status });
 			const created: Entity = await res.json();
 			if (created.type === 'Note' || options?.notes?.length) notesStore.invalidateEntries();
+			compared = !!options?.draftId && get({ subscribe }).some(row => row.id === created.id);
 			siblings = installCreations([created], removed);
 			if (options?.notes?.length) {
 				// The response is the confirmed character, not its newly attached notes.
@@ -216,6 +220,16 @@ function createEntityStore() {
 			}
 			return created;
 		}).finally(() => finish(siblings));
+		if (compared) {
+			// The saved window can receive edits while the POST reply is travelling.
+			// Request a fresh list after those edits, not a read already in flight.
+			try {
+				await enqueue(result.id, replaceSnapshot);
+			} catch (cause) {
+				throw new CharacterRefreshFailed("Character saved, but we couldn't refresh the saved window.", { cause });
+			}
+		}
+		return result;
 	}
 
 	/**
@@ -281,14 +295,14 @@ function createEntityStore() {
 		const controller = expected && new AbortController();
 		const run = enqueue(id, async () => {
 			const base = expected && await expected;
-			const body = { ...edit.body(), expected: base };
+			const body = { ...edit.body(), expected: base, fields: expected ? undefined : dataKeys };
 			const request = storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(body), signal: controller?.signal
 			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
 				conflict = !!expected && res.status === 409;
-				if (!res.ok && !conflict) throw new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text());
+				if (!res.ok && !conflict) throw Object.assign(new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text()), { status: res.status });
 				return (await res.json()) as Entity;
 			});
 			// Text editors track the whole save per field, not just receipt of headers.

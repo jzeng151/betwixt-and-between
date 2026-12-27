@@ -40,7 +40,10 @@
 <script lang="ts">
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
 	import { onDestroy } from 'svelte';
-	import { entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { CharacterRefreshFailed, entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
+	import { openEntity } from '$lib/navigation.js';
+	import { relationships } from '$lib/stores/relationships.js';
+	import { characterSession } from '$lib/features/character/character-session.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
@@ -134,18 +137,17 @@
 		}
 	}
 
+	let host = $state<HTMLDivElement>();
+	const session = characterSession(() => mode = 'view');
 	function cancelEdit() {
-		// Dispatch Escape to the currently focused EditableField so its keydown
-		// handler resets draft → currentValue and blurs cleanly (no commit).
-		// Must run on mousedown — before the browser's natural focus-shift fires
-		// blur on the field, which would otherwise commit the draft.
+		// Cancel the focused inline field now, never when an async restore returns.
 		const el = document.activeElement;
-		if (el instanceof HTMLElement) {
+		if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && host?.contains(el) && !el.closest('.char-detail')) {
 			el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
 		}
+		if (entity?.type === 'Character') return session.cancel();
 		mode = 'view';
 	}
-
 
 	// Body textarea row count: shrink on small viewports so NotesSection
 	// stays in reach on phones (Pass 6 design decision). resize:vertical
@@ -193,7 +195,7 @@
 		// Drop the key entirely when the override is empty so it inherits.
 		if (Object.keys(next).length === 0) delete data.style;
 		else data.style = next;
-		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:style.${field}`);
+		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:style.${field}`, ['style']);
 	}
 
 	async function setInPalette(v: boolean) {
@@ -202,7 +204,7 @@
 		// Default is true → omit the key when shown; persist `false` to opt out.
 		if (v) delete data.is_asset;
 		else data.is_asset = false;
-		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`);
+		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`, ['is_asset']);
 	}
 
 	const titleId = $derived(entity?.id);
@@ -216,6 +218,7 @@
 	let savedCharacterId = $state<string>();
 	async function finishEdit() {
 		if (!draft) {
+			if (mode === 'edit' && entity?.type === 'Character') return session.done();
 			mode = mode === 'view' ? 'edit' : 'view';
 			return;
 		}
@@ -234,6 +237,8 @@
 				'characterId' in error && error.characterId === draft.id) {
 				saveError = error.message;
 				savedCharacterId = draft.id;
+			} else if (error instanceof CharacterRefreshFailed) {
+				saveError = `${error.message} Your draft is still here. Try Done again.`;
 			} else {
 				saveError = "Couldn't save character. Your draft is still here. Try Done again.";
 			}
@@ -250,12 +255,12 @@
 		try {
 			// The original create response was lost, so the saved row may
 			// not be present in this window yet. Keep the draft on failure.
-			await persistedEntities.refreshAfterMutation();
+			await Promise.all([persistedEntities.refreshAfterMutation(), relationships.load()]);
 			if (!$persistedEntities.some(row => row.id === savedCharacterId && row.type === 'Character')) {
 				saveError = 'Could not find the saved character. Your draft is still here.';
 				return;
 			}
-			onDraftSaved?.(savedCharacterId);
+			openEntity(savedCharacterId);
 		} catch {
 			saveError = 'Could not load the saved character. Your draft is still here. Try opening it again.';
 		} finally {
@@ -295,7 +300,7 @@
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+	<div bind:this={host} oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
@@ -310,7 +315,7 @@
 					{#if mode === 'edit'}
 						<button
 							type="button"
-							class="mode-cancel"
+							class="mode-cancel" use:session.mount
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => draft ? onClose?.() : cancelEdit()}
 							disabled={deleting}
@@ -341,7 +346,7 @@
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
-			{#if savedCharacterId && onDraftSaved}
+			{#if savedCharacterId}
 				<button type="button" disabled={saving} onclick={openSavedCharacter}>Open saved character</button>
 			{/if}
 			<div class="entity-detail-title">
@@ -379,7 +384,7 @@
 		{:else if entity.type === 'Location'}
 			<LocationEditor entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Character'}
-			<CharacterWikiEditor entityId={entity.id} readOnly={mode === 'view'} />
+			<CharacterWikiEditor {session} entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Note'}
 			<!-- Note has no structured-fields editor branch — the universal
 			     Body section below covers Note's editing surface entirely
