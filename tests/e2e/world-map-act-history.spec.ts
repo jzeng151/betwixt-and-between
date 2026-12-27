@@ -92,6 +92,40 @@ test('a failed history refresh preserves paint and Undo until Try again succeeds
 	expect(saved.stateJsonb.cells).toHaveLength(3);
 });
 
+for (const before of [2.697, 1.6]) {
+	test(`paint after shortening the story at ${before} stays in the last act through append and reload`, async ({ page, request }) => {
+		const { maps, timeline, redo, events, path } = await openHistory(page, request, false, [0.1, 1.25], false, true);
+		await timeline.locator('.scrub-toggle').click();
+		const track = timeline.locator('.rows');
+		await track.click({ position: { x: await track.evaluate(el => el.clientWidth) * before / 3, y: 25 } });
+		const cursor = () => timeline.locator('.playhead').getAttribute('aria-valuenow').then(Number);
+		await expect.poll(cursor).toBeCloseTo(before, 1);
+		const start = await cursor();
+		await timeline.locator('.act-delete-btn').first().click({ force: true });
+		await timeline.locator('.delete-confirm .btn-danger').click();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		await expect(redo).toBeDisabled();
+		const expected = before > 2 ? 2 : start;
+		expect.soft(await cursor()).toBe(expected);
+		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		const painted = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/events`));
+		await maps.locator('.pixi-stage canvas').click();
+		expect((await painted).status()).toBe(201);
+		expect.soft((await events()).at(-1)).toMatchObject({ kind: 'paint_stroke', tPosition: expected });
+		await timeline.getByRole('button', { name: 'Add act', exact: true }).click();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(3);
+		await page.reload();
+		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+		const date = (await events()).at(-1).tPosition;
+		expect(date).toBeLessThan(2);
+		expect(date).toBeCloseTo(expected, 12);
+		const saved = await snapshot(page, maps, path);
+		expect(saved.tPosition).toBe(date);
+		expect(saved.stateJsonb.strokes).toHaveLength(1);
+	});
+}
+
 for (const slow of ['DELETE reply', 'Redo POST']) {
 	test(`Timeline: a slow ${slow} cannot move Redo into the following act`, async ({ page, request }) => {
 		const { maps, timeline, path, first, redo, events } = await openHistory(page, request, false, [0.1, 1.25], false, true);
