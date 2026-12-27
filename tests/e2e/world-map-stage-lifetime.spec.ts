@@ -17,7 +17,7 @@ async function pixels(canvas: Locator) {
 			const [r, g, b, a] = ctx.getImageData(x, y, 1, 1).data;
 			return a && g > 180 && r < 80 ? 'grass' : a && b > 180 ? 'sea' : a && r > 180 ? 'icon' : 'blank';
 		}
-		return { old: color(150, 110), paint: color(310, 230), background: color(50, 50),
+		return { old: color(150, 110), paint: color(310, 230), again: color(410, 230), background: color(50, 50),
 			tile: color(90, 90), symbol: color(490, 350) };
 	});
 }
@@ -80,43 +80,58 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 			await maps.getByRole('button', { name: action === 'reopen' ? 'Close' : 'Minimize', exact: true }).click();
 			await expect(page.locator('.pixi-stage')).toHaveCount(0);
 			await page.getByTitle('World Map', { exact: true }).click();
-		} else {
-			if (action === 'during init') {
-				// Close after the new context exists, but before Application.init resolves.
-				await page.evaluate(() => {
-					const proto = WebGL2RenderingContext.prototype;
-					proto.getExtension = new Proxy(proto.getExtension, {
-						apply(original, gl, args) {
-							if (args[0] === 'WEBGL_lose_context' && !gl.canvas.isConnected) {
-								proto.getExtension = original;
-								gl.canvas.addEventListener('webglcontextlost', () => document.body.dataset.disposed = 'true');
-								const win = document.querySelector('.pixi-loading')?.closest('.window');
-								win?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click();
-							}
-							return Reflect.apply(original, gl, args);
-						}
+		} else if (action === 'during init') {
+			// Pixi calls this hook inside Application.init, before PixiStage can append the view.
+			// Canvas renderers never request WebGL extensions or emit a context loss.
+			const startup = await page.evaluateHandle(() => {
+				const state = { renderer: '', disposed: () => false };
+				globalThis.__PIXI_APP_INIT__ = app => {
+					globalThis.__PIXI_APP_INIT__ = undefined;
+					if (!('stage' in app) || !(app.canvas instanceof HTMLCanvasElement)) return;
+					const { stage, canvas } = app;
+					if (canvas.parentNode) return;
+					state.renderer = app.renderer.name;
+					stage.once('destroyed', () => {
+						if (!canvas.parentNode) state.disposed = () => app.renderer === null;
 					});
-				});
-			}
+					const win = document.querySelector('.pixi-loading')?.closest('.window');
+					win?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click();
+				};
+				return state;
+			});
 			await page.getByRole('button', { name: 'Open map', exact: true }).click();
-			if (action === 'during init') {
-				await expect(page.locator('body')).toHaveAttribute('data-disposed', 'true');
-			} else {
-				await expect(canvas).toHaveCount(2);
-				if (action === 'different maps') await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
-				else await expect.poll(() => pixels(canvas.last())).toMatchObject(picture);
-				await (action === 'close first' ? maps.first() : maps.last()).getByRole('button', { name: 'Close', exact: true }).click();
-			}
+			await expect.poll(() => startup.evaluate(s => s.disposed())).toBe(true);
+			console.log('Interrupted map renderer:', await startup.evaluate(s => s.renderer));
+			await startup.dispose();
+			await expect(maps).toHaveCount(1);
+			await expect(page.locator('.pixi-stage')).toHaveCount(1);
+		} else {
+			await page.getByRole('button', { name: 'Open map', exact: true }).click();
+			await expect(canvas).toHaveCount(2);
+			if (action === 'different maps') await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+			else await expect.poll(() => pixels(canvas.last())).toMatchObject(picture);
+			await (action === 'close first' ? maps.first() : maps.last()).getByRole('button', { name: 'Close', exact: true }).click();
 		}
-		await expect(canvas).toHaveCount(1);
-		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
-		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
-		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
-		const saved = page.waitForResponse(r => r.url().endsWith(events) && r.request().method() === 'POST');
-		const box = (await canvas.boundingBox())!;
-		await canvas.click({ position: { x: box.width * 310 / 640, y: box.height * 230 / 480 } });
-		await page.mouse.move(0, 0);
-		expect((await saved).status()).toBe(201);
+		async function paint(x: number) {
+			await expect(canvas).toHaveCount(1);
+			await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+			const saved = page.waitForResponse(r => r.url().endsWith(events) && r.request().method() === 'POST');
+			const box = (await canvas.boundingBox())!;
+			await canvas.click({ position: { x: box.width * x / 640, y: box.height * 230 / 480 } });
+			await page.mouse.move(0, 0);
+			expect((await saved).status()).toBe(201);
+		}
+		await paint(310);
 		await expect.poll(() => pixels(canvas)).toMatchObject({ ...picture, paint: 'grass' });
+		if (action === 'during init') {
+			await maps.getByRole('button', { name: 'Close', exact: true }).click();
+			await expect(page.locator('.pixi-stage')).toHaveCount(0);
+			await page.getByTitle('World Map', { exact: true }).click();
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', paint: 'grass', again: 'blank' });
+			await paint(410);
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', paint: 'grass', again: 'grass' });
+		}
 	});
 }
