@@ -25,9 +25,13 @@ export function registerMoves(send: () => void) {
 	};
 }
 
+export function flushOtherMoves(own?: () => void) {
+	for (const send of moves) if (send !== own) send();
+}
+
 // Leave room to revoke the session inside the workspace's 30 second limit.
 export async function flushPositions(limit = 29_000) {
-	for (const send of moves) send();
+	flushOtherMoves();
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, limit); });
 	await Promise.race([Promise.all(tails.values()), deadline]).finally(() => clearTimeout(timer));

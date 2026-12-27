@@ -368,7 +368,7 @@
     if (repairs.has(id)) repairs.set(id, p);
     if (flushOwner && flushOwner !== flushMoves) flushOwner();
     flushOwner = flushMoves;
-    rememberPartners([id], trades, repairs, canvas);
+    rememberPartners([id], trades, repairs, stored, canvas);
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
   }
@@ -425,7 +425,7 @@
         });
         shiftClearOfOccupied(newPositions, occupied);
 
-        rememberPartners([...movingIds], pairs, repairs, canvas);
+        rememberPartners([...movingIds], pairs, repairs, stored, canvas);
         await savePositions(newPositions.map(({ id, x, y }) => [id, { x, y, w: NODE_W, h: NODE_H }]), atClick);
       } catch (err) {
         console.warn('[StoryGraph] layoutByType failed', err);
@@ -708,7 +708,7 @@
 >
   {#snippet emptyState()}
     {#if loadState === 'failed'}
-      <div class="empty-overlay"><p role="alert">Couldn't load card positions.
+      <div class="empty-overlay"><p role="alert">Couldn't load this graph.
         <button style:pointer-events="auto" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
       </p></div>
     {:else if loadState === 'loading'}

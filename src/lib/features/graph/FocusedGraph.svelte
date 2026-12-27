@@ -2,7 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
+  import { registerMoves, flushOtherMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -330,8 +330,7 @@
     await positionsSaved(layoutKey);
     const rows = await readPositions(layoutKey);
     // We can't distinguish a pinned neighbour from a former one before this read.
-    const neighbors = retry ? relationships.load : relationships.whenLoaded;
-    if (!rows || (rows.length && !await neighbors().then(() => true, () => false))) {
+    if (!rows || (rows.length && !await relationships.whenLoaded(retry).then(() => true, () => false))) {
       readFailed = true;
       return;
     }
@@ -382,7 +381,7 @@
 
   async function saveCards(changes: SavedCard[], layout = false) {
     const byId = new Map(changes.map(row => [row.entityId, row]));
-    const extras = layout || !repairs.size ? repairs : checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas);
+    const extras = layout || changes[0]?.pinned !== undefined || !repairs.size ? repairs : checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas);
     for (const [entityId, { x, y }] of extras) {
       if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
     }
@@ -405,7 +404,8 @@
 
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
-    rememberPartners([id], trades, repairs, canvas);
+    flushOtherMoves(flushMoves);
+    rememberPartners([id], trades, repairs, confirmed, canvas);
     lastMove.set(id, p);
     if (repairs.has(id)) repairs.set(id, p);
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
@@ -421,24 +421,35 @@
 
   // ── Pin / Unpin (C3 menu item; C5 reads pinnedSet) ────────────────────────
   function togglePin(id: string) {
-    const wasPinned = pinnedSet.has(id);
+    const newPinned = !pinnedSet.has(id);
     const next = new Set(pinnedSet);
-    if (wasPinned) next.delete(id);
-    else next.add(id);
+    if (newPinned) next.add(id);
+    else next.delete(id);
     pinnedSet = next;
 
-    // A pin also chooses a position, even for an auto-placed card with no saved row.
-    const p = canvas?.getPosition(id) ?? currentPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
-    rememberPartners([id], trades, repairs, canvas);
-    lastMove.set(id, { ...p });
-    const newPinned = !wasPinned;
-
+    flushMoves();
+    const p = { ...(canvas?.getPosition(id) ?? currentPositions[id]) };
+    const before = confirmed.get(id);
+    rememberPartners([id], trades, repairs, confirmed, canvas);
+    lastMove.set(id, p);
     void queuePositions(layoutKey, async () => {
       try {
-        const res = await saveCards([{ entityId: id, x: p.x, y: p.y, pinned: newPinned ? 1 : 0 }]);
+        const rows = await readPositions(layoutKey);
+        layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
+        if (!rows) throw new Error(layoutReadError);
+        if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
+        const fresh = rows.find(row => row.entityId === id);
+        const local = confirmed.get(id);
+        // A pin during our own Apply keeps the place clicked, never a Reset or another window's old place.
+        const duringApply = before !== local && before?.x === p.x && before?.y === p.y && local?.x === fresh?.x && local?.y === fresh?.y;
+        const { x, y } = repairs.get(id) ?? (duringApply ? p : fresh ?? p);
+        const res = await saveCards([{ entityId: id, x, y, pinned: newPinned ? 1 : 0 }]);
         if (!res) throw new Error('Pin change timed out');
+        if (lastMove.get(id) === p) {
+          currentPositions[id] = { ...p, x, y };
+          canvas?.reseed({ [id]: currentPositions[id] }, { fit: false });
+        }
       } catch (err) {
-        // Roll back the local pin state so the UI matches the server.
         const rollback = new Set(pinnedSet);
         if (newPinned) rollback.delete(id);
         else rollback.add(id);
@@ -448,15 +459,7 @@
     });
   }
 
-  // ── C5: Layout by type ────────────────────────────────────────────────────
-  // Queue depth instead of a boolean: incremented synchronously on click
-  // (before the .then() callback fires) and decremented when the work
-  // finishes. This avoids two UX bugs the boolean had:
-  //   1. Click #2 queued behind click #1 had no indicator until click #1
-  //      finished and click #2's body started — counterintuitive when
-  //      the user sees their click "do nothing".
-  //   2. Between click #1's finally (sets false) and click #2's body
-  //      (sets true), the indicator flickered off for a microtask.
+  // Queue depth keeps the progress indicator on across consecutive Applies.
   let layoutReadError = $state('');
   let layoutQueueDepth = $state(0);
   const isLayingOut = $derived(layoutQueueDepth > 0);
@@ -522,7 +525,7 @@
         // Reset changes only the canvas. Reserve both positions for pins and
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
-        rememberPartners([...movingIds], pairs, repairs, canvas);
+        rememberPartners([...movingIds], pairs, repairs, confirmed, canvas);
         if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
         const fixed = rows.filter(r => members.has(r.entityId) && !movingIds.has(r.entityId))
           .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
@@ -776,7 +779,7 @@
       {#snippet emptyState()}
         <div class="fg-empty">
           {#if readFailed}
-            <p role="alert">Couldn't load card positions or relationships.
+            <p role="alert">Couldn't load this graph.
               <button type="button" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
             </p>
           {:else if !winMapLoaded}

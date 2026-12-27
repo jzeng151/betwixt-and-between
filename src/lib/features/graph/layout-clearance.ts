@@ -19,12 +19,12 @@ export function aliasTrades(aliases: RenderAlias[], t: number | null, outOfScope
 	return trades;
 }
 
-// A traded card needs its other slot on reload, even when that slot was auto-placed.
-export function rememberPartners(ids: string[], trades: ReadonlyMap<string, string>, repairs: Map<string, NodePosition>, canvas?: GraphCanvas) {
+// Only an auto-placed partner needs a row. Reset may have changed its screen position.
+export function rememberPartners(ids: string[], trades: ReadonlyMap<string, string>, repairs: Map<string, NodePosition>, stored: ReadonlyMap<string, Point>, canvas?: GraphCanvas) {
 	if (!trades.size) return;
 	for (const id of [...ids, ...repairs.keys()]) {
 		const partner = trades.get(id);
-		if (!partner || repairs.has(partner) || ids.includes(partner)) continue;
+		if (!partner || stored.has(partner) || repairs.has(partner) || ids.includes(partner)) continue;
 		const p = canvas?.getPosition(partner);
 		if (p) repairs.set(partner, p);
 	}

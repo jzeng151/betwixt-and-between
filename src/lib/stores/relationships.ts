@@ -23,13 +23,25 @@ function createRelationshipStore() {
 	const deleting = new Set<string>();
 	const enqueue = rowWriteQueue();
 	let snapshot: Promise<void> | undefined;
+	const waiting = new Set<() => void>();
 	function load(): Promise<void> {
 		snapshot = list.read(async () => {
 			const res = await storyFetch('/api/relationships');
 			if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
 			return res.json();
+		}).then(() => {
+			for (const ready of waiting) ready();
 		});
 		return snapshot;
+	}
+
+	// Any successful list read can release a graph waiting on a stalled one.
+	function whenLoaded(retry: boolean) {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		waiting.add(resolve);
+		const timer = setTimeout(reject, 30_000);
+		return Promise.race([promise, retry ? load() : snapshot ?? load()])
+			.finally(() => { clearTimeout(timer); waiting.delete(resolve); });
 	}
 
 	async function createRelationship(
@@ -103,7 +115,7 @@ function createRelationshipStore() {
 		list.removeEntity(id);
 	}
 
-	return { subscribe, load, whenLoaded: () => snapshot ?? load(), createRelationship, updateRelationship, deleteRelationship, removeEntity };
+	return { subscribe, load, whenLoaded, createRelationship, updateRelationship, deleteRelationship, removeEntity };
 }
 
 export const relationships = createRelationshipStore();
