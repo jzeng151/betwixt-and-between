@@ -1,3 +1,4 @@
+import { deletePreview } from './delete-preview.js';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
@@ -18,6 +19,7 @@ const failure = () => new Response('Unavailable', { status: 503 });
 beforeEach(async () => {
   patch.mockReset().mockImplementation(async (_, change) => Response.json({ ...alpha, ...change }));
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url.includes('deletePreview')) return deletePreview(alpha.name);
     if (init?.method === 'PATCH') return patch(url, JSON.parse(String(init.body)));
     return Response.json(url === '/api/entities' ? [alpha, beta] : []);
   });
@@ -276,6 +278,7 @@ async function failBody() {
 
 async function confirmDelete(ui: ReturnType<typeof openAlpha>) {
   await fireEvent.click(ui.getByRole('button', { name: 'Delete location' }));
+  await waitFor(() => expect(ui.getByRole('button', { name: 'Delete' })).toBeEnabled());
   await fireEvent.click(ui.getByRole('button', { name: 'Delete' }));
 }
 
@@ -290,7 +293,7 @@ it('releases the deleted entry’s drafts for story switching and sign-out only 
     init?.method === 'DELETE' ? pending : online(url, init));
   await type(ui.title(), 'Last edit');
   await confirmDelete(ui);
-  await waitFor(() => expect(ui.body()).toBeNull());
+  await waitFor(() => expect(ui.body()).toHaveAttribute('readonly'));
   expect(get(failedWrites)).toHaveLength(1);
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
   release(new Response(null, { status: 204 }));
@@ -299,7 +302,8 @@ it('releases the deleted entry’s drafts for story switching and sign-out only 
   expect.soft(get(failedWrites)).toEqual([]);
   await expect(drainPendingCommit(true)).resolves.toBeUndefined();
   await expect(flushPendingWrites()).resolves.toBeUndefined();
-  expect(patch).toHaveBeenCalledOnce();
+  expect(patch).toHaveBeenCalledTimes(2);
+  expect(patch).toHaveBeenLastCalledWith('/api/entities/a', expect.objectContaining({ name: 'Last edit' }));
 });
 
 it('keeps the draft and failure record when deletion rolls back', async () => {
@@ -308,7 +312,8 @@ it('keeps the draft and failure record when deletion rolls back', async () => {
   vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
     init?.method === 'DELETE' ? Promise.resolve(failure()) : online(url, init));
   await confirmDelete(ui);
-  await ui.findByText('Unavailable');
+  await fireEvent.click(await ui.findByText('Close'));
+  await waitFor(() => expect(ui.body()).not.toHaveAttribute('readonly'));
   expect(ui.body()).toHaveValue('Waterwheel');
   expect(get(failedWrites).some(failure => failure.retryKey === 'entity:a:data:body')).toBe(true);
   expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
@@ -353,8 +358,8 @@ it('ignores a late PATCH failure for a deleted entry without clearing another en
   await waitFor(() => expect(patch).toHaveBeenCalledOnce());
   const other = { message: 'Another failure', retryKey: 'entity:b:data:body' };
   failedWrites.set([other]);
-  await confirmDelete(ui);
-  await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+  await entities.deleteEntity('a');
+  await waitFor(() => expect(ui.body()).toBeNull());
   const reload = vi.fn().mockResolvedValue(Response.json([beta]));
   vi.stubGlobal('fetch', reload);
   release(failure());

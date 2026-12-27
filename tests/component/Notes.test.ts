@@ -1,3 +1,4 @@
+import { deletePreview } from './delete-preview.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
@@ -34,6 +35,7 @@ beforeEach(() => {
       saved = { ...saved, name: draft.name?.trim() ?? saved.name, data: { body: draft.body ?? saved.data.body } };
       return Response.json(saved);
     }
+    if (String(url).includes('deletePreview')) return deletePreview(saved.name);
     if (url === '/api/notes/entries/note') return Response.json(saved);
     if (url === '/api/notes/folders/drafts') return Response.json({ notes: [saved.id], folders: [], others: [] });
     return Response.json(url.includes('/folders') ? folders : url.includes('folderId=research') ? [] : [saved]);
@@ -46,6 +48,22 @@ afterEach(async () => {
   await notesStore.flushDrafts();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('dismisses a note deletion with Escape and returns focus to the list button', async () => {
+  const ui = render(Notes);
+  await fireEvent.click(await ui.findByText('Drafts'));
+  const remove = await ui.findByTitle('Delete entry');
+  remove.focus();
+  await fireEvent.click(remove);
+  expect(ui.getByText('Delete "Opening"?')).toBeVisible();
+  const cancel = ui.getByText('Cancel');
+  cancel.focus();
+  expect(cancel).toHaveFocus();
+  await fireEvent.keyDown(cancel, { key: 'Escape' });
+  expect(ui.queryByText('Delete "Opening"?')).toBeNull();
+  expect(remove).toHaveFocus();
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
 });
 
 async function openNote() {
@@ -999,6 +1017,7 @@ it.each(['saved', 'deleted', 'deleted elsewhere'])('ignores a late New note repl
     expect(ui.queryByText('Untitled')).toBeNull();
   } else {
     await fireEvent.click(ui.getByTitle('Delete entry'));
+    await waitFor(() => expect(ui.getByText('Delete')).toBeEnabled());
     await fireEvent.click(ui.getByText('Delete'));
     await waitFor(() => expect(ui.queryByText('Untitled')).toBeNull());
   }

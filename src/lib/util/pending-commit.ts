@@ -79,6 +79,12 @@ function fieldKey(id: string, field?: string) {
 	return `entity:${id}:${field === undefined ? 'name' : `data:${field}`}`;
 }
 
+export function wikiDraft(entities: EntityStore, id: string) {
+	const title = drafts.get(`${storeKey(entities)}:${fieldKey(id)}`);
+	if (title) return { name: title.value };
+	if ([...drafts.values()].some(({ owner }) => owner.entities === entities && owner.id === id)) return { name: undefined };
+}
+
 export function retireEntryDrafts(entities: EntityStore, id: string) {
 	for (const [key, { owner }] of drafts) {
 		if (owner.entities !== entities || owner.id !== id) continue;

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import DeleteQuestion from '../DeleteQuestion.svelte';
+  import { entryDraft, deletionChecks } from '$lib/stores/entities.js';
   import { notesStore, noteFolders, noteEntries, type FolderPreview, type NoteEntry } from '$lib/stores/notes.js';
   import { onMount, onDestroy, tick } from 'svelte';
   import { focusTrap } from '$lib/actions/focus-trap.js';
@@ -10,7 +12,8 @@
 
   let selectedFolderId = $state<string | null>(null);
   let selectedEntryId = $state<string | null>(null);
-  const deletingNote = $derived(selectedEntryId !== null && notesStore.deletingNotes.has(selectedEntryId));
+  const checkDeletion = $derived(selectedEntryId && deletionChecks.get(selectedEntryId)?.check);
+  const deletingNote = $derived(selectedEntryId !== null && (deletionChecks.has(selectedEntryId) || notesStore.deletingNotes.has(selectedEntryId)));
   const draft = $derived(selectedEntryId ? notesStore.drafts.get(selectedEntryId) : undefined);
   let typedTitle = $state<string | null>(null);
   const saveState = notesStore.saveState;
@@ -31,8 +34,6 @@
   // Tweak 2: Context menu
   let contextMenu = $state<{ folderId: string; x: number; y: number } | null>(null);
   let confirmDeleteEntryId = $state<string | null>(null);
-  let deletingEntry = $state(false);
-  let deleteError = $state(false);
   let confirmDeleteFolderId = $state<string | null>(null);
   let preview = $state.raw<FolderPreview | null>(null);
   let countError = $state('');
@@ -222,21 +223,6 @@
     }
   }
 
-  async function removeEntry(id: string) {
-    if (deletingEntry) return;
-    deletingEntry = true;
-    deleteError = false;
-    try {
-      await notesStore.deleteEntry(id);
-      confirmDeleteEntryId = null;
-      if (selectedEntryId === id) selectedEntryId = null;
-    } catch {
-      deleteError = true;
-    } finally {
-      deletingEntry = false;
-    }
-  }
-
   async function countFolder(id: string) {
     if (deletingFolder) return;
     const request = ++countRequest;
@@ -350,6 +336,8 @@
                 <span>{countError}</span> <button onclick={() => countFolder(folder.id)}>Try again</button>
               {:else if preview}
                 <span>Delete "{folder.name}" and the {preview.notes.length} {preview.notes.length === 1 ? 'note' : 'notes'} inside?</span>
+                {#if entryDraft(folder.id)?.name}Draft title: "{entryDraft(folder.id)?.name}".{/if}
+                {#if [folder.id, ...preview.notes, ...preview.folders, ...preview.others].some(entryDraft)}This includes unsaved changes.{/if}
                 {#if preview.folders.length}Subfolders also deleted: {preview.folders.length}.{/if}
                 {#if preview.others.length}Other items also deleted: {preview.others.length}.{/if}
               {:else}Counting notes…{/if}
@@ -378,8 +366,10 @@
           <span>We don't know whether "{$noteFolders.find(f => f.id === id)?.name ?? 'this folder'}" was deleted. Your text is kept as unsaved.</span>
           <button disabled={deletingFolder} onclick={() => removeFolder(id)}>Check again</button>
         {/each}
+      {:else if checkDeletion}
+        Couldn't confirm the deletion. <button onclick={checkDeletion}>Check again</button>
       {:else if deletingNote}
-        Deleting folder… This note is read-only.
+        Deleting {selectedEntryId && notesStore.deletingNotes.has(selectedEntryId) ? 'folder' : 'note'}… This note is read-only.
       {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
@@ -457,7 +447,6 @@
             <button
               id={`note-name-${entry.id}`}
               class="content-entry-name"
-              disabled={deletingEntry && confirmDeleteEntryId === entry.id}
               onclick={() => selectEntry(entry.id)}
             >{entry.name}</button>
             <button
@@ -466,19 +455,14 @@
               aria-label="Delete entry"
               aria-describedby={`note-name-${entry.id}`}
               aria-expanded={confirmDeleteEntryId === entry.id}
-              disabled={deletingEntry}
-              onclick={() => { deleteError = false; confirmDeleteEntryId = entry.id; }}
+              disabled={deletionChecks.has(entry.id)}
+              onclick={() => { confirmDeleteEntryId = entry.id; }}
             >&times;</button>
           </div>
           {#if confirmDeleteEntryId === entry.id}
-            <div class="confirm-delete-bar" role="group" aria-label={`Delete ${entry.name}?`}>
-              <span>Delete "{entry.name}"?</span>
-              <div class="confirm-delete-actions">
-                <button class="confirm-btn cancel" disabled={deletingEntry} onclick={() => (confirmDeleteEntryId = null)}>Cancel</button>
-                <button class="confirm-btn delete" disabled={deletingEntry} onclick={() => removeEntry(entry.id)}>Delete</button>
-              </div>
-            </div>
-            {#if deleteError}<div role="alert">Couldn't delete the note. Try again.</div>{/if}
+            <DeleteQuestion notebook entity={{ id: entry.id, name: entry.name, type: 'Note' }}
+              onCancel={() => confirmDeleteEntryId = null}
+              onDeleted={() => { confirmDeleteEntryId = null; if (selectedEntryId === entry.id) selectedEntryId = null; }} />
           {/if}
         {/each}
       </div>
