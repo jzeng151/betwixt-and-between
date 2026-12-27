@@ -6,7 +6,7 @@ import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-comm
 
 // Minimized windows can reopen while their last move is saving.
 const tails = new Map<string, Promise<void>>();
-const moves = new Set<() => void>();
+const moves = new Map<() => void, () => string>();
 const timedOut = new SvelteSet<string>();
 
 export function timeoutWarning(prefix: string) {
@@ -16,8 +16,8 @@ export function timeoutWarning(prefix: string) {
 // Story switching drains the navigation registry. Sign-out calls only
 // flushPositions, never the reverse: failed text drafts must not be retried.
 const navigation = { commitNow: () => flushPositions(30_000) };
-export function registerMoves(send: () => void) {
-	moves.add(send);
+export function registerMoves(send: () => void, key = () => 'story') {
+	moves.set(send, key);
 	registerDirtyField(navigation);
 	return () => {
 		moves.delete(send);
@@ -26,7 +26,7 @@ export function registerMoves(send: () => void) {
 }
 
 export function flushOtherMoves(own?: () => void) {
-	for (const send of moves) if (send !== own) send();
+	for (const [send, key] of moves) if (!own || (send !== own && key() === moves.get(own)?.())) send();
 }
 
 // Leave room to revoke the session inside the workspace's 30 second limit.

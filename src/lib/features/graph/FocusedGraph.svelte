@@ -299,7 +299,8 @@
   let currentPositions = $state<Record<string, NodePosition>>({});
 
   const repairs = new Map<string, NodePosition>();
-  const confirmed = new Map<string, SavedCard>();
+  const confirmed = new Map<string, SavedCard & { applied?: boolean }>();
+  const unsaved = new Map<string, SavedCard>();
   // Closing removes the window from the store before its last save runs.
   let members = new Set<string>();
   $effect(() => { if (win) members = displayEntityIds; });
@@ -344,11 +345,7 @@
     winMapLoaded = true;
   }
 
-  // First-open radial seed: laid out once when displayEntityIds settles.
-  // Replaces GraphCanvas's grid auto-place fallback for the FG case,
-  // which produced a cascade-row look (focal + neighbors strung along
-  // a single line at y=60). Radial reads as a graph: focal at center,
-  // neighbors on a ring around it.
+  // Seed new graphs once, with the focal cards at the centre instead of on a grid.
   $effect(() => {
     if (radialSeeded || !winMapLoaded) return;
     if (displayEntityIds.size === 0) return;
@@ -358,11 +355,7 @@
     radialSeeded = true;
   });
 
-
-  // ── Position persistence (per-node debounce; per-window endpoint) ─────────
-  // Greptile P2 on PR #12: see StoryGraph for the same fix rationale. Per-node
-  // map preserves rapid-re-drag coalescing of the same node without canceling
-  // a different node's pending PUT.
+  // Debounce per card so moving another cannot cancel a pending save.
   const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>();
   function flushMoves() {
     for (const { timer, commit } of saveTimers.values()) {
@@ -371,7 +364,7 @@
     }
   }
   onMount(() => {
-    const unregister = registerMoves(flushMoves);
+    const unregister = registerMoves(flushMoves, () => layoutKey);
     return () => {
       unregister();
       if (layoutKey !== windowId || get(windowStore).some(w => w.id === windowId)) flushMoves();
@@ -379,9 +372,12 @@
     };
   });
 
-  async function saveCards(changes: SavedCard[], layout = false) {
+  async function saveCards(changes: SavedCard[], kind: 'move' | 'pin' | 'layout') {
+    const layout = kind === 'layout';
+    if (kind === 'move') unsaved.set(changes[0].entityId, changes[0]);
     const byId = new Map(changes.map(row => [row.entityId, row]));
-    const extras = layout || changes[0]?.pinned !== undefined || !repairs.size ? repairs : checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas);
+    const extras = kind === 'move' && repairs.size
+      ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas) : repairs;
     for (const [entityId, { x, y }] of extras) {
       if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
     }
@@ -397,7 +393,8 @@
     }, `${layoutKey}:`, layout);
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
-      confirmed.set(row.entityId, row);
+      unsaved.delete(row.entityId);
+      confirmed.set(row.entityId, { ...row, applied: layout });
     }
     return saved;
   }
@@ -414,19 +411,20 @@
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }]));
+      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }], 'move'));
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
 
-  // ── Pin / Unpin (C3 menu item; C5 reads pinnedSet) ────────────────────────
   function togglePin(id: string) {
     const newPinned = !pinnedSet.has(id);
-    const next = new Set(pinnedSet);
-    if (newPinned) next.add(id);
-    else next.delete(id);
-    pinnedSet = next;
-
+    function showPin(pinned: boolean) {
+      const next = new Set(pinnedSet);
+      if (pinned) next.add(id);
+      else next.delete(id);
+      pinnedSet = next;
+    }
+    showPin(newPinned);
     flushMoves();
     const p = { ...(canvas?.getPosition(id) ?? currentPositions[id]) };
     const before = confirmed.get(id);
@@ -441,19 +439,17 @@
         const fresh = rows.find(row => row.entityId === id);
         const local = confirmed.get(id);
         // A pin during our own Apply keeps the place clicked, never a Reset or another window's old place.
-        const duringApply = before !== local && before?.x === p.x && before?.y === p.y && local?.x === fresh?.x && local?.y === fresh?.y;
-        const { x, y } = repairs.get(id) ?? (duringApply ? p : fresh ?? p);
-        const res = await saveCards([{ entityId: id, x, y, pinned: newPinned ? 1 : 0 }]);
+        const duringApply = local?.applied && before !== local && before?.x === p.x && before?.y === p.y
+          && local.x === fresh?.x && local.y === fresh?.y;
+        const { x, y } = unsaved.get(id) ?? repairs.get(id) ?? (duringApply ? p : fresh ?? p);
+        const res = await saveCards([{ entityId: id, x, y, pinned: newPinned ? 1 : 0 }], 'pin');
         if (!res) throw new Error('Pin change timed out');
         if (lastMove.get(id) === p) {
           currentPositions[id] = { ...p, x, y };
           canvas?.reseed({ [id]: currentPositions[id] }, { fit: false });
         }
       } catch (err) {
-        const rollback = new Set(pinnedSet);
-        if (newPinned) rollback.delete(id);
-        else rollback.add(id);
-        pinnedSet = rollback;
+        showPin(!newPinned);
         console.warn('FocusedGraph: pin toggle failed, rolling back', err);
       }
     });
@@ -536,7 +532,7 @@
         });
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
-        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), true);
+        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), 'layout');
         if (!res) return;
         for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.
