@@ -23,7 +23,7 @@ async function confirmDelete(onlyAct: boolean) {
 
 it('explains range changes and retained map history for either scene choice', async () => {
 	const view = await confirmDelete(false);
-	expect(view.container).toHaveTextContent(/1 interval on the timeline may move, shorten or disappear/i);
+	expect(view.container).toHaveTextContent('1 time range is affected.');
 	expect(view.container).toHaveTextContent(/map history stays visible from the start of the story/i);
 	expect(view.getByRole('radio', { name: 'Two' })).toBeChecked();
 	await fireEvent.click(view.getByRole('radio', { name: /delete.*scene/i }));
@@ -32,7 +32,8 @@ it('explains range changes and retained map history for either scene choice', as
 
 it('warns that scenes and ranges go with the only act, but map history stays', async () => {
 	const view = await confirmDelete(true);
-	expect(view.container).toHaveTextContent(/1 scene and 1 timeline range will be deleted/i);
-	expect(view.container).toHaveTextContent(/map history stays/i);
+	expect(view.container).toHaveTextContent('Its 1 scene will be deleted too.');
+	expect(view.container).toHaveTextContent('1 time range is affected.');
+	expect(view.container).toHaveTextContent(/map history stays. You can still see the latest map without any acts/i);
 	expect(view.queryByRole('radio')).not.toBeInTheDocument();
 });

@@ -124,7 +124,8 @@ test.describe('V2 Scene cross-act move (T3-pulled-in + moveSceneToAct)', () => {
 		const movedCell = win.locator(`.scene-cell[data-entity-id="${scene.id}"]`);
 		await movedCell.press('Alt+ArrowDown');
 
-		await expect(movedCell).toBeFocused();
+		const destination = win.locator(`.scenes-act[data-act-id="${actB.id}"]`);
+		await expect(destination.locator(`.scene-cell[data-entity-id="${scene.id}"]`)).toBeFocused();
 		await expect(async () => {
 			const entities = await (await request.get('/api/entities')).json();
 			expect(entities.find((entity: any) => entity.id === scene.id).parentId).toBe(actB.id);
