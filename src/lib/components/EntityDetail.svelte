@@ -349,7 +349,7 @@
 			{#if mode === 'edit' && !draft}
 				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
 					<strong id={questionId}>Undo changes to {entity.name}?</strong>
-					<p id="{questionId}-why">This will also undo writing already saved in the body or an attached note.</p>
+					<p id="{questionId}-why">This will undo your writing in the body or an attached note, including changes already saved.</p>
 					<button type="button" class="keep-editing" onclick={() => session.controls.question?.close()}>Keep editing</button>
 					<button type="button" class="undo" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
 				</dialog>

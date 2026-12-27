@@ -419,9 +419,9 @@ export function entityForm(entities: EntityStore, id: string) {
 	function needsQuestion() {
 		const body = fields.get('body');
 		const receipt = written.get('body');
-		const state = body?.owned && body.draft?.state;
-		return (state && (state.kind === 'saving' || (state.kind === 'failed' && stored('body') === state.sent))) ||
-			(receipt && receipt.text !== receipt.prior && receipt.text === stored('body'));
+		const state = body?.owned ? body.draft?.state : undefined;
+		return state?.kind === 'saving' || state?.kind === 'failed' ||
+			(receipt && receipt.text !== receipt.prior && (receipt.unconfirmedBase !== undefined || receipt.text === stored('body')));
 	}
 	function edit(key: string, text: string) {
 		field(key).edit(text);
