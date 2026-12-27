@@ -148,7 +148,14 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 		await canvas.click();
 		expect((await saved).status()).toBe(201);
 		await expect(undo).toBeEnabled();
-		expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
+		// Idle paint reveals time zero. Scrub past the two moved edits to see all three.
+		expect(await events()).toMatchObject([{ kind: 'paint_stroke', tPosition: 0 }, { tPosition: 1.1 }, { tPosition: 2.25 }]);
+		await timeline.locator('.scrub-toggle').click();
+		const rows = (await timeline.locator('.rows').boundingBox())!;
+		await page.mouse.click(rows.x + rows.width * 0.94, rows.y + 25);
+		const picture = await snapshot(page, maps, path);
+		expect(picture.stateJsonb.cells).toHaveLength(2);
+		expect(picture.stateJsonb.strokes).toHaveLength(1);
 	});
 }
 
