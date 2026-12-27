@@ -43,7 +43,7 @@
 
 	async function saveAll(event?: Event) {
 		if (readOnly) return;
-		const current = form, cancelButton = session.button;
+		const current = form, cancelButton = session.controls.button;
 		if (event instanceof FocusEvent && cancelButton && event.relatedTarget === cancelButton) {
 			cancelButton.addEventListener('blur', () => { if (current === form) void saveAll(); }, { once: true });
 			return;

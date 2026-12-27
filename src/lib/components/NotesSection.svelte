@@ -13,6 +13,7 @@
 -->
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { editingEntry } from '$lib/util/entry-session.svelte.js';
 	const session = editingEntry();
 	import { entities as persistedEntities } from '$lib/stores/entities.js';
@@ -46,6 +47,11 @@
 	let createError = $state('');
 	let busy = $state(false);
 
+	$effect(() => {
+		const issue = session?.checkNote;
+		if (issue) openSet = new Set([...untrack(() => openSet), issue.id]);
+	});
+
 	function toggle(id: string) {
 		const next = new Set(openSet);
 		if (next.has(id)) next.delete(id);
@@ -65,7 +71,7 @@
 		try {
 			const created = await persistedEntities.createEntity('Note', 'Untitled Note');
 			await relationships.createRelationship(created.id, targetId, 'note_of');
-			edit?.keep('added note');
+			edit?.keep('added note', created.id);
 			openSet = new Set([...openSet, created.id]);
 		} catch {
 			createError = "Couldn't add note.";
@@ -82,7 +88,7 @@
 			else await persistedEntities.deleteEntity(id);
 			retireEntryDrafts(entities, id);
 			edit?.rows.delete(id);
-			edit?.keep('removed note');
+			if (!edit?.kept.delete(id)) edit?.keep('removed note', id);
 		} catch {
 			// Surface via the inline create-error slot since failure is rare.
 			createError = "Couldn't remove note.";
@@ -102,9 +108,9 @@
 				{@const title = session?.row(note.id).field() ?? entityField(entities, note.id)}
 				{@const body = session?.row(note.id).field('body') ?? entityField(entities, note.id, 'body')}
 				{#if title.conflict || body.conflict}
-					<p role="alert">{note.name} changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Compare the saved text with your draft.'}</p>
-				{:else if body.failed || (readOnly && title.failed)}
-					<p role="alert">{note.name} was not saved. {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
+					<p role="alert">{note.name}: {title.conflict ? 'title' : 'body'} changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Compare the saved text with your draft.'}</p>
+				{:else if body.failed || (title.failed && (session || readOnly))}
+					<p role="alert">{note.name}: {title.failed ? 'title' : 'body'} was not saved. {readOnly ? 'Choose Edit to retry.' : isOpen ? 'Press Retry.' : 'Open the note to retry.'}</p>
 				{/if}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary

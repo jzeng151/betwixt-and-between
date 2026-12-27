@@ -20,7 +20,7 @@
 	import { onMount } from 'svelte';
 	import EntityFields from './EntityFields.svelte';
 	import EditableField from './EditableField.svelte';
-	import EntityLink from './EntityLink.svelte';
+	import EntityLink, { linkLabel } from './EntityLink.svelte';
 	import { entities } from '$lib/stores/entities.js';
 	import { relationships } from '$lib/stores/relationships.js';
 	import {
@@ -118,9 +118,14 @@
 		}
 	}
 
+	let parentError = $state('');
 	function onParentChange(event: Event) {
 		const value = (event.target as HTMLSelectElement).value;
-		void setParent(value === '' ? null : value);
+		const target = entityId;
+		parentError = '';
+		void setParent(value || null).catch(() => {
+			if (target === entityId) parentError = "Couldn't change Part of. Check the parent and try again.";
+		});
 	}
 
 	function openChild(childId: string) {
@@ -152,13 +157,13 @@
 	// touching this Location becomes a chip showing the OTHER entity,
 	// styled by the relationship type's color via EntityLink.
 	const linkedChips = $derived.by(() => {
-		const out: { id: string; name: string; relType: string }[] = [];
+		const out: { key: string; id: string; name: string; relType: string }[] = [];
 		for (const r of $relationships) {
 			if (r.fromId !== entityId && r.toId !== entityId) continue;
 			const linkedId = r.fromId === entityId ? r.toId : r.fromId;
 			const linked = $entities.find((e) => e.id === linkedId);
 			if (!linked) continue;
-			out.push({ id: linked.id, name: linked.name, relType: r.type });
+			out.push({ key: r.id, id: linked.id, name: linkLabel(linked, r, $entities, $relationships), relType: r.type });
 		}
 		return out;
 	});
@@ -201,6 +206,7 @@
 					<option value={candidate.id}>{candidate.name}</option>
 				{/each}
 			</select>
+			{#if parentError}<p role="alert">{parentError}</p>{/if}
 		{/if}
 
 		{#if childEntities.length > 0}
@@ -254,7 +260,7 @@
 			</p>
 		{:else}
 			<div class="chip-row">
-				{#each linkedChips as chip (chip.id + '-' + chip.relType)}
+				{#each linkedChips as chip (chip.key)}
 					<EntityLink
 						id={chip.id}
 						name={chip.name}

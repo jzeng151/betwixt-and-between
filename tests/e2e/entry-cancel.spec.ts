@@ -18,6 +18,7 @@ for (const action of ['Done editing', 'Cancel']) {
 		await page.getByRole('button', { name: 'Wiki', exact: true }).click();
 		const editor = page.getByRole('dialog', { name: 'Wiki', exact: true });
 		if (action === 'Cancel') await editor.getByTitle('Maximize', { exact: true }).click();
+		else await editor.getByLabel('Arrange window').selectOption('left');
 		await editor.getByRole('button', { name: 'Aster', exact: true }).click();
 		const edit = editor.getByRole('button', { name: 'Edit', exact: true });
 		await edit.click();
@@ -27,3 +28,32 @@ for (const action of ['Done editing', 'Cancel']) {
 		expect(await page.evaluate(() => sessionStorage.getItem('copied'))).toBeNull();
 	});
 }
+
+test('Keep editing is the safe keyboard choice before undoing saved prose', async ({ page, request }) => {
+	const { id } = await (await request.post('/api/entities', { data: {
+		type: 'Location', name: 'Watermill', data: { body: 'Original [[River]]' }
+	} })).json();
+	const stored = async () => (await (await request.get(`/api/entities/${id}`)).json()).data.body;
+	await page.goto('/app');
+	await page.getByRole('button', { name: 'Wiki', exact: true }).click();
+	const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
+	await wiki.getByRole('button', { name: 'Watermill', exact: true }).click();
+	const edit = wiki.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	const body = wiki.locator('.entity-detail-body textarea');
+	await body.fill('Changed');
+	await body.press('Tab');
+	await expect.poll(stored).toBe('Changed');
+	const cancel = wiki.getByRole('button', { name: 'Cancel', exact: true });
+	await cancel.click();
+	const question = page.getByRole('alertdialog', { name: /Watermill/ });
+	await expect(question).toHaveAccessibleDescription(/already saved/);
+	await expect(question.getByText('Keep editing')).toBeFocused();
+	await page.keyboard.press('Escape');
+	await expect(question).not.toBeVisible();
+	await expect(body).toHaveValue('Changed');
+	await cancel.click();
+	await question.getByText('Undo changes').click();
+	await expect(edit).toBeVisible();
+	expect(await stored()).toBe('Original [[River]]');
+});

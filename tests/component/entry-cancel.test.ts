@@ -153,7 +153,8 @@ it.each(['offline', 'conflict'])('Done names a collapsed note with an unsaved bo
 	await type(view.getByPlaceholderText('Write the note…'), 'Keep me');
 	await fireEvent.click(view.container.querySelector('.note-summary')!);
 	await fireEvent.click(view.getByText('Done'));
-	await view.findByText('Edit');
+	await waitFor(() => expect(view.container.querySelector('details.note')).toHaveAttribute('open'));
+	expect(view.getByText('Done')).toBeVisible();
 	expect(view.getByText(reason === 'offline' ? /Letter.*not saved/i : /Letter.*changed elsewhere/i)).toBeVisible();
 	expect((await saved(note)).data.body).toBe(reason === 'offline' ? 'Ink' : 'Outside');
 });
@@ -212,4 +213,162 @@ it('reports a cleared Part of link without undoing it', async () => {
 	await fireEvent.click(view.getByText('Cancel'));
 	await view.findByText('Edit');
 	expect(view.getByText(/Kept:.*Part of/)).toBeVisible();
+});
+
+it('Done waits for a refused note title and opens the right note for Retry', async () => {
+	const { view, note } = await withNote();
+	await fireEvent.click(view.container.querySelector('.note-summary')!);
+	await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	const input = view.container.querySelector<HTMLInputElement>('.note-title input')!;
+	await fireEvent.input(input, { target: { value: 'Sealed' } });
+	offline();
+	await fireEvent.click(view.getByText('Done'));
+	await flushPendingWrites().catch(() => {});
+	expect(await view.findByText(/Letter.*title.*not saved/i)).toBeVisible();
+	expect(view.getByText('Done')).toBeVisible();
+	expect(view.container.querySelector('details.note')).toHaveAttribute('open');
+	expect(await saved(note)).toMatchObject({ name: 'Letter' });
+	await fireEvent.click(view.getByText('Retry'));
+	await flushPendingWrites();
+	expect(await saved(note)).toMatchObject({ name: 'Sealed' });
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+});
+
+it('Cancel names the note whose undo failed and does not replay a restored biography on Done', async () => {
+	const { view, note } = await withNote();
+	await type(view.container.querySelector('.entity-detail-body textarea')!, 'New life');
+	await type(view.getByPlaceholderText('Write the note…'), 'New ink');
+	patch.mockImplementation(async (key, body) => key === note ? new Response('', { status: 503 }) : PATCH(event(body, key)));
+	await fireEvent.click(view.getByText('Cancel'));
+	await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+	await flushPendingWrites().catch(() => {});
+	expect(view.getByRole('alert')).toHaveTextContent(/Letter/);
+	expect((await saved()).data).not.toHaveProperty('body');
+	patch.mockReset();
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect((await saved()).data).not.toHaveProperty('body');
+	expect((await saved(note)).data.body).toBe('New ink');
+});
+
+it('a delayed colour counts only after success and only in the editor that sent it', async () => {
+	const view = open();
+	const hold = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, body) => { await hold.promise; return PATCH(event(body, key)); });
+	try {
+		await fireEvent.click(view.getByTestId('char-color-#2dd4bf'));
+		await fireEvent.click(view.getByText('Cancel'));
+		await view.findByText('Edit');
+		expect(view.queryByText(/Kept:/)).toBeNull();
+	} finally { hold.resolve(); await flushPendingWrites(); }
+	expect(await view.findByText(/Kept: appearance/)).toBeVisible();
+	await fireEvent.click(view.getByText('Edit'));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.queryByText(/Kept:/)).toBeNull();
+});
+
+it('a failed title is not silently retried on a sibling field save or Done', async () => {
+	const view = open();
+	offline();
+	await type(view.container.querySelector('.entity-detail-title input')!, 'Offline');
+	await type(view.getByPlaceholderText('Affiliation'), 'Crew');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites().catch(() => {});
+	expect(await saved()).toMatchObject({ name: 'Cass', data: { affiliation: 'Crew' } });
+});
+
+it('Cancel restores an Event choice, swatch and empty text without a prose question', async () => {
+	id = await add('Event', 'Ebb', { data: { mood: '', outcome: 'mixed' } });
+	await reload();
+	const view = open();
+	await fireEvent.change(view.container.querySelector('[data-field="outcome"] select')!, { target: { value: 'yes' } });
+	await fireEvent.click(view.container.querySelector('.swatch')!);
+	await type(view.container.querySelector('[data-field="mood"] input')!, 'Dark');
+	expect((await saved()).data).toMatchObject({ mood: 'Dark', outcome: 'yes', color: expect.any(String) });
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect((await saved()).data).toMatchObject({ mood: '', outcome: 'mixed' });
+	expect((await saved()).data).not.toHaveProperty('color');
+});
+
+it('Location shows both dated links to the same character', async () => {
+	const location = await add('Location', 'Bay');
+	for (const [position, label] of ['Arrival', 'Departure'].entries()) {
+		const startActId = await add('Act', position ? 'Flood' : 'Ebb', { position });
+		await link(event({ type: 'located_at', fromId: id, toId: location, label, startActId, endActId: startActId }));
+	}
+	await reload();
+	const view = open(location);
+	expect(view.getByText(/Cass.*Arrival.*Ebb/)).toBeVisible();
+	expect(view.getByText(/Cass.*Departure.*Flood/)).toBeVisible();
+});
+
+it('Cancel restores the biography and a note title, not a new note body from elsewhere', async () => {
+	const { view, note } = await withNote();
+	await type(view.container.querySelector('.entity-detail-body textarea')!, 'New life');
+	await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	await type(view.container.querySelector('.note-title input')!, 'Mine');
+	await type(view.getByPlaceholderText('Write the note…'), 'Changed');
+	await PATCH(event({ data: { body: 'Theirs' } }, note));
+	await undo(view);
+	expect((await saved()).data).not.toHaveProperty('body');
+	expect(await saved(note)).toMatchObject({ name: 'Letter', data: { body: 'Theirs' } });
+	expect(view.getByText(/changed elsewhere/)).toBeVisible();
+});
+
+it('a note rename checks the old name and never overwrites a newer saved title', async () => {
+	const { view, note } = await withNote();
+	await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	await PATCH(event({ name: 'Other' }, note));
+	await type(view.container.querySelector('.note-title input')!, 'My title');
+	await fireEvent.click(view.getByText('Done'));
+	expect(view.getByText(/Other.*title.*changed elsewhere/)).toBeVisible();
+	expect(await saved(note)).toMatchObject({ name: 'Other' });
+	await fireEvent.click(view.getByText('Use saved text'));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(await saved(note)).toMatchObject({ name: 'Other' });
+});
+
+it('new body typing blurred while the restore is in flight saves against the restored text', async () => {
+	const view = open();
+	const body = view.container.querySelector<HTMLTextAreaElement>('.entity-detail-body textarea')!;
+	await type(body, 'First');
+	const sent = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, change) => {
+		const response = await PATCH(event(change, key));
+		sent.resolve();
+		await hold.promise;
+		return response;
+	});
+	try {
+		await fireEvent.click(view.getByText('Cancel'));
+		await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+		await sent.promise;
+		body.focus();
+		await fireEvent.input(body, { target: { value: 'Newer' } });
+		body.blur();
+	} finally { hold.resolve(); await flushPendingWrites().catch(() => {}); }
+	expect(view.getByText('Done')).toBeVisible();
+	expect((await saved()).data.body).toBe('Newer');
+	expect(view.queryByText(/changed elsewhere/)).toBeNull();
+});
+
+it('a failed Part of removal keeps the original parent visible without a Kept line', async () => {
+	id = await add('Location', 'Mill');
+	const parent = await add('Location', 'Valley');
+	await link(event({ fromId: id, toId: parent, type: 'part_of' }));
+	await reload();
+	const view = open();
+	disconnected = true;
+	await fireEvent.change(view.getByLabelText('Select parent location'), { target: { value: '' } });
+	expect(await view.findByRole('alert')).toHaveTextContent(/Part of/);
+	expect(view.getByLabelText('Select parent location')).toHaveValue(parent);
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.queryByText(/Kept:/)).toBeNull();
 });

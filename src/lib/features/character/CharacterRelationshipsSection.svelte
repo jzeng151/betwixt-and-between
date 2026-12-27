@@ -11,7 +11,7 @@
 	const session = editingEntry();
 	import { entities } from '$lib/stores/entities.js';
 	import { relationships, type Relationship } from '$lib/stores/relationships.js';
-	import EntityLink from '$lib/components/EntityLink.svelte';
+	import EntityLink, { linkLabel } from '$lib/components/EntityLink.svelte';
 	import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
 	import type { Entity } from '$lib/stores/entities.js';
 
@@ -72,18 +72,11 @@
 		);
 	}
 
-	function describe(other: Entity, rel: Relationship) {
-		const name = (id: string | null) => $entities.find(row => row.id === id)?.name;
-		const start = name(rel.startSceneId ?? rel.startActId);
-		const end = name(rel.endSceneId ?? rel.endActId);
-		return [other.name, rel.label, start === end ? start : `${start}–${end}`].filter(Boolean).join(' · ');
-	}
-
 	async function removeRelationship(id: string, label: string) {
 		const edit = session?.current;
 		try {
 			await relationships.deleteRelationship(id);
-			edit?.keep(`removed link to ${label}`);
+			if (!edit?.kept.delete(id)) edit?.keep(`removed link to ${label}`, id);
 		} catch {
 			onError("Couldn't remove relationship.");
 		}
@@ -93,8 +86,8 @@
 		pickerGroup = null;
 		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
-			await relationships.createRelationship(entityId, targetId, relType);
-			edit?.keep(`the link to ${name}`);
+			const link = await relationships.createRelationship(entityId, targetId, relType);
+			edit?.keep(`the link to ${name}`, link.id);
 		} catch {
 			onError("Couldn't add relationship.");
 		}
@@ -117,7 +110,7 @@
 		<p class="section-label">{group.label}</p>
 		<div class="chip-row">
 			{#each linked as link (link.rel.id)}
-				{@const label = describe(link.other, link.rel)}
+				{@const label = linkLabel(link.other, link.rel, $entities, $relationships)}
 				<EntityLink
 					id={link.other.id}
 					name={label}

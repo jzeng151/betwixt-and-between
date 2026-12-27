@@ -43,7 +43,7 @@ interface Draft {
 	state:
 		| { kind: 'typing' }
 		| { kind: 'saving'; sent: string; done: Promise<void> }
-		| { kind: 'failed'; sent: string }
+		| { kind: 'failed'; sent: string; emptyPrior?: boolean }
 		| { kind: 'conflict'; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
@@ -135,9 +135,15 @@ function confirmedRow(entities: EntityStore, id: string) {
 
 type SubmitField = (key: string, value: string, base: Promise<string>) => Promise<void>;
 
-type Receipt = { text: string; prior: string; unconfirmedBase?: string };
+type Receipt = { text: string; prior: string; emptyPrior?: boolean; unconfirmedBase?: string };
 
-export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: Receipt) => void, replay?: () => Receipt | undefined) {
+export function entityField(entities: EntityStore, id: string, field?: string, {
+	onSaved, replay, restoring
+}: {
+	onSaved?: (receipt?: Receipt) => void;
+	replay?: () => Receipt | undefined;
+	restoring?: () => Promise<unknown> | undefined;
+} = {}) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
 	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare, onSaved };
@@ -166,6 +172,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		const expected = pending ? pending.done.catch(() => {}).then(() => drafts.get(key)?.base ?? base) : Promise.resolve(base);
 		const entry = row();
 		const saved = textOf(entry);
+		const emptyPrior = field !== undefined && entry?.data[field] === '';
 		async function write() {
 			if (!entry) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 			if (!pending && saved !== base && saved !== sent) throw new Error(conflictMessage);
@@ -185,7 +192,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 			if (!current) return;
 			const ok = prior !== undefined;
 			// New typing in another window doesn't transfer the sender's undo history.
-			if (ok) (owner.released ? current.owner : owner).onSaved?.({ text: sent, prior });
+			if (ok) (owner.released ? current.owner : owner).onSaved?.({ text: sent, prior, emptyPrior });
 			if (current.state !== attempt) {
 				if (ok) setDraft(key, { ...current, base: sent });
 				return;
@@ -197,7 +204,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 					setDraft(key, { ...current, state: { kind: 'conflict', saved: choosing ? base : text } });
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
 				}
-				setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
+				setDraft(key, { ...current, state: { kind: 'failed', sent: value, emptyPrior } });
 				throw new Error(error instanceof Error ? `${error.message} ${draftNotice(owner)}` : draftNotice(owner));
 			}
 			if (current.value === value) dropDraft(key);
@@ -269,10 +276,12 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		cancel,
 		discardForUndo() {
 			const draft = drafts.get(key);
-			if (draft?.state.kind === 'failed') onSaved?.({ text: draft.state.sent, prior: draft.base, unconfirmedBase: draft.base });
+			if (draft?.state.kind === 'failed') onSaved?.({ text: field ? draft.state.sent : draft.state.sent.trim(), prior: draft.base, emptyPrior: draft.state.emptyPrior, unconfirmedBase: draft.base });
 			cancel();
 		},
-		save(retry = false) {
+		async save(retry = false) {
+			const wait = restoring?.();
+			if (wait) await wait.catch(() => {});
 			const draft = drafts.get(key);
 			if (!draft || !row() || draft.state.kind === 'conflict' || (!retry && (failed(draft) || draft.owner !== owner))) return;
 			void commitNow().catch(() => {});
@@ -286,17 +295,23 @@ export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
 	const written = new Map<string, Receipt>();
 	const replay = new SvelteMap<string, Receipt>();
+	let restoring: Promise<unknown> | undefined;
 	const row = confirmedRow(entities, id);
 	const inherited = new Set<symbol>();
 	// The empty key is the row name, not a data property.
 	function field(key = '') {
 		if (!fields.has(key)) {
-			const editor = entityField(entities, id, key || undefined, receipt => {
-				replay.delete(key);
-				const last = written.get(key);
-				if (!receipt) written.delete(key);
-				else written.set(key, last?.text === receipt.prior || last?.unconfirmedBase === receipt.prior ? { ...receipt, prior: last.prior } : receipt);
-			}, () => replay.get(key));
+			const editor = entityField(entities, id, key || undefined, {
+				replay: () => replay.get(key), restoring: () => restoring,
+				onSaved(receipt) {
+					replay.delete(key);
+					const last = written.get(key);
+					if (!receipt) written.delete(key);
+					else if (last?.text === receipt.prior || last?.unconfirmedBase === receipt.prior) {
+						written.set(key, { ...receipt, prior: last.prior, emptyPrior: last.emptyPrior });
+					} else written.set(key, receipt);
+				}
+			});
 			const draft = editor.draft;
 			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
 			fields.set(key, editor);
@@ -313,7 +328,8 @@ export function entityForm(entities: EntityStore, id: string) {
 			if (stored(key) === prior) field(key).restored(text, prior);
 			replay.delete(key);
 		}
-		const active = (group?.map(field) ?? [...fields.values()]).filter(f => f.draft && !cancelling.has(f.draft.edit) && (f.owned || (retry && f.failed)));
+		const active = (group?.map(field) ?? [...fields.values()]).filter(f =>
+			f.draft && !cancelling.has(f.draft.edit) && (f.failed ? retry : f.owned && !f.conflict));
 		if (!active.some(f => f.changed || (retry && f.failed))) return;
 		// Collect the fields that pass their comparison into one PATCH. A
 		// second blur includes this window's still-unconfirmed fields, too.
@@ -338,17 +354,20 @@ export function entityForm(entities: EntityStore, id: string) {
 	let changed = false;
 	async function restore() {
 		// Discard now, before any wait. Only a submitted save can still earn a receipt.
-		await Promise.all([...fields.values()].map(async f => {
-			if (!f.draft || !(f.owned || (f.draft.owner.released ?? inherited.has(f.draft.edit)))) return;
+		const pending: Promise<void>[] = [];
+		for (const f of fields.values()) {
+			if (!f.draft || !(f.owned || (f.draft.owner.released ?? inherited.has(f.draft.edit)))) continue;
 			const { state, edit } = f.draft;
 			changed ||= state.kind === 'conflict';
 			f.discardForUndo();
-			if (state.kind !== 'saving') return;
+			if (state.kind !== 'saving') continue;
 			cancelling.add(edit);
-			await state.done.catch(() => {});
-			cancelling.delete(edit);
-			if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(); }
-		}));
+			pending.push(state.done.catch(() => {}).then(() => {
+				cancelling.delete(edit);
+				if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(); }
+			}));
+		}
+		if (pending.length) await Promise.all(pending);
 		const undo = new Map(written);
 		if (undo.size && 'refreshAfterMutation' in entities) await entities.refreshAfterMutation();
 		const data = { ...row()?.data };
@@ -363,7 +382,7 @@ export function entityForm(entities: EntityStore, id: string) {
 			if (stored(key) === prior) continue;
 			if (stored(key) !== text) { changed = true; continue; }
 			if (!key) { name = prior; continue; }
-			if (prior) data[key] = prior;
+			if (prior || receipt.emptyPrior) data[key] = prior;
 			else delete data[key];
 			expected[key] = text;
 		}
@@ -385,6 +404,9 @@ export function entityForm(entities: EntityStore, id: string) {
 		const name = row()?.name;
 		replay.clear();
 		const result = restore();
+		restoring = result;
+		const settled = () => { restoring = undefined; };
+		void result.then(settled, settled);
 		void trackWrite(result.catch(() => {
 			for (const [key, { text, prior, unconfirmedBase }] of written) replay.set(key, { text, prior: unconfirmedBase ?? prior });
 			throw new Error(`Couldn't undo your changes to ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
@@ -407,8 +429,11 @@ export function entityForm(entities: EntityStore, id: string) {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 		save();
 	}
-	return { field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
+	return { name: () => row()?.name, field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
 		get owned() { return [...fields.values()].some(f => f.owned); },
+		get pending() {
+			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
+		},
 		set mounted(value: boolean) { for (const f of fields.values()) f.mounted = value; }
 	};
 }

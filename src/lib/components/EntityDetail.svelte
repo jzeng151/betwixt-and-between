@@ -311,7 +311,7 @@
 					{#if mode === 'edit'}
 						<button
 							type="button"
-							class="mode-cancel" bind:this={session.button}
+							class="mode-cancel" bind:this={session.controls.button}
 							onmousedown={(event) => event.preventDefault()}
 							onclick={() => draft ? onClose?.() : session.cancel()}
 							disabled={deleting}
@@ -344,11 +344,11 @@
 			{#if session.notice}<p role="alert">{session.notice}</p>{/if}
 			{#if session.kept}<p role="status">{session.kept}</p>{/if}
 			{#if mode === 'edit' && !draft}
-				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
+				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
 					<strong id={questionId}>Undo changes to {entity.name}?</strong>
 					<p id="{questionId}-why">This will also undo writing already saved in the body or an attached note.</p>
-					<button type="button" class="mode-toggle" onclick={() => session.question?.close()}>Keep editing</button>
-					<button type="button" class="copy-link" onclick={() => { session.question?.close(); session.cancel(true); }}>Undo changes</button>
+					<button type="button" class="mode-toggle" onclick={() => session.controls.question?.close()}>Keep editing</button>
+					<button type="button" class="copy-link" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
 				</dialog>
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}

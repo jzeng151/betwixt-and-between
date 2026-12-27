@@ -302,7 +302,7 @@
           type="button"
           class="mode-cancel"
           onmousedown={(event) => event.preventDefault()}
-          bind:this={session.button}
+          bind:this={session.controls.button}
           onclick={() => session.cancel()}
         >Cancel</button>
       {/if}

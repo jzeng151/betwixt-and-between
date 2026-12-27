@@ -1,4 +1,5 @@
 import { getContext, setContext, untrack } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { trackWrite } from '$lib/stores/pending-writes.js';
 import { entityForm } from './pending-commit.js';
 
@@ -10,12 +11,18 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	editing: () => boolean, view: () => void) {
 	let revision = 0;
 	let notice = $state('');
-	let kept = $state.raw<string[]>([]);
+	let checkNote = $state.raw<{ id: string }>();
 	const id = $derived(target());
 	const active = $derived(editing());
-	const current = $derived.by(() => ({ id, active, rows: new Map<string, ReturnType<typeof entityForm>>(),
-		kept: new Map<string, number>(),
-		keep(what: string) { this.kept.set(what, (this.kept.get(what) ?? 0) + 1); }, cancelling: undefined as Promise<boolean> | undefined }));
+	const current = $derived.by(() => ({
+		id, active,
+		rows: new Map<string, ReturnType<typeof entityForm>>(),
+		cancelling: undefined as Promise<boolean> | undefined,
+		kept: new SvelteMap<string, string>(),
+		keep(what: string, key = what) { this.kept.set(key, what); }
+	}));
+	// A write can be acknowledged after Cancel returned to view.
+	let cancelled = $state.raw<typeof current>();
 	function row(id: string) {
 		const { rows } = current;
 		if (!rows.has(id)) rows.set(id, entityForm(entities, id));
@@ -23,9 +30,10 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	}
 	$effect(() => {
 		const edit = current;
-		if (!edit.active) return;
+		if (!edit.active && untrack(() => cancelled?.id) === edit.id) return;
 		notice = '';
-		kept = [];
+		cancelled = checkNote = undefined;
+		if (!edit.active) return;
 		untrack(() => { for (const form of edit.rows.values()) form.mounted = true; });
 		return () => {
 			const release = () => { for (const form of edit.rows.values()) form.mounted = false; };
@@ -34,29 +42,41 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		};
 	});
 	async function undo(edit: typeof current) {
-		const results = await Promise.allSettled([...edit.rows.values()].map(form => form.cancel()));
+		const rows = [...edit.rows.values()];
+		const results = await Promise.allSettled(rows.map(form => form.cancel()));
 		if (current !== edit) return false;
-		if (results.some(r => r.status === 'rejected')) {
-			notice = "Couldn't undo your changes. Press Cancel to try again, or Done to keep them.";
+		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name() ?? 'missing entry'] : []);
+		if (failures.length) {
+			notice = rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
+				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
 			return false;
 		}
 		notice = results.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : [])[0] ?? '';
-		kept = [...edit.kept].map(([what, count]) => what.endsWith(' note') ? `${count} ${what}${count > 1 ? 's' : ''}` : what);
+		cancelled = edit;
 		return ![...edit.rows.values()].some(form => form.owned);
 	}
+	const controls = $state<{ button?: HTMLButtonElement; question?: HTMLDialogElement }>({});
 	const session = {
 		row, get current() { return current; },
 		get notice() { return notice; },
-		get kept() { return kept.length ? `Kept: ${kept.join(', ')}.` : ''; },
-		button: undefined as HTMLButtonElement | undefined,
-		question: undefined as HTMLDialogElement | undefined,
+		get checkNote() { return checkNote; },
+		get kept() {
+			if (!cancelled || cancelled.id !== id) return '';
+			const actions = [...cancelled.kept.values()];
+			const kept = [...new Set(actions)].map(what => {
+				const n = actions.filter(a => a === what).length;
+				return what.endsWith(' note') ? `${n} ${what}${n > 1 ? 's' : ''}` : what;
+			});
+			return kept.length ? `Kept: ${kept.join(', ')}.` : '';
+		},
+		controls,
 		typed() { revision++; },
 		async cancel(confirmed = false) {
 			const edit = current, before = revision;
 			if (edit.cancelling) return;
-			if (!confirmed && session.question && [...edit.rows.values()].some(form => form.needsQuestion())) {
-				session.question.showModal();
-				session.question.querySelector('button')?.focus();
+			if (!confirmed && controls.question && [...edit.rows.values()].some(form => form.needsQuestion())) {
+				controls.question.showModal();
+				controls.question.querySelector('button')?.focus();
 				return;
 			}
 			edit.cancelling = trackWrite(undo(edit));
@@ -68,7 +88,16 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 			const edit = current;
 			if (edit.cancelling) await edit.cancelling;
 			if (current !== edit) return;
+			const before = revision;
 			for (const form of edit.rows.values()) form.done();
+			const notes = [...edit.rows].filter(([key]) => key !== edit.id);
+			if (notes.length) {
+				await Promise.allSettled(notes.flatMap(([, form]) => form.pending));
+				if (current !== edit || before !== revision || edit.cancelling) return;
+				const failed = notes.find(([, form]) => form.owned);
+				if (failed) { checkNote = { id: failed[0] }; return; }
+			}
+			cancelled = undefined;
 			notice = '';
 			view();
 		}
