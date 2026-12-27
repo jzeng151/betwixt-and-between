@@ -1,0 +1,97 @@
+import { expect, test, type Page } from '@playwright/test';
+import { clearAll } from './helpers/db.js';
+import { E2E_USER_HEADERS } from './pglite-config.js';
+
+test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
+const url = '/api/canvas-positions';
+test.beforeEach(async ({ context, request }) => {
+	await clearAll(request);
+	await context.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	for (const name of ['Brine', 'Cinder']) {
+		expect((await request.post('/api/entities', { data: { type: 'Character', name } })).ok()).toBe(true);
+	}
+});
+
+async function openStory(page: Page) {
+	await page.goto('/app');
+	await page.getByTitle('Story Graph', { exact: true }).click();
+	return page.locator('.window[aria-label="Story Graph"]');
+}
+
+test('a move survives close, reopen, a new entry and reload without covering the new card', async ({ page, request }) => {
+	const graph = await openStory(page);
+	const card = graph.getByRole('button', { name: 'Open Brine Character' });
+	const x = () => card.evaluate(e => e.parentElement!.style.left);
+	const start = await x();
+	const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
+	await card.press('Shift+ArrowRight');
+	const moved = await x();
+	expect(moved).not.toBe(start);
+	await graph.getByRole('button', { name: 'Close', exact: true }).click();
+	expect((await saved).ok()).toBe(true);
+	await page.getByTitle('Story Graph', { exact: true }).click();
+	expect(await x()).toBe(moved);
+	await graph.getByRole('button', { name: 'Close', exact: true }).click();
+	expect((await request.post('/api/entities', { data: { type: 'Character', name: 'Delta' } })).ok()).toBe(true);
+	await page.reload();
+	await page.getByTitle('Story Graph', { exact: true }).click();
+	await expect(graph.locator('.node')).toHaveCount(3);
+	expect(await x()).toBe(moved);
+	expect(await graph.locator('.node').evaluateAll(cards => {
+		const boxes = cards.map(card => card.getBoundingClientRect());
+		return boxes.every((a, i) => boxes.slice(i + 1).every(b => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top));
+	})).toBe(true);
+	await page.reload();
+	expect(await x()).toBe(moved);
+});
+
+test('a failed read never shows a writable grid; retry restores the saved position and Reset is temporary', async ({ page, request }) => {
+	const [entry] = await (await request.get('/api/entities')).json();
+	expect((await request.put(url, { data: { entityId: entry.id, x: 432, y: 100 } })).ok()).toBe(true);
+	const writes: string[] = [];
+	page.on('request', r => { if (r.url().endsWith(url) && r.method() !== 'GET') writes.push(r.method()); });
+	await page.route(url, route => route.fulfill({ status: 503 }), { times: 1 });
+	const graph = await openStory(page);
+	await expect(graph.getByRole('alert')).toContainText(/load.*positions/i);
+	await expect(graph.locator('.node')).toHaveCount(0);
+	await expect(graph.getByRole('button', { name: 'Toggle layout settings' })).toBeDisabled();
+	await graph.getByRole('button', { name: 'Try again' }).click();
+	const card = graph.locator('.node-shell').filter({ hasText: entry.name });
+	await expect(card).toHaveCSS('left', '432px');
+	const reset = graph.getByRole('button', { name: 'Reset view' });
+	await expect(reset).toHaveAccessibleDescription('Reload brings back your saved layout.');
+	await reset.press('Enter');
+	await expect(card).not.toHaveCSS('left', '432px');
+	await page.reload();
+	await expect(card).toHaveCSS('left', '432px');
+	expect(writes).toEqual([]);
+});
+
+test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
+	const [from, to] = await (await request.get('/api/entities')).json();
+	expect((await request.post('/api/relationships', { data: { fromId: from.id, toId: to.id, type: 'allied_with' } })).ok()).toBe(true);
+	const graph = await openStory(page);
+	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
+	const open = async () => {
+		await graph.getByRole('button', { name: 'Open Brine Character' }).click({ button: 'right' });
+		await page.getByText('Open Focused Graph', { exact: true }).click();
+		await expect(focus.locator('.node')).toHaveCount(2);
+	};
+	await open();
+	const brine = focus.getByRole('button', { name: 'Open Brine Character' });
+	await brine.click({ button: 'right' });
+	await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
+	await brine.press('Shift+ArrowDown');
+	const saved = page.waitForResponse(r => r.url().endsWith('/batch') && r.request().method() === 'POST');
+	await focus.getByRole('button', { name: 'Apply layout' }).click();
+	const batch = await saved;
+	expect(batch.ok()).toBe(true);
+	expect(batch.request().postDataJSON()[0]).not.toHaveProperty('pinned');
+	await expect(focus.getByText('Laying out…')).toBeHidden();
+	const positions = () => focus.locator('.node-shell').evaluateAll(cards => cards.map(el => [el.textContent, el.style.left, el.style.top]));
+	const shown = await positions();
+	await focus.getByRole('button', { name: 'Close', exact: true }).click();
+	await open();
+	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(1);
+	expect(await positions()).toEqual(shown);
+});

@@ -91,6 +91,22 @@ describe('/api/canvas-positions/window/[windowId] PUT', () => {
 		entityId = await makeEntity('Ellie');
 	});
 
+	it('keeps pins on moves and in mixed batches unless explicitly changed', async () => {
+		const params = { windowId: 'shared' };
+		const move = { entityId, x: 10, y: 20 };
+		const other = { ...move, entityId: await makeEntity('Brine') };
+		await route.PUT(mkEvent({ params, body: { ...move, pinned: 1 } }));
+		const moved = await route.PUT(mkEvent({ params, body: { ...move, x: 40 } }));
+		expect.soft(await moved.json()).toMatchObject({ pinned: 1, x: 40 });
+		await route.PUT(mkEvent({ params, body: { ...move, pinned: 1 } }));
+		await batchRoute.POST(mkEvent({ params, body: [{ ...move, x: 50 }, { ...other, pinned: 1 }] }));
+		const rows = await (await route.GET(mkEvent({ params }))).json();
+		expect(rows).toContainEqual(expect.objectContaining({ entityId, pinned: 1, x: 50 }));
+		expect(rows).toContainEqual(expect.objectContaining({ ...other, pinned: 1 }));
+		await batchRoute.POST(mkEvent({ params, body: [move, { ...other, pinned: 0 }] }));
+		expect(await (await route.GET(mkEvent({ params }))).json()).toContainEqual(expect.objectContaining({ ...other, pinned: 0 }));
+	});
+
 	it('inserts a new row when (windowId, entityId) is fresh', async () => {
 		const res = await route.PUT(
 			mkEvent({
