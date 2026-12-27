@@ -401,6 +401,7 @@ function createMapEventsStore() {
 
 	return {
 		subscribe: store.subscribe,
+		get loadedMapId() { return lastLoadedMapId; },
 		get actOrder() { return actOrder; },
 		get pending() { return opChain; },
 		load,

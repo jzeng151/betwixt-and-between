@@ -706,12 +706,14 @@
 		}
 		// Stage both halves without holding the command queue. If a write
 		// overlapped the read, fetch again rather than undoing its result.
+		// A refresh must not take the shared stores back from another window.
+		const stale = () => cancelled || (!switching && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
 		const loadHistory = async (): Promise<void> => {
 			const pending = mapEventsStore.pending;
 			await pending;
-			if (cancelled) return;
+			if (stale()) return;
 			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
-			if (cancelled) return;
+			if (stale()) return;
 			if (pending !== mapEventsStore.pending) return loadHistory();
 			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
 			const changed = events.actOrder !== mapEventsStore.actOrder;
@@ -728,7 +730,7 @@
 		};
 		void loadHistory()
 			.catch((err) => {
-				if (cancelled) return;
+				if (stale()) return;
 				console.error('Failed to load anchors/events:', err);
 				refreshFailed = true;
 				if (switching) {
