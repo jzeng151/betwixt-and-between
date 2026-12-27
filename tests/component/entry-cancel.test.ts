@@ -297,6 +297,18 @@ it.each([false, true])('restores an originally blank note title (changed body: %
 	expect(await saved(note)).toMatchObject({ name: '', data: { body: 'Ink' } });
 });
 
+it('the blank title exception follows the Notes folder check at write time', async () => {
+	const note = await add('Note', 'Letter', { data: { isFolder: 'false' } });
+	await renameNote(event({ name: '' }, note));
+	await reload();
+	const view = open(note);
+	await type(view.container.querySelector('.entity-detail-title input')!, 'Named');
+	expect((await saved(note)).name).toBe('Named');
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect((await saved(note)).name).toBe('');
+});
+
 it('empty names remain invalid for unchecked saves, folders and non-notes', async () => {
 	const note = await add('Note', 'Letter');
 	const folder = await add('Note', 'Folder', { data: { isFolder: true } });
