@@ -5,12 +5,14 @@ export type SavedCard = { entityId: string; x: number; y: number; pinned?: numbe
 
 // Keep the original spots reserved too: separating a pile must not displace
 // an unrelated card later in the list. Persist repairs only with a writer's save.
-export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePosition>) {
+export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePosition>, members?: ReadonlySet<string>) {
 	const positions: Record<string, NodePosition> = {};
 	const occupied: Point[] = [...rows];
 	const kept: Point[] = [];
+	// A former neighbour can reappear, but cannot displace a current card.
+	const priority = (row: SavedCard) => members && !members.has(row.entityId) ? -1 : row.pinned ?? 0;
 	for (const { entityId, x, y } of rows.sort((a, b) =>
-		(b.pinned ?? 0) - (a.pinned ?? 0) || a.entityId.localeCompare(b.entityId))) {
+		priority(b) - priority(a) || a.entityId.localeCompare(b.entityId))) {
 		const p = { x, y, w: NODE_W, h: NODE_H };
 		if (kept.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2)) {
 			shiftClearOfOccupied([p], occupied);

@@ -344,7 +344,7 @@
     if (rows.length) {
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
       for (const row of rows) confirmed.set(row.entityId, row);
-      initialPositions = restoreLayout(rows, repairs);
+      initialPositions = restoreLayout(rows, repairs, displaySet);
       currentPositions = { ...initialPositions };
       radialSeeded = true;
     }
