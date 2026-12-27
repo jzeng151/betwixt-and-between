@@ -41,10 +41,14 @@ export const GET: RequestHandler = async (event) => {
 		};
 		const tables: string[] = [];
 		let bytes = 0;
-		// ponytail: materialize up to 16 MiB / 10,000 rows per table. Use a streamed
-		// archive if larger exports are needed; never return a truncated download.
+		let layouts = '';
+		// Budget the optional layouts only after accounting for every other table.
 		for (const [name, query] of Object.entries(queries)) {
 			const rows = await query.limit(10_001);
+			if (name === 'windowCanvasState') {
+				if (rows.length <= 10_000) layouts = JSON.stringify(rows);
+				continue;
+			}
 			if (rows.length > 10_000) error(413, 'This story is too large for a single export. No file was created.');
 			const value = JSON.stringify(rows, (_key, value) =>
 				typeof value === 'number' && !Number.isFinite(value) ? String(value) : value
@@ -53,7 +57,10 @@ export const GET: RequestHandler = async (event) => {
 			if (bytes > 16 * 1024 * 1024) error(413, 'This story is too large for a single export. No file was created.');
 			tables.push(`${JSON.stringify(name)}:${value}`);
 		}
-		return `{"format":"betwixt-story","version":2,"exportedAt":${JSON.stringify(exportedAt)},"tables":{${tables.join(',')}}}`;
+		const fits = layouts && bytes + new TextEncoder().encode(layouts).byteLength <= 16 * 1024 * 1024;
+		if (fits) tables.push(`"windowCanvasState":${layouts}`);
+		const note = fits ? '' : '"omitted":{"windowCanvasState":"Focused graph layouts exceeded the export limit."},';
+		return `{"format":"betwixt-story","version":2,"exportedAt":${JSON.stringify(exportedAt)},${note}"tables":{${tables.join(',')}}}`;
 	}, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 	return new Response(body, { headers: {
 		'Content-Type': 'application/json; charset=utf-8',

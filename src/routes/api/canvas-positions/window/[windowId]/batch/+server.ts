@@ -31,12 +31,15 @@ export const POST: RequestHandler = async (event) => {
 		error(400, `batch too large: ${body.length} rows (max ${MAX_CANVAS_BATCH})`);
 	}
 
+	const pinChanges = new Set<string>();
 	const rows = body.map((raw, i) => {
 		if (!raw || typeof raw !== 'object') error(400, `row ${i}: must be an object`);
 		const { entityId, x, y, width, height, pinned } = raw as Record<string, unknown>;
 		if (!isUuid(entityId)) error(400, `row ${i}: entityId must be a uuid`);
 		if (typeof x !== 'number' || typeof y !== 'number')
 			error(400, `row ${i}: x and y must be numbers`);
+		if (pinned === undefined) pinChanges.delete(entityId as string);
+		else pinChanges.add(entityId as string);
 		return {
 			windowId,
 			storyId,
@@ -81,7 +84,8 @@ export const POST: RequestHandler = async (event) => {
 				y: sql`excluded.y`,
 				width: sql`excluded.width`,
 				height: sql`excluded.height`,
-				pinned: sql`excluded.pinned`
+				pinned: pinChanges.size ? sql`case when ${inArray(sql`excluded.entity_id`, [...pinChanges])}
+					then excluded.pinned else ${windowCanvasState.pinned} end` : undefined
 			}
 		})
 		.returning();

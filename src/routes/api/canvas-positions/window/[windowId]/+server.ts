@@ -63,7 +63,7 @@ export const PUT: RequestHandler = async (event) => {
 		.values(row)
 		.onConflictDoUpdate({
 			target: [windowCanvasState.windowId, windowCanvasState.entityId],
-			set: { x: row.x, y: row.y, width: row.width, height: row.height, pinned: row.pinned }
+			set: { x: row.x, y: row.y, width: row.width, height: row.height, pinned: pinned === undefined ? undefined : row.pinned }
 		})
 		.returning();
 
