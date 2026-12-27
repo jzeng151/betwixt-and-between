@@ -44,7 +44,7 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 		const events = `/api/maps/${id}/events`;
 		await post(events, { tPosition: 0, kind: 'paint_stroke', payloadJsonb: {
 			path: [{ x: 0.2, y: 110 / 480 }, { x: 0.3, y: 110 / 480 }],
-			brushSize: 0.08, softness: 0, mode: 'fill', textureKey: 'Grass'
+			brushSize: 0.04, softness: 0.5, mode: 'fill', textureKey: 'Grass'
 		} });
 		if (shared) {
 			await post(events, { tPosition: 0, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 4, y: 4, biome: 'Grass' }] } });
@@ -85,15 +85,17 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 				// Close after the new context exists, but before Application.init resolves.
 				await page.evaluate(() => {
 					const proto = WebGL2RenderingContext.prototype;
-					const original = proto.getExtension;
-					proto.getExtension = function (name: string) {
-						if (name === 'WEBGL_lose_context' && this.canvas instanceof HTMLCanvasElement && !this.canvas.isConnected) {
-							proto.getExtension = original;
-							this.canvas.addEventListener('webglcontextlost', () => document.body.dataset.disposed = 'true');
-							document.querySelector<HTMLButtonElement>('.pixi-loading')?.closest('.window')?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click();
+					proto.getExtension = new Proxy(proto.getExtension, {
+						apply(original, gl, args) {
+							if (args[0] === 'WEBGL_lose_context' && !gl.canvas.isConnected) {
+								proto.getExtension = original;
+								gl.canvas.addEventListener('webglcontextlost', () => document.body.dataset.disposed = 'true');
+								const win = document.querySelector('.pixi-loading')?.closest('.window');
+								win?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click();
+							}
+							return Reflect.apply(original, gl, args);
 						}
-						return original.call(this, name);
-					};
+					});
 				});
 			}
 			await page.getByRole('button', { name: 'Open map', exact: true }).click();
