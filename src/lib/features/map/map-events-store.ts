@@ -61,15 +61,22 @@ function createMapEventsStore() {
 	// this so any older in-flight load is dropped regardless of map (Codex PR #72 #949).
 	let loadToken = 0;
 
-	// Slice 2 D3 (T7) — client-side redo stack. Server holds no redo
-	// state; an undone event lives here until it's redone or until a
-	// new event is authored (which clears the stack). Scoped to the
-	// currently-loaded map.
+	// Each map has its own Redo entries even when another holds the display.
 	const redoStore = writable<MapEvent[]>([]);
 	const redoIds = new WeakMap<MapEvent, string>();
-	let redoStackForMapId: string | null = null;
-	// Invalidates grid history still in flight when the map geometry changes.
-	let gridRedoGeneration = 0;
+	const gridVersion = new Map<string, number>();
+	type Target = Pick<MapEvent, 'worldMapId' | 'id' | 'commandId'>;
+	const issued = new Set<Target & { redo?: MapEvent }>();
+	const reserved = new Set<string>();
+	const key = (r: Target) => `${r.worldMapId}:${r.commandId ?? r.id}`;
+
+	// Register the gesture even before its optimistic row reaches the screen.
+	function submit<T>(mapId: string, input: EventInput, task: (id: string) => Promise<T>, redo?: MapEvent) {
+		const id = (redo && redoIds.get(redo)) ?? crypto.randomUUID();
+		const target = { worldMapId: mapId, id, commandId: input.commandId, redo };
+		issued.add(target);
+		return mapCommand(mapId, () => task(id), !!redo).finally(() => issued.delete(target));
+	}
 
 	let actOrder: string | undefined;
 	const prefetch = (id: string) => historyRows<MapEvent>(id, 'events');
@@ -83,15 +90,16 @@ function createMapEventsStore() {
 	// Keep the whole stroke ahead of any queued Undo. IDs belong to individual
 	// rows: two chunks can have identical payloads and share one commandId.
 	function create(mapId: string, input: EventInput, order = actOrder): Promise<MapEvent> {
-		return mapCommand(mapId, () => createImpl(mapId, input, order));
+		return submit(mapId, input, id => createImpl(mapId, input, order, id));
 	}
 	function createCommand(mapId: string, inputs: EventInput[], order = actOrder): Promise<void> {
-		const ids = inputs.map(() => crypto.randomUUID());
-		return mapCommand(mapId, async () => {
+		if (!inputs.length) return Promise.resolve();
+		return submit(mapId, inputs[0], async id => {
+			const ids = inputs.map((_, i) => i ? crypto.randomUUID() : id);
 			let saved = 0;
 			try {
 				for (const input of inputs) {
-					const row = await createImpl(mapId, input, order, undefined, ids[saved]);
+					const row = await createImpl(mapId, input, order, ids[saved]);
 					if (row.undoneAt) return;
 					saved++;
 				}
@@ -101,7 +109,7 @@ function createMapEventsStore() {
 			}
 		});
 	}
-	async function createImpl(mapId: string, input: EventInput, order?: string, redoOf?: string, id: string = crypto.randomUUID()): Promise<MapEvent> {
+	async function createImpl(mapId: string, input: EventInput, order: string | undefined, id: string, redoOf?: string): Promise<MapEvent> {
 		const optimistic: MapEvent = {
 			id,
 			worldMapId: mapId,
@@ -123,6 +131,7 @@ function createMapEventsStore() {
 		});
 		const { invalidatedAnchorIds, checkpointCreated, replayed, ...created } = saved;
 		if (created.undoneAt) cancelQueuedHistory(mapId);
+		if (!redoOf) redoStore.update(stack => stack.filter(r => r.worldMapId !== mapId));
 		if (lastLoadedMapId !== mapId || actOrder !== order) return created;
 		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
 		else if (checkpointCreated || replayed) mapAnchorsStore.resyncAfterWrite(mapId);
@@ -132,7 +141,6 @@ function createMapEventsStore() {
 			if (!created.undoneAt) return [...others, created].sort(compareEvents);
 			return created.commandId ? others.filter(r => r.commandId !== created.commandId) : others;
 		});
-		if (!redoOf && redoStackForMapId === mapId) redoStore.set([]);
 		return created;
 	}
 
@@ -152,16 +160,22 @@ function createMapEventsStore() {
 	}
 
 	function undo(mapId: string): Promise<MapEvent | null> {
-		return mapCommand(mapId, () => undoImpl(mapId), true);
+		// Reserve now: the queue may outlive the window or its display may refresh.
+		const available = (r: Target) => r.worldMapId === mapId && !reserved.has(key(r));
+		if (lastLoadedMapId !== mapId) return mapCommand(mapId, async () =>
+			undoImpl(mapId, (await prefetch(mapId)).sort(compareCommit).at(-1)), true);
+		const target = [...issued].findLast(available) ?? get(store).filter(available).sort(compareCommit).at(-1);
+		if (!target) return Promise.resolve(null);
+		reserved.add(key(target));
+		return mapCommand(mapId, () => undoImpl(mapId, target), true).finally(() => reserved.delete(key(target)));
 	}
-	async function undoImpl(mapId: string): Promise<MapEvent | null> {
-		const gridGeneration = gridRedoGeneration;
-		const current = get(store);
-		if (lastLoadedMapId !== mapId || !current.length) return null;
-		const target = current.reduce((a, b) => compareCommit(a, b) > 0 ? a : b);
+	async function undoImpl(mapId: string, target?: Target): Promise<MapEvent | null> {
+		if (!target) return null;
+		const gridGeneration = gridVersion.get(mapId);
+		const current = lastLoadedMapId === mapId ? get(store) : [];
 		const predicted = current.filter(r => target.commandId ? r.commandId === target.commandId : r.id === target.id);
 		const ids = new Set(predicted.map(r => r.id));
-		store.set(current.filter(r => !ids.has(r.id)));
+		if (predicted.length) store.set(current.filter(r => !ids.has(r.id)));
 		let undone: MapEvent[];
 		try {
 			undone = await postHistory<MapEvent[]>(mapId, 'events/undo', { eventId: target.id });
@@ -183,71 +197,56 @@ function createMapEventsStore() {
 			if (err instanceof Refusal && err.status === 422) return null;
 			throw err;
 		}
-		const latest = undone[0];
-		if (lastLoadedMapId !== mapId) return latest;
-		const undoneIds = new Set(undone.map(e => e.id));
-		store.update(rows => rows.filter(r => !undoneIds.has(r.id)));
-		mapAnchorsStore.resyncAfterWrite(mapId);
-		// Redo still replays individual rows, oldest chunk first.
-		const redoable = undone.filter((row) => row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration);
-		if (redoStackForMapId === mapId) {
-			redoStore.update((stack) => [...stack, ...redoable]);
-		} else {
-			redoStackForMapId = mapId;
-			redoStore.set(redoable);
+		if (lastLoadedMapId === mapId) {
+			const undoneIds = new Set(undone.map(e => e.id));
+			store.update(rows => rows.filter(r => !undoneIds.has(r.id)));
+			mapAnchorsStore.resyncAfterWrite(mapId);
 		}
-		return latest;
+		// Redo still replays individual rows, oldest chunk first.
+		const redoable = undone.filter(row => row.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId));
+		redoStore.update(stack => [...stack, ...redoable]);
+		return undone[0];
 	}
 
 	function redo(mapId: string): Promise<MapEvent | null> {
-		return mapCommand(mapId, async () => {
-			const gridGeneration = gridRedoGeneration;
-			const row = get(redoStore).at(-1);
-			if (redoStackForMapId !== mapId || !row) return null;
-			redoStore.update(stack => stack.slice(0, -1));
-			const id = redoIds.get(row) ?? crypto.randomUUID();
+		const order = actOrder, gridGeneration = gridVersion.get(mapId);
+		const row = get(redoStore).findLast(r => r.worldMapId === mapId && ![...issued].some(p => p.redo === r));
+		if (!row) return Promise.resolve(null);
+		const input = { tPosition: row.tPosition, kind: row.kind as EventKind,
+			payloadJsonb: row.payloadJsonb, sourceEventId: row.sourceEventId };
+		return submit(mapId, input, async id => {
+			redoStore.update(stack => stack.filter(r => r !== row));
 			try {
-				return await createImpl(mapId, {
-					tPosition: row.tPosition, kind: row.kind as EventKind,
-					payloadJsonb: row.payloadJsonb, sourceEventId: row.sourceEventId
-				}, actOrder, row.id, id);
+				return await createImpl(mapId, input, order, id, row.id);
 			} catch (err) {
 				if (!(err instanceof Refusal)) throw err;
-				if (![400, 404, 409, 422].includes(err.status) && redoStackForMapId === mapId &&
-					(row.kind !== 'paint_cells' || gridGeneration === gridRedoGeneration)) {
+				if (![400, 404, 409, 422].includes(err.status) && actOrder === order &&
+					(row.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId))) {
 					redoIds.set(row, id);
 					redoStore.update(stack => [...stack, row]);
 				}
 				if (err.status === 401) throw new Error('Sign in again, then try Redo.');
-				if (err.status === 429) throw new Error('Too many requests. Wait a moment and try again.');
-				if (err.status >= 500 || !err.message) throw new Error('The server did not confirm the edit. Try again in a moment.');
 				throw err;
 			}
-		}, true);
+		}, row);
 	}
 
 	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>): void {
 		lastLoadedMapId = mapId;
 		++loadToken;
-		if (actOrder !== rows.actOrder || redoStackForMapId !== mapId) {
-			redoStackForMapId = mapId;
-			redoStore.set([]);
-		}
+		if (actOrder !== rows.actOrder) redoStore.set([]);
 		actOrder = rows.actOrder;
 		store.set(rows.slice());
 	}
 
-	function reset(): void {
+	function reset(openMaps: (string | null)[] = []): void {
 		lastLoadedMapId = null;
-		redoStackForMapId = null;
-		redoStore.set([]);
+		redoStore.update(stack => stack.filter(r => openMaps.includes(r.worldMapId)));
 		store.set([]);
 	}
 	function clearGridRedo(mapId: string): void {
-		if (redoStackForMapId === mapId) {
-			gridRedoGeneration++;
-			redoStore.update((rows) => rows.filter((row) => row.kind !== 'paint_cells'));
-		}
+		gridVersion.set(mapId, (gridVersion.get(mapId) ?? 0) + 1);
+		redoStore.update(rows => rows.filter(row => row.worldMapId !== mapId || row.kind !== 'paint_cells'));
 	}
 
 	return {

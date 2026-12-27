@@ -204,7 +204,7 @@
 	// redo stack the store maintains.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
 	let canUndo = $derived($mapEventsStore.length > 0);
-	let canRedo = $derived($mapEventsRedoStack.length > 0);
+	let canRedo = $derived($mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
 
 	async function handleUndo() {
 		if (!activeMapId) return;
@@ -583,7 +583,7 @@
 			const owner = mapEventsStore.loadedMapId;
 			if (!owner || [...historyViews].some(v => v.id === owner)) return;
 			mapAnchorsStore.reset();
-			mapEventsStore.reset();
+			mapEventsStore.reset([...historyViews].map(v => v.id));
 			[...historyViews].find(v => v.id)?.reload();
 		};
 	});
@@ -732,7 +732,7 @@
 			if (pending !== mapPending(id)) return loadHistory();
 			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
 			const changed = events.actOrder !== mapEventsStore.actOrder;
-			if (changed && !switching && get(mapEventsRedoStack).length) {
+			if (changed && !switching && get(mapEventsRedoStack).some(row => row.worldMapId === id)) {
 				historyError = historyError
 					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
 					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';

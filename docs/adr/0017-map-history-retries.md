@@ -4,6 +4,10 @@ A lost reply and a lost request look the same. Even a fresh read can overtake a 
 
 The browser assigns a row ID to each event (including each chunk, movement and Redo) and snapshot before posting. Under the map lock, a matching row on this map is a receipt, not another write. Match stored event fields, including the stroke’s command ID. A snapshot taken from the map names its date; do not project it again on retry. Compare supplied snapshot state after normalizing it. Never replace a checkpoint by reusing its ID. A conflicting ID reveals no row. Dated requests still have to pass the act-order check in ADR 0016.
 
-Undo names the newest visible event by creation time and ID, not story time. The server returns the whole command, even on retry, without changing an existing undo time or invalidating newer checkpoints twice. Only old tabs that omit the target pop the latest live command. An unseen event in another tab is not a substitute for a missing target.
+Undo reserves a command at the press, including a queued gesture and excluding earlier Undo presses. Confirmed events follow creation time and ID, not story time. When another map owns the display, read this map’s history inside its queue instead. Redo captures its row and date before waiting. Neither write depends on the window staying open.
+
+The server returns the whole command, even on retry, without changing an existing undo time or invalidating newer checkpoints twice. Only old tabs that omit the target pop the latest live command. An unseen event in another tab is not a substitute for a missing target.
+
+An error page can replace a committed reply. Treat 5xx, timeouts and malformed replies as missing, not refusals. Only a 4xx with the app’s error message is a refusal, except that 401 and 429 always stop the automatic retry for sign-in and throttling.
 
 Queue writes by map. Retry a missing response once, then hold the picture and ask the writer. This Try again resends the same bytes; the separate refresh after an act change is still read-only. A refused or already undone stroke cannot pass a waiting Undo to the stroke before it. While paused, the failed write remains visible to the workspace leave guard (ADR 0007). Retry state belongs to the document, not an individual map window. Reloading starts from server history; it does not cancel requests already in transit.

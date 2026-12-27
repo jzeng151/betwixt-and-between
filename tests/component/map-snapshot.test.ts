@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -282,7 +282,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed', 'owner after Undo'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	const posts: string[] = [];
@@ -290,11 +290,17 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null, width: 640, height: 480 })));
 		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
 		if (!url.startsWith('/api/maps/')) return Response.json([]);
 		const [, , , map, part, command] = url.split('/');
 		const data = maps[map as MapId];
+		if (action === 'owner after Undo' && map === 'map-a' && part === 'events') {
+			if (init?.method === 'POST') {
+				posts.push(command || 'redo');
+				if (!command) return Response.json({ ...data.events.at(-1), id: 'redone' });
+			} else if (posts.length) return Response.json({ rows: data.events.slice(0, -1) });
+		}
 		if (command === 'undo' && action === 'unconfirmed') {
 			posts.push(url + init?.body);
 			if (posts.length < 3) throw new TypeError('offline');
@@ -327,8 +333,11 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 			other.close();
 			await tick();
 			const again = open('map-a', windowStore.open('world-map'));
+			const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+			expect.soft(reload()).toBe(false);
 			await fireEvent.click(await again.view.findByRole('button', { name: 'Try again' }));
 			await saving;
+			expect(reload()).toBe(true);
 			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1)));
 			expect(posts).toEqual([posts[0], posts[0], posts[0]]);
 			expect(reads).toEqual(['map-a', 'map-b', 'map-a']);
@@ -365,6 +374,19 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 		}
 		await vi.waitFor(() => expect(get(mapEventsStore)).not.toBe(previous));
 		expect(get(mapEventsStore)).toEqual(maps[id].events);
+		if (action === 'owner after Undo') {
+			const button = (name: string) => within(atlas.view.container).getByRole('button', { name });
+			await fireEvent.click(button('Undo'));
+			await waitFor(() => expect(button('Redo')).toBeEnabled());
+			expect(within(second.view.container).getByRole('button', { name: 'Redo' })).toBeDisabled();
+			second.close();
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1)));
+			expect(button('Redo')).toBeEnabled();
+			await fireEvent.click(button('Redo'));
+			await mapEventsStore.pending;
+			expect(posts).toEqual(['undo', 'redo']);
+			return;
+		}
 		if (action === 'retry') {
 			await fireEvent.click(atlas.view.getByRole('button', { name: 'Try again' }));
 			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));

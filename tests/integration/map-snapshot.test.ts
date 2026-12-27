@@ -423,8 +423,10 @@ it.each([401, 429])('keeps Redo after a temporary %s and retries the same event'
 	await open(id);
 	const original = await mapEventsStore.create(id, stroke(1));
 	await mapEventsStore.undo(id);
+	let attempts = 0;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method !== 'POST') return dispatch(url, init);
+		attempts++;
 		if (status === 401) {
 			const unauthenticated = request(id, JSON.parse(String(init.body)));
 			unauthenticated.locals.user = null;
@@ -437,6 +439,7 @@ it.each([401, 429])('keeps Redo after a temporary %s and retries the same event'
 	});
 	const reason = status === 401 ? /sign in/i : /too many/i;
 	await expect.soft(mapEventsStore.redo(id)).rejects.toThrow(reason);
+	expect(attempts).toBe(1);
 	expect(get(mapEventsStore.redoStack).map((e) => e.id)).toEqual([original.id]);
 	expect(get(mapEventsStore)).toEqual([]);
 	vi.stubGlobal('fetch', dispatch);
@@ -445,7 +448,7 @@ it.each([401, 429])('keeps Redo after a temporary %s and retries the same event'
 	await checkReload(id);
 });
 
-it.each([503, 400, 404, 422] as const)('rolls back failed Redo (%s) and only keeps retryable entries', async (failure) => {
+it.each([403, 400, 404, 422] as const)('rolls back failed Redo (%s) and only keeps retryable entries', async (failure) => {
 	const id = await newMap();
 	await open(id);
 	await mapEventsStore.create(id, stroke(1));
@@ -454,8 +457,8 @@ it.each([503, 400, 404, 422] as const)('rolls back failed Redo (%s) and only kee
 		if (init?.method !== 'POST') return dispatch(url, init);
 		return Response.json({ message: 'Cannot use this brush.' }, { status: failure });
 	});
-	const final = failure !== 503;
-	await expect(mapEventsStore.redo(id)).rejects.toThrow(final ? /Cannot use this brush/ : /try again/i);
+	const final = failure !== 403;
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/Cannot use this brush/);
 	expect(get(mapEventsStore)).toEqual([]);
 	vi.stubGlobal('fetch', dispatch);
 	await checkReload(id);
@@ -481,7 +484,7 @@ async function movement(id: string) {
 }
 
 for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot']) {
-	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout'])(`${action}: %s stores one press once`, async loss => {
+	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape'])(`${action}: %s stores one press once`, async loss => {
 		failedWrites.set([]);
 		const id = await newMap();
 		const move = action === 'movement' ? await movement(id) : null;
@@ -502,7 +505,13 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 			if (attempts.length === 1 && loss === 'late original') late = () => dispatch(url, init);
 			if (attempts.length === 1 && (loss === 'request lost' || late)) throw new TypeError('offline');
 			const response = await dispatch(url, init);
-			if (attempts.length === 1 || (attempts.length === 2 && loss === 'both replies lost')) throw new TypeError('reply lost');
+			if (attempts.length === 1) {
+				if (loss.startsWith('HTML')) return new Response('<html>Gateway error</html>', { status: Number(loss.slice(-3)) });
+				if (loss.startsWith('JSON')) return Response.json({ message: 'Server error' }, { status: Number(loss.slice(-3)) });
+				if (loss === 'wrong shape') return Response.json({ error: 'proxy' }, { status: 404 });
+				throw new TypeError('reply lost');
+			}
+			if (attempts.length === 2 && loss === 'both replies lost') throw new TypeError('reply lost');
 			return response;
 		});
 		const saving = action === 'Undo' ? mapEventsStore.undo(id) : action === 'Redo' ? mapEventsStore.redo(id)
@@ -553,6 +562,71 @@ it('names the last visible commit, not the latest date or a later paint in a sec
 	expect(await (await undo(request(id))).json()).toMatchObject([{ id: c.id }]);
 });
 
+it.each(['close', 'switch', 'newer history'])('three presses name three commands before a delayed stroke settles: %s', async change => {
+	const id = await newMap(), other = await newMap();
+	await open(id);
+	const a = await mapEventsStore.create(id, stroke(3));
+	const b = await mapEventsStore.create(id, stroke(2));
+	const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	const targets: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (init?.method === 'POST' && url.endsWith('/events')) {
+			sent.resolve();
+			await release.promise;
+		}
+		if (url.endsWith('/undo')) targets.push(JSON.parse(String(init?.body)).eventId);
+		return response;
+	});
+	const painting = mapEventsStore.create(id, stroke(1));
+	await sent.promise;
+	const commandId = crypto.randomUUID();
+	const chunks = mapEventsStore.createCommand(id, [1, 2].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 2 } })));
+	const undos = [mapEventsStore.undo(id), mapEventsStore.undo(id), mapEventsStore.undo(id)];
+	try {
+		await paint(request(id, stroke(0.25)));
+		if (change === 'close') mapEventsStore.reset();
+		else await open(change === 'switch' ? other : id);
+	} finally { release.resolve(); }
+	const [c, , grouped] = await Promise.all([painting, chunks, ...undos]);
+	expect(grouped?.commandId).toBe(commandId);
+	expect(targets.slice(1)).toEqual([c.id, b.id]);
+	await open(id);
+	expect(get(mapEventsStore)).toMatchObject([{ tPosition: 0.25 }, { id: a.id }]);
+});
+
+it.each(['close', 'switch'])('Redo keeps its target across %s before the queue runs', async change => {
+	const id = await newMap(), other = await newMap();
+	await open(id);
+	await mapEventsStore.create(id, stroke(1));
+	await mapEventsStore.undo(id);
+	const redo = mapEventsStore.redo(id);
+	if (change === 'close') mapEventsStore.reset();
+	else mapEventsStore.applyPrefetched(other, []);
+	expect(await redo).toMatchObject(stroke(1));
+	expect((await history(id)).e).toMatchObject([stroke(1)]);
+	expect(get(mapEventsStore)).toEqual([]);
+});
+
+it('a window without the shared stores undoes and redoes only its map', async () => {
+	const id = await newMap(), other = await newMap();
+	await open(id);
+	const first = await mapEventsStore.create(id, stroke(1));
+	const second = await mapEventsStore.create(id, stroke(0.5));
+	await open(other);
+	const untouched = await mapEventsStore.create(other, stroke(3));
+	const own = await mapEventsStore.create(other, stroke(2));
+	await mapEventsStore.undo(other);
+	expect((await mapEventsStore.undo(id))?.id).toBe(second.id);
+	expect((await history(id)).e).toEqual([first]);
+	expect(await mapEventsStore.redo(id)).toMatchObject(stroke(0.5));
+	expect((await history(id)).e).toMatchObject([stroke(0.5), first]);
+	expect(get(mapEventsStore)).toEqual([untouched]);
+	expect(get(mapEventsStore.redoStack).map(e => e.id)).toEqual([own.id]);
+	expect((await history(other)).e).toEqual([untouched]);
+});
+
 it('names the later paint even if both timestamps round to the same millisecond', async () => {
 	const id = await newMap();
 	const [b, a] = [crypto.randomUUID(), crypto.randomUUID()].sort();
@@ -583,7 +657,7 @@ it.each(['already undone', 'refused'])('queued Undo cannot take the preceding st
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method === 'POST' && first) {
 			first = false;
-			if (reason === 'refused') return new Response(null, { status: 409 });
+			if (reason === 'refused') return Response.json({ message: 'The map changed.' }, { status: 409 });
 			await dispatch(url, init);
 			await undo(request(id));
 			throw new TypeError('reply lost');
@@ -682,6 +756,38 @@ it('a leave barrier sees all queued writes, not the gap between two requests', a
 	expect(completed).toEqual(['stroke', 'undo', 'leave']);
 });
 
+it('repeated 5xx leaves Undo queued and offers recovery or Account acknowledgement', async () => {
+	failedWrites.set([]);
+	const id = await newMap();
+	await open(id);
+	const prior = await mapEventsStore.create(id, stroke(1));
+	const attempts: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (init?.method !== 'POST' || !url.endsWith('/events')) return response;
+		attempts.push(String(init.body));
+		if (attempts.length < 4) return new Response('Unavailable', { status: 503 });
+		return response;
+	});
+	const painting = mapEventsStore.create(id, stroke(2)), undoing = mapEventsStore.undo(id);
+	const done = Promise.allSettled([painting, undoing]);
+	for (const n of [2, 3]) {
+		await vi.waitFor(() => expect(get(mapRetries).has(id) && attempts.length).toBe(n));
+		try {
+			expect((await history(id)).e.map(r => r.id)).toEqual(get(mapEventsStore).map(r => r.id));
+			await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+			if (n === 3) {
+				failedWrites.set([]); // Account: Acknowledge failed changes
+				await flushPendingWrites();
+			}
+		} finally { get(mapRetries).get(id)!(); }
+	}
+	await done;
+	expect((await undoing)?.id).toBe((await painting).id);
+	expect(new Set(attempts).size).toBe(1);
+	expect((await history(id)).e).toEqual([prior]);
+});
+
 it('keeps the same Redo ID if a lost success is followed by a temporary server refusal', async () => {
 	failedWrites.set([]);
 	const id = await newMap();
@@ -692,12 +798,12 @@ it('keeps the same Redo ID if a lost success is followed by a temporary server r
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (init?.method !== 'POST') return dispatch(url, init);
 		posts.push(String(init.body));
-		if (posts.length === 2) return new Response(null, { status: 503 });
+		if (posts.length === 2) return new Response(null, { status: 429 });
 		const response = await dispatch(url, init);
 		if (posts.length === 1) return new Response('{', { status: 201 });
 		return response;
 	});
-	await expect(mapEventsStore.redo(id)).rejects.toThrow(/try again/i);
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/too many/i);
 	await mapEventsStore.redo(id);
 	expect(posts).toEqual([posts[0], posts[0], posts[0]]);
 	expect((await history(id)).e).toHaveLength(1);

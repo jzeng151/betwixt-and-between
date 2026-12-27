@@ -1,12 +1,21 @@
 import { get, writable } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
-import { trackWrite } from '$lib/stores/pending-writes.js';
+import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 
 // Keep whole gestures, snapshots and geometry changes in order, even while
 // the writer is deciding whether to retry. Other maps can still be opened.
 const queues = new Map<string, { tail: Promise<void>; refused: number }>();
 export const mapRetries = writable(new Map<string, () => void>());
+function warn(event: BeforeUnloadEvent) {
+	if (!get(failedWrites).some(f => String(f.retryKey).startsWith('map:'))) return;
+	event.preventDefault();
+	event.returnValue = '';
+}
+if (typeof window !== 'undefined') mapRetries.subscribe(retries => {
+	if (retries.size) window.addEventListener('beforeunload', warn);
+	else window.removeEventListener('beforeunload', warn);
+});
 const idle = Promise.resolve();
 // Retain even a settled tail: a load compares identities to detect a write
 // that both started and finished while the load was in flight.
@@ -61,9 +70,15 @@ export async function postHistory<T>(
 		const res = await storyFetch(`/api/maps/${mapId}/${part}`, {
 			method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000)
 		}, { required: false });
-		if (res.status === 408 || res.status === 504) throw new Error('The map save timed out.');
-		if (!res.ok) throw new Refusal(res.status, await errorMessage(res).catch(() => ''));
-		return await res.json() as T;
+		if (res.status === 401) throw new Refusal(401, 'Sign in again, then try again.');
+		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
+		// A gateway page or a server error can replace a successful commit.
+		const data = await res.json().catch(() => null);
+		if (res.ok && (part === 'events/undo' ? Array.isArray(data) && data[0]?.id : data?.id)) return data as T;
+		if (res.status >= 400 && res.status < 500 && res.status !== 408 && typeof data?.message === 'string') {
+			throw new Refusal(res.status, data.message);
+		}
+		throw new Error("Couldn't confirm that this was saved. Try again on the map.");
 	}
 	for (let tries = 0; ; tries++) {
 		try {

@@ -107,6 +107,30 @@ for (const action of ['Undo', 'Redo', 'snapshot']) {
 	});
 }
 
+test('Undo follows a queued Redo through a gateway error and closing the last map', async ({ page, request }) => {
+	const { path, maps, events, redo } = await openHistory(page, request);
+	const before = await events();
+	const release = Promise.withResolvers<void>();
+	const bodies: string[] = [];
+	await page.route(`**${path}/events`, async route => {
+		if (route.request().method() !== 'POST') return route.continue();
+		bodies.push(route.request().postData()!);
+		const response = await route.fetch();
+		if (bodies.length > 1) return route.fulfill({ response });
+		await release.promise;
+		await route.fulfill({ status: 502, contentType: 'text/html', body: '<html>Bad Gateway</html>' });
+	});
+	try {
+		await redo.click();
+		await expect.poll(events).toHaveLength(3);
+		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+		await maps.getByRole('button', { name: 'Close', exact: true }).click();
+		await expect(maps).toHaveCount(0);
+	} finally { release.resolve(); }
+	await expect.poll(events).toEqual(before);
+	expect(bodies).toEqual([bodies[0], bodies[0]]);
+});
+
 for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in Atlas']) {
 	test(`closing Second restores Atlas: ${action}`, async ({ page, request }) => {
 		const { maps, timeline, path, secondPath, events } = await openHistory(page, request, 'distinct', [0.1, 1.25]);
