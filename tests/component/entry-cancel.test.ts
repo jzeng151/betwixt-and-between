@@ -16,7 +16,8 @@ vi.mock('$lib/os/preferences-sync.js', async importOriginal => ({
 }));
 vi.mock('$app/navigation', () => ({ invalidateAll: async () => {} }));
 
-import { _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
+import { PATCH as renameNote, DELETE as deleteNote } from '../../src/routes/api/notes/entries/[id]/+server.js';
+import { _resetPendingCommitRegistry, requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { DELETE as unlink } from '../../src/routes/api/relationships/[id]/+server.js';
 let disconnected = false;
 let db: Awaited<ReturnType<typeof createTestDb>>;
@@ -136,6 +137,157 @@ async function withNote() {
 	await fireEvent.click(view.container.querySelector('.note-summary')!);
 	return { view, note };
 }
+
+it('Wiki Cancel leaves the newly added note and Retry in its popout', async () => {
+	const popout = open();
+	await fireEvent.click(popout.getByText('+ Add note'));
+	const input = await popout.findByPlaceholderText('Write the note…');
+	const note = input.closest('details')!.dataset.entityId!;
+	offline();
+	await type(input, 'Only copy');
+	await popout.findByText('Retry');
+	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+	await fireEvent.click(wiki.getByText('Edit'));
+	await type(wiki.getByPlaceholderText('Affiliation'), 'Away');
+	await fireEvent.click(wiki.getByText('Cancel'));
+	await wiki.findByText('Edit');
+	expect(input).toHaveValue('Only copy');
+	expect(requireSavedEntryDrafts).toThrow(/body/);
+	await fireEvent.click(popout.getByText('Retry'));
+	await flushPendingWrites();
+	expect((await saved(note)).data.body).toBe('Only copy');
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+it.each(['body', 'title'])('a closed editor’s shared note keeps its failed %s through another host’s Cancel', async field => {
+	const { view, note } = await withNote();
+	const other = await add('Character', 'Lin');
+	await link(event({ type: 'note_of', fromId: note, toId: other }));
+	await reload();
+	if (field === 'title') await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	offline();
+	await type(view.container.querySelector(field === 'title' ? '.note-title input' : '.note-body textarea')!, 'Only copy');
+	await view.findByText('Retry');
+	view.unmount();
+	const next = open(other);
+	await fireEvent.click(next.getByText('Cancel'));
+	await next.findByText('Edit');
+	expect(requireSavedEntryDrafts).toThrow(/Letter/);
+	await fireEvent.click(next.getByText('Edit'));
+	await fireEvent.click(next.container.querySelector('.note-summary')!);
+	await fireEvent.click(next.getByText('Retry'));
+	await flushPendingWrites();
+	expect(await saved(note)).toMatchObject(field === 'title' ? { name: 'Only copy' } : { data: { body: 'Only copy' } });
+	if (field === 'body') await undo(next);
+	else { await fireEvent.click(next.getByText('Cancel')); await next.findByText('Edit'); }
+	expect(await saved(note)).toMatchObject({ name: 'Letter', data: { body: 'Ink' } });
+});
+
+it('Escape in a second note field does not discard the first editor’s failed text', async () => {
+	const { view } = await withNote();
+	offline();
+	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
+	await view.findByText('Retry');
+	const other = open();
+	await fireEvent.click(other.container.querySelector('.note-summary')!);
+	await fireEvent.keyDown(other.getByPlaceholderText('Write the note…'), { key: 'Escape' });
+	expect(view.getByPlaceholderText('Write the note…')).toHaveValue('Only copy');
+	expect(view.getByText('Retry')).toBeVisible();
+	expect(requireSavedEntryDrafts).toThrow(/Letter/);
+});
+
+it.each(['biography', 'attached note'])('asks before undoing %s with a lost reply while recovery is still reading', async kind => {
+	const { view, note } = await withNote();
+	const key = kind === 'biography' ? id : note;
+	const input = view.container.querySelector(kind === 'biography' ? '.entity-detail-body textarea' : '.note-body textarea')!;
+	const read = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
+	const real = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities') { read.resolve(); await hold.promise; }
+		return real(url, init);
+	});
+	patch.mockImplementationOnce(async (target, body) => { await PATCH(event(body, target)); throw new TypeError('Lost reply'); });
+	try {
+		await type(input, 'New prose');
+		await read.promise;
+		await view.findByText('Retry');
+		expect((await saved(key)).data.body).toBe('New prose');
+		await fireEvent.click(view.getByText('Cancel'));
+		const question = view.getByRole('alertdialog');
+		expect(within(question).getByText('Keep editing')).toHaveFocus();
+		await fireEvent.click(within(question).getByText('Keep editing'));
+	} finally { hold.resolve(); await flushPendingWrites().catch(() => {}); await reload(); }
+	expect((await saved(key)).data.body).toBe('New prose');
+	await undo(view);
+	expect((await saved(key)).data.body).toBe(key === note ? 'Ink' : undefined);
+});
+
+it('Cancel skips a note deleted in Notes even when its last saved body was empty', async () => {
+	const { view, note } = await withNote();
+	await type(view.getByPlaceholderText('Write the note…'), '');
+	expect((await saved(note)).data.body).toBe('');
+	await type(view.getByPlaceholderText('Affiliation'), 'Away');
+	await deleteNote(event(undefined, note));
+	// Another tab: the undo read is the first time the host sees the deletion.
+	patch.mockClear();
+	await undo(view);
+	expect(patch.mock.calls.map(([key]) => key)).toEqual([id]);
+	expect((await saved()).data.affiliation).toBe('Guild');
+	await flushPendingWrites();
+});
+
+it.each(['Done', 'Cancel'])('%s leaves a deleted note’s failed text available to copy in Wiki', async action => {
+	const { view, note } = await withNote();
+	offline();
+	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
+	await view.findByText('Retry');
+	await deleteNote(event(undefined, note));
+	await entities.applyNoteMutation({ deletedId: note });
+	await reload();
+	await type(view.getByPlaceholderText('Affiliation'), 'Away');
+	await fireEvent.click(view.getByText(action));
+	await view.findByText('Edit');
+	expect((await saved()).data.affiliation).toBe(action === 'Done' ? 'Away' : 'Guild');
+	const recovery = render(Wiki, { windowId: 'wiki', entityId: id }).getByRole('region', { name: 'Unsaved Wiki drafts' });
+	expect(within(recovery).getByDisplayValue('Only copy')).toHaveAttribute('readonly');
+	expect(requireSavedEntryDrafts).toThrow(/Letter/);
+	await fireEvent.click(within(recovery).getByText('Discard draft'));
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+it('a failed undo read does not count as deletion', async () => {
+	const { view, note } = await withNote();
+	await type(view.getByPlaceholderText('Write the note…'), '');
+	disconnected = true;
+	await fireEvent.click(view.getByText('Cancel'));
+	await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+	await view.findByText(/Couldn't undo.*Letter/);
+	expect(view.getByText('Done')).toBeVisible();
+	disconnected = false;
+	await undo(view);
+	expect((await saved(note)).data.body).toBe('Ink');
+});
+
+it.each([false, true])('restores an originally blank note title (changed body: %s)', async prose => {
+	const { view, note } = await withNote();
+	await renameNote(event({ name: '' }, note));
+	await reload();
+	await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	await type(view.container.querySelector('.note-title input')!, 'Named');
+	if (prose) await type(view.getByPlaceholderText('Write the note…'), 'New ink');
+	expect(await saved(note)).toMatchObject({ name: 'Named', data: { body: prose ? 'New ink' : 'Ink' } });
+	if (prose) await undo(view);
+	else { await fireEvent.click(view.getByText('Cancel')); await view.findByText('Edit'); }
+	expect(await saved(note)).toMatchObject({ name: '', data: { body: 'Ink' } });
+});
+
+it('empty names remain invalid for unchecked saves, folders and non-notes', async () => {
+	const note = await add('Note', 'Letter');
+	const folder = await add('Note', 'Folder', { data: { isFolder: true } });
+	await expect(PATCH(event({ name: '' }, note))).rejects.toMatchObject({ status: 400 });
+	await expect(PATCH(event({ name: '', expected: { name: 'Folder' } }, folder))).rejects.toMatchObject({ status: 400 });
+	await expect(PATCH(event({ name: '', expected: { name: 'Cass' } }))).rejects.toMatchObject({ status: 400 });
+});
 
 it('restores the saved title and body of a collapsed attached note', async () => {
 	const { view, note } = await withNote();
