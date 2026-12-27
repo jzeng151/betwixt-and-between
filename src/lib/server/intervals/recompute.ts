@@ -45,14 +45,16 @@ import {
 // FK-derivation cache + lookups
 // =============================================================================
 
-async function buildRecomputeCache(db: Db, storyId: string): Promise<RecomputeCache> {
-	const acts = await db
-		.select({ id: entities.id })
-		.from(entities)
+export async function orderedActIds(db: Db, storyId: string) {
+	const acts = await db.select({ id: entities.id }).from(entities)
 		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Act'), isNull(entities.parentId)))
-		.orderBy(entities.position, entities.createdAt);
-	const actIndex = new Map<string, number>();
-	acts.forEach((a, i) => actIndex.set(a.id, i));
+		.orderBy(entities.position, entities.createdAt, entities.id);
+	return acts.map(a => a.id);
+}
+
+async function buildRecomputeCache(db: Db, storyId: string): Promise<RecomputeCache> {
+	const acts = await orderedActIds(db, storyId);
+	const actIndex = new Map(acts.map((id, i) => [id, i]));
 
 	const allScenes = await db
 		.select({ id: entities.id, parentId: entities.parentId })
@@ -527,14 +529,12 @@ export async function recomputeIntervalsForAct(db: Db, actId: string, storyId: s
 export type ActOrderingSnapshot = Map<number, string>;
 
 export async function snapshotActOrdering(db: Db, storyId: string): Promise<ActOrderingSnapshot> {
-	const acts = await db
-		.select({ id: entities.id })
-		.from(entities)
-		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'Act'), isNull(entities.parentId)))
-		.orderBy(entities.position, entities.createdAt);
-	const snap: ActOrderingSnapshot = new Map();
-	acts.forEach((a, i) => snap.set(i, a.id));
-	return snap;
+	// Callers hold the story lock. Fence dated map writes before the first
+	// sibling shift, even when creating the first act moves no dates.
+	await db.execute(sql`
+		SELECT id FROM ${worldMaps} WHERE ${worldMaps.storyId} = ${storyId} ORDER BY id FOR UPDATE
+	`);
+	return new Map((await orderedActIds(db, storyId)).entries());
 }
 
 export async function recomputeAllIntervals(
@@ -941,7 +941,7 @@ function reprojectTimes(
 // An append does not otherwise move any acts. Protect the old right endpoint
 // before it becomes the next act's opening, including dates saved by older builds.
 export async function protectMapEndOnAppend(db: Db, storyId: string) {
-	const before = await snapshotActOrdering(db, storyId);
+	const before = new Map((await orderedActIds(db, storyId)).entries());
 	if (before.size) await recomputeMapHistory(db, storyId, before);
 }
 
@@ -961,11 +961,7 @@ async function recomputeMapHistory(
 	preSnapshot: ActOrderingSnapshot,
 	cache?: RecomputeCache
 ): Promise<void> {
-	// A checkpoint bakes events in the old order. Serialize with paints and
-	// undo on the same map rows so neither can publish a stale bake mid-move.
-	await db.execute(sql`
-		SELECT id FROM ${worldMaps} WHERE ${worldMaps.storyId} = ${storyId} ORDER BY id FOR UPDATE
-	`);
+	// The maps were locked when the caller took preSnapshot.
 	await db.execute(sql`
 		DELETE FROM ${mapAnchors} USING ${worldMaps}
 		WHERE ${mapAnchors.worldMapId} = ${worldMaps.id}

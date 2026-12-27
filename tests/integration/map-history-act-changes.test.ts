@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
+import { drizzle } from 'drizzle-orm/pglite';
+import * as schema from '$lib/server/db/schema.js';
 import { jumpToCause } from '../../src/lib/features/timeline/jump-to-cause.js';
 import { playhead } from '../../src/lib/features/timeline/playhead-store.js';
 import { traceRegionProvenance } from '../../src/lib/server/world-map-v3-provenance.js';
@@ -63,6 +65,33 @@ async function addAct(position: number) {
 const left = 9.313225746154785e-10;
 
 describe('Map history across act changes', () => {
+	it('locks the story then all maps before the first write, even for a first act with idle paint', async () => {
+		await db.delete(entities).where(eq(entities.storyId, storyId));
+		await db.insert(worldMaps).values({ storyId, name: 'Second' });
+		await db.insert(mapEvents).values(paint(0, 1));
+		const queries: string[] = [];
+		const logged = drizzle(db.$client, { schema, logger: { logQuery: q => queries.push(q) } });
+		const change = async (handler: typeof POST, id: string, body?: unknown) => {
+			queries.length = 0;
+			const event = mkEvent({ db: logged, userId: storyId }, { params: { id }, body });
+			const response = await handler(event);
+			expect(response.ok).toBe(true);
+			const story = queries.findIndex(q => /from "stories".*for update/is.test(q));
+			const maps = queries.findIndex(q => /from "world_maps" where .*order by id for update/is.test(q));
+			const write = queries.findIndex(q => /^\s*(insert|delete|update)\b/i.test(q));
+			expect(story).toBeGreaterThanOrEqual(0);
+			expect(maps).toBeGreaterThan(story);
+			expect(write).toBeGreaterThan(maps);
+			return response;
+		};
+		const first = await (await change(POST, '', { type: 'Act', name: 'A' })).json();
+		expect((await history()).events.map(e => e.tPosition)).toEqual([0]);
+		await change(POST, '', { type: 'Act', name: 'B' });
+		await change(POST, '', { type: 'Act', name: 'Prologue', position: 0 });
+		await change(PATCH, first.id, { position: 0 });
+		await change(DELETE, first.id);
+	});
+
 	it('traces a prehistory transfer at zero and jumps to the surviving opening, not the negative date', async () => {
 		const [source, cause] = await db.insert(entities).values([
 			{ storyId, type: 'Event', name: 'Transfer' }, { storyId, type: 'Event', name: 'Cause' }
