@@ -298,8 +298,8 @@
 			// Another tab may have saved at this moment since the map loaded.
 			if (err instanceof Error && err.message.includes('An anchor already exists at this t_position')) {
 				actionError = conflict;
-			} else if (err instanceof Error && err.message.includes('The acts changed')) {
-				actionError = err.message;
+			} else if (err instanceof Error && /The acts changed|This moment is after the end of the story/.test(err.message)) {
+				actionError = err.message.replace(/^Failed to create anchor: /, '');
 			} else {
 				console.error('Failed to save map snapshot:', err);
 				actionError = `Couldn't save the snapshot for ${moment}. Try again.`;

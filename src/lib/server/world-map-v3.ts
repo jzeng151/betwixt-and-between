@@ -62,9 +62,14 @@ export function mapHistoryPage<T>(db: Db, storyId: string, read: (tx: Db) => Pro
 }
 
 // Check after locking the map: an act edit may have committed while we waited.
-async function checkActOrder(tx: Db, storyId: string, order?: string) {
-	if (order !== undefined && order !== (await orderedActIds(tx, storyId)).join(',')) {
+async function checkActOrder(tx: Db, storyId: string, actOrder?: string, tPosition?: number) {
+	if (actOrder === undefined) return;
+	const acts = await orderedActIds(tx, storyId);
+	if (actOrder !== acts.join(',')) {
 		error(409, 'The acts changed since this map was loaded. Use Try again to reload the timeline and map.');
+	}
+	if (tPosition !== undefined && tPosition > acts.length) {
+		error(409, 'This moment is after the end of the story. Choose a moment on the Timeline and try again.');
 	}
 }
 
@@ -644,7 +649,7 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-		await checkActOrder(tx, storyId, input.actOrder);
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
 		if (!supplied) {
 			// Geometry and links are current even when the prior snapshot only recorded owners.
@@ -752,7 +757,7 @@ export async function updateMapAnchor(
 	try {
 		row = await db.transaction(async (tx) => {
 			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
-			await checkActOrder(tx, storyId, patch.actOrder);
+			await checkActOrder(tx, storyId, patch.actOrder, patch.tPosition);
 			// Allow an inherited snapshot to be saved in place, not backdated.
 			if (patch.tPosition !== undefined && patch.tPosition < 0 && patch.tPosition !== oldT) {
 				error(400, 'tPosition must be a finite number >= 0');
@@ -1260,7 +1265,7 @@ export async function createMapEvent(
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 
-		await checkActOrder(tx, storyId, input.actOrder);
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;

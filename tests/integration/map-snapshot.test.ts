@@ -25,6 +25,10 @@ let ctx: TestCtx;
 beforeAll(async () => {
 	const db = await createTestDb();
 	ctx = { db, userId: (await seedTestUser(db)).id };
+	// Snapshot and Redo fixtures use dates through 3.5.
+	await db.insert(entities).values([0, 1, 2, 3].map(position => ({
+		storyId: ctx.userId, type: 'Act' as const, name: `Act ${position}`, position
+	})));
 });
 afterAll(async () => { await ctx.db.$client.close(); });
 
@@ -510,8 +514,8 @@ it('returns 404 for another story’s map and leaves its rows untouched', async 
 });
 
 it.each([false, true])('requires the exact undone id before story start (inherited snapshot: %s)', async (covered) => {
+	const id = await freshMap(), other = await newMap();
 	const act = await (await createEntity(mkEvent(ctx, { body: { type: 'Act', name: 'First', position: 0 } }))).json();
-	const id = await newMap(), other = await newMap();
 	await paint(request(other, stroke(0.5)));
 	await open(id);
 	const live = await mapEventsStore.create(id, stroke(0.5));
@@ -542,9 +546,9 @@ it.each([false, true])('requires the exact undone id before story start (inherit
 });
 
 it('replays only edits captured in an inherited snapshot and rejects a stale redo after the next cut', async () => {
+	const id = await freshMap();
 	const { act0, act1 } = await seedActs(ctx.db, ctx.userId);
 	const [cause] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Event', name: 'Rain' }).returning();
-	const id = await newMap();
 	async function cut(act: string) {
 		expect((await deleteAct(request(act))).status).toBe(204);
 		await mapAnchorsStore.load(id);

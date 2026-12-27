@@ -192,6 +192,14 @@ const maps = {
 
 type MapId = keyof typeof maps;
 
+it('explains how to choose another moment when a snapshot would be after the ending', async () => {
+	const message = 'This moment is after the end of the story. Choose a moment on the Timeline and try again.';
+	vi.spyOn(mapAnchorsStore, 'create').mockRejectedValue(new Error(`Failed to create anchor: ${message}`));
+	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
+	await snapshot();
+	expect(await view.findByRole('alert')).toHaveTextContent(message);
+});
+
 it('keeps unexpected snapshot failure details in the console', async () => {
 	const error = new Error('internal database error: private text');
 	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
