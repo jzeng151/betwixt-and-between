@@ -47,6 +47,7 @@
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
 	import { retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
+	import TitleRecovery from './TitleRecovery.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
@@ -137,6 +138,7 @@
 		}
 	}
 
+	const titleId = $derived(entity?.id);
 	const session = entrySession(entities, () => titleId, () => mode === 'edit', () => mode = 'view');
 	const questionId = $props.id();
 
@@ -202,7 +204,6 @@
 		edit.keep('palette membership');
 	}
 
-	const titleId = $derived(entity?.id);
 	const title = $derived(titleId ? session.row(titleId).field() : undefined);
 
 	let confirmingDelete = $state(false);
@@ -316,6 +317,8 @@
 							onclick={() => draft ? onClose?.() : session.cancel()}
 							disabled={deleting}
 						>Cancel</button>
+					{:else}
+						<span class="cancel-space" aria-hidden="true"></span>
 					{/if}
 					<button
 						type="button"
@@ -347,8 +350,8 @@
 				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
 					<strong id={questionId}>Undo changes to {entity.name}?</strong>
 					<p id="{questionId}-why">This will also undo writing already saved in the body or an attached note.</p>
-					<button type="button" class="mode-toggle" onclick={() => session.controls.question?.close()}>Keep editing</button>
-					<button type="button" class="copy-link" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
+					<button type="button" class="keep-editing" onclick={() => session.controls.question?.close()}>Keep editing</button>
+					<button type="button" class="undo" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
 				</dialog>
 			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
@@ -362,23 +365,7 @@
 					<span class="entity-detail-title-text">{entity.name}</span>
 				{/if}
 			</div>
-			{#if title?.conflict}
-				<p role="alert">This title {title.conflict.changed ? 'changed again. Review the new saved title.' : 'changed elsewhere.'} {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
-				{#if mode === 'edit'}
-					<label>Saved text<input readonly value={title.conflict.saved} /></label>
-					<button type="button" onclick={title.conflict.useSaved}>Use saved text</button>
-					<button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
-				{/if}
-			{:else if title?.failed}
-				<p role="alert">
-					Couldn't save the title.
-					{#if mode === 'edit'}
-						<button type="button" onclick={() => title?.save(true)}>Retry</button>
-					{:else}
-						Choose Edit to retry.
-					{/if}
-				</p>
-			{/if}
+			<TitleRecovery {title} readOnly={mode === 'view'} />
 		</div>
 
 		{#if entity.type === 'Act'}
@@ -533,7 +520,7 @@
 		border-radius: 8px;
 	}
 	dialog::backdrop { background: #0007; }
-	.mode-toggle {
+	.mode-toggle, .keep-editing {
 		background: var(--color-accent, #c8942a);
 		color: var(--color-on-accent);
 		border: none;
@@ -544,10 +531,13 @@
 		font-family: var(--font-ui, 'Inter', sans-serif);
 		cursor: pointer;
 	}
-	.mode-toggle:hover {
+	.mode-toggle:hover, .keep-editing:hover {
 		filter: brightness(1.1);
 	}
-	.mode-cancel, .copy-link {
+	/* Don't move Copy under the pointer when Cancel disappears. */
+	.cancel-space { visibility: hidden; }
+	.cancel-space::before { content: 'Cancel'; }
+	.mode-cancel, .copy-link, .undo, .cancel-space {
 		background: transparent;
 		color: var(--color-text-muted, #6b7280);
 		border: 1px solid var(--color-border, #2a2d35);

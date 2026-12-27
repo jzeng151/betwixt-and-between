@@ -24,6 +24,7 @@
 	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
+	import TitleRecovery from './TitleRecovery.svelte';
 
 	interface Props {
 		entityId: string;
@@ -107,10 +108,11 @@
 				{@const isOpen = openSet.has(note.id)}
 				{@const title = session?.row(note.id).field() ?? entityField(entities, note.id)}
 				{@const body = session?.row(note.id).field('body') ?? entityField(entities, note.id, 'body')}
-				{#if title.conflict || body.conflict}
-					<p role="alert">{note.name}: {title.conflict ? 'title' : 'body'} changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Compare the saved text with your draft.'}</p>
-				{:else if body.failed || (title.failed && (session || readOnly))}
-					<p role="alert">{note.name}: {title.failed ? 'title' : 'body'} was not saved. {readOnly ? 'Choose Edit to retry.' : isOpen ? 'Press Retry.' : 'Open the note to retry.'}</p>
+				<TitleRecovery {title} {readOnly} note={session && note.name} />
+				{#if body.conflict}
+					<p role="alert">{note.name}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Compare the saved text with your draft.'}</p>
+				{:else if body.failed}
+					<p role="alert">{note.name}: body was not saved. {readOnly ? 'Choose Edit to retry.' : isOpen ? 'Press Retry.' : 'Open the note to retry.'}</p>
 				{/if}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
@@ -128,15 +130,6 @@
 								<span class="note-title-text">{note.name}</span>
 							{:else}
 								<InlineEdit value={title.value} editor={title} />
-								{#if title.conflict}
-									<label>Saved title<input readonly value={title.conflict.saved} /></label>
-									<button type="button" onclick={title.conflict.useSaved}>Use saved text</button>
-									<button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
-								{:else if title.failed}
-									<span role="alert" class="notes-error">Couldn't save the title.
-										<button type="button" onclick={() => title.save(true)}>Retry</button>
-									</span>
-								{/if}
 							{/if}
 						</span>
 						{#if !readOnly}

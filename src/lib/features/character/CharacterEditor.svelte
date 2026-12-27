@@ -9,6 +9,7 @@
   import { entities } from '$lib/stores/entities.js';
   import { windowStore } from '$lib/os/windows-store.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
+  import TitleRecovery from '$lib/components/TitleRecovery.svelte';
   import { entrySession } from '$lib/util/entry-session.svelte.js';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
@@ -321,17 +322,7 @@
       {/if}
     </h1>
 
-    {#if title?.conflict}
-      <p class="save-error" role="alert">This name changed elsewhere. Choose which name to keep.</p>
-      <label>Saved name<input readonly value={title.conflict.saved} /></label>
-      <button type="button" onclick={title.conflict.useSaved}>Use saved name</button>
-      <button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
-    {:else if title?.failed}
-      <p class="save-error" role="alert">Couldn't save the name “{title.value}”.
-        <button type="button" onclick={() => title?.save(true)}>Retry</button>
-      </p>
-    {/if}
-
+    <TitleRecovery {title} readOnly={mode === 'view'} />
     {#if session.notice}<p role="alert">{session.notice}</p>{/if}
     {#if session.kept}<p role="status">{session.kept}</p>{/if}
     <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
@@ -618,7 +609,6 @@
     padding: 0 18px;
   }
 
-  .save-error { color: var(--color-rel-rival); font-size: 12px; padding: 0 18px; }
   .muted { color: var(--color-text-muted); font-size: 13px; }
   .center { text-align: center; padding: 40px 0; }
 

@@ -102,7 +102,9 @@ it.each(['Character', 'Act', 'Scene', 'Location', 'Event', 'Note', 'Item', 'Arti
 		const subtype = view.container.querySelector<HTMLElement>('[data-field="description"] textarea, [data-field="synopsis"] textarea');
 		if (['Act', 'Scene', 'Location', 'Event'].includes(kind)) await type(subtype!, 'Changed');
 		await type(view.container.querySelector('[data-field="body"] textarea')!, 'Rewritten [[Cass]]');
-		expect(await saved()).toMatchObject({ name: 'New', data: { body: 'Rewritten [[Cass]]' } });
+		const edited = await saved();
+		expect(edited).toMatchObject({ name: 'New', data: { body: 'Rewritten [[Cass]]' } });
+		if (subtype) expect(edited.data.synopsis ?? edited.data.description).toBe('Changed');
 		await undo(view);
 		expect(await saved()).toMatchObject({ name: 'Old', data: { body: 'Original' } });
 		expect((await saved()).data).not.toHaveProperty('synopsis');
