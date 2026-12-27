@@ -32,7 +32,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, aliasTrades, rememberPartners } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -368,6 +368,7 @@
     if (repairs.has(id)) repairs.set(id, p);
     if (flushOwner && flushOwner !== flushMoves) flushOwner();
     flushOwner = flushMoves;
+    rememberPartners([id], trades, repairs, canvas);
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
   }
@@ -385,6 +386,7 @@
     const atClick = new Map(lastMove);
     // Each Apply owns its node list and order, even while a prior layout saves.
     const requestedNodes = graphNodes;
+    const pairs = trades;
     const requestedOrder = [...typeOrder];
     layoutQueueDepth++;
     return queuePositions('story', async () => {
@@ -409,7 +411,7 @@
           pinnedIds: new Set<string>(),
           currentPositions: [],
           typeOrder: requestedOrder
-        });
+        }).map(p => ({ ...p, id: pairs.get(p.id) ?? p.id }));
         if (newPositions.length === 0) return;
 
         // Reserve live positions outside this Apply, including nodes revealed
@@ -423,6 +425,7 @@
         });
         shiftClearOfOccupied(newPositions, occupied);
 
+        rememberPartners([...movingIds], pairs, repairs, canvas);
         await savePositions(newPositions.map(({ id, x, y }) => [id, { x, y, w: NODE_W, h: NODE_H }]), atClick);
       } catch (err) {
         console.warn('[StoryGraph] layoutByType failed', err);
@@ -596,60 +599,7 @@
     }
   }
 
-  // ── Alias position swap ────────────────────────────────────────────────────
-  // When an alias enters scope: snap it to the primary's current canvas
-  // position so the two entities stack at the same spot.
-  // When the alias exits scope: snap the primary to the alias's current
-  // position — so if the alias was dragged while in scope, the primary picks
-  // up at that spot rather than teleporting back to its pre-alias location.
-  // Plain Set (not $state) so writes don't trigger reactive re-runs.
-  let snappedAliasIds = new Set<string>();
-  $effect(() => {
-    // Capture reactive deps synchronously (registers tracking, snapshots values).
-    const t = $playhead;
-    const aliases = $entityAliases;
-    const scope = outOfScope;
-    // Defer position reads/writes to a microtask so:
-    // (a) GraphCanvas's auto-placement effect has run first — getPosition()
-    //     returns valid coords for nodes that just entered `nodes`.
-    // (b) Reading and writing nodePos (via getPosition/reseed) happens outside
-    //     the reactive tracking scope — no read-write cycle, no
-    //     effect_update_depth_exceeded error.
-    queueMicrotask(() => {
-      const updates: Record<string, NodePosition> = {};
-      const newlySnapped = new Set<string>();
-      for (const alias of aliases) {
-        const id = alias.aliasEntityId;
-        const isRevealed =
-          t !== null &&
-          !scope.has(id) &&
-          (alias.revealedAtPosition === null || t >= alias.revealedAtPosition);
-        if (isRevealed && !snappedAliasIds.has(id)) {
-          // Alias entering scope: full position swap.
-          // Alias → primary's position; primary → alias's position (becomes ghost trail).
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId) ?? initialPositions[alias.primaryEntityId];
-          const aliasPos = canvas?.getPosition(id);
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          newlySnapped.add(id);
-        } else if (!isRevealed && snappedAliasIds.has(id)) {
-          // Alias exiting scope: full position swap back.
-          // Primary → alias's current position; alias → primary's current position.
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId);
-          const aliasPos = canvas?.getPosition(id);
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          snappedAliasIds.delete(id);
-        } else if (!isRevealed) {
-          snappedAliasIds.delete(id);
-        }
-      }
-      if (Object.keys(updates).length > 0) {
-        canvas?.reseed(updates, { fit: false });
-        for (const id of newlySnapped) snappedAliasIds.add(id);
-      }
-    });
-  });
+  const trades = $derived(aliasTrades($entityAliases, $playhead, outOfScope, graphNodes));
 
   // ── Right-click context menu ───────────────────────────────────────────────
   // Locked menu items per Phase 1B C3:
@@ -742,6 +692,7 @@
 {/if}
 <GraphCanvas
   bind:this={canvas}
+  {trades}
   nodes={loadState === 'ready' ? graphNodes : []}
   edges={graphEdges}
   dimmedNodes={outOfScope}

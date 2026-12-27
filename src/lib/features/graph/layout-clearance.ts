@@ -1,6 +1,32 @@
 import { NODE_H, NODE_W } from './defaults.js';
 import type { NodePosition } from './radial-layout.js';
 import type GraphCanvas from './GraphCanvas.svelte';
+import type { RenderAlias } from './scope.js';
+
+// Only the view trades places. Each saved slot still belongs to its original id.
+export function aliasTrades(aliases: RenderAlias[], t: number | null, outOfScope: ReadonlySet<string>, nodes: { id: string }[]) {
+	const trades = new Map<string, string>();
+	if (t === null || !aliases.length) return trades;
+	const visible = new Set(nodes.map(node => node.id));
+	for (const { primaryEntityId: a, aliasEntityId: b, revealedAtPosition } of aliases) {
+		if (outOfScope.has(b) || (revealedAtPosition !== null && t < revealedAtPosition)) continue;
+		if (!visible.has(a) || !visible.has(b) || trades.has(a) || trades.has(b)) continue;
+		trades.set(a, b);
+		trades.set(b, a);
+	}
+	return trades;
+}
+
+// A traded card needs its other slot on reload, even when that slot was auto-placed.
+export function rememberPartners(ids: string[], trades: ReadonlyMap<string, string>, repairs: Map<string, NodePosition>, canvas?: GraphCanvas) {
+	if (!trades.size) return;
+	for (const id of [...ids, ...repairs.keys()]) {
+		const partner = trades.get(id);
+		if (!partner || repairs.has(partner) || ids.includes(partner)) continue;
+		const p = canvas?.getPosition(partner);
+		if (p) repairs.set(partner, p);
+	}
+}
 
 // A repair is not an edit. Never let one undo a newer move in another window.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
@@ -9,7 +35,7 @@ export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, No
 	const current = new Map(rows.map(r => [r.entityId, r]));
 	for (const id of repairs.keys()) {
 		const row = current.get(id), prior = stored.get(id);
-		if (row && row.x === prior?.x && row.y === prior.y) continue;
+		if (row?.x === prior?.x && row?.y === prior?.y) continue;
 		repairs.delete(id);
 		if (row && !moved.has(id)) canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
 	}

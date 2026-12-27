@@ -81,6 +81,7 @@
 
 	interface Props {
 		nodes: GraphNode[];
+		trades?: ReadonlyMap<string, string>;
 		edges: GraphEdge[];
 		/** Entity ids that should render with reduced opacity (out-of-scope at the playhead). */
 		dimmedNodes: Set<string>;
@@ -126,6 +127,7 @@
 
 	let {
 		nodes,
+		trades,
 		edges,
 		dimmedNodes,
 		initialPositions,
@@ -157,7 +159,13 @@
 	let zoom = $state(1);
 
 	// ── Node positions (canvas coords) ─────────────────────────────────────────
-	let nodePos = $state<Record<string, NodePosition>>({});
+	let slots = $state<Record<string, NodePosition>>({});
+	const nodePos = $derived.by(() => {
+		if (!trades?.size) return slots;
+		const shown = { ...slots };
+		for (const [id, partner] of trades) shown[id] = slots[partner];
+		return shown;
+	});
 	// One-shot guard: when /api/canvas-positions returns AFTER nodes have
 	// auto-placed (the common race — entity store is local-fast, the canvas
 	// fetch is network), we still need to apply server positions exactly
@@ -178,9 +186,9 @@
 		// initialPositions[id] if the server happens to know about a node
 		// that the auto-place loop is processing (rare but possible if
 		// a new entity arrives between seed and now).
-		const missing = nodes.filter((n) => !untrack(() => nodePos[n.id]));
+		const missing = nodes.filter((n) => !untrack(() => slots[n.id]));
 		if (missing.length > 0) {
-			const current = untrack(() => nodePos);
+			const current = untrack(() => slots);
 			const occupied = Object.values(current);
 			const idx = occupied.length;
 			const additions: Record<string, NodePosition> = {};
@@ -200,12 +208,12 @@
 			// After a filtered reset, returning nodes can lack a saved position.
 			// Move only their fallback grid, never a seed or an existing card.
 			shiftClearOfOccupied(grid, occupied);
-			nodePos = { ...current, ...additions };
+			slots = { ...current, ...additions };
 		}
 	});
 
 	// ── Interaction state ──────────────────────────────────────────────────────
-	let draggingNode = $state<{ id: string; offX: number; offY: number; restore: NodePosition; refit?: boolean; moved?: boolean } | null>(null);
+	let draggingNode = $state<{ id: string; slot: string; offX: number; offY: number; restore: NodePosition; refit?: boolean; moved?: boolean } | null>(null);
 	let connecting = $state<{ fromId: string; screenX: number; screenY: number } | null>(null);
 	let panning = $state<{
 		startMX: number;
@@ -370,7 +378,7 @@
 		if (!p) return;
 		const rect = viewport.getBoundingClientRect();
 		draggingNode = {
-			id, restore: p,
+			id, slot: trades?.get(id) ?? id, restore: p,
 			offX: e.clientX - rect.left - (panX + p.x * zoom),
 			offY: e.clientY - rect.top - (panY + p.y * zoom)
 		};
@@ -382,9 +390,9 @@
 			const rect = viewport.getBoundingClientRect();
 			const nx = (e.clientX - rect.left - draggingNode.offX - panX) / zoom;
 			const ny = (e.clientY - rect.top - draggingNode.offY - panY) / zoom;
-			const id = draggingNode.id;
-			if (nx !== nodePos[id].x || ny !== nodePos[id].y) draggingNode.moved = true;
-			nodePos[id] = { ...nodePos[id], x: nx, y: ny };
+			const id = draggingNode.slot;
+			if (nx !== slots[id].x || ny !== slots[id].y) draggingNode.moved = true;
+			slots[id] = { ...slots[id], x: nx, y: ny };
 		} else if (panning) {
 			panX = panning.startPX + (e.clientX - panning.startMX);
 			panY = panning.startPY + (e.clientY - panning.startMY);
@@ -396,10 +404,10 @@
 
 	function finishDrag(cancelled: boolean) {
 		if (!draggingNode) return;
-		const { id, restore, refit, moved } = draggingNode;
+		const { slot, restore, refit, moved } = draggingNode;
 		draggingNode = null;
-		if (cancelled || !moved) nodePos[id] = restore;
-		else if (nodePos[id]) onNodePositionChange?.(id, nodePos[id]);
+		if (cancelled || !moved) slots[slot] = restore;
+		else if (slots[slot]) onNodePositionChange?.(slot, slots[slot]);
 		if (refit) fitView(nodePos);
 	}
 
@@ -534,9 +542,10 @@
 			x: p.x + (e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0),
 			y: p.y + (e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0)
 		};
-		nodePos[id] = next;
+		const slot = trades?.get(id) ?? id;
+		slots[slot] = next;
 		revealNode(next);
-		onNodePositionChange?.(id, next);
+		onNodePositionChange?.(slot, next);
 	}
 
 	function onEdgeContextMenuHandler(e: MouseEvent, id: string) {
@@ -598,18 +607,9 @@
 		onEdgeContextMenu(edge.id, rect.left + (edge.x1 + edge.x2) / 2, rect.top + (edge.y1 + edge.y2) / 2);
 	}
 
-	/**
-	 * Force-merge external position updates into the canvas's internal nodePos
-	 * and re-fit. Used by hosts that mutate positions out-of-band (e.g.
-	 * FocusedGraph's "Layout by type") — the host can't reach into nodePos
-	 * directly because GraphCanvas's seededFromServer guard runs once. This
-	 * is the well-defined escape hatch.
-	 *
-	 * Reassigns nodePos so Svelte 5 $derived deps (screenEdges) invalidate;
-	 * fitView runs on the next microtask so layout effects settle first.
-	 */
+	/** Hosts read and write canonical slots. Capture uses the displayed positions. */
 	export function getPosition(id: string): NodePosition | undefined {
-		return nodePos[id];
+		return slots[id];
 	}
 
 	export function capture(): GraphCapture {
@@ -654,13 +654,13 @@
 	}
 
 	export function reseed(positions: Record<string, NodePosition>, { fit = true }: { fit?: boolean } = {}) {
-		const merged = { ...nodePos };
+		const merged = { ...slots };
 		for (const [id, p] of Object.entries(positions)) {
 			// A layout arriving during a drag is the cancel destination, not the live position.
-			if (draggingNode?.id === id) draggingNode.restore = p;
+			if (draggingNode?.slot === id) draggingNode.restore = p;
 			else merged[id] = { ...merged[id], ...p, w: NODE_W, h: NODE_H };
 		}
-		nodePos = merged;
+		slots = merged;
 		if (fit && draggingNode) draggingNode.refit = true;
 		else if (fit) queueMicrotask(() => fitView(nodePos));
 	}
@@ -680,7 +680,7 @@
 	 */
 	export function resetPositions() {
 		needsFit = true;
-		nodePos = {};
+		slots = {};
 		seededFromServer = false;
 	}
 

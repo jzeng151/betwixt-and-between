@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -404,6 +404,7 @@
 
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    rememberPartners([id], trades, repairs, canvas);
     lastMove.set(id, p);
     if (repairs.has(id)) repairs.set(id, p);
     // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
@@ -427,6 +428,7 @@
 
     // A pin also chooses a position, even for an auto-placed card with no saved row.
     const p = canvas?.getPosition(id) ?? currentPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
+    rememberPartners([id], trades, repairs, canvas);
     lastMove.set(id, { ...p });
     const newPinned = !wasPinned;
 
@@ -463,6 +465,8 @@
     flushMoves();
     const atClick = new Map(lastMove);
     const visibleAtClick = graphNodes;
+    const pairs = trades;
+    const slot = (id: string) => pairs.get(id) ?? id;
     const pinsAtClick = pinnedSet;
     const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
     layoutQueueDepth++;
@@ -491,7 +495,7 @@
         // A filter change doesn't change this Apply. Leaving the graph or
         // moving a card before the batch goes out takes it out of the layout.
         const candidates = visibleAtClick.filter(({ id }) =>
-          members.has(id) && !changed.has(id) && lastMove.get(id) === atClick.get(id)
+          members.has(id) && members.has(slot(id)) && !changed.has(slot(id)) && lastMove.get(slot(id)) === atClick.get(slot(id))
         );
         // Over-estimate per-node rendered width: name @ ~9px/char +
         // 100px constant covers padding, gap, and the type-tag suffix.
@@ -504,19 +508,21 @@
         // Ignore stale positions from earlier views when centering on the pins.
         const layoutIds = new Set(layoutNodes.map((e) => e.id));
         const positionsForCentroid = Object.entries(currentPositions)
-          .filter(([id]) => layoutIds.has(id))
-          .map(([id, p]) => ({ id, x: p.x, y: p.y }));
+          .filter(([id]) => layoutIds.has(slot(id)))
+          .map(([id, p]) => ({ id: slot(id), x: p.x, y: p.y }));
 
         const newPositions = runLayout({
           nodes: layoutNodes,
           pinnedIds: new Set([...pinsAtClick, ...pinnedSet]),
           currentPositions: positionsForCentroid,
           typeOrder
-        });
+        }).map(p => ({ ...p, id: slot(p.id) }));
 
         // Reset changes only the canvas. Reserve both positions for pins and
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
+        rememberPartners([...movingIds], pairs, repairs, canvas);
+        if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
         const fixed = rows.filter(r => members.has(r.entityId) && !movingIds.has(r.entityId))
           .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
         const occupied = [...members].flatMap(id => {
@@ -569,59 +575,7 @@
     return $entities.find((e) => e.id === id)?.name ?? '(deleted)';
   }
 
-  // ── Alias position swap ────────────────────────────────────────────────────
-  // When an alias enters scope: snap it to the primary's current canvas
-  // position so the two entities stack at the same spot.
-  // When the alias exits scope: snap the primary to the alias's current
-  // position — so if the alias was dragged while in scope, the primary picks
-  // up at that spot rather than teleporting back to its pre-alias location.
-  let snappedAliasIds = new Set<string>();
-  $effect(() => {
-    // Capture reactive deps synchronously (registers tracking, snapshots values).
-    const t = $playhead;
-    const aliases = $entityAliases;
-    const scope = outOfScope;
-    // Defer position reads/writes to a microtask so:
-    // (a) GraphCanvas's auto-placement effect has run first — getPosition()
-    //     returns valid coords for nodes that just entered `nodes`.
-    // (b) Reading and writing nodePos (via getPosition/reseed) happens outside
-    //     the reactive tracking scope — no read-write cycle, no
-    //     effect_update_depth_exceeded error.
-    queueMicrotask(() => {
-      const updates: Record<string, NodePosition> = {};
-      const newlySnapped = new Set<string>();
-      for (const alias of aliases) {
-        const id = alias.aliasEntityId;
-        const isRevealed =
-          t !== null &&
-          !scope.has(id) &&
-          (alias.revealedAtPosition === null || t >= alias.revealedAtPosition);
-        if (isRevealed && !snappedAliasIds.has(id)) {
-          // Alias entering scope: full position swap.
-          // Alias → primary's position; primary → alias's position (becomes ghost trail).
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId) ?? currentPositions[alias.primaryEntityId] ?? initialPositions[alias.primaryEntityId];
-          const aliasPos = canvas?.getPosition(id);
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          newlySnapped.add(id);
-        } else if (!isRevealed && snappedAliasIds.has(id)) {
-          // Alias exiting scope: full position swap back.
-          // Primary → alias's current position; alias → primary's current position.
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId);
-          const aliasPos = canvas?.getPosition(id);
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          snappedAliasIds.delete(id);
-        } else if (!isRevealed) {
-          snappedAliasIds.delete(id);
-        }
-      }
-      if (Object.keys(updates).length > 0) {
-        canvas?.reseed(updates, { fit: false });
-        for (const id of newlySnapped) snappedAliasIds.add(id);
-      }
-    });
-  });
+  const trades = $derived(aliasTrades($entityAliases, $playhead, outOfScope, graphNodes));
 
   // ── Right-click context menu ───────────────────────────────────────────────
   // FG variant per Phase 1B C3: focal nodes get "Remove from focal set"
@@ -805,6 +759,7 @@
     {/if}
     <GraphCanvas
       bind:this={canvas}
+      {trades}
       nodes={winMapLoaded ? graphNodes : []}
       edges={graphEdges}
       dimmedNodes={outOfScope}
