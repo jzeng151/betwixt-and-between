@@ -27,7 +27,7 @@ vi.mock('$lib/stores/entities.js', async () => {
 	]);
 	const initial = get(entities);
 	timeline.change = ids => entities.set(ids.length ? ids.map((id, position) => ({ type: 'Act', id, name: id, position })) : initial);
-	return { entities };
+	return { entities: { ...entities, refreshAfterMutation: async () => {} } };
 });
 
 vi.mock('$lib/features/map/PixiStage.svelte', () => ({ default: () => {} }));
@@ -277,6 +277,83 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 		pending.resolve();
 		delayed.resolve();
 		await saving;
+		cleanup();
+		timeline.change([]);
+	}
+});
+
+it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('shared map history on close: %s', async action => {
+	const delayed = Promise.withResolvers<void>();
+	const reads: string[] = [];
+	let fail = false;
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , map, part, command] = url.split('/');
+		const data = maps[map as MapId];
+		if (command === 'undo') return Response.json([data.events.at(-1)]);
+		if (part === 'events') {
+			reads.push(map);
+			if (fail) return new Response(null, { status: 503 });
+			if (action === 'during load' && map === 'map-b') await delayed.promise;
+		}
+		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
+	});
+	function open(id: MapId, windowId: string) {
+		const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
+		return { view, close() { view.unmount(); windowStore.close(windowId); } };
+	}
+	const atlas = open('map-a', 'world-map');
+	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	try {
+		if (action === 'last window') {
+			atlas.close();
+			await tick();
+			expect(mapEventsStore.loadedMapId).toBeNull();
+			expect(get(mapAnchorsStore)).toEqual([]);
+			open('map-a', windowStore.open('world-map'));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			expect(reads).toEqual(['map-a', 'map-a']);
+			return;
+		}
+		if (action === 'retry') {
+			fail = true;
+			timeline.change(['first', 'act']);
+			await atlas.view.findByRole('button', { name: 'Try again' });
+			fail = false;
+		}
+		if (action === 'during load') await mapEventsStore.undo('map-a');
+		const id = action === 'same map' ? 'map-a' : 'map-b';
+		const second = open(id, windowStore.open('world-map', 'town'));
+		await vi.waitFor(() => expect(reads.at(-1)).toBe(id));
+		if (action === 'during load') {
+			second.close();
+			delayed.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1));
+			expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+			return;
+		}
+		await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+		if (action === 'retry') {
+			await fireEvent.click(atlas.view.getByRole('button', { name: 'Try again' }));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			expect(get(mapAnchorsStore)).toEqual(maps['map-a'].anchors);
+			expect(reads.at(-1)).toBe('map-a');
+			return;
+		}
+		await mapEventsStore.undo(id);
+		const before = get(mapEventsStore);
+		atlas.close();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(reads).toEqual(['map-a', id]);
+		expect(get(mapEventsStore)).toBe(before);
+		expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+	} finally {
+		delayed.resolve();
 		cleanup();
 		timeline.change([]);
 	}
