@@ -585,6 +585,31 @@ async function freshMap() {
 	return newMap();
 }
 
+it.each([0, 2])('accepts the ending at %i but refuses later paint, Redo and snapshots with a current order', async end => {
+	const id = await freshMap();
+	if (end) {
+		const { act0 } = await seedActs(ctx.db, ctx.userId);
+		expect((await deleteAct(request(act0))).status).toBe(204);
+	}
+	const { actOrder } = await (await events(request(id))).json();
+	const late = end + 0.697;
+	// Older clients can still save beyond the ending. Even a real Undo of that edit cannot authorize its date.
+	const old = await (await paint(request(id, stroke(late)))).json();
+	await open(id);
+	expect((await mapEventsStore.undo(id))?.id).toBe(old.id);
+	const before = await history(id);
+	const refused = { status: 409, body: { message: 'This moment is after the end of the story. Choose a moment on the Timeline and try again.' } };
+	await expect(paint(request(id, { ...stroke(late), actOrder }))).rejects.toMatchObject(refused);
+	await expect(paint(request(id, { ...stroke(late), actOrder, redoOf: old.id }))).rejects.toMatchObject(refused);
+	await expect(snapshot(request(id, { tPosition: late, actOrder }))).rejects.toMatchObject(refused);
+	expect(await history(id)).toEqual(before);
+	await mapEventsStore.create(id, stroke(end));
+	const saved = await mapAnchorsStore.create(id, { tPosition: end });
+	await expect(editSnapshot(mkEvent(ctx, { params: { id, anchorId: saved.id }, body: { actOrder, tPosition: late } }))).rejects.toMatchObject(refused);
+	await checkReload(id);
+	expect(shown(end).strokes).toHaveLength(1);
+});
+
 it.each(['first', 'insert', 'append', 'move', 'delete'])('refuses dated writes from before an act change: %s', async (action) => {
 	const id = await freshMap();
 	const acts = action === 'first' ? null : await seedActs(ctx.db, ctx.userId);

@@ -204,7 +204,7 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 	expect(log).toHaveBeenCalledWith(expect.any(String), error);
 });
 
-it.each(['second edit', 'switch', 'close'])('drops a late history read after %s without waiting for another save', async (action) => {
+it.each(['second edit', 'switch', 'close', 'another window already open', 'another window opened during refresh'])('drops a late history read after %s without waiting for another save', async (action) => {
 	const pending = Promise.withResolvers<void>();
 	const delayed = Promise.withResolvers<void>();
 	const started = vi.fn();
@@ -226,16 +226,30 @@ it.each(['second edit', 'switch', 'close'])('drops a late history read after %s 
 	});
 	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: 'map-a' } } });
 	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	const openSecond = () => render(WorldMap, { props: {
+		windowId: windowStore.open('world-map', 'town'), mapTarget: { id: 'map-b' }
+	} });
+	const alreadyOpen = action === 'another window already open';
+	if (alreadyOpen) {
+		openSecond();
+		await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+	}
 	const saving = trackWrite(pending.promise);
 	try {
 		vi.useFakeTimers({ toFake: ['Date'] });
 		vi.setSystemTime(Date.now() + 60_000);
 		actOrder = 'first,act';
 		timeline.change(actOrder.split(','));
-		await vi.waitFor(() => expect(started).toHaveBeenCalled());
+		if (!alreadyOpen) {
+			await vi.waitFor(() => expect(started).toHaveBeenCalled());
+			expect(mapEventsStore.actOrder).toBe('act');
+		}
 		expect(view.container.querySelector('.map-loading-overlay')).toBeNull();
-		expect(mapEventsStore.actOrder).toBe('act');
-		if (action === 'second edit') {
+		if (action.startsWith('another window')) {
+			if (!alreadyOpen) openSecond();
+			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
+			expect(get(mapEventsStore)).toEqual(maps['map-b'].events);
+		} else if (action === 'second edit') {
 			actOrder = 'act,first';
 			timeline.change(actOrder.split(','));
 			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
@@ -247,6 +261,8 @@ it.each(['second edit', 'switch', 'close'])('drops a late history read after %s 
 		delayed.resolve();
 		await new Promise(resolve => setImmediate(resolve));
 		expect(get(mapEventsStore)).toBe(current);
+		if (action.startsWith('another window')) expect(get(mapAnchorsStore)).toEqual(maps['map-b'].anchors);
+		if (alreadyOpen) expect(started).not.toHaveBeenCalled();
 		expect(mapEventsStore.actOrder).toBe(action === 'close' ? 'act' : actOrder);
 	} finally {
 		vi.useRealTimers();
