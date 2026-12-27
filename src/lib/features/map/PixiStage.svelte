@@ -1,3 +1,18 @@
+<script module lang="ts">
+	// Pixi's rendering pools are shared, including by applications still in init().
+	let liveStages = 0;
+
+	function destroyStage(app: import('pixi.js').Application) {
+		const releaseGlobalResources = --liveStages === 0;
+		try {
+			app.destroy({ removeView: true, releaseGlobalResources }, {
+				children: true, texture: true, textureSource: true, context: true
+			});
+		} catch (_) {
+			/* destroy on a partially-torn-down app may throw */
+		}
+	}
+</script>
 <script lang="ts">
 	// PixiStage — imperative Pixi.Application owner for Slice 1b PR 2.
 	//
@@ -114,27 +129,16 @@
 				const mapW = activeMap?.width ?? 1024;
 				const mapH = activeMap?.height ?? 768;
 				const newApp = new pixi.Application();
-				await newApp.init({
-					width: mapW,
-					height: mapH,
-					background: STAGE_BACKGROUND,
-					antialias: true
-				});
-
-				if (cancelled) {
-					// Unmounted mid-init — destroy immediately, no DOM append.
-					try {
-						newApp.destroy(true, {
-							children: true,
-							texture: true,
-							textureSource: true,
-							context: true
-						});
-					} catch (_) {
-						/* context may have failed to initialize cleanly */
-					}
-					return;
+				liveStages++;
+				try {
+					await newApp.init({ width: mapW, height: mapH, background: STAGE_BACKGROUND, antialias: true });
+				} catch (err) {
+					if (newApp.renderer) destroyStage(newApp);
+					else if (--liveStages === 0) pixi.GlobalResourceRegistry.release();
+					throw err;
 				}
+
+				if (cancelled) return destroyStage(newApp);
 
 				app = newApp;
 				if (canvasContainer) {
@@ -187,19 +191,8 @@
 			stageCtx.app = null;
 			stageCtx.viewport = null;
 			onViewport?.(null);
-			if (app) {
-				try {
-					app.destroy(true, {
-						children: true,
-						texture: true,
-						textureSource: true,
-						context: true
-					});
-				} catch (_) {
-					/* destroy on a partially-torn-down app may throw */
-				}
-				app = null;
-			}
+			if (app) destroyStage(app);
+			app = null;
 			PIXI = null;
 		};
 	});

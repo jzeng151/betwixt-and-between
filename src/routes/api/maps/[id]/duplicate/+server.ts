@@ -2,6 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { worldMaps, mapAnchors } from '$lib/server/db/schema.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { assertMapId } from '$lib/server/world-maps.js';
 import { ensureNeutralFaction, readBaselineRegions } from '$lib/server/world-map-v3.js';
 import type { RequestHandler } from './$types';
 
@@ -39,6 +40,7 @@ import type { RequestHandler } from './$types';
 export const POST: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	assertMapId(event.params.id);
 
 	const [source] = await db
 		.select()

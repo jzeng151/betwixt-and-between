@@ -11,6 +11,7 @@ import { json, error } from '@sveltejs/kit';
 import { mapPlacements } from '$lib/server/db/schema.js';
 import { and, eq } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
+import { isUuid } from '$lib/server/validation.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isPgError } from '$lib/server/pg-errors.js';
 import {
@@ -26,6 +27,7 @@ import type { RequestHandler } from './$types';
 export const GET: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'This placement ID is invalid. Select a placement and try again.');
 	const [row] = await db
 		.select()
 		.from(mapPlacements)
@@ -37,6 +39,7 @@ export const GET: RequestHandler = async (event) => {
 export const PATCH: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'This placement ID is invalid. Select a placement and try again.');
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const body = (await readJson(event)) as any;
 
@@ -182,6 +185,7 @@ export const PATCH: RequestHandler = async (event) => {
 export const DELETE: RequestHandler = async (event) => {
 	const { db } = event.locals;
 	const storyId = await getStoryId(event);
+	if (!isUuid(event.params.id)) error(400, 'This placement ID is invalid. Select a placement and try again.');
 	const deleted = await db
 		.delete(mapPlacements)
 		.where(and(eq(mapPlacements.id, event.params.id), eq(mapPlacements.storyId, storyId)))

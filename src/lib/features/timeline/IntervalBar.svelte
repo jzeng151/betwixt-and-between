@@ -38,12 +38,13 @@
     color: string;
     /** The rendered width in pixels — drives the breakpoint class. */
     widthPx: number;
+    heightPx?: number;
     /**
      * Fractions in (0, 1) within the bar where vertical hairlines should
      * render — the act boundaries this bar crosses. Empty for single-act bars.
      */
     internalBoundaries?: number[];
-    /** Used by event bars to pick the neutral-gray treatment. */
+    /** Keep the event outline distinct on both light and dark tracks. */
     isEvent?: boolean;
     /** Click on an internal hairline → split the interval at that fraction. */
     onSplit?: (fraction: number, origin: Element) => void;
@@ -57,6 +58,7 @@
     tooltipText,
     color,
     widthPx,
+    heightPx = 56,
     internalBoundaries = [],
     isEvent = false,
     onSplit,
@@ -66,10 +68,10 @@
   const widthClass: WidthClass = $derived(widthClassForBar(widthPx));
   const boundaries = $derived([...internalBoundaries].sort((a, b) => a - b));
   const showName = $derived(widthClass !== 'tiny');
-  const showNote = $derived(widthClass === 'normal' && note != null && note.trim() !== '');
+  const showNote = $derived(heightPx === 56 && widthClass === 'normal' && note != null && note.trim() !== '');
 
-  const BODY_Y = 10;
-  const BODY_H = 36;
+  const BODY_Y = $derived(heightPx === 56 ? 10 : 2);
+  const BODY_H = $derived(heightPx - 2 * BODY_Y);
   const PAD_X = $derived(widthClass === 'tiny' ? 0 : widthClass === 'narrow' ? 6 : 10);
 
   // Unique clipPath id so multiple instances don't collide.
@@ -93,7 +95,7 @@
   class="interval-bar"
   class:event={isEvent}
   width={widthPx}
-  height="56"
+  height={heightPx}
   style="position: absolute; top: 0; left: 0; overflow: visible;"
   aria-label={`${tooltipText} controls`}
   role="group"
@@ -135,8 +137,8 @@
       ry="4"
       fill={color}
       fill-opacity="0.18"
-      stroke={color}
-      stroke-opacity="0.5"
+      stroke={isEvent ? `color-mix(in srgb, ${color} 38%, ${textColor})` : color}
+      stroke-opacity={isEvent ? 1 : 0.5}
       stroke-width="1"
     />
 

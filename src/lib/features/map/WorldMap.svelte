@@ -1,3 +1,6 @@
+<script module lang="ts">
+	const historyViews = new Set<{ id: string | null; reload(): void }>();
+</script>
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
 	import { onMount } from 'svelte';
@@ -25,6 +28,7 @@
 	} from '$lib/features/timeline/playhead-store.js';
 	import { jumpToCause } from '$lib/features/timeline/jump-to-cause.js';
 	import { get } from 'svelte/store';
+
 	import { windowStore } from '$lib/os/windows-store.js';
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
@@ -186,6 +190,7 @@
 		if ((activeTool === 'place' || activeTool === 'move') && !canPlaceOrMove) activeTool = 'select';
 	});
 	let placementError = $state('');
+	let historyError = $state('');
 	// F17 — freeform brush commit failures (the layer has no UI of its own).
 	let strokeError = $state('');
 	// In-flight flag for the per-map placements fetch (see the placements
@@ -213,10 +218,11 @@
 		// bundle, not the active one (Codex PR #72 #104).
 		const mapId = activeMapId;
 		try {
-			await mapEventsStore.undo(activeMapId);
+			await mapEventsStore.undo(mapId);
+			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
-		} catch (err) {
-			console.error('Undo failed:', err);
+		} catch {
+			if (activeMapId === mapId) historyError = 'Undo failed. Try again.';
 		}
 	}
 	async function handleRedo() {
@@ -224,10 +230,11 @@
 		if (mapLoading || mapTransitionActive) return;
 		const mapId = activeMapId;
 		try {
-			await mapEventsStore.redo(activeMapId);
+			await mapEventsStore.redo(mapId);
+			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
 		} catch (err) {
-			console.error('Redo failed:', err);
+			if (activeMapId === mapId) historyError = `Redo failed: ${err instanceof Error ? err.message : 'Try again.'}`;
 		}
 	}
 
@@ -564,6 +571,16 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
+		const view = { get id() { return activeMapId; }, reload: () => handoff++ };
+		historyViews.add(view);
+		return () => {
+			historyViews.delete(view);
+			const owner = mapEventsStore.loadedMapId;
+			if (!owner || [...historyViews].some(v => v.id === owner)) return;
+			mapAnchorsStore.reset();
+			mapEventsStore.reset();
+			[...historyViews].find(v => v.id)?.reload();
+		};
 	});
 
 	// Cinematic Spotlight (Slice 8) PR1 — track prefers-reduced-motion for the
@@ -628,9 +645,57 @@
 	// confirmDelete around each loadMapRegions call.
 	let mapRegionsHealthy = $state(false);
 
+	// Only changes to the ordered act IDs can move map history.
+	const actOrder = $derived(acts.map((act) => act.id).join(','));
+	let previousActOrder: string | undefined;
+	let previousMapId: string | null = null;
+	let refreshFailed = $state(false);
+	let handoff = $state(0);
+	let retryHistory = $state(0), lastRetry = 0;
+	async function refreshHistory() {
+		if (historyError.includes('The acts changed since')) historyError = '';
+		if (strokeError.includes('The acts changed since')) strokeError = '';
+		if (placementError.includes('The acts changed since')) placementError = '';
+		try {
+			await entities.refreshAfterMutation();
+			retryHistory++;
+		} catch { refreshFailed = true; }
+	}
+
+	// A newer history can arrive before the Timeline's own read. Keep the
+	// server's tie order, but don't pair a new timeline with old labels.
+	function matchesTimeline(order?: string) {
+		if (order === undefined || order === actOrder) return true;
+		const byId = new Map(acts.map(a => [a.id, a]));
+		const ids = order ? order.split(',') : [];
+		return ids.length === acts.length && ids.every((id, i) => {
+			const act = byId.get(id);
+			return act && act.position === acts[i].position && act.createdAt === acts[i].createdAt;
+		});
+	}
 	$effect(() => {
+		void handoff;
+		const retry = lastRetry !== retryHistory;
+		lastRetry = retryHistory;
 		const id = activeMapId;
+		const switching = previousMapId !== id;
+		const order = actOrder;
+		const actsChanged = previousActOrder !== undefined && previousActOrder !== order;
+		if (switching) {
+			historyError = '';
+			refreshFailed = false;
+		}
+		previousActOrder = order;
+		previousMapId = id;
+		if (actsChanged) {
+			cycleDataCache.clear();
+			cyclePrefetching.clear();
+			cycleFailed.clear();
+			cycleGeneration++;
+			cyclePreloadedMapId = null;
+		}
 		if (!id) {
+			if (!switching) return; // A new window hasn't chosen a map yet.
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
 			layerPrefs.reset();
@@ -638,45 +703,50 @@
 			anchorsEventsSettled = false;
 			return;
 		}
-		// Staged-prefetch commit (#505) already applied this map's anchors/events/
-		// layer-prefs and marked them healthy. Skip the redundant reload — crucially
-		// the layerPrefs.load() below would otherwise flash an empty 'loading' state
-		// over the just-committed prefs. One-shot: consume the flag so a later genuine
-		// switch to the same map reloads normally (Codex PR #72).
+		// Skip only this commitCycle load; a later switch or retry must read again.
 		if (id === cyclePreloadedMapId) {
 			cyclePreloadedMapId = null;
-			projectionCtxHealthy = true;
-			anchorsEventsSettled = true;
 			return;
 		}
 		let cancelled = false;
-		projectionCtxHealthy = false;
-		anchorsEventsSettled = false;
-		// Slice 3 E2 — layer prefs are independent of anchors/events; load
-		// in parallel. Failure is non-blocking (store returns defaults).
-		void layerPrefs.load(id).catch((err) => {
-			if (cancelled) return;
-			console.error('Failed to load layer prefs:', err);
-		});
-		void Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id)])
-			.then(() => {
-				if (cancelled) return;
-				// Slice 2 D5: stores now page through completely via cursor
-				// pagination. The Slice 1b 500-row truncated guard is no
-				// longer needed; loadAll exhausts the stream before
-				// resolving. If a future regression ships truncated
-				// results, the projection will be wrong silently — guard
-				// against that at the server invariant level, not here.
-				projectionCtxHealthy = true;
-			})
+		if (switching) {
+			projectionCtxHealthy = false;
+			anchorsEventsSettled = false;
+			void layerPrefs.load(id).catch(err => console.error('Failed to load layer prefs:', err));
+		}
+		// Stage both halves without holding the command queue. If a write
+		// overlapped the read, fetch again rather than undoing its result.
+		// Only switches and explicit retries may take the stores from another map.
+		const stale = () => cancelled || (!switching && !retry && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
+		const loadHistory = async (): Promise<void> => {
+			const pending = mapEventsStore.pending;
+			await pending;
+			if (stale()) return;
+			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
+			if (stale()) return;
+			if (pending !== mapEventsStore.pending) return loadHistory();
+			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
+			const changed = events.actOrder !== mapEventsStore.actOrder;
+			if (changed && !switching && get(mapEventsRedoStack).length) {
+				historyError = historyError
+					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
+					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';
+			}
+			if (changed || actsChanged) idleAuthoredTimes = {};
+			mapAnchorsStore.applyPrefetched(id, anchors);
+			mapEventsStore.applyPrefetched(id, events);
+			projectionCtxHealthy = true;
+			refreshFailed = false;
+		};
+		void loadHistory()
 			.catch((err) => {
-				if (cancelled) return;
-				// Transient 500/network: clear stores AND leave healthy
-				// at false so dataLoading stays live, blocking writes
-				// until the next map switch (or page reload).
+				if (stale()) return;
 				console.error('Failed to load anchors/events:', err);
-				mapAnchorsStore.reset();
-				mapEventsStore.reset();
+				refreshFailed = true;
+				if (switching) {
+					mapAnchorsStore.reset();
+					mapEventsStore.reset();
+				}
 			})
 			.finally(() => {
 				// Bounded settle for the overlay — true on success OR failure so
@@ -1241,7 +1311,7 @@
 			// Superseded by a Play-reset / edit while in flight: drop the (now-stale)
 			// result rather than caching pre-edit data / waking a commit.
 			if (gen !== cycleGeneration) return;
-			if (regionsData) {
+			if (regionsData && anchors.actOrder === events.actOrder && matchesTimeline(events.actOrder)) {
 				cycleDataCache.set(mapId, {
 					regions: regionsData.regions,
 					anchors,
@@ -2560,6 +2630,7 @@
 					{reducedMotion}
 					isInScope={$isInScope}
 					events={causeEvents}
+					onRefresh={refreshHistory}
 					onEventCommitted={revealAuthoredTime}
 					onDrawHere={pixiDrawingActive ? undefined : startPixiDraw}
 					onEditRegion={(id) => startEditRegion(id)}
@@ -2735,16 +2806,17 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if placementError}
+		{#if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">
-				{placementError}
-				<button type="button" onclick={() => (placementError = '')}>✕</button>
-			</div>
-		{/if}
-		{#if strokeError}
-			<div class="placement-error" role="alert">
-				Stroke failed: {strokeError}
-				<button type="button" onclick={() => (strokeError = '')}>✕</button>
+				{#if refreshFailed}The map could not be refreshed.{/if}
+				{historyError} {placementError}
+				{#if strokeError}Stroke failed: {strokeError}{/if}
+				{#if refreshFailed || [historyError, placementError, strokeError].some(message => message.includes('The acts changed since'))}
+					<button type="button" onclick={refreshHistory}>Try again</button>
+				{/if}
+				{#if !refreshFailed}
+					<button type="button" onclick={() => { historyError = placementError = strokeError = ''; }}>✕</button>
+				{/if}
 			</div>
 		{/if}
 		{#if hasCanvas && moveActive}

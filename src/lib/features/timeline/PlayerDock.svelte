@@ -10,9 +10,8 @@
 	import { entities } from '$lib/stores/entities.js';
 	import { playhead, isPlaying, secondsPerScene } from '$lib/features/timeline/playhead-store.js';
 	import { windowStore } from '$lib/os/windows-store.js';
+	import { timelineStructure } from './structure-store.js';
 	import {
-		getActs,
-		getScenesByActId,
 		getSceneBoundaries,
 		getSpotlightLabel,
 		stepForwardScene,
@@ -24,8 +23,8 @@
 
 	const SPEED_OPTIONS = [.5, 1, 2, 4, 8, 16];
 
-	const acts = $derived(getActs($entities));
-	const scenesByActId = $derived(getScenesByActId($entities));
+	const acts = $derived($timelineStructure.acts);
+	const scenesByActId = $derived($timelineStructure.scenesByActId);
 	const maxT = $derived(acts.length);
 	const spotlightLabel = $derived(getSpotlightLabel($playhead, acts, scenesByActId));
 	const sceneBoundaries = $derived(getSceneBoundaries(acts, scenesByActId));

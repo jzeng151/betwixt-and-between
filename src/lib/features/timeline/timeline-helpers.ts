@@ -161,7 +161,7 @@ export const CHARACTER_COLORS = [
 	'#60a5fa' // sky
 ] as const;
 
-/** Solid grey for Event-type rows. */
+/** Fallback for events without a chosen color. */
 export const EVENT_COLOR = '#94a3b8';
 
 /** Hex color regex used by the color picker UI. */
@@ -180,17 +180,12 @@ export type TimelineLabelMode =
 	| { mode: 'name-and-note' }
 	| { mode: 'custom'; field: string };
 
-/**
- * Color for an entity bar.
- *   - Event rows always render in EVENT_COLOR.
- *   - Characters with a custom `data.color` (validated hex) use that color.
- *   - Otherwise, characters cycle through CHARACTER_COLORS by row index.
- */
+/** Use the chosen color first, then grey for events or the row cycle for other entries. */
 export function colorFor(entity: EntityForHelpers, idx: number): string {
-	if (entity.type === 'Event') return EVENT_COLOR;
 	const d = entity.data ?? {};
 	const custom = typeof d.color === 'string' ? d.color : null;
 	if (custom && HEX_COLOR_RE.test(custom)) return custom;
+	if (entity.type === 'Event') return EVENT_COLOR;
 	return CHARACTER_COLORS[idx % CHARACTER_COLORS.length];
 }
 
