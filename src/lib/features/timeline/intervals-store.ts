@@ -85,12 +85,13 @@ function createIntervalStore() {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(patch)
 		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const body: Interval & { absorbed?: string[] } = await res.json();
-		const absorbed = new Set(body.absorbed ?? []);
-		const updated: Interval = { ...body };
-		// strip the helper field so the store entries match the Interval type
-		delete (updated as Interval & { absorbed?: string[] }).absorbed;
+		if (!res.ok) throw new Error(await errorMessage(res), { cause: res.status });
+		return applyUpdate(id, await res.json());
+	}
+
+	function applyUpdate(id: string, { absorbed: ids = [], ...updated }: Interval & { absorbed?: string[] }) {
+		list.protect(id);
+		const absorbed = new Set(ids);
 		for (const sibling of absorbed) list.remove(sibling);
 		update((all) =>
 			all
@@ -136,7 +137,7 @@ function createIntervalStore() {
 		list.removeEntity(id);
 	}
 
-	return { subscribe, load, createInterval, updateInterval, deleteInterval, splitIntervalAt, removeEntity };
+	return { subscribe, load, createInterval, updateInterval, applyUpdate, deleteInterval, splitIntervalAt, removeEntity };
 }
 
 export const intervals = createIntervalStore();

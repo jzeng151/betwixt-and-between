@@ -70,8 +70,9 @@ export function getSpotlightLabel(
 	const act = acts[actIdx];
 	const scenes = scenesByActId.get(act.id) ?? [];
 	if (scenes.length === 0) return act.name;
-	const f = playheadPos - actIdx;
-	const sceneIdx = Math.min(Math.floor(f * scenes.length), scenes.length - 1);
+	// Compare on the same axis as getSceneBoundaries: subtracting the act
+	// first can round an exact scene start down into the previous scene.
+	const sceneIdx = Math.max(0, scenes.findLastIndex((_, k) => actIdx + k / scenes.length <= playheadPos));
 	return `${act.name} · Scene ${sceneIdx + 1}: ${scenes[sceneIdx].name}`;
 }
 

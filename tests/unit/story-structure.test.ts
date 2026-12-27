@@ -139,6 +139,16 @@ describe('getSpotlightLabel', () => {
 		expect(getSpotlightLabel(0.5, acts, scenes)).toBe('Setup · Scene 2: Hook');
 	});
 
+	it('labels each third of the second act from its opening boundary', () => {
+		const thirds = new Map([['a2', ['A', 'B', 'C'].map((name) =>
+			mkEntity({ id: name, type: 'Scene', name, parentId: 'a2' })
+		)]]);
+		const [, , second, third] = getSceneBoundaries(acts, thirds);
+		expect(getSpotlightLabel(second - 1e-8, acts, thirds)).toBe('Confrontation · Scene 1: A');
+		expect(getSpotlightLabel(second, acts, thirds)).toBe('Confrontation · Scene 2: B');
+		expect(getSpotlightLabel(third, acts, thirds)).toBe('Confrontation · Scene 3: C');
+	});
+
 	it('returns just the act name when current act has no scenes', () => {
 		expect(getSpotlightLabel(1.2, acts, scenes)).toBe('Confrontation');
 	});
