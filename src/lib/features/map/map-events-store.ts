@@ -352,6 +352,7 @@ function createMapEventsStore() {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
+					redoOf: poppedRow.id,
 					tPosition: poppedRow.tPosition,
 					kind: poppedRow.kind,
 					payloadJsonb: poppedRow.payloadJsonb,
@@ -363,9 +364,12 @@ function createMapEventsStore() {
 			throw new Error('Check your connection and try again.', { cause: err });
 		}
 		if (!res.ok) {
-			const refused = res.status >= 400 && res.status < 500;
-			rollback(!refused);
-			throw new Error(refused ? await errorMessage(res) : 'Try again in a moment.');
+			rollback(![400, 404, 409, 422].includes(res.status));
+			if (res.status === 401) throw new Error('Sign in again, then try Redo.');
+			if (res.status === 408) throw new Error('The request timed out. Try again.');
+			if (res.status === 429) throw new Error('Too many requests. Wait a moment and try again.');
+			const reason = res.status >= 400 && res.status < 500 ? await errorMessage(res) : '';
+			throw new Error(reason || 'The server did not confirm the edit. Try again in a moment.');
 		}
 		// Redo re-POSTs the event, so it can invalidate synthetic anchors too
 		// (codex P2, PR #58) — evict them client-side just like create().

@@ -23,6 +23,7 @@ export const POST: RequestHandler = async (event) => {
 		kind: body.kind,
 		payloadJsonb: body.payloadJsonb,
 		sourceEventId: body.sourceEventId ?? null,
+		redoOf: body.redoOf,
 		// Slice 3 B5 — commandId groups chunked-stroke events under one undo
 		// command. Null/undefined for standalone events (legacy behavior).
 		commandId: body.commandId ?? null
