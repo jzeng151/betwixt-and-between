@@ -785,7 +785,7 @@
 						{#if !reparentCandidates.length}
 							Map history stays. You can still see the latest map without any acts.
 						{:else}
-							Map history stays {actIdx === 0 ? 'visible from the start of the story' : 'at the end of the previous act'}{deletingSceneCount ? ', even if you move the scenes' : ''}.
+							Map history stays {actIdx === 0 ? 'visible from the start of the story' : 'at the end of the previous act'}{deletingSceneCount ? ', even if you move the scenes' : ''}. A snapshot in a later act can cover it.
 						{/if}
 					</span>
 					{#if deletingSceneCount > 0 && reparentCandidates.length > 0}
