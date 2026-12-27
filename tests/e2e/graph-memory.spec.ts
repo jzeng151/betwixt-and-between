@@ -67,6 +67,31 @@ test('a failed read never shows a writable grid; retry restores the saved positi
 	expect(writes).toEqual([]);
 });
 
+test('a piled pair stays apart after the first move is refused and retried', async ({ page, request }) => {
+	const cards: { id: string; name: string }[] = await (await request.get('/api/entities')).json();
+	const [first, second] = cards.sort((a, b) => a.id.localeCompare(b.id));
+	for (const { id } of cards) expect((await request.put(url, { data: { entityId: id, x: 0, y: 0 } })).ok()).toBe(true);
+	const graph = await openStory(page);
+	const card = graph.getByRole('button', { name: `Open ${first.name} Character` });
+	const shifted = graph.locator('.node-shell').filter({ hasText: second.name });
+	await expect(shifted).toHaveCSS('top', '58px');
+	const stored = async () => (await request.get(url)).json();
+	expect((await stored()).every((r: { y: number }) => r.y === 0)).toBe(true);
+	await page.route(url, route => route.fulfill({ status: 400 }), { times: 1 });
+	await card.press('Shift+ArrowRight');
+	await expect(graph.getByRole('alert')).toContainText(/save/i);
+	const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
+	await card.press('Shift+ArrowRight');
+	expect((await saved).ok()).toBe(true);
+	expect(await stored()).toEqual(expect.arrayContaining([
+		expect.objectContaining({ entityId: first.id, x: 64, y: 0 }),
+		expect.objectContaining({ entityId: second.id, x: 0, y: 58 })
+	]));
+	await page.reload();
+	await expect(shifted).toHaveCSS('top', '58px');
+	await expect(graph.locator('.node-shell').filter({ hasText: first.name })).toHaveCSS('left', '64px');
+});
+
 test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
 	const [from, to] = await (await request.get('/api/entities')).json();
 	expect((await request.post('/api/relationships', { data: { fromId: from.id, toId: to.id, type: 'allied_with' } })).ok()).toBe(true);

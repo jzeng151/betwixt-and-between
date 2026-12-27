@@ -123,6 +123,17 @@ it.each([0, 1])('Apply reserves another window’s newer move (pinned: %s)', asy
 	expect(position('Cinder')).not.toEqual([0, 0]);
 });
 
+it('a former neighbour cannot displace a saved card after Apply', async () => {
+	rows.set('Delta', { entityId: 'Delta', x: 0, y: 0, pinned: 1 });
+	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned: 0 });
+	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+	await screen.findByRole('button', { name: /Open Brine/ });
+	expect(position('Brine')).toEqual([0, 0]);
+	await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight' });
+	await flushPositions();
+	expect(writes[0].map(row => row.entityId)).toEqual(['Cinder']);
+});
+
 it('closing before the debounce keeps the whole repaired layout', async () => {
 	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
 	const windowId = windowStore.openFocusedGraph(['Brine']);
