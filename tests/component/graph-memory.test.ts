@@ -547,9 +547,27 @@ it.each(['missing', 'correction', 'timeout'])('includes the position on pin and 
 	const before = reads.length;
 	await toggle(/Open Cinder/);
 	expect(writes.at(-1)?.[0]).toMatchObject({ x: expected[0], y: expected[1], pinned: 1 });
+	if (action === 'missing') expect(writes.at(-1)?.[0]).toHaveProperty('initial', true);
 	expect(reads.length - before).toBe(Number(action === 'correction'));
 	expect(screen.queryByRole('alert')).toBeNull();
 	await reopenCinder(view, expected);
+});
+
+it('does not let a stalled correction read run past the sign-out deadline', async () => {
+	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+	focused();
+	const card = await screen.findByRole('button', { name: /Open Brine/ });
+	const respond = fetch;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => !init?.method ? new Promise<Response>(() => {}) : respond(url, init));
+	vi.useFakeTimers();
+	try {
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		const leaving = flushPositions();
+		await vi.advanceTimersByTimeAsync(28_000);
+		expect.soft(rows.get('Brine')?.x).toBe(8);
+		await vi.advanceTimersByTimeAsync(2_000);
+		await leaving;
+	} finally { vi.useRealTimers(); }
 });
 
 it('keeps the last badge when the first of three rapid pin presses fails', async () => {

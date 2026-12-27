@@ -105,6 +105,15 @@ describe('/api/canvas-positions/window/[windowId] PUT', () => {
 		expect(await readJson(await put({ ...old, pinned: 1 }))).toMatchObject({ ...old, pinned: 1 });
 	});
 
+	it('uses the initial position only if another window did not already create the row', async () => {
+		const params = { windowId: 'focused' };
+		const put = (body: object) => route.PUT(mkEvent({ params, body: { entityId, ...body } }));
+		const initial = { x: 320, y: 200, pinned: 1, initial: true };
+		expect(await readJson(await put(initial))).toMatchObject({ x: 320, y: 200, pinned: 1 });
+		await put({ x: 90, y: 40, pinned: 0 });
+		expect(await readJson(await put(initial))).toMatchObject({ x: 90, y: 40, pinned: 1 });
+	});
+
 	it('refuses a pin on another story’s card, even for the same writer and layout key', async () => {
 		const params = { windowId: 'focused' };
 		const [other] = await currentDb.insert(stories).values({ userId, name: 'Elsewhere' }).returning();
