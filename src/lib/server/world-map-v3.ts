@@ -64,7 +64,7 @@ export function mapHistoryPage<T>(db: Db, storyId: string, read: (tx: Db) => Pro
 // Check after locking the map: an act edit may have committed while we waited.
 async function checkActOrder(tx: Db, storyId: string, order?: string) {
 	if (order !== undefined && order !== (await orderedActIds(tx, storyId)).join(',')) {
-		error(409, 'The acts changed since this map was loaded. Reload the page before editing again.');
+		error(409, 'The acts changed since this map was loaded. Use Try again to reload the timeline and map.');
 	}
 }
 

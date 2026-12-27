@@ -278,7 +278,7 @@
 		try {
 			// A brush command between POSTs is still busy. Unrelated saves don't block the map.
 			let brushIdle = false;
-			void mapEventsStore.enqueue(async () => { brushIdle = true; });
+			void mapEventsStore.pending.then(() => { brushIdle = true; });
 			await Promise.resolve();
 			if (destroyed || mapId !== snapshotMapId) return;
 			if (!brushIdle || dataLoading) {

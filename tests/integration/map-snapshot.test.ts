@@ -548,7 +548,7 @@ it('replays only edits captured in an inherited snapshot and rejects a stale red
 	async function cut(act: string) {
 		expect((await deleteAct(request(act))).status).toBe(204);
 		await mapAnchorsStore.load(id);
-		await mapEventsStore.load(id, { actsChanged: true });
+		await mapEventsStore.load(id);
 	}
 	await open(id);
 	await mapEventsStore.create(id, { ...stroke(0.25), sourceEventId: cause.id });

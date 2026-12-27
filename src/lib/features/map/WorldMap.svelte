@@ -2794,22 +2794,17 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if refreshFailed || [historyError, placementError, strokeError].some(message => message.includes('The acts changed since'))}
+		{#if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">
-				{refreshFailed ? 'The map could not be refreshed.' : 'Refresh the timeline and map.'}
-				<button type="button" onclick={refreshHistory}>Try again</button>
-			</div>
-		{/if}
-		{#if historyError || placementError}
-			<div class="placement-error" role="alert">
-				{historyError || placementError}
-				<button type="button" onclick={() => historyError ? (historyError = '') : (placementError = '')}>✕</button>
-			</div>
-		{/if}
-		{#if strokeError}
-			<div class="placement-error" role="alert">
-				Stroke failed: {strokeError}
-				<button type="button" onclick={() => (strokeError = '')}>✕</button>
+				{#if refreshFailed}The map could not be refreshed.{/if}
+				{historyError} {placementError}
+				{#if strokeError}Stroke failed: {strokeError}{/if}
+				{#if refreshFailed || [historyError, placementError, strokeError].some(message => message.includes('The acts changed since'))}
+					<button type="button" onclick={refreshHistory}>Try again</button>
+				{/if}
+				{#if !refreshFailed}
+					<button type="button" onclick={() => { historyError = placementError = strokeError = ''; }}>✕</button>
+				{/if}
 			</div>
 		{/if}
 		{#if hasCanvas && moveActive}

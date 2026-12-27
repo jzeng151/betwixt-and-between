@@ -21,7 +21,7 @@ const timeline = vi.hoisted(() => ({ change: (_ids: string[]) => {} }));
 vi.mock('$lib/stores/entities.js', async () => {
 	const { writable, get } = await import('svelte/store');
 	const entities = writable([
-		{ type: 'Act', id: 'act', name: 'Crossing' },
+		{ type: 'Act', id: 'act', name: 'Crossing', position: 0 },
 		{ type: 'Scene', parentId: 'act', name: 'Departure', position: 0 },
 		{ type: 'Scene', parentId: 'act', name: 'Landfall', position: 1 }
 	]);

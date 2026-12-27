@@ -85,11 +85,11 @@ function createMapEventsStore() {
 
 	let actOrder: string | undefined;
 	const prefetch = (id: string) => historyRows<MapEvent>(id, 'events');
-	async function load(mapId: string, { actsChanged = false } = {}): Promise<void> {
+	async function load(mapId: string): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
 		const rows = await prefetch(mapId);
-		if (lastLoadedMapId === mapId && token === loadToken) applyPrefetched(mapId, rows, actsChanged);
+		if (lastLoadedMapId === mapId && token === loadToken) applyPrefetched(mapId, rows);
 	}
 
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55
@@ -375,10 +375,10 @@ function createMapEventsStore() {
 		return created;
 	}
 
-	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>, actsChanged = false): void {
+	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>): void {
 		lastLoadedMapId = mapId;
 		++loadToken;
-		if (actsChanged || actOrder !== rows.actOrder || redoStackForMapId !== mapId) {
+		if (actOrder !== rows.actOrder || redoStackForMapId !== mapId) {
 			redoStackForMapId = mapId;
 			redoStore.set([]);
 		}

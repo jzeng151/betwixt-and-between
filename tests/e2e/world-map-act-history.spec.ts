@@ -4,7 +4,7 @@ import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
 
-async function openHistory(page: Page, request: APIRequestContext, twoWindows = false, times = [0.5, 1.25, 1.75], detail = false) {
+async function openHistory(page: Page, request: APIRequestContext, twoWindows = false, times = [0.5, 1.25, 1.75], detail = false, thirdAct = false) {
 	await clearAll(request);
 	async function post(path: string, data: unknown) {
 		const res = await request.post(path, { data });
@@ -13,6 +13,7 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	}
 	const first = await post('/api/entities', { type: 'Act', name: 'First', position: 0 });
 	await post('/api/entities', { type: 'Act', name: 'Second', position: 1 });
+	if (thirdAct) await post('/api/entities', { type: 'Act', name: 'Third', position: 2 });
 	const place = await post('/api/entities', { type: 'Location', name: 'Coast' });
 	const map = await post('/api/maps', { name: 'Estuary' });
 	const path = `/api/maps/${map.id}`;
@@ -42,7 +43,7 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows = 
 	await expect(maps.first().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
-	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 	await maps.first().getByRole('button', { name: 'Undo', exact: true }).click();
 	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
@@ -90,6 +91,40 @@ test('a failed history refresh preserves paint and Undo until Try again succeeds
 	expect(saved.tPosition).toBe(2);
 	expect(saved.stateJsonb.cells).toHaveLength(3);
 });
+
+for (const slow of ['DELETE reply', 'Redo POST']) {
+	test(`Timeline: a slow ${slow} cannot move Redo into the following act`, async ({ page, request }) => {
+		const { maps, timeline, path, first, redo, events } = await openHistory(page, request, false, [0.1, 1.25], false, true);
+		const paused = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/events`));
+		const slowDelete = slow === 'DELETE reply';
+		await page.route(slowDelete ? `**/api/entities/${first.id}*` : `**${path}/events`, async route => {
+			const result = slowDelete ? await route.fetch() : null;
+			paused.resolve();
+			await release.promise;
+			if (result) await route.fulfill({ response: result });
+			else await route.continue();
+		}, { times: 1 });
+		try {
+			if (!slowDelete) {
+				await redo.click();
+				await paused.promise;
+			}
+			await timeline.locator('.act-delete-btn').first().click({ force: true });
+			await timeline.locator('.delete-confirm .btn-danger').click();
+			if (slowDelete) {
+				await paused.promise;
+				await redo.click();
+				await response;
+			} else await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		} finally { release.resolve(); }
+		expect((await response).status()).toBe(409);
+		await expect(maps.getByRole('alert').filter({ hasText: /acts changed since/i })).toBeVisible();
+		await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+		expect(await events()).toMatchObject([{ tPosition: -0.9 }]);
+	});
+}
 
 test('a delete acknowledged mid-drag refuses one complete stroke, not a prefix', async ({ page, request }) => {
 	const { maps, timeline, first, path, redo, events } = await openHistory(page, request);
