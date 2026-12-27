@@ -322,6 +322,7 @@ export function entityForm(entities: EntityStore, id: string) {
 	const cancelling = new Set<symbol>();
 	const stored = (key: string) => (key ? row()?.data[key] : row()?.name) ?? '';
 	function save(retry = false, group?: string[]) {
+		if (!row()) return; // Deletion hides the row before it retires the drafts.
 		// A recovery read may already show the undo beneath newer typing.
 		for (const [key, { text, prior }] of replay) {
 			if (!field(key).owned) continue;
@@ -329,7 +330,7 @@ export function entityForm(entities: EntityStore, id: string) {
 			replay.delete(key);
 		}
 		const active = (group?.map(field) ?? [...fields.values()]).filter(f =>
-			f.draft && !cancelling.has(f.draft.edit) && (f.failed ? retry : f.owned && !f.conflict));
+			f.draft && !cancelling.has(f.draft.edit) && (f.failed ? retry || (group && f.owned) : f.owned && !f.conflict));
 		if (!active.some(f => f.changed || (retry && f.failed))) return;
 		// Collect the fields that pass their comparison into one PATCH. A
 		// second blur includes this window's still-unconfirmed fields, too.

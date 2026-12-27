@@ -109,10 +109,10 @@
 				{@const title = session?.row(note.id).field() ?? entityField(entities, note.id)}
 				{@const body = session?.row(note.id).field('body') ?? entityField(entities, note.id, 'body')}
 				<TitleRecovery {title} {readOnly} note={session && note.name} />
-				{#if body.conflict}
-					<p role="alert">{note.name}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Compare the saved text with your draft.'}</p>
-				{:else if body.failed}
-					<p role="alert">{note.name}: body was not saved. {readOnly ? 'Choose Edit to retry.' : isOpen ? 'Press Retry.' : 'Open the note to retry.'}</p>
+				{#if !isOpen && body.conflict}
+					<p role="alert">{note.name}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Open the note to compare.'}</p>
+				{:else if !isOpen && body.failed}
+					<p role="alert">{note.name}: body was not saved. {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
 				{/if}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary

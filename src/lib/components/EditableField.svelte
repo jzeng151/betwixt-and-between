@@ -381,7 +381,7 @@
 
 	{#if editor.conflict}
 		<div class="field-error">
-			<p role="alert">This {entity?.type === 'Note' ? 'note' : 'entry'} {editor.conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'}
+			<p role="alert">{entity?.type === 'Note' ? `${entity.name}: body` : 'This entry'} {editor.conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'}
 				{readOnly ? 'Choose Edit to compare the texts.' : 'Compare the saved text with your draft and choose which to keep.'}</p>
 			{#if !readOnly}
 				<label>Saved text<textarea readonly value={editor.conflict.saved}></textarea></label>
@@ -391,7 +391,7 @@
 		</div>
 	{:else if editor.failed}
 		<p class="field-error" role="alert">
-			Couldn't save this change.
+			{entity?.type === 'Note' ? `${entity.name}: body was not saved.` : "Couldn't save this change."}
 			{#if readOnly}
 				Choose Edit to retry.
 			{:else}
