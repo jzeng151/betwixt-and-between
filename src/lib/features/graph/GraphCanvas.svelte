@@ -205,7 +205,7 @@
 	});
 
 	// ── Interaction state ──────────────────────────────────────────────────────
-	let draggingNode = $state<{ id: string; offX: number; offY: number; restore: NodePosition; refit?: boolean } | null>(null);
+	let draggingNode = $state<{ id: string; offX: number; offY: number; restore: NodePosition; refit?: boolean; moved?: boolean } | null>(null);
 	let connecting = $state<{ fromId: string; screenX: number; screenY: number } | null>(null);
 	let panning = $state<{
 		startMX: number;
@@ -377,6 +377,7 @@
 			const nx = (e.clientX - rect.left - draggingNode.offX - panX) / zoom;
 			const ny = (e.clientY - rect.top - draggingNode.offY - panY) / zoom;
 			const id = draggingNode.id;
+			if (nx !== nodePos[id].x || ny !== nodePos[id].y) draggingNode.moved = true;
 			nodePos[id] = { ...nodePos[id], x: nx, y: ny };
 		} else if (panning) {
 			panX = panning.startPX + (e.clientX - panning.startMX);
@@ -389,9 +390,9 @@
 
 	function finishDrag(cancelled: boolean) {
 		if (!draggingNode) return;
-		const { id, restore, refit } = draggingNode;
+		const { id, restore, refit, moved } = draggingNode;
 		draggingNode = null;
-		if (cancelled) nodePos[id] = restore;
+		if (cancelled || !moved) nodePos[id] = restore;
 		else if (nodePos[id]) onNodePositionChange?.(id, nodePos[id]);
 		if (refit) fitView(nodePos);
 	}

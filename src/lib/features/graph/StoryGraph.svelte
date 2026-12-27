@@ -310,6 +310,11 @@
     initialPositions = restoreLayout(rows, repairs);
     for (const [id, p] of Object.entries(initialPositions)) stored.set(id, p);
     loadState = 'ready';
+    // The initial mount ran without cards. A fresh grid has no server seed to fit it.
+    if (!rows.length) {
+      await tick();
+      canvas?.refit();
+    }
   }
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
