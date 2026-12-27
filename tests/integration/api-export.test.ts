@@ -55,13 +55,13 @@ it.each(['rows', 'bytes'])('omits only oversized focused layouts and explains wh
 	const [card] = await db.insert(schema.entities).values({ storyId: user.id, type: 'Character', name: 'Brine' }).returning();
 	await db.execute(sql`insert into window_canvas_state (user_id, entity_id, window_id, x, y)
 		select ${user.id}::uuid, ${card.id}::uuid, 'graph-' || n, 0, 0 from generate_series(1, ${limit === 'rows' ? 10001 : 9000}::int) n`);
-	if (limit === 'bytes') await db.insert(schema.whiteboards).values({ storyId: user.id, name: 'x'.repeat(15 * 1024 * 1024) });
+	if (limit === 'bytes') await db.insert(schema.entities).values({ storyId: user.id, type: 'Note', name: 'Draft', data: { body: 'x'.repeat(15 * 1024 * 1024) } });
 	const result = await (await GET({ locals: { db, user } } as any)).json();
 	expect(result.tables.windowCanvasState).toBeUndefined();
 	expect(result.omitted.windowCanvasState).toMatch(/limit/i);
-	expect(result.tables.entities).toMatchObject([{ name: 'Brine' }]);
+	expect(result.tables.entities.map((row: { name: string }) => row.name)).toContain('Brine');
 	expect(Object.keys(result.tables)).toHaveLength(15);
-	if (limit === 'bytes') expect(result.tables.whiteboards[0].name).toHaveLength(15 * 1024 * 1024);
+	if (limit === 'bytes') expect(result.tables.entities.find((row: { name: string }) => row.name === 'Draft').data.body).toHaveLength(15 * 1024 * 1024);
 });
 
 it('rejects anonymous exports before querying the database', async () => {
