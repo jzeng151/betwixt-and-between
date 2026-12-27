@@ -515,7 +515,7 @@ async function validateAnchorStateOwnership(
 
 export type AnchorInput = {
 	tPosition: number;
-	stateJsonb: AnchorState;
+	stateJsonb?: AnchorState;
 };
 
 // (resolveAnchorPosition removed — PR 2 ships the right-click authoring UX
@@ -568,12 +568,7 @@ async function loadGridDims(db: Db, worldMapId: string): Promise<{ x: number; y:
 	return map;
 }
 
-export async function createMapAnchor(
-	db: Db,
-	storyId: string,
-	worldMapId: string,
-	input: AnchorInput
-): Promise<typeof mapAnchors.$inferSelect> {
+async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string, input: AnchorInput) {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
@@ -585,16 +580,10 @@ export async function createMapAnchor(
 		// collide with a parked row and abort the whole cascade.
 		error(400, 'tPosition must be a finite number >= 0');
 	}
+	if (input.stateJsonb === undefined) return null;
 	validateAnchorStateShape(input.stateJsonb);
 	await validateAnchorStateOwnership(db, storyId, worldMapId, input.stateJsonb);
 
-	// Slice 3 invariant: every map_anchors.state_jsonb has the cells key.
-	// Client-authored anchor snapshots (right-click "snapshot world state
-	// here") may omit cells — default to []. Keeps the PR A invariant test
-	// green for any authoring path.
-	// WM3 Slice A: sanitize client-authored strokes through the same gate the
-	// read path uses (drop malformed, default []), so a manual "snapshot world
-	// state here" persists clean strokes and the strokes key is always present.
 	const sanitizedStrokes: StoredStroke[] = [];
 	for (const stroke of input.stateJsonb.strokes ?? []) {
 		applyPaintStroke(sanitizedStrokes, stroke);
@@ -614,6 +603,17 @@ export async function createMapAnchor(
 	const grid = await loadGridDims(db, worldMapId);
 	assertCellsInBounds(normalizedState.cells, grid.x, grid.y, 'anchor state_jsonb');
 
+	return normalizedState;
+}
+
+export async function createMapAnchor(
+	db: Db,
+	storyId: string,
+	worldMapId: string,
+	input: AnchorInput
+): Promise<typeof mapAnchors.$inferSelect> {
+	const supplied = await validateSnapshotInput(db, storyId, worldMapId, input);
+
 	// codex P2: a synthetic anchor (server cache row) may already sit at this
 	// T after ~20 paints at the current playhead. It is NOT authored state,
 	// so drop synthetic anchors at/after this T BEFORE inserting — otherwise
@@ -631,6 +631,15 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
+		if (!supplied) {
+			// Geometry and links are current even when the prior snapshot only recorded owners.
+			const owners = new Map(normalizedState.regions?.map((r) => [r.region_id, r.faction_id]));
+			const regions = await readBaselineRegions(tx, worldMapId);
+			normalizedState.regions = regions.map(({ id, polygon, locationId }) => ({
+				region_id: id, polygon, locationId, faction_id: owners.get(id) ?? null
+			}));
+		}
 		// codex P2: re-validate anchor cell bounds UNDER the lock (concurrent grid-shrink
 		// PATCH holds the same world_maps FOR UPDATE lock and may commit after the
 		// pre-transaction loadGridDims).
@@ -1472,6 +1481,27 @@ async function maybeWriteAutoAnchor(
 		.limit(1);
 	if (authoredAtMaxT) return null;
 
+	const snapshot = await stateAt(tx, worldMapId, maxT);
+
+	// Replace the derived cache only after folding from its previous state.
+	// Earlier frames replay retained events from authored anchors. A fresh row
+	// timestamp keeps undo invalidation correct; authored snapshots are untouched.
+	const [created] = await tx.insert(mapAnchors).values({
+		worldMapId,
+		tPosition: maxT,
+		stateJsonb: snapshot,
+		isSynthetic: true
+	}).onConflictDoNothing({ target: [mapAnchors.worldMapId, mapAnchors.tPosition] })
+		.returning({ id: mapAnchors.id });
+	if (!created) return null;
+	const removed = await tx
+		.delete(mapAnchors)
+		.where(and(eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.isSynthetic, true), sql`${mapAnchors.id} != ${created.id}`))
+		.returning({ id: mapAnchors.id });
+	return removed.map((row: { id: string }) => row.id);
+}
+
+async function stateAt(tx: AnyTx, worldMapId: string, maxT: number): Promise<AnchorState> {
 	// Build the snapshot to EQUAL projectState(maxT): start from the anchor
 	// strictly BEFORE maxT and fold every live event in (baseT, maxT].
 	//
@@ -1559,30 +1589,13 @@ async function maybeWriteAutoAnchor(
 	}
 	foldEventsIntoState(regionsById, cells, strokes, foldEvents as ProjectionEvent[]);
 
-	const snapshot: AnchorState = {
+	return {
 		regions: Array.from(regionsById.values()),
 		artifacts: baseState.artifacts ?? [],
 		chains: baseState.chains ?? [],
 		cells: Array.from(cells.values()),
 		strokes
 	};
-
-	// Replace the derived cache only after folding from its previous state.
-	// Earlier frames replay retained events from authored anchors. A fresh row
-	// timestamp keeps undo invalidation correct; authored snapshots are untouched.
-	const [created] = await tx.insert(mapAnchors).values({
-		worldMapId,
-		tPosition: maxT,
-		stateJsonb: snapshot,
-		isSynthetic: true
-	}).onConflictDoNothing({ target: [mapAnchors.worldMapId, mapAnchors.tPosition] })
-		.returning({ id: mapAnchors.id });
-	if (!created) return null;
-	const removed = await tx
-		.delete(mapAnchors)
-		.where(and(eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.isSynthetic, true), sql`${mapAnchors.id} != ${created.id}`))
-		.returning({ id: mapAnchors.id });
-	return removed.map((row: { id: string }) => row.id);
 }
 
 /**

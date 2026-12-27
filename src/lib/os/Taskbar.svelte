@@ -197,8 +197,8 @@
               dismissNow();
             } else if (group.windows.length === 1) {
               const win = group.windows[0];
-              if (win.minimized || (window.matchMedia('(max-width: 600px)').matches && top?.id !== win.id)) windowStore.focus(win.id);
-              else windowStore.minimize(win.id);
+              if (top?.id === win.id) windowStore.minimize(win.id);
+              else windowStore.focus(win.id);
               dismissNow();
             } else {
               hoveredAppId = hoveredAppId === group.appId ? null : group.appId;

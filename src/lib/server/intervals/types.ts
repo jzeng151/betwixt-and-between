@@ -41,6 +41,9 @@ export type Db =
 			ExtractTablesWithRelations<typeof schema>
 	  >;
 
+/** Only deliberate timeline input errors carry a message safe for the writer. */
+export class TimelineInputError extends Error {}
+
 /** Float epsilon for position equality checks (IEEE 754 double; 1e-9 is safe). */
 export const POSITION_EPSILON = 1e-9;
 

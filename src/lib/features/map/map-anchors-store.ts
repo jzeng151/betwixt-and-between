@@ -17,7 +17,7 @@ export type MapAnchor = {
 
 export type AnchorInput = {
 	tPosition: number;
-	stateJsonb: AnchorState;
+	stateJsonb?: AnchorState;
 };
 
 function createMapAnchorsStore() {

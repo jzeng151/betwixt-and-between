@@ -2,7 +2,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, write
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { ensureE2EBuild } from '../../scripts/e2e-build.js';
+import { assertProductionBuild, ensureE2EBuild, inputs } from '../../scripts/e2e-build.js';
 
 vi.mock('node:fs', async (original) => {
 	const fs = await original<typeof import('node:fs')>();
@@ -67,10 +67,7 @@ it('does not reuse another checkout’s output', () => {
 
 it.each([
 	'src/routes/new/+page.svelte', 'static/maps/new.png', 'vite.config.ts', 'Vite.Config.js', 'svelte.config.js',
-	'.postcssrc', '.postcssrc.json', '.postcssrc.yaml', '.postcssrc.yml', '.PostCSSrc.JSON',
-	'PostCSS.config.CJS', ...['ts', 'cts', 'mts', 'js', 'cjs', 'mjs'].flatMap((ext) => [
-		`.postcssrc.${ext}`, `postcss.config.${ext}`
-	]),
+	'postcss.config.ts',
 	'tsconfig.json', 'wrangler.jsonc', 'package.json', 'package-lock.json',
 	'node_modules/.package-lock.json', 'node_modules/vite/package.json', 'scripts/e2e-build.ts'
 ])('tracks additions, same-size edits and removals outside git: %s', (path) => {
@@ -82,6 +79,26 @@ it.each([
 	expect(run()).toBe('built');
 	remove(path);
 	expect(run()).toBe('built');
+});
+
+it('tracks additions, same-size edits and removals of every PostCSS config spelling', () => {
+	const { root, env, write, remove } = fixture();
+	const fingerprint = () => inputs(root, env).content;
+	const initial = fingerprint();
+	for (const path of [
+		'.postcssrc', '.postcssrc.json', '.postcssrc.yaml', '.postcssrc.yml', '.PostCSSrc.JSON',
+		'PostCSS.config.CJS', ...['ts', 'cts', 'mts', 'js', 'cjs', 'mjs'].flatMap((ext) => [
+			`.postcssrc.${ext}`, `postcss.config.${ext}`
+		])
+	]) {
+		write(path);
+		const added = fingerprint();
+		expect(added, path).not.toBe(initial);
+		write(path, 'changed');
+		expect(fingerprint(), path).not.toBe(added);
+		remove(path);
+		expect(fingerprint(), path).toBe(initial);
+	}
 });
 
 it('hashes ordinary files and descends into credential-like directories in every build mode', () => {
@@ -202,4 +219,43 @@ it('rejects an input edited and restored while building', () => {
 		emit();
 		write('src/app.html');
 	})).toThrow(/changed/);
+});
+
+it('distinguishes a Pixi import after a regex from an asset method call', () => {
+	const { root, write } = fixture();
+	write('.svelte-kit/cloudflare/_worker.js');
+	write('.svelte-kit/cloudflare-tmp/manifest.js');
+	const check = () => assertProductionBuild(root);
+	write(hook, 'export const mdFence = /^```/m; export function load() { return import("pixi.js"); }');
+	expect.soft(check).toThrow(/Unexpected Pixi module/);
+	write(hook, 'assets.require("pixi.js")');
+	expect(check).not.toThrow();
+});
+
+it('keeps the test login and Pixi out of the Worker, not the browser assets', () => {
+	const { emit, root, write, remove } = fixture();
+	const worker = '.svelte-kit/cloudflare/_worker.js';
+	const lazy = `${output}/server/chunks/lazy.js`;
+	emit();
+	write(worker);
+	write('.svelte-kit/cloudflare-tmp/manifest.js', `new Set(['pixie.png', 'pixi.js', 'icons/pixi.svg'])`);
+	write(chunk, 'pixi.js');
+	const check = () => assertProductionBuild(root);
+	expect(check).toThrow(/x-test-user-id/);
+	write(hook, 'production');
+	expect(check).not.toThrow();
+	write(lazy, `const caption = "A pixie named Pixi";`);
+	expect(check).not.toThrow();
+	for (const source of [
+		'import "pixi.js"', 'import { Viewport } from "pixi-viewport"', 'export * from "@pixi/core"',
+		'import("pixi.js/app")', 'require("pixi.js")', '//#region node_modules/pixi.js/lib/app/index.mjs'
+	]) {
+		write(lazy, source);
+		expect(check, source).toThrow(/pixi/i);
+	}
+	write(lazy, 'production');
+	write(worker, 'x-test-user-id');
+	expect(check).toThrow(/x-test-user-id/);
+	remove(worker);
+	expect(check).toThrow();
 });
