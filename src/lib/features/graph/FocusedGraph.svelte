@@ -2,7 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { restoreLayout, shiftClearOfOccupied, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -319,16 +319,8 @@
     void loadPositions();
   });
 
-  async function readPositions() {
-    type WinRow = { entityId: string; x: number; y: number; pinned: number };
-    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${layoutKey}`).catch(() => null);
-    // Only a successful empty read permits a fresh layout.
-    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
-      (r.pinned !== 0 && r.pinned !== 1))) return null;
-    return rows;
-  }
-
   async function loadPositions() {
+    const retry = readFailed;
     readFailed = false;
     layoutKey = win?.layoutKey ?? windowId;
     if (layoutKey.length > 200) {
@@ -336,8 +328,9 @@
       layoutKey = 'fg-' + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
     }
     await positionsSaved(layoutKey);
-    const rows = await readPositions();
-    if (!rows) {
+    const rows = await readPositions(layoutKey);
+    // We can't distinguish a pinned neighbour from a former one before this read.
+    if (!rows || (rows.length && !await (retry ? relationships.load() : relationships.whenLoaded()).then(() => true, () => false))) {
       readFailed = true;
       return;
     }
@@ -386,10 +379,10 @@
     };
   });
 
-  async function saveCards(changes: SavedCard[], retry = 'layout') {
-    const layout = retry === 'layout';
+  async function saveCards(changes: SavedCard[], layout = false) {
     const byId = new Map(changes.map(row => [row.entityId, row]));
-    for (const [entityId, { x, y }] of repairs) {
+    const extras = layout || !repairs.size ? repairs : checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas);
+    for (const [entityId, { x, y }] of extras) {
       if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
     }
     if (!byId.size) return true;
@@ -401,7 +394,7 @@
       method: batch ? 'POST' : 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(batch ? rows : rows[0])
-    }, `${layoutKey}:${retry}`, layout);
+    }, `${layoutKey}:`, layout);
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
       confirmed.set(row.entityId, row);
@@ -419,7 +412,7 @@
     if (existing) clearTimeout(existing.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }], id));
+      return queuePositions(layoutKey, () => saveCards([{ entityId: id, x: p.x, y: p.y }]));
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
@@ -439,7 +432,7 @@
 
     void queuePositions(layoutKey, async () => {
       try {
-        const res = await saveCards([{ entityId: id, x: p.x, y: p.y, pinned: newPinned ? 1 : 0 }], id);
+        const res = await saveCards([{ entityId: id, x: p.x, y: p.y, pinned: newPinned ? 1 : 0 }]);
         if (!res) throw new Error('Pin change timed out');
       } catch (err) {
         // Roll back the local pin state so the UI matches the server.
@@ -476,7 +469,7 @@
     return queuePositions(layoutKey, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
-        const rows = await readPositions();
+        const rows = await readPositions(layoutKey);
         layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
         if (!rows) return;
         // A move already saved in another window wins over this stale view.
@@ -533,7 +526,7 @@
         });
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
-        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })));
+        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), true);
         if (!res) return;
         for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.
@@ -827,7 +820,7 @@
       {#snippet emptyState()}
         <div class="fg-empty">
           {#if readFailed}
-            <p role="alert">Couldn't load card positions.
+            <p role="alert">Couldn't load card positions or relationships.
               <button type="button" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
             </p>
           {:else if !winMapLoaded}

@@ -5,13 +5,14 @@
   // not the order the windows happen to flush when leaving.
   const pendingMoves = new Map<string, NodePosition>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushOwner: (() => void) | undefined;
 </script>
 
 <script lang="ts">
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -31,7 +32,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { restoreLayout, shiftClearOfOccupied, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -297,43 +298,37 @@
   let initialPositions = $state<Record<string, NodePosition>>({});
   let loadState = $state<'loading' | 'failed' | 'ready'>('loading');
   const repairs = new Map<string, NodePosition>();
-  const stored = new Map<string, NodePosition>();
+  const stored = new Map<string, { x: number; y: number }>();
 
   async function loadPositions() {
     loadState = 'loading';
     await positionsSaved('story');
-    const rows: SavedCard[] | null = await positionRequest('/api/canvas-positions').catch(() => null);
-    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y))) {
+    const rows = await readPositions();
+    if (!rows) {
       loadState = 'failed';
       return;
     }
     initialPositions = restoreLayout(rows, repairs);
-    for (const [id, p] of Object.entries(initialPositions)) stored.set(id, p);
+    for (const row of rows) stored.set(row.entityId, row);
     loadState = 'ready';
-    // The initial mount ran without cards. A fresh grid has no server seed to fit it.
-    if (!rows.length) {
-      await tick();
-      canvas?.refit();
-    }
   }
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
     if (repairs.size) {
       const ids = new Set($entities.map(e => e.id));
-      entries = [...new Map([...repairs, ...entries])].filter(([id]) => ids.has(id));
+      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, canvas);
+      entries = [...new Map([...extras, ...entries])].filter(([id]) => ids.has(id));
     }
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
       const batch = entries.slice(i, i + MAX_POSITION_BATCH);
       const rows = batch.map(([entityId, p]) => ({
         entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
-      // Equal-sized batches may describe different cards. Only a save of
-      // the same set can clear a previous failure in Account.
       const saved = await positionRequest('/api/canvas-positions', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
-      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`, !!atClick).catch(() => null);
+      }, 'canvas:', !!atClick).catch(() => null);
       if (saved) for (const [id, p] of batch) {
         stored.set(id, p);
         repairs.delete(id);
@@ -347,13 +342,15 @@
     }
   }
 
-  function flushMoves() {
+  function flushMoves(): void {
+    if (flushOwner && flushOwner !== flushMoves) return flushOwner();
+    flushOwner = undefined;
     clearTimeout(saveTimer);
     saveTimer = undefined;
     if (!pendingMoves.size) return;
     const moves = [...pendingMoves];
     pendingMoves.clear();
-    return queuePositions('story', () => savePositions(moves));
+    void queuePositions('story', () => savePositions(moves));
   }
 
   onMount(() => {
@@ -369,6 +366,8 @@
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
     if (repairs.has(id)) repairs.set(id, p);
+    if (flushOwner && flushOwner !== flushMoves) flushOwner();
+    flushOwner = flushMoves;
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
   }

@@ -1,4 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
+import type { SavedCard } from './layout-clearance.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { trackWrite } from '$lib/stores/pending-writes.js';
 import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
@@ -46,7 +47,14 @@ export function queuePositions(id: string, save: () => Promise<unknown>) {
 	});
 }
 
-export function positionRequest(url: string, init?: RequestInit, retryKey?: string, layout = false) {
+export async function readPositions(key?: string) {
+	const rows: SavedCard[] | null = await positionRequest('/api/canvas-positions' + (key ? `/window/${key}` : '')).catch(() => null);
+	if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
+		(key && r.pinned !== 0 && r.pinned !== 1))) return null;
+	return rows;
+}
+
+export function positionRequest(url: string, init?: RequestInit, graph?: string, layout = false) {
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
@@ -59,17 +67,15 @@ export function positionRequest(url: string, init?: RequestInit, retryKey?: stri
 	const bounded = Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 	// Report settled results to Account, not the wait. A timeout neither
 	// blocks leaving nor proves that an earlier failure was repaired.
-	if (!retryKey) return bounded;
+	if (!graph) return bounded;
+	// Track refusals by card so separate saves can settle a failed batch.
+	const cards: string[] = [JSON.parse(String(init?.body))].flat().map(row => graph + row.entityId);
 	return bounded.then(result => {
-		// A move stays unsaved until its own card is saved. A layout that timed
-		// out moved nothing on screen, so any later save settles its warning.
-		const graph = retryKey.slice(0, retryKey.lastIndexOf(':') + 1);
-		const cards: string[] = [JSON.parse(String(init?.body))].flat().map(row => graph + row.entityId);
 		if (result === null) {
 			for (const key of layout ? [`${graph}layout`] : cards) timedOut.add(key);
 			return null;
 		}
 		for (const key of [...cards, `${graph}layout`]) timedOut.delete(key);
-		return trackWrite(Promise.resolve(result), retryKey);
-	}, error => trackWrite(Promise.reject(error), retryKey));
+		return trackWrite(Promise.resolve(result), graph, undefined, cards);
+	}, error => trackWrite(Promise.reject(error), graph, undefined, cards));
 }

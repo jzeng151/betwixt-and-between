@@ -328,9 +328,15 @@
 			fitView(untrack(() => nodePos));
 		});
 		ro.observe(viewport);
-		// Fit once after the initial seed lands.
-		queueMicrotask(() => fitView(untrack(() => nodePos)));
 		return () => ro.disconnect();
+	});
+
+	// Positions can arrive before entries. Fit only the first populated view.
+	let needsFit = $state(true);
+	$effect(() => {
+		if (!needsFit || !nodes.length) return;
+		needsFit = false;
+		queueMicrotask(() => fitView(nodePos));
 	});
 
 	// ── Coord helpers ──────────────────────────────────────────────────────────
@@ -673,6 +679,7 @@
 	 * start over from the canvas's natural fallback.
 	 */
 	export function resetPositions() {
+		needsFit = true;
 		nodePos = {};
 		seededFromServer = false;
 	}

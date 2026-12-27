@@ -136,7 +136,11 @@ for (const graph of ['story', 'focused']) {
 		expect(canvas.style.transform).toContain('scale(0.2)');
 		await fireEvent.wheel(canvas, { deltaY: -1, clientX: 50, clientY: 50 });
 		const zoomed = canvas.style.transform;
+		const respondAgain = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entities'
+			? Response.json(['Brine', 'Cinder', 'Delta', 'Elk'].map(id => ({ id, name: id, type: 'Character', data: {} }))) : respondAgain(url, init));
 		await entities.load();
+		if (graph === 'story') await screen.findByRole('button', { name: /Open Elk/ });
 		expect(canvas.style.transform).toBe(zoomed);
 	});
 

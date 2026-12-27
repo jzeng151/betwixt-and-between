@@ -1,5 +1,20 @@
 import { NODE_H, NODE_W } from './defaults.js';
 import type { NodePosition } from './radial-layout.js';
+import type GraphCanvas from './GraphCanvas.svelte';
+
+// A repair is not an edit. Never let one undo a newer move in another window.
+export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
+	stored: ReadonlyMap<string, Point>, moved: ReadonlyMap<string, Point>, canvas?: GraphCanvas) {
+	if (!rows) return [] as [string, NodePosition][];
+	const current = new Map(rows.map(r => [r.entityId, r]));
+	for (const id of repairs.keys()) {
+		const row = current.get(id), prior = stored.get(id);
+		if (row && row.x === prior?.x && row.y === prior.y) continue;
+		repairs.delete(id);
+		if (row && !moved.has(id)) canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
+	}
+	return repairs;
+}
 
 export type SavedCard = { entityId: string; x: number; y: number; pinned?: number };
 

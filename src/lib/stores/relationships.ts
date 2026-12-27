@@ -22,12 +22,14 @@ function createRelationshipStore() {
 	const { subscribe, update } = list;
 	const deleting = new Set<string>();
 	const enqueue = rowWriteQueue();
+	let snapshot: Promise<void> | undefined;
 	function load(): Promise<void> {
-		return list.read(async () => {
+		snapshot = list.read(async () => {
 			const res = await storyFetch('/api/relationships');
 			if (!res.ok) throw new Error(`relationships.load failed: ${res.status} ${await res.text()}`);
 			return res.json();
 		});
+		return snapshot;
 	}
 
 	async function createRelationship(
@@ -101,7 +103,7 @@ function createRelationshipStore() {
 		list.removeEntity(id);
 	}
 
-	return { subscribe, load, createRelationship, updateRelationship, deleteRelationship, removeEntity };
+	return { subscribe, load, whenLoaded: () => snapshot ?? load(), createRelationship, updateRelationship, deleteRelationship, removeEntity };
 }
 
 export const relationships = createRelationshipStore();
