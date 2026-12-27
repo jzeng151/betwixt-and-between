@@ -377,6 +377,31 @@ it.each(['unpin', 'alias pin', 'Reset pin', 'failed read'])('uses the current sa
 	expect(!!screen.queryByLabelText('Pinned')).toBe(!unpin);
 });
 
+it('pinning during Apply cannot undo a newer position discovered by that Apply', async () => {
+	rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Brine/ });
+	rows.set('Brine', { entityId: 'Brine', x: 152, y: 0, pinned: 0 });
+	const respond = fetch;
+	const held = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.startsWith('/api/canvas-positions') && !init?.method) await held.promise;
+		return respond(url, init);
+	});
+	await fireEvent.click(button('Toggle layout settings'));
+	await fireEvent.click(button('Apply layout'));
+	try {
+		await fireEvent.keyDown(card, { key: 'ContextMenu' });
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Pin to canvas' }));
+	} finally { held.resolve(); }
+	await flushPositions();
+	expect(rows.get('Brine')).toMatchObject({ x: 152, pinned: 1 });
+	view.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	expect(position('Brine')).toEqual([152, 0]);
+});
+
 it('a pin retries a refused move from this window rather than restoring the old row', async () => {
 	rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
 	const view = focused();
