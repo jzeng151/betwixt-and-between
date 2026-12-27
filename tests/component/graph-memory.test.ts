@@ -109,6 +109,33 @@ it.each(['pin', 'unpin', 'Apply'])('preserves the pinned card first and commits 
 	}
 });
 
+it.each([0, 1])('Apply reserves another window’s newer move (pinned: %s)', async pinned => {
+	rows.set('Brine', { entityId: 'Brine', x: 300, y: 0, pinned: 0 });
+	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+	await screen.findByRole('button', { name: /Open Brine/ });
+	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned });
+	await fireEvent.click(button('Toggle layout settings'));
+	await fireEvent.click(button('Apply layout'));
+	await flushPositions();
+	expect(writes[0].map(row => row.entityId)).toEqual(['Cinder']);
+	expect(position('Brine')).toEqual([0, 0]);
+	expect(rows.get('Brine')).toMatchObject({ x: 0, y: 0, pinned });
+	expect(position('Cinder')).not.toEqual([0, 0]);
+});
+
+it('closing before the debounce keeps the whole repaired layout', async () => {
+	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+	const windowId = windowStore.openFocusedGraph(['Brine']);
+	const view = render(FocusedGraph, { windowId });
+	const brine = await screen.findByRole('button', { name: /Open Brine/ });
+	await fireEvent.keyDown(brine, { key: 'ArrowRight' });
+	windowStore.close(windowId);
+	view.unmount();
+	await flushPositions();
+	expect(rows.get('Cinder')).toMatchObject({ x: 0, y: 58 });
+	expect(rows.get('Brine')).toMatchObject({ x: 8, y: 0 });
+});
+
 it('leaves half-card offsets alone and writes nothing on close', async () => {
 	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0 });
 	rows.set('Cinder', { entityId: 'Cinder', x: 71, y: 0 });

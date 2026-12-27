@@ -319,8 +319,9 @@ function createWindowStore() {
 		viewMode: FocusedGraphMode = 'their_worlds'
 	): string {
 		const windowId = open('focused-graph', null);
-		const layoutKey = `fg-${[...new Set(focalSet)].sort().join(',')}`;
-		patchWindow(windowId, { focalSet: [...focalSet], viewMode, layoutKey });
+		const opening = [...new Set(focalSet)];
+		const layoutKey = `fg-${[...opening].sort().join(',')}`;
+		patchWindow(windowId, { focalSet: opening, viewMode, layoutKey });
 		return windowId;
 	}
 
