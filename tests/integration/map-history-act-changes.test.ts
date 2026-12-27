@@ -192,10 +192,10 @@ describe('Map history across act changes', () => {
 	it('allows redo at an undone prehistory date but not new negative dates', async () => {
 		const replay = { kind: 'paint_stroke' as const, tPosition: -1.25, payloadJsonb: fillStroke() };
 		await expect(createMapEvent(db, storyId, worldMapId, replay)).rejects.toMatchObject({ status: 400 });
-		await db.insert(mapEvents).values({ worldMapId, ...replay, undoneAt: new Date() });
-		await expect(createMapEvent(db, storyId, worldMapId, { ...replay, tPosition: -Infinity }))
+		const [undone] = await db.insert(mapEvents).values({ worldMapId, ...replay, undoneAt: new Date() }).returning();
+		await expect(createMapEvent(db, storyId, worldMapId, { ...replay, redoOf: undone.id, tPosition: -Infinity }))
 			.rejects.toMatchObject({ status: 400 });
-		await createMapEvent(db, storyId, worldMapId, replay);
+		await createMapEvent(db, storyId, worldMapId, { ...replay, redoOf: undone.id });
 		expect((await history()).frame(0).strokes).toHaveLength(1);
 	});
 
@@ -338,7 +338,7 @@ describe('Map history across act changes', () => {
 				const [event] = await undoLatestMapEvent(db, storyId, worldMapId);
 				await check(step, (event.payloadJsonb as { brushSize: number }).brushSize);
 				await createMapEvent(db, storyId, worldMapId, {
-					kind: 'paint_stroke', tPosition: event.tPosition, payloadJsonb: event.payloadJsonb
+					kind: 'paint_stroke', redoOf: event.id, tPosition: event.tPosition, payloadJsonb: event.payloadJsonb
 				});
 			}
 			await check(step);
@@ -440,7 +440,7 @@ describe('Map history across act changes', () => {
 		const [undone] = await undoLatestMapEvent(db, storyId, worldMapId);
 		expect((await history()).frame(t).strokes).toHaveLength(0);
 		await createMapEvent(db, storyId, worldMapId, {
-			kind: 'paint_stroke', tPosition: undone.tPosition, payloadJsonb: undone.payloadJsonb
+			kind: 'paint_stroke', redoOf: undone.id, tPosition: undone.tPosition, payloadJsonb: undone.payloadJsonb
 		});
 		expect((await history()).frame(1).strokes).toEqual(exposed);
 	});
@@ -469,7 +469,7 @@ describe('Map history across act changes', () => {
 		expect((await history()).frame(0).cells).toEqual([]);
 		for (const event of stroke.reverse()) {
 			await createMapEvent(db, storyId, worldMapId, {
-				kind: 'paint_cells', tPosition: event.tPosition, payloadJsonb: event.payloadJsonb
+				kind: 'paint_cells', redoOf: event.id, tPosition: event.tPosition, payloadJsonb: event.payloadJsonb
 			});
 		}
 		expect((await history()).frame(0).cells.map((c) => c.x).sort()).toEqual([1, 2]);

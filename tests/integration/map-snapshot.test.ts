@@ -6,7 +6,8 @@ import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-s
 import { mapEventsStore, type MapEvent } from '$lib/features/map/map-events-store.js';
 import { worldMapStore } from '$lib/features/map/store.js';
 import { projectState } from '$lib/features/map/projection.js';
-import { entities, mapAnchors, stories } from '$lib/server/db/schema.js';
+import { entities, mapAnchors, mapEvents, stories } from '$lib/server/db/schema.js';
+import { POST as createEntity } from '../../src/routes/api/entities/+server.js';
 import { POST as faction } from '../../src/routes/api/factions/+server.js';
 import { POST as createMap } from '../../src/routes/api/maps/+server.js';
 import { GET as geometry, PATCH as resize } from '../../src/routes/api/maps/[id]/+server.js';
@@ -395,6 +396,38 @@ it('returns 404 for another story’s map and leaves its rows untouched', async 
 	expect(await history(id)).toEqual(before);
 });
 
+it.each([false, true])('requires the exact undone id before story start (inherited snapshot: %s)', async (covered) => {
+	const act = await (await createEntity(mkEvent(ctx, { body: { type: 'Act', name: 'First', position: 0 } }))).json();
+	const id = await newMap(), other = await newMap();
+	await paint(request(other, stroke(0.5)));
+	await open(id);
+	const live = await mapEventsStore.create(id, stroke(0.5));
+	const original = await mapEventsStore.create(id, stroke(0.5));
+	if (covered) await mapAnchorsStore.create(id, { tPosition: 0.5 });
+	expect((await deleteAct(request(act.id))).status).toBe(204);
+	await open(id);
+	const edit = stroke(-0.5);
+	const [foreign] = await (await undo(request(other))).json();
+	expect(foreign).toMatchObject(edit);
+	expect(await mapEventsStore.undo(id)).toMatchObject({ ...edit, id: original.id });
+	const rows = () => ctx.db.select().from(mapEvents).orderBy(mapEvents.id);
+	const before = await rows(), screen = shown(0);
+	expect(screen.strokes).toHaveLength(covered ? 2 : 1);
+	// Both wrong IDs have identical content at exactly the right time.
+	for (const redoOf of [live.id, foreign.id]) {
+		await expect.soft(paint(request(id, { ...edit, redoOf }))).rejects.toMatchObject({ status: covered ? 409 : 400 });
+	}
+	await expect.soft(mapEventsStore.create(id, edit)).rejects.toThrow(covered ? /snapshot.*Timeline/i : /before the story starts/);
+	expect(await rows()).toEqual(before);
+	expect(get(mapEventsStore)).toMatchObject([{ ...edit, id: live.id }]);
+	expect(shown(0)).toEqual(screen);
+	await checkReload(id);
+	expect(await mapEventsStore.redo(id)).toMatchObject(edit);
+	expect(get(mapEventsStore)).toHaveLength(2);
+	expect(shown(0).strokes).toHaveLength(2);
+	await checkReload(id);
+});
+
 it('replays only edits captured in an inherited snapshot and rejects a stale redo after the next cut', async () => {
 	const { act0, act1 } = await seedActs(ctx.db, ctx.userId);
 	const [cause] = await ctx.db.insert(entities).values({ storyId: ctx.userId, type: 'Event', name: 'Rain' }).returning();
@@ -408,27 +441,27 @@ it('replays only edits captured in an inherited snapshot and rejects a stale red
 	await mapEventsStore.create(id, { ...stroke(0.25), sourceEventId: cause.id });
 	await mapEventsStore.create(id, { ...grid, tPosition: 0.5 });
 	await mapEventsStore.create(id, stroke(0.5, 0.1));
-	await mapEventsStore.undo(id);
+	const excluded = await mapEventsStore.undo(id);
 	await mapAnchorsStore.create(id, { tPosition: 0.5 });
 	await cut(act0);
 	expect(get(mapEventsStore.redoStack)).toEqual([]);
 	expect(get(mapAnchorsStore).at(-1)?.tPosition).toBe(-0.5);
-	await expect(paint(request(id, stroke(-0.5, 0.1)))).rejects.toMatchObject({ status: 409 });
+	await expect(paint(request(id, { ...stroke(-0.5, 0.1), redoOf: excluded?.id }))).rejects.toMatchObject({ status: 409 });
 	expect(await mapEventsStore.undo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
 	expect(await mapEventsStore.redo(id)).toMatchObject({ ...grid, tPosition: -0.5 });
 	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
 	await checkReload(id);
 
-	await mapEventsStore.undo(id);
+	const stale = await mapEventsStore.undo(id);
 	const earlier = await mapEventsStore.undo(id);
 	expect(earlier).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
 	// No snapshot at this date: the replay must still match the original cause.
-	await expect(paint(request(id, stroke(-0.75)))).rejects.toMatchObject({ status: 400 });
+	await expect(paint(request(id, { ...stroke(-0.75), redoOf: earlier?.id }))).rejects.toMatchObject({ status: 400 });
 	expect(await mapEventsStore.redo(id)).toMatchObject({ ...stroke(-0.75), sourceEventId: cause.id });
-	expect(get(mapEventsStore.redoStack)).toMatchObject([{ tPosition: -0.5 }]);
+	expect(get(mapEventsStore.redoStack)).toMatchObject([{ id: stale?.id, tPosition: -0.5 }]);
 	await cut(act1);
 	expect(await mapEventsStore.redo(id)).toBeNull();
-	await expect(paint(request(id, { ...grid, tPosition: -0.5 }))).rejects.toMatchObject({ status: 400 });
+	await expect(paint(request(id, { ...grid, tPosition: -0.5, redoOf: stale?.id }))).rejects.toMatchObject({ status: 400 });
 	expect(get(mapEventsStore)).toMatchObject([stroke(-1.75)]);
 	expect(shown(0)).toMatchObject({ cells: [grass], strokes: [fillStroke()] });
 	await checkReload(id);
