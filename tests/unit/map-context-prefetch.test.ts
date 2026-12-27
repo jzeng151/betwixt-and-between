@@ -96,7 +96,8 @@ describe('mapAnchorsStore prefetch / applyPrefetched', () => {
 });
 
 describe('mapEventsStore prefetch / applyPrefetched', () => {
-	it.each(['undo', 'redo'] as const)('grid changes invalidate a pending %s response without discarding freeform redo', async (operation) => {
+	it.each(['undo', 'redo', 'refused redo'] as const)('grid changes during %s: only retryable freeform edits survive', async (scenario) => {
+		const operation = scenario === 'undo' ? 'undo' : 'redo';
 		for (const kind of ['paint_cells', 'paint_stroke']) {
 			mapEventsStore.reset();
 			const row = { ...event('paint', 'A'), kind, payloadJsonb: {} };
@@ -109,10 +110,12 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 			await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledOnce());
 			mapEventsStore.clearGridRedo('A');
 			globalThis.fetch = vi.fn().mockResolvedValue(resp({ rows: [], next_cursor: null })) as typeof fetch;
-			delayed.resolve(operation === 'undo' ? resp([row]) : resp('grid changed', false, 409));
-			if (operation === 'redo') await expect(pending).rejects.toThrow('grid changed');
+			const refused = scenario === 'refused redo';
+			delayed.resolve(operation === 'undo' ? resp([row]) : refused
+				? resp('grid changed', false, 409) : resp('unavailable', false, 503));
+			if (operation === 'redo') await expect(pending).rejects.toThrow(refused ? /grid changed/ : /try again/i);
 			else await pending;
-			expect(get(mapEventsStore.redoStack)).toEqual(kind === 'paint_cells' ? [] : [row]);
+			expect(get(mapEventsStore.redoStack)).toEqual(kind === 'paint_cells' || refused ? [] : [row]);
 		}
 	});
 

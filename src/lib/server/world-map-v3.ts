@@ -24,6 +24,7 @@ import {
 	worldMapLayerPrefs
 } from './db/schema.js';
 import { assertSourceEventIdIsEvent } from './intervals/polymorphic-fk.js';
+import { assertMapId } from './world-maps.js';
 import type { Db } from './intervals.js';
 import {
 	ANCHOR_MAX_STROKES,
@@ -377,7 +378,7 @@ export async function countFactionDependents(
 // ── Map ownership gate ──────────────────────────────────────────────────────
 
 async function assertMapOwnership(db: Db, storyId: string, worldMapId: string): Promise<void> {
-	assertUuid(worldMapId, 'map id');
+	assertMapId(worldMapId);
 	const [row] = await db
 		.select({ id: worldMaps.id })
 		.from(worldMaps)
@@ -425,7 +426,7 @@ function validateAnchorStateShape(state: unknown): asserts state is AnchorState 
 		error(400, 'state_jsonb.chains must be an array if present');
 	}
 	// Slice 3 T2 — cells must be an array if present. Default of [] is
-	// applied by createMapAnchor/updateMapAnchor before INSERT (see below).
+	// applied by createMapAnchor before INSERT (see below).
 	// Per-cell shape/biome/bounds validation runs in those write paths via
 	// assertCellsInBounds (codex P2 — anchor POST/PATCH are client-write
 	// boundaries, not just internal snapshots of a validated event chain).
@@ -556,16 +557,20 @@ function assertCellsInBounds(cells: unknown, gridX: number, gridY: number, label
 	}
 }
 
-/**
- * Load a map's grid dimensions (caller must have asserted ownership).
- */
-async function loadGridDims(db: Db, worldMapId: string): Promise<{ x: number; y: number }> {
-	const [map] = await db
+// The event log keeps eraser marks even after a grid shrinks. A snapshot
+// doesn't need those off-grid marks; still reject off-grid paint and bad input.
+async function snapshotCells(tx: Db, worldMapId: string, cells: AnchorCell[]) {
+	const [grid] = await tx
 		.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY })
 		.from(worldMaps)
 		.where(eq(worldMaps.id, worldMapId));
-	if (!map) error(404, 'world_map not found');
-	return map;
+	if (!grid) error(404, 'world_map not found');
+	const kept = cells.filter((cell) => !(
+		cell?.biome === 'unset' && Number.isInteger(cell.x) && Number.isInteger(cell.y) &&
+		cell.x >= 0 && cell.y >= 0 && (cell.x >= grid.x || cell.y >= grid.y)
+	));
+	assertCellsInBounds(kept, grid.x, grid.y, 'anchor state_jsonb');
+	return kept;
 }
 
 async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string, input: AnchorInput) {
@@ -596,12 +601,6 @@ async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string
 		cells: input.stateJsonb.cells ?? [],
 		strokes: normalizedStrokes
 	};
-	// codex P2: anchor POST is a client-write boundary — validate cell
-	// shape/biome/bounds the same way paint_cells does, so a direct snapshot
-	// can't persist off-grid terrain that projection would draw and
-	// grid-shrink checks would treat as real.
-	const grid = await loadGridDims(db, worldMapId);
-	assertCellsInBounds(normalizedState.cells, grid.x, grid.y, 'anchor state_jsonb');
 
 	return normalizedState;
 }
@@ -640,12 +639,7 @@ export async function createMapAnchor(
 				region_id: id, polygon, locationId, faction_id: owners.get(id) ?? null
 			}));
 		}
-		// codex P2: re-validate anchor cell bounds UNDER the lock (concurrent grid-shrink
-		// PATCH holds the same world_maps FOR UPDATE lock and may commit after the
-		// pre-transaction loadGridDims).
-		const [lockedGrid] = await tx.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-		if (!lockedGrid) error(404, 'world_map not found');
-		assertCellsInBounds(normalizedState.cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+		normalizedState.cells = await snapshotCells(tx, worldMapId, normalizedState.cells ?? []);
 		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, input.tPosition);
 		try {
 			const [row] = await tx
@@ -653,6 +647,8 @@ export async function createMapAnchor(
 				.values({
 					worldMapId,
 					tPosition: input.tPosition,
+					// Like Undo, date this after the lock wait, not at transaction start.
+					createdAt: sql`statement_timestamp()`,
 					stateJsonb: normalizedState
 				})
 				.returning();
@@ -682,6 +678,21 @@ function isUniqueViolation(err: unknown): boolean {
 	return false;
 }
 
+// Read the current time only after taking the same lock as checkpoint writes.
+// Another editor may have moved this snapshot and baked a new checkpoint.
+async function lockSnapshotTime(tx: Db, worldMapId: string, anchorId: string) {
+	await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+	const [existing] = await tx
+		.select({ tPosition: mapAnchors.tPosition })
+		.from(mapAnchors)
+		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
+	if (!existing) error(404, 'Anchor not found');
+	if (!Number.isFinite(existing.tPosition)) {
+		error(422, 'The base map stores region shapes. Edit the regions instead.');
+	}
+	return existing.tPosition;
+}
+
 export async function updateMapAnchor(
 	db: Db,
 	storyId: string,
@@ -693,22 +704,6 @@ export async function updateMapAnchor(
 	assertUuid(anchorId, 'anchor id');
 	assertObjectBody(patch);
 
-	// Slice 2 D2 PR-C hardening (codex review): the baseline anchor at
-	// t_position = -Infinity is canonical for region geometry post-T6.
-	// User-facing PATCH/DELETE on the baseline can erase or poison every
-	// region on the map. Fan-out helpers (fanOutRegionAdd /
-	// fanOutRegionGeometryUpdate / fanOutRegionDelete in
-	// anchor-region-write-through.ts) are the only authorized writers to
-	// baseline state. Reject any direct edit here.
-	const [existing] = await db
-		.select({ tPosition: mapAnchors.tPosition })
-		.from(mapAnchors)
-		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
-	if (!existing) error(404, 'Anchor not found');
-	if (!Number.isFinite(existing.tPosition)) {
-		error(422, 'Cannot edit the baseline anchor — it tracks canonical region geometry');
-	}
-
 	const updates: Record<string, unknown> = {};
 	if ('tPosition' in patch) {
 		// t >= 0: same parking-range invariant as createMapAnchor.
@@ -717,64 +712,39 @@ export async function updateMapAnchor(
 		}
 		updates.tPosition = patch.tPosition;
 	}
+	let statePatch: AnchorState | undefined;
 	if ('stateJsonb' in patch) {
 		validateAnchorStateShape(patch.stateJsonb);
-		await validateAnchorStateOwnership(db, storyId, worldMapId, patch.stateJsonb as AnchorState);
-		// Slice 3 invariant: cells key must be present. PATCH callers can
-		// omit it; default to [] to match createMapAnchor's normalization.
-		// WM3 Slice A: strokes sanitized through applyPaintStroke (same gate as
-		// createMapAnchor / read path), defaulting to [].
-		const incoming = patch.stateJsonb as AnchorState;
-		const sanitizedStrokes: StoredStroke[] = [];
-		for (const stroke of incoming.strokes ?? []) {
-			applyPaintStroke(sanitizedStrokes, stroke);
-		}
-		const patchedStrokes = await normalizeStrokeLayerIds(db, storyId, worldMapId, sanitizedStrokes);
-		updates.stateJsonb = {
+		const incoming = patch.stateJsonb;
+		await validateAnchorStateOwnership(db, storyId, worldMapId, incoming);
+		statePatch = {
 			regions: incoming.regions,
 			artifacts: incoming.artifacts,
 			chains: incoming.chains,
-			cells: incoming.cells ?? [],
-			strokes: patchedStrokes
+			cells: incoming.cells
 		};
-		// codex P2: client-write boundary — validate cell shape/biome/bounds.
-		const grid = await loadGridDims(db, worldMapId);
-		assertCellsInBounds(
-			(updates.stateJsonb as AnchorState).cells,
-			grid.x,
-			grid.y,
-			'anchor state_jsonb'
-		);
+		if (incoming.strokes !== undefined) {
+			const strokes: StoredStroke[] = [];
+			for (const stroke of incoming.strokes) applyPaintStroke(strokes, stroke);
+			statePatch.strokes = await normalizeStrokeLayerIds(db, storyId, worldMapId, strokes);
+		}
 	}
 
-	if (Object.keys(updates).length === 0) {
+	if (!statePatch && Object.keys(updates).length === 0) {
 		error(400, 'No updatable fields supplied');
 	}
 
-	// codex P2: invalidate synthetic anchors at/after the earliest of the
-	// old/new t_position BEFORE the update — both to clear stale frozen bases
-	// and so PATCHing the t_position onto a synthetic-occupied slot replaces
-	// that cache row instead of colliding with it. A real authored anchor at
-	// the target T survives (synthetic-only delete) and still 409s below.
-	const affectedT = Math.min(
-		existing.tPosition,
-		(updates.tPosition as number | undefined) ?? existing.tPosition
-	);
-
-	// codex P2 (PR #58): invalidate + update under the same world_maps row lock
-	// paint writes take, so a concurrent paint can't re-materialize a synthetic
-	// anchor from the old base between the delete and the update and shadow the
-	// edited anchor.
 	let row: typeof mapAnchors.$inferSelect | undefined;
 	try {
 		row = await db.transaction(async (tx) => {
-			await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-			// codex P2: re-validate anchor cell bounds UNDER the lock when stateJsonb is
-			// patched (same race as createMapAnchor / paint_cells).
-			if ('stateJsonb' in patch) {
-				const [lockedGrid] = await tx.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-				if (!lockedGrid) error(404, 'world_map not found');
-				assertCellsInBounds((updates.stateJsonb as AnchorState).cells, lockedGrid.x, lockedGrid.y, 'anchor state_jsonb');
+			const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
+			const affectedT = Math.min(oldT, patch.tPosition ?? oldT);
+			if (statePatch?.cells !== undefined) {
+				statePatch.cells = await snapshotCells(tx, worldMapId, statePatch.cells);
+			}
+			if (statePatch) {
+				// Merge supplied arrays into the current row, not a pre-lock copy.
+				updates.stateJsonb = sql`${mapAnchors.stateJsonb} || ${JSON.stringify(statePatch)}::jsonb`;
 			}
 			await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, affectedT);
 			const [updatedRow] = await tx
@@ -806,24 +776,8 @@ export async function deleteMapAnchor(
 ): Promise<void> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertUuid(anchorId, 'anchor id');
-	// Slice 2 D2 PR-C hardening (codex review): see updateMapAnchor's
-	// matching guard. Deleting the baseline anchor (t_position = -Infinity)
-	// removes the canonical region geometry post-T6; reject explicitly
-	// instead of silently dropping every region on the map.
-	const [existing] = await db
-		.select({ tPosition: mapAnchors.tPosition })
-		.from(mapAnchors)
-		.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)));
-	if (!existing) error(404, 'Anchor not found');
-	if (!Number.isFinite(existing.tPosition)) {
-		error(422, 'Cannot delete the baseline anchor — it tracks canonical region geometry');
-	}
-	// codex P2 (PR #58): delete + invalidate under the same world_maps row lock
-	// paint writes take, so a concurrent paint can't slip a synthetic anchor in
-	// between the delete and the invalidation and survive it, shadowing the
-	// post-delete base.
 	await db.transaction(async (tx) => {
-		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
+		const oldT = await lockSnapshotTime(tx, worldMapId, anchorId);
 		const deleted = await tx
 			.delete(mapAnchors)
 			.where(and(eq(mapAnchors.id, anchorId), eq(mapAnchors.worldMapId, worldMapId)))
@@ -831,7 +785,7 @@ export async function deleteMapAnchor(
 		if (deleted.length === 0) error(404, 'Anchor not found');
 		// Removing an authored anchor changes the base for projections at/after
 		// its T — drop synthetic anchors that froze the old base there.
-		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, existing.tPosition);
+		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, oldT);
 	});
 }
 
@@ -842,6 +796,7 @@ export type EventInput = {
 	kind: EventKind;
 	payloadJsonb: unknown;
 	sourceEventId?: string | null;
+	redoOf?: string; // Request only: the original event returned by Undo.
 	// Slice 3 outside-voice B5 — chunked-stroke grouping. Client generates
 	// one UUIDv4 per brush stroke; every chunked paint_cells event in that
 	// stroke carries the same commandId. Undo treats rows sharing a
@@ -1199,6 +1154,22 @@ async function validateMoveEntityPayload(
 	}
 }
 
+// Undo refreshes grid dimensions even for legacy paints. Their current values
+// are checked under the map lock; compare everything else, including the cause.
+async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId: string) {
+	if (!input.redoOf) return false;
+	const stripGrid = input.kind === 'paint_cells' ? sql`- '{grid_type,grid_cells_x,grid_cells_y}'::text[]` : sql``;
+	const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
+		eq(mapEvents.id, input.redoOf),
+		eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
+		eq(mapEvents.kind, input.kind),
+		sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
+		sql`${mapEvents.undoneAt} > (SELECT created_at FROM map_anchors WHERE id = ${snapshotId})`,
+		sql`${mapEvents.payloadJsonb} ${stripGrid} = ${JSON.stringify(input.payloadJsonb)}::jsonb ${stripGrid}`
+	)).limit(1);
+	return !!original;
+}
+
 export async function createMapEvent(
 	db: Db,
 	storyId: string,
@@ -1207,6 +1178,7 @@ export async function createMapEvent(
 ): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean }> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
+	if (input.redoOf !== undefined) assertUuid(input.redoOf, 'Original edit ID');
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
 		// t >= 0 parity with createMapAnchor's A1 guard (the A1 audit added the
 		// bound to anchor writes but missed events — Codex). Load-bearing: a
@@ -1246,7 +1218,7 @@ export async function createMapEvent(
 		} catch (err) {
 			const msg = (err as Error).message ?? 'source_event_id is invalid';
 			if (/Entity not found|Polymorphic FK violation/.test(msg)) {
-				error(400, msg);
+				error(400, 'Choose an event from this story or remove the link.');
 			}
 			throw err;
 		}
@@ -1304,15 +1276,9 @@ export async function createMapEvent(
 			);
 		}
 
-		// #4 (Codex adversarial): a paint_stroke authored at EXACTLY an authored
-		// (non-synthetic) anchor's t_position is silently lost. projectState's
-		// same-T rule (CMT-5) excludes events at anchorT, and maybeWriteAutoAnchor
-		// won't overwrite an authored anchor, so the stroke row persists but never
-		// renders or bakes into any snapshot. Reject with a 409 so the user paints
-		// at a different position or updates the snapshot, instead of losing work.
-		// Scoped to paint_stroke (one event per stroke, no chunk amplification);
-		// synthetic anchors at this T are cache rows, invalidated just below.
-		if (input.kind === 'paint_stroke') {
+		// Snapshots hide changes folded at the same time. Movement is replayed
+		// separately, and automatic checkpoints are invalidated below.
+		if (input.kind !== 'move_entity') {
 			const [authoredAtT] = await tx
 				.select({ id: mapAnchors.id })
 				.from(mapAnchors)
@@ -1324,10 +1290,11 @@ export async function createMapEvent(
 					)
 				)
 				.limit(1);
-			if (authoredAtT) {
+			if (authoredAtT && !(await matchesUndo(tx, worldMapId, input, authoredAtT.id))) {
 				error(
 					409,
-					'An authored snapshot exists at this story-time; paint at a different position or update the snapshot'
+					`A snapshot already exists at ${input.tPosition === 0 ? 'the story start' : 'this time'}. ` +
+					'Choose a different moment on the Timeline and try again. If you have no acts, add an act first.'
 				);
 			}
 		}
@@ -1678,7 +1645,7 @@ export async function deleteMapEvent(
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 		const [updated] = await tx
 			.update(mapEvents)
-			.set({ undoneAt: new Date() })
+			.set({ undoneAt: sql`statement_timestamp()` })
 			.where(
 				and(
 					eq(mapEvents.id, eventId),
@@ -1775,7 +1742,7 @@ export async function undoLatestMapEvent(
 			// its siblings.
 			const [updated] = await tx
 				.update(mapEvents)
-				.set({ undoneAt: new Date() })
+				.set({ undoneAt: sql`statement_timestamp()` })
 				.where(
 					and(
 						eq(mapEvents.id, latest.id),
@@ -1792,7 +1759,7 @@ export async function undoLatestMapEvent(
 			} else {
 				const siblings = await tx
 					.update(mapEvents)
-					.set({ undoneAt: new Date() })
+					.set({ undoneAt: sql`statement_timestamp()` })
 					.where(
 						and(
 							eq(mapEvents.worldMapId, worldMapId),
@@ -1886,10 +1853,10 @@ export async function upsertWorldMapLayerPref(
 	// assertMapOwnership which 404s on non-owned maps.
 	await assertMapOwnership(db, storyId, worldMapId);
 	if (typeof layerKey !== 'string' || layerKey.length === 0 || layerKey.length > 64) {
-		error(400, 'layerKey must be a non-empty string ≤ 64 chars');
+		error(400, 'Choose a valid layer and try again.');
 	}
 	if (visible !== 0 && visible !== 1) {
-		error(400, 'visible must be 0 or 1 (CLAUDE.md integer convention)');
+		error(400, 'Choose whether to show or hide this layer.');
 	}
 	const [row] = await db
 		.insert(worldMapLayerPrefs)
