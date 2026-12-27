@@ -282,21 +282,27 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
+	const posts: string[] = [];
 	let fail = false;
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-	vi.stubGlobal('fetch', async (url: string) => {
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url === '/api/maps') return Response.json(Object.keys(maps).map(id => ({ id, name: id, locationId: null })));
 		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
 		if (!url.startsWith('/api/maps/')) return Response.json([]);
 		const [, , , map, part, command] = url.split('/');
 		const data = maps[map as MapId];
+		if (command === 'undo' && action === 'unconfirmed') {
+			posts.push(url + init?.body);
+			if (posts.length < 3) throw new TypeError('offline');
+		}
 		if (command === 'undo') return Response.json([data.events.at(-1)]);
 		if (part === 'events') {
 			reads.push(map);
+			if (action === 'unconfirmed' && posts.length === 3) return Response.json({ rows: data.events.slice(0, -1) });
 			if (fail) return new Response(null, { status: 503 });
 			if (action === 'during load' && map === 'map-b') await delayed.promise;
 			if (action === 'slow return' && map === 'map-a' && reads.length > 1) await delayed.promise;
@@ -310,6 +316,24 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 	const atlas = open('map-a', 'world-map');
 	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
 	try {
+		if (action === 'unconfirmed') {
+			const saving = mapEventsStore.undo('map-a');
+			await atlas.view.findByRole('button', { name: 'Try again' });
+			atlas.close();
+			await tick();
+			const other = open('map-b', windowStore.open('world-map'));
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			expect(other.view.queryByRole('button', { name: 'Try again' })).toBeNull();
+			other.close();
+			await tick();
+			const again = open('map-a', windowStore.open('world-map'));
+			await fireEvent.click(await again.view.findByRole('button', { name: 'Try again' }));
+			await saving;
+			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1)));
+			expect(posts).toEqual([posts[0], posts[0], posts[0]]);
+			expect(reads).toEqual(['map-a', 'map-b', 'map-a']);
+			return;
+		}
 		if (action === 'last window') {
 			atlas.close();
 			await tick();

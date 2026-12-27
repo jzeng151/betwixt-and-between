@@ -1,0 +1,9 @@
+# 0017 — Retry a map change by identity
+
+A lost reply and a lost request look the same. Even a fresh read can overtake a late request. Neither case is a reason to append the same paint twice or undo a different command.
+
+The browser assigns a row ID to each event (including each chunk, movement and Redo) and snapshot before posting. Under the map lock, a matching row on this map is a receipt, not another write. Match stored event fields, including the stroke’s command ID. A snapshot taken from the map names its date; do not project it again on retry. Compare supplied snapshot state after normalizing it. Never replace a checkpoint by reusing its ID. A conflicting ID reveals no row. Dated requests still have to pass the act-order check in ADR 0016.
+
+Undo names the newest visible event by creation time and ID, not story time. The server returns the whole command, even on retry, without changing an existing undo time or invalidating newer checkpoints twice. Only old tabs that omit the target pop the latest live command. An unseen event in another tab is not a substitute for a missing target.
+
+Queue writes by map. Retry a missing response once, then hold the picture and ask the writer. This Try again resends the same bytes; the separate refresh after an act change is still read-only. A refused or already undone stroke cannot pass a waiting Undo to the stroke before it. While paused, the failed write remains visible to the workspace leave guard (ADR 0007). Retry state belongs to the document, not an individual map window. Reloading starts from server history; it does not cancel requests already in transit.

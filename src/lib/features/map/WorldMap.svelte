@@ -87,6 +87,7 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
+	import { mapPending, mapRetries, Refusal } from '$lib/features/map/history-page.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
@@ -221,8 +222,11 @@
 			await mapEventsStore.undo(mapId);
 			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
-		} catch {
-			if (activeMapId === mapId) historyError = 'Undo failed. Try again.';
+		} catch (err) {
+			if (activeMapId !== mapId) return;
+			historyError = err instanceof Refusal && err.status === 404
+				? 'That edit was not found. Check the refreshed map before using Undo again.'
+				: err instanceof Refusal && err.status === 409 ? err.message : 'Undo failed. Check the map before trying again.';
 		}
 	}
 	async function handleRedo() {
@@ -417,6 +421,7 @@
 
 	// UI state
 	let activeMapId = $state<string | null>(null);
+	const retrySave = $derived(activeMapId ? $mapRetries.get(activeMapId) : undefined);
 	let showRegionForm = $state(false);
 	let pendingPolygon: number[][] | null = $state(null);
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
@@ -719,12 +724,12 @@
 		// Only switches and explicit retries may take the stores from another map.
 		const stale = () => cancelled || (!switching && !retry && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
 		const loadHistory = async (): Promise<void> => {
-			const pending = mapEventsStore.pending;
+			const pending = mapPending(id);
 			await pending;
 			if (stale()) return;
 			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
 			if (stale()) return;
-			if (pending !== mapEventsStore.pending) return loadHistory();
+			if (pending !== mapPending(id)) return loadHistory();
 			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
 			const changed = events.actOrder !== mapEventsStore.actOrder;
 			if (changed && !switching && get(mapEventsRedoStack).length) {
@@ -1594,7 +1599,7 @@
 	// A snapshot in that window would persist an empty regions[] for a
 	// map that actually has regions.
 	let dataLoading = $derived(
-		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
+		!!retrySave || !projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
 	);
 
 	// Bug 2 — the saved layer config AND the placements load on their own
@@ -1607,13 +1612,13 @@
 	// `placementsLoading` is declared with the placements loader below.
 	let mapLoading = $derived(
 		activeMapId != null &&
-			($layerPrefs.status === 'loading' ||
+			(!!retrySave || $layerPrefs.status === 'loading' ||
 				!anchorsEventsSettled ||
 				!regionsSettled ||
 				!factionsSettled ||
 				(activeMap?.locationId != null && placementsLoading))
 	);
-	let mapLoadingOverlayVisible = $derived(mapLoading && !($isPlaying && !viewPinned));
+	let mapLoadingOverlayVisible = $derived(mapLoading && !retrySave && !($isPlaying && !viewPinned));
 
 	// Codex P2 on PR #55 (commits 4ccb183 + da20221): regions and
 	// activeMapId update independently during a map switch. switchMap()
@@ -2806,7 +2811,11 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if refreshFailed || historyError || placementError || strokeError}
+		{#if retrySave}
+			<div class="placement-error" role="alert" style:z-index={201}>
+				Couldn't confirm that this was saved. <button type="button" onclick={() => retrySave?.()}>Try again</button>
+			</div>
+		{:else if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">
 				{#if refreshFailed}The map could not be refreshed.{/if}
 				{historyError} {placementError}

@@ -13,7 +13,8 @@
 // `spawn_artifact`, `despawn_artifact`. Adding a kind requires extending
 // EVENT_KINDS + validateEventPayload + projection.ts's fold.
 
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
+import type { PgInsertBuilder, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { error } from '@sveltejs/kit';
 import {
 	factions,
@@ -536,6 +537,7 @@ async function validateAnchorStateOwnership(
 // ── Anchor CRUD ─────────────────────────────────────────────────────────────
 
 export type AnchorInput = {
+	id?: string;
 	actOrder?: string;
 	tPosition: number;
 	stateJsonb?: AnchorState;
@@ -631,6 +633,7 @@ export async function createMapAnchor(
 	input: AnchorInput
 ): Promise<typeof mapAnchors.$inferSelect> {
 	const supplied = await validateSnapshotInput(db, storyId, worldMapId, input);
+	if (input.id !== undefined) assertUuid(input.id, 'Snapshot ID');
 
 	// codex P2: a synthetic anchor (server cache row) may already sit at this
 	// T after ~20 paints at the current playhead. It is NOT authored state,
@@ -650,6 +653,19 @@ export async function createMapAnchor(
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
+		// An implicit snapshot names the moment, not the result of projecting it again.
+		if (supplied) supplied.cells = await snapshotCells(tx, worldMapId, supplied.cells ?? []);
+		if (input.id) {
+			const [prior] = await tx.select({
+				row: mapAnchors, sameState: supplied ? eq(mapAnchors.stateJsonb, supplied) : sql`true`
+			}).from(mapAnchors).where(and(eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.id, input.id)));
+			if (prior) {
+				if (prior.row.isSynthetic || prior.row.tPosition !== input.tPosition || !prior.sameState) {
+					error(409, 'This change conflicts with an existing change.');
+				}
+				return prior.row;
+			}
+		}
 		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
 		if (!supplied) {
 			// Geometry and links are current even when the prior snapshot only recorded owners.
@@ -658,20 +674,23 @@ export async function createMapAnchor(
 			normalizedState.regions = regions.map(({ id, polygon, locationId }) => ({
 				region_id: id, polygon, locationId, faction_id: owners.get(id) ?? null
 			}));
+			normalizedState.cells = await snapshotCells(tx, worldMapId, normalizedState.cells ?? []);
 		}
-		normalizedState.cells = await snapshotCells(tx, worldMapId, normalizedState.cells ?? []);
 		await invalidateSyntheticAnchorsAtOrAfter(tx, worldMapId, input.tPosition);
 		try {
 			const [row] = await tx
 				.insert(mapAnchors)
 				.values({
+					id: input.id,
 					worldMapId,
 					tPosition: input.tPosition,
 					// Like Undo, date this after the lock wait, not at transaction start.
 					createdAt: sql`statement_timestamp()`,
 					stateJsonb: normalizedState
 				})
+				.onConflictDoNothing({ target: mapAnchors.id })
 				.returning();
+			if (!row) error(409, 'This change conflicts with an existing change.');
 			return row;
 		} catch (err) {
 			// Unique violation on (world_map_id, t_position) when an anchor
@@ -816,6 +835,7 @@ export async function deleteMapAnchor(
 // ── Event CRUD ──────────────────────────────────────────────────────────────
 
 export type EventInput = {
+	id?: string;
 	actOrder?: string;
 	tPosition: number;
 	kind: EventKind;
@@ -1197,14 +1217,22 @@ async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapsh
 	return !!original;
 }
 
+// JS Dates truncate the last three digits. The client needs PostgreSQL's
+// full (created_at, id) order to name the same Undo as an older tab.
+const eventFields = {
+	...getTableColumns(mapEvents),
+	createdMicros: sql<number>`extract(microseconds from ${mapEvents.createdAt})::integer % 1000`
+};
+
 export async function createMapEvent(
 	db: Db,
 	storyId: string,
 	worldMapId: string,
 	input: EventInput
-): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean }> {
+): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean; replayed?: boolean }> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
+	if (input.id !== undefined) assertUuid(input.id, 'Edit ID');
 	if (input.redoOf !== undefined) assertUuid(input.redoOf, 'Original edit ID');
 	if (!Number.isFinite(input.tPosition)) error(400, 'tPosition must be a finite number');
 	if (!EVENT_KINDS.includes(input.kind)) {
@@ -1266,6 +1294,20 @@ export async function createMapEvent(
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 
 		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
+		if (input.id) {
+			const [saved] = await tx.select(eventFields).from(mapEvents).where(and(
+				eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.id, input.id),
+				eq(mapEvents.tPosition, input.tPosition), eq(mapEvents.kind, input.kind),
+				eq(mapEvents.payloadJsonb, input.payloadJsonb),
+				sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
+				sql`${mapEvents.commandId} IS NOT DISTINCT FROM ${commandId}::uuid`
+			));
+			// The first reply's checkpoint changes were lost too. Reconcile anchors.
+			if (saved) return { ...saved, invalidatedAnchorIds: [], checkpointCreated: false, replayed: true };
+		}
+		if (commandId && (await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
+			eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.commandId, commandId), sql`${mapEvents.undoneAt} IS NOT NULL`
+		)).limit(1)).length) error(409, 'This stroke was already undone.');
 
 		// codex P2: re-validate paint_cells bounds UNDER the lock. The
 		// validateEventPayload() bounds check above ran before this transaction;
@@ -1317,9 +1359,10 @@ export async function createMapEvent(
 			);
 		}
 
-		const [row] = await tx
-			.insert(mapEvents)
+		const insert: PgInsertBuilder<typeof mapEvents, PgQueryResultHKT> = tx.insert(mapEvents);
+		const [row] = await insert
 			.values({
+				id: input.id,
 				worldMapId,
 				tPosition: input.tPosition,
 				kind: input.kind,
@@ -1327,7 +1370,9 @@ export async function createMapEvent(
 				sourceEventId: input.sourceEventId ?? null,
 				commandId
 			})
-			.returning();
+			.onConflictDoNothing({ target: mapEvents.id })
+			.returning(eventFields);
+		if (!row) error(409, 'This change conflicts with an existing change.');
 
 		// codex P2: a synthetic anchor at a LATER t_position froze a snapshot
 		// that didn't include this event. projectState picks that anchor and
@@ -1682,13 +1727,8 @@ export async function deleteMapEvent(
 }
 
 /**
- * Slice 2 D3 (T7) — undo the latest live event on a map.
- * Slice 3 B5 — group chunked-stroke events under one undo.
- *
- * Pops by commit order ((created_at DESC, id DESC)), NOT by t_position.
- * Command-stack semantics: "undo my most recent action" means the user's
- * latest edit, even when that edit landed at a t_position earlier than
- * later events.
+ * Undo the named command. For older clients only, pop the most recent
+ * live event by (created_at DESC, id DESC), not by story time.
  *
  * Slice 3 grouping (outside-voice B5): if the popped event has a non-NULL
  * command_id, soft-delete ALL events on this map sharing that command_id
@@ -1700,132 +1740,50 @@ export async function deleteMapEvent(
  * Soft-delete: sets undone_at = now(). The rows stay in place as audit
  * trail; projection + list endpoints filter on undone_at IS NULL. Redo
  * is a client-side concern — the popped events are held in the client's
- * in-memory stack and replayed via fresh POST /events. Grouped strokes
- * redo with a FRESH command_id (the original is consumed; new POSTs are
- * a new logical command).
+ * in-memory stack and replayed via fresh POST /events, one row per Redo.
  *
  * Cross-story: ownership of the map is asserted via assertMapOwnership;
  * attempts against another user's map surface as 404.
  *
- * Empty stack: 422 with "No events to undo".
+ * Unknown target: 404. Empty legacy stack: 422 with "No events to undo".
  */
 export async function undoLatestMapEvent(
 	db: Db,
 	storyId: string,
-	worldMapId: string
+	worldMapId: string,
+	eventId?: unknown
 ): Promise<(typeof mapEvents.$inferSelect)[]> {
 	await assertMapOwnership(db, storyId, worldMapId);
+	if (eventId !== undefined) assertUuid(eventId, 'Edit ID');
 
-	// /review adversarial #1 — wrap the 4-statement undo sequence in a
-	// transaction with SELECT FOR UPDATE on world_maps. Mirrors the
-	// auto-anchor pattern in createMapEvent. Two effects:
-	//  1. Crash mid-flight rolls back ALL statements (no partial state on
-	//     disk).
-	//  2. Concurrent paint_cells POSTs (which take the same FOR UPDATE
-	//     lock) serialize with this undo — eliminates the race where the
-	//     synthetic-anchor DELETE could remove an anchor a concurrent
-	//     paint POST just wrote.
+	// Paint and Undo share the map lock. Only an unnamed legacy request may
+	// select the newest live row. A retry must not even advance undone_at:
+	// that timestamp decides which snapshots allow Redo.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-
-		// Retry loop: two concurrent undo requests both SELECT the same
-		// latest event. One UPDATE wins (undoneAt=now); the other's
-		// UPDATE matches 0 rows because the WHERE undoneAt IS NULL guard
-		// filters out the just-undone row. Without retry, the second
-		// caller gets 422 even though older live events exist — a
-		// double-click leaves the stack only half-undone. The loop
-		// re-SELECTs the next latest until either an UPDATE succeeds or
-		// the SELECT finds nothing.
-		//
-		// Note: post-FOR-UPDATE, this loop should rarely retry because
-		// concurrent undos on the same map now serialize. The retry is
-		// belt + suspenders for any code path that somehow bypasses the
-		// lock (currently none).
-		for (let attempt = 0; attempt < 8; attempt++) {
-			const [latest] = await tx
-				.select()
-				.from(mapEvents)
-				.where(
-					and(
-						eq(mapEvents.worldMapId, worldMapId),
-						sql`${mapEvents.undoneAt} IS NULL`
-					)
-				)
-				.orderBy(desc(mapEvents.createdAt), desc(mapEvents.id))
-				.limit(1);
-			if (!latest) error(422, 'No events to undo');
-
-			// Race-tolerant single-event UPDATE first. If the latest event
-			// has a command_id, the follow-up grouped soft-delete picks up
-			// its siblings.
-			const [updated] = await tx
-				.update(mapEvents)
-				.set({ undoneAt: sql`statement_timestamp()` })
-				.where(
-					and(
-						eq(mapEvents.id, latest.id),
-						eq(mapEvents.worldMapId, worldMapId),
-						sql`${mapEvents.undoneAt} IS NULL`
-					)
-				)
-				.returning();
-			if (!updated) continue; // Lost the race; loop.
-
-			let all: (typeof mapEvents.$inferSelect)[];
-			if (updated.commandId === null) {
-				all = [updated];
-			} else {
-				const siblings = await tx
-					.update(mapEvents)
-					.set({ undoneAt: sql`statement_timestamp()` })
-					.where(
-						and(
-							eq(mapEvents.worldMapId, worldMapId),
-							eq(mapEvents.commandId, updated.commandId),
-							sql`${mapEvents.undoneAt} IS NULL`
-						)
-					)
-					.returning();
-				all = [updated, ...siblings];
-				all.sort((a, b) => {
-					const am =
-						a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt));
-					const bm =
-						b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt));
-					if (am !== bm) return bm - am;
-					return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
-				});
-			}
-
-			// Slice 3 outside-voice A9 — synthetic anchor invalidation.
-			// Inside the same transaction as the soft-delete so a concurrent
-			// paint_cells (which would also hold FOR UPDATE) cannot insert
-			// a synthetic anchor between our soft-delete and this DELETE.
-			const earliestUndone = all.reduce(
-				(acc, e) => {
-					const t =
-						e.createdAt instanceof Date ? e.createdAt.getTime() : Date.parse(String(e.createdAt));
-					return acc === null || t < acc.t ? { id: e.id, t } : acc;
-				},
-				null as { id: string; t: number } | null
-			);
-			if (earliestUndone) {
-				await invalidateSyntheticAnchorsFrom(tx, worldMapId, earliestUndone.id);
-			}
-			// Redo must use the geometry the cells had when undone, including
-			// legacy paints and live terrain resized since its original gesture.
-			if (all.some((row) => row.kind === 'paint_cells')) {
-				const [map] = await tx.select({ gridType: worldMaps.gridType, x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
-				for (const row of all) {
-					if (row.kind === 'paint_cells') row.payloadJsonb = { ...(row.payloadJsonb as PaintCellsPayload), grid_type: map.gridType, grid_cells_x: map.x, grid_cells_y: map.y };
-				}
-			}
-
-			return all;
+		const onMap = eq(mapEvents.worldMapId, worldMapId);
+		const live = sql`${mapEvents.undoneAt} IS NULL`;
+		const newest = [desc(mapEvents.createdAt), desc(mapEvents.id)];
+		const [target] = await tx.select().from(mapEvents)
+			.where(and(onMap, eventId ? eq(mapEvents.id, eventId) : live)).orderBy(...newest).limit(1);
+		if (!target) {
+			if (eventId) error(404, 'Edit not found.');
+			error(422, 'No events to undo');
 		}
-		// Pathological contention — surface 422 rather than a 500 so the
-		// client can retry the user action.
-		error(422, 'No events to undo');
+		const group = and(onMap, target.commandId ? eq(mapEvents.commandId, target.commandId) : eq(mapEvents.id, target.id));
+		if (!target.undoneAt) {
+			await tx.update(mapEvents).set({ undoneAt: sql`statement_timestamp()` }).where(and(group, live));
+		}
+		const all = await tx.select(eventFields).from(mapEvents).where(and(group, sql`${mapEvents.undoneAt} IS NOT NULL`)).orderBy(...newest);
+		if (!target.undoneAt) await invalidateSyntheticAnchorsFrom(tx, worldMapId, all[all.length - 1].id);
+		// Redo needs current geometry even for legacy paints and resized terrain.
+		if (all.some((row) => row.kind === 'paint_cells')) {
+			const [map] = await tx.select({ gridType: worldMaps.gridType, x: worldMaps.gridCellsX, y: worldMaps.gridCellsY }).from(worldMaps).where(eq(worldMaps.id, worldMapId));
+			for (const row of all) {
+				if (row.kind === 'paint_cells') row.payloadJsonb = { ...(row.payloadJsonb as PaintCellsPayload), grid_type: map.gridType, grid_cells_x: map.x, grid_cells_y: map.y };
+			}
+		}
+		return all;
 	});
 }
 
@@ -2138,7 +2096,7 @@ export async function listMapEvents(
 	// surfaces only live rows.
 	const liveClause = sql`${mapEvents.undoneAt} IS NULL`;
 	const rows = await db
-		.select()
+		.select(eventFields)
 		.from(mapEvents)
 		.where(
 			cursorClause

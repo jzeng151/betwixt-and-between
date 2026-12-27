@@ -59,6 +59,54 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows: b
 	return history;
 }
 
+for (const action of ['Undo', 'Redo', 'snapshot']) {
+	test(`${action} survives a lost map reply after commit`, async ({ page, request }) => {
+		const { maps, path, events, redo } = await openHistory(page, request);
+		const before = await events();
+		const endpoint = `${path}/${action === 'Undo' ? 'events/undo' : action === 'Redo' ? 'events' : 'anchors'}`;
+		const bodies: string[] = [];
+		const statuses: number[] = [];
+		await page.route(`**${endpoint}`, async route => {
+			if (route.request().method() !== 'POST') return route.continue();
+			bodies.push(route.request().postData()!);
+			const response = await route.fetch();
+			statuses.push(response.status());
+			if (bodies.length <= (action === 'Undo' ? 2 : 1)) return route.abort('failed');
+			await route.fulfill({ response });
+		});
+		const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+		if (action === 'snapshot') {
+			const saved = await snapshot(page, maps, path);
+			expect(saved.id).toBe(JSON.parse(bodies[0]).id);
+			await expect(maps.getByText(/Snapshot saved for/)).toBeVisible();
+			const { rows } = await (await request.get(`${path}/anchors`)).json();
+			expect(rows.filter((a: { tPosition: number }) => a.tPosition >= 0)).toHaveLength(1);
+		} else {
+			const received = page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === 'POST');
+			if (action === 'Undo') {
+				await undo.click();
+				const problem = maps.getByRole('alert').filter({ hasText: "Couldn't confirm that this was saved." });
+				await expect(problem).toBeVisible();
+				await expect(undo).toBeDisabled();
+				await expect(redo).toBeDisabled();
+				expect(await events()).toEqual(before.slice(0, 1));
+				await problem.getByRole('button', { name: 'Try again' }).click();
+				await expect(problem).toBeHidden();
+			} else await redo.click();
+			expect((await received).ok()).toBe(true);
+			if (action === 'Redo') {
+				await expect(redo).toBeDisabled();
+				expect(await events()).toHaveLength(3);
+				await undo.click();
+			} else await redo.click();
+			await expect.poll(events).toHaveLength(2);
+			expect((await events())[0]).toEqual(before[0]);
+		}
+		expect(statuses).toEqual(action === 'Undo' ? [200, 200, 200] : [201, 201]);
+		expect(new Set(bodies).size).toBe(1);
+	});
+}
+
 for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in Atlas']) {
 	test(`closing Second restores Atlas: ${action}`, async ({ page, request }) => {
 		const { maps, timeline, path, secondPath, events } = await openHistory(page, request, 'distinct', [0.1, 1.25]);

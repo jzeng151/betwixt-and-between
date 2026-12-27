@@ -4,6 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
+import { mapCommand } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -59,7 +60,7 @@ function createWorldMapStore() {
 		if (get(mapGeometrySaving).has(id)) throw new Error('Wait for the current map settings or image to finish saving.');
 		mapGeometrySaving.update((ids) => new Set([...ids, id]));
 		try {
-			return await mapEventsStore.enqueue(write);
+			return await mapCommand(id, write);
 		} finally {
 			mapGeometrySaving.update((ids) => {
 				const remaining = new Set(ids);
