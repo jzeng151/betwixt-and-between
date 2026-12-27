@@ -101,14 +101,15 @@ function createMapAnchorsStore() {
 		anchorId: string,
 		patch: Partial<AnchorInput>
 	): Promise<MapAnchor> {
+		const order = patch.actOrder ?? actOrder;
 		const res = await storyFetch(`/api/maps/${mapId}/anchors/${anchorId}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ actOrder, ...patch })
+			body: JSON.stringify({ ...patch, actOrder: order })
 		});
 		if (!res.ok) throw new Error(`Failed to update anchor: ${await errorMessage(res)}`);
 		const updated = (await res.json()) as MapAnchor;
-		if (lastLoadedMapId !== mapId) return updated;
+		if (lastLoadedMapId !== mapId || order !== actOrder) return updated;
 		store.update((rows) =>
 			rows
 				.map((r) => (r.id === anchorId ? updated : r))

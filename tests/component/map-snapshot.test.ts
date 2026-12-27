@@ -228,6 +228,8 @@ it.each(['second edit', 'switch', 'close'])('drops a late history read after %s 
 	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
 	const saving = trackWrite(pending.promise);
 	try {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(Date.now() + 60_000);
 		actOrder = 'first,act';
 		timeline.change(actOrder.split(','));
 		await vi.waitFor(() => expect(started).toHaveBeenCalled());
@@ -247,6 +249,7 @@ it.each(['second edit', 'switch', 'close'])('drops a late history read after %s 
 		expect(get(mapEventsStore)).toBe(current);
 		expect(mapEventsStore.actOrder).toBe(action === 'close' ? 'act' : actOrder);
 	} finally {
+		vi.useRealTimers();
 		pending.resolve();
 		delayed.resolve();
 		await saving;

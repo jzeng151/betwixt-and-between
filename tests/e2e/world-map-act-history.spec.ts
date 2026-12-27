@@ -129,7 +129,31 @@ test('a delete acknowledged mid-drag refuses one complete stroke, not a prefix',
 	expect(await events()).toMatchObject([{ tPosition: -0.5 }, { tPosition: 0.25 }]);
 });
 
-async function snapshot(page: Page, win: Locator, path: string) {
+test('a stale snapshot from a second tab can refresh the timeline without resending the write', async ({ page, request }) => {
+	const { maps, timeline, path, first, redo } = await openHistory(page, request);
+	const other = await page.context().newPage();
+	await other.addInitScript(userId => sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+		{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 10, width: 1100, height: 460, minimized: false, maximized: false, zIndex: 100 }
+	] })), E2E_USER_ID);
+	await other.goto('/app');
+	const otherTimeline = other.getByRole('dialog', { name: 'Timeline', exact: true });
+	await otherTimeline.locator('.act-delete-btn').first().click({ force: true });
+	await otherTimeline.locator('.delete-confirm .btn-danger').click();
+	await expect(otherTimeline.locator('.act-col-header')).toHaveCount(1);
+	await other.close();
+	await expect(timeline.locator('.act-col-header')).toHaveCount(2);
+	await snapshot(page, maps, path, 409);
+	const alert = maps.getByRole('alert').filter({ hasText: /acts changed since/i });
+	await expect(alert).toBeVisible();
+	await alert.getByRole('button', { name: 'Try again' }).click();
+	await expect(timeline.locator('.act-col-header')).toHaveCount(1);
+	await expect(timeline.locator('.act-col-header')).not.toContainText(first.name);
+	await expect(redo).toBeDisabled();
+	expect((await (await request.get(`${path}/anchors`)).json()).rows.filter((a: { tPosition: number }) => a.tPosition >= 0)).toEqual([]);
+	expect((await snapshot(page, maps, path)).tPosition).toBe(0.25);
+});
+
+async function snapshot(page: Page, win: Locator, path: string, expected = 201) {
 	await expect(win.locator('.map-loading-overlay')).toBeHidden();
 	const canvas = win.locator('.pixi-stage canvas');
 	await expect(canvas).toBeVisible();
@@ -138,7 +162,7 @@ async function snapshot(page: Page, win: Locator, path: string) {
 	const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(`${path}/anchors`));
 	await page.getByText('Snapshot world state here', { exact: true }).click();
 	const result = await saved;
-	expect(result.status(), await result.text()).toBe(201);
+	expect(result.status(), await result.text()).toBe(expected);
 	return result.json();
 }
 

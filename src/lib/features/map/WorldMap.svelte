@@ -25,7 +25,7 @@
 	} from '$lib/features/timeline/playhead-store.js';
 	import { jumpToCause } from '$lib/features/timeline/jump-to-cause.js';
 	import { get } from 'svelte/store';
-	import { flushPendingWrites } from '$lib/stores/pending-writes.js';
+
 	import { windowStore } from '$lib/os/windows-store.js';
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
 	import { resolveActiveVariant } from '$lib/features/map/variants.js';
@@ -636,15 +636,43 @@
 	const actOrder = $derived(acts.map((act) => act.id).join(','));
 	let previousActOrder: string | undefined;
 	let previousMapId: string | null = null;
+	let refreshFailed = $state(false);
+	let retryHistory = $state(0);
+	async function refreshHistory() {
+		const order = actOrder;
+		if (historyError.includes('The acts changed since')) historyError = '';
+		if (strokeError.includes('The acts changed since')) strokeError = '';
+		if (placementError.includes('The acts changed since')) placementError = '';
+		try {
+			await entities.refreshAfterMutation();
+			if (order === actOrder) retryHistory++;
+		} catch { refreshFailed = true; }
+	}
+
+	// A newer history can arrive before the Timeline's own read. Keep the
+	// server's tie order, but don't pair a new timeline with old labels.
+	function matchesTimeline(order?: string) {
+		if (order === undefined || order === actOrder) return true;
+		const byId = new Map(acts.map(a => [a.id, a]));
+		const ids = order ? order.split(',') : [];
+		return ids.length === acts.length && ids.every((id, i) => {
+			const act = byId.get(id);
+			return act && act.position === acts[i].position && act.createdAt === acts[i].createdAt;
+		});
+	}
 	$effect(() => {
+		void retryHistory;
 		const id = activeMapId;
 		const switching = previousMapId !== id;
 		const order = actOrder;
 		const actsChanged = previousActOrder !== undefined && previousActOrder !== order;
-		if (switching) historyError = '';
+		if (switching) {
+			historyError = '';
+			refreshFailed = false;
+		}
+		previousActOrder = order;
 		previousMapId = id;
 		if (actsChanged) {
-			idleAuthoredTimes = {};
 			cycleDataCache.clear();
 			cyclePrefetching.clear();
 			cycleFailed.clear();
@@ -652,7 +680,6 @@
 			cyclePreloadedMapId = null;
 		}
 		if (!id) {
-			previousActOrder = order;
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
 			layerPrefs.reset();
@@ -672,48 +699,42 @@
 			return;
 		}
 		let cancelled = false;
-		projectionCtxHealthy = false;
-		anchorsEventsSettled = false;
-		// Slice 3 E2 — layer prefs are independent of anchors/events; load
-		// in parallel. Failure is non-blocking (store returns defaults).
-		if (switching) void layerPrefs.load(id).catch((err) => {
+		if (switching) {
+			projectionCtxHealthy = false;
+			anchorsEventsSettled = false;
+			void layerPrefs.load(id).catch(err => console.error('Failed to load layer prefs:', err));
+		}
+		// Stage both halves without holding the command queue. If a write
+		// overlapped the read, fetch again rather than undoing its result.
+		const loadHistory = async (): Promise<void> => {
+			const pending = mapEventsStore.pending;
+			await pending;
 			if (cancelled) return;
-			console.error('Failed to load layer prefs:', err);
-		});
-		const loadHistory = async () => {
+			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
 			if (cancelled) return;
-			previousActOrder = order;
-			if (actsChanged && !switching && get(mapEventsRedoStack).length) {
+			if (pending !== mapEventsStore.pending) return loadHistory();
+			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
+			const changed = events.actOrder !== mapEventsStore.actOrder;
+			if (changed && !switching && get(mapEventsRedoStack).length) {
 				historyError = historyError
 					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
 					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';
 			}
-			await Promise.all([mapAnchorsStore.load(id), mapEventsStore.load(id, { actsChanged })]);
+			if (changed || actsChanged) idleAuthoredTimes = {};
+			mapAnchorsStore.applyPrefetched(id, anchors);
+			mapEventsStore.applyPrefetched(id, events);
+			projectionCtxHealthy = true;
+			refreshFailed = false;
 		};
-		// Entity detail removes acts optimistically. Wait for that write and any
-		// queued undo before reloading. A refusal restores the previous order.
-		const history = actsChanged
-			? flushPendingWrites().catch(() => {}).then(() => mapEventsStore.enqueue(loadHistory))
-			: loadHistory();
-		void history
-			.then(() => {
-				if (cancelled) return;
-				// Slice 2 D5: stores now page through completely via cursor
-				// pagination. The Slice 1b 500-row truncated guard is no
-				// longer needed; loadAll exhausts the stream before
-				// resolving. If a future regression ships truncated
-				// results, the projection will be wrong silently — guard
-				// against that at the server invariant level, not here.
-				projectionCtxHealthy = true;
-			})
+		void loadHistory()
 			.catch((err) => {
 				if (cancelled) return;
-				// Transient 500/network: clear stores AND leave healthy
-				// at false so dataLoading stays live, blocking writes
-				// until the next map switch (or page reload).
 				console.error('Failed to load anchors/events:', err);
-				mapAnchorsStore.reset();
-				mapEventsStore.reset();
+				refreshFailed = true;
+				if (switching) {
+					mapAnchorsStore.reset();
+					mapEventsStore.reset();
+				}
 			})
 			.finally(() => {
 				// Bounded settle for the overlay — true on success OR failure so
@@ -1278,7 +1299,7 @@
 			// Superseded by a Play-reset / edit while in flight: drop the (now-stale)
 			// result rather than caching pre-edit data / waking a commit.
 			if (gen !== cycleGeneration) return;
-			if (regionsData) {
+			if (regionsData && anchors.actOrder === events.actOrder && matchesTimeline(events.actOrder)) {
 				cycleDataCache.set(mapId, {
 					regions: regionsData.regions,
 					anchors,
@@ -2597,6 +2618,7 @@
 					{reducedMotion}
 					isInScope={$isInScope}
 					events={causeEvents}
+					onRefresh={refreshHistory}
 					onEventCommitted={revealAuthoredTime}
 					onDrawHere={pixiDrawingActive ? undefined : startPixiDraw}
 					onEditRegion={(id) => startEditRegion(id)}
@@ -2772,6 +2794,12 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
+		{#if refreshFailed || [historyError, placementError, strokeError].some(message => message.includes('The acts changed since'))}
+			<div class="placement-error" role="alert">
+				{refreshFailed ? 'The map could not be refreshed.' : 'Refresh the timeline and map.'}
+				<button type="button" onclick={refreshHistory}>Try again</button>
+			</div>
+		{/if}
 		{#if historyError || placementError}
 			<div class="placement-error" role="alert">
 				{historyError || placementError}

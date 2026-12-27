@@ -670,8 +670,12 @@ it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo
 	});
 	await expect(mapEventsStore.createCommand(id, chunks)).rejects.toThrow(/part of the stroke.*Undo/i);
 	expect(statuses).toEqual([201, 409]);
-	await open(id);
+	const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
+	expect(anchors.actOrder).toBe(events.actOrder);
+	mapAnchorsStore.applyPrefetched(id, anchors);
+	mapEventsStore.applyPrefetched(id, events);
 	expect(shown(0.25).cells).toHaveLength(256);
+	await checkReload(id, () => shown(0.25));
 	expect(shown(1.25).cells).toHaveLength(256);
 	expect((await history(id)).e).toMatchObject([{ commandId, tPosition: 0.25 }]);
 	await mapEventsStore.undo(id);

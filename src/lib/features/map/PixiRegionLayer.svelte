@@ -66,8 +66,10 @@
 		onDrillIntoLocation,
 		onOpenLocation,
 		onEventCommitted,
+		onRefresh,
 		authoringOpen = $bindable(false)
 	}: {
+		onRefresh?: () => void;
 		regions: MapRegion[];
 		renderedState: RenderedState | null;
 		mapId: string | null;
@@ -800,6 +802,9 @@
 {#if actionError}
 	<div class="action-error" role="alert">
 		{actionError}
+		{#if onRefresh && actionError.includes('The acts changed since')}
+			<button type="button" onclick={() => { actionError = null; onRefresh?.(); }}>Try again</button>
+		{/if}
 		<button type="button" onclick={() => (actionError = null)}>✕</button>
 	</div>
 {/if}
