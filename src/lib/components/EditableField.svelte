@@ -24,6 +24,8 @@
 -->
 
 <script lang="ts">
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry();
 	import { entityField } from '$lib/util/pending-commit.js';
 	import { editorEntities } from '$lib/features/character/character-draft.js';
 	const entities = editorEntities();
@@ -110,7 +112,7 @@
 	// the editor and run its save-on-removal cleanup.
 	const editorId = $derived(entityId);
 	const editorField = $derived(field);
-	const editor = $derived(entityField(entities, editorId, editorField));
+	const editor = $derived(session?.row(editorId).field(editorField) ?? entityField(entities, editorId, editorField));
 	const locked = $derived(readOnly);
 	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);

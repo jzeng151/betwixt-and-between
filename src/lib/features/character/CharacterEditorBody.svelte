@@ -1,8 +1,7 @@
 <script lang="ts">
-	import type { characterSession } from './character-session.js';
-	import { untrack } from 'svelte';
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry()!;
 	import { SvelteMap } from 'svelte/reactivity';
-	import { entityForm } from '$lib/util/pending-commit.js';
 	import { editorEntities, getCharacterDraft } from './character-draft.js';
 	const entities = editorEntities();
 	const draft = getCharacterDraft();
@@ -15,9 +14,8 @@
 	interface Props {
 		entityId: string;
 		readOnly?: boolean;
-		session: ReturnType<typeof characterSession>;
 	}
-	const { entityId, readOnly = false, session }: Props = $props();
+	const { entityId, readOnly = false }: Props = $props();
 	const motivationId = $props.id();
 
 	const entity = $derived($entities.find(e => e.id === entityId));
@@ -25,48 +23,15 @@
 	const keys = Object.keys(labels) as (keyof typeof labels)[];
 	const id = $derived(entityId);
 	const editing = $derived(!readOnly);
-	const form = $derived.by(() => {
-		// Register inherited drafts once per session, not on every store emission.
-		const currentId = id;
-		const open = editing;
-		return untrack(() => {
-			const editor = entityForm(entities, currentId);
-			if (open) for (const key of keys) editor.field(key);
-			return editor;
-		});
-	});
+	const form = $derived(session.row(id));
 	const failed = $derived(keys.some(key => form.field(key).failed));
 	let iconPickerOpen = $state(false);
 	let saveError = $state('');
-	let notice = $state<string | false>('');
-	let cancelling: Promise<void | string | false> | undefined;
-
 	$effect(() => {
 		if (!editing) return;
-		const current = form;
-		untrack(() => { for (const key of keys) current.field(key).mounted = true; });
-		notice = saveError = '';
+		for (const key of keys) form.field(key);
+		saveError = '';
 		iconPickerOpen = false;
-		cancelling = undefined;
-		session.finish = async function finish(cancel) {
-			if (cancel && !cancelling) cancelling = current.cancel().catch(() => false as const);
-			if (cancelling) {
-				const message = await cancelling;
-				if (session.finish !== finish) return false;
-				cancelling = undefined;
-				notice = message ?? '';
-			}
-			if (cancel) return notice !== false && !keys.some(key => current.field(key).owned);
-			current.done();
-			notice = '';
-			return true;
-		};
-		return () => {
-			session.finish = undefined;
-			const release = () => { for (const key of keys) current.field(key).mounted = false; };
-			if (cancelling) void cancelling.then(release);
-			else { current.save(); release(); }
-		};
 	});
 
 	function onTextKeydown(event: KeyboardEvent) {
@@ -83,8 +48,8 @@
 			cancelButton.addEventListener('blur', () => { if (current === form) void saveAll(); }, { once: true });
 			return;
 		}
-		if (cancelling) await cancelling;
-		if (current === form) await current.save();
+		if (session.current.cancelling) await session.current.cancelling;
+		if (current === form) await current.save(false, keys);
 	}
 
 	const data = $derived(entity?.data ?? {});
@@ -95,12 +60,13 @@
 		iconPickerOpen = false;
 		const keys = Object.keys(change);
 		const key = `entity:${id}:data:${'icon' in change ? 'icon' : keys[0]}`;
-		const attempt = { id };
+		const attempt = { id }, edit = session.current;
 		appearance.set(key, attempt);
 		const next = { ...data, ...change };
 		for (const k of keys) if (!next[k]) delete next[k];
 		try {
 			await entities.updateEntity(id, { data: next }, key, keys);
+			edit.keep('appearance');
 			if (appearance.get(key) === attempt) appearance.delete(key);
 		} catch {
 			if (appearance.get(key) === attempt) appearance.set(key, { ...attempt, retry: () => changeAppearance(change) });
@@ -132,9 +98,6 @@
 			/>
 		{/if}
 
-		{#if notice === false}
-			<p class="save-error" role="alert">Couldn't undo your changes. Press Cancel to try again, or Done to keep them.</p>
-		{:else if notice}<p role="status">{notice}</p>{/if}
 		{#each appearance.values() as attempt}
 			{#if attempt.id === id && attempt.retry}
 				<p class="save-error" role="alert">Couldn't save the appearance. <button type="button" onclick={attempt.retry}>Retry</button></p>
@@ -142,7 +105,7 @@
 		{/each}
 		{#if failed}
 			<p class="save-error" role="alert">Couldn't save these character details. Your edits are still here.
-				<button type="button" onclick={() => form.save(true)}>Retry</button>
+				<button type="button" onclick={() => form.save(true, keys)}>Retry</button>
 			</p>
 		{/if}
 		{#each keys as key}

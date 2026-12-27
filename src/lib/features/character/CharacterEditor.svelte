@@ -8,9 +8,8 @@
   import { roleColor, initials } from '$lib/character-roles.js';
   import { entities } from '$lib/stores/entities.js';
   import { windowStore } from '$lib/os/windows-store.js';
-  import { entityField } from '$lib/util/pending-commit.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
-  import { characterSession } from './character-session.js';
+  import { entrySession } from '$lib/util/entry-session.svelte.js';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
   // Characters now route to the unified 'entity-detail' window (Issue 19A,
@@ -130,7 +129,6 @@
 
   let mode = $state<'view' | 'edit'>('view');
   const titleId = $derived(entityId);
-  const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
   // Mode reset only fires when entityId actually changes (real
   // navigation), not on every parent re-render. Window.svelte's root
@@ -156,12 +154,13 @@
     }
   });
 
-  const session = characterSession(() => {
+  const session = entrySession(entities, () => entityId, () => mode === 'edit', () => {
     confirmingDelete = false;
     deleteError = '';
     mode = 'view';
   });
 
+  const title = $derived(titleId ? session.row(titleId).field() : undefined);
   let confirmingDelete = $state(false);
   let deleting = $state(false);
   let deleteError = $state('');
@@ -303,14 +302,14 @@
           type="button"
           class="mode-cancel"
           onmousedown={(event) => event.preventDefault()}
-          use:session.mount
-          onclick={session.cancel}
+          bind:this={session.button}
+          onclick={() => session.cancel()}
         >Cancel</button>
       {/if}
       <button
         type="button"
         class="mode-toggle"
-        onclick={() => mode === 'view' ? mode = 'edit' : session.done()}
+        onclick={e => { if (e.detail <= 1) mode === 'view' ? mode = 'edit' : session.done(); }}
       >{mode === 'view' ? 'Edit' : 'Done'}</button>
     </div>
 
@@ -333,7 +332,9 @@
       </p>
     {/if}
 
-    <CharacterEditorBody {session} {entityId} readOnly={mode === 'view'} />
+    {#if session.notice}<p role="alert">{session.notice}</p>{/if}
+    {#if session.kept}<p role="status">{session.kept}</p>{/if}
+    <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
 
     <div class="detail-footer">
       {#if confirmingDelete}

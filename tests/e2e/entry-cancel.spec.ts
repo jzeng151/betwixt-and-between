@@ -15,10 +15,13 @@ for (const action of ['Done editing', 'Cancel']) {
 			writeText: async () => sessionStorage.setItem('copied', 'yes')
 		} }));
 		await page.goto('/app');
-		await page.getByRole('region', { name: 'Cast' }).getByRole('button', { name: /Aster/ }).click();
-		const editor = page.getByRole('dialog', { name: 'Aster', exact: true });
+		await page.getByRole('button', { name: 'Wiki', exact: true }).click();
+		const editor = page.getByRole('dialog', { name: 'Wiki', exact: true });
+		if (action === 'Cancel') await editor.getByTitle('Maximize', { exact: true }).click();
+		await editor.getByRole('button', { name: 'Aster', exact: true }).click();
 		const edit = editor.getByRole('button', { name: 'Edit', exact: true });
 		await edit.click();
+		await editor.getByPlaceholder('Affiliation').fill('Guild');
 		await editor.getByRole('button', { name: action, exact: true }).dblclick({ delay: 80 });
 		await expect(edit).toBeVisible();
 		expect(await page.evaluate(() => sessionStorage.getItem('copied'))).toBeNull();
