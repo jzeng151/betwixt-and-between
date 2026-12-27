@@ -199,7 +199,7 @@ it('Escape in a second note field does not discard the first editor’s failed t
 it.each(['biography', 'attached note'])('asks before undoing %s with a lost reply while recovery is still reading', async kind => {
 	const { view, note } = await withNote();
 	const key = kind === 'biography' ? id : note;
-	const input = view.container.querySelector(kind === 'biography' ? '.entity-detail-body textarea' : '.note-body textarea')!;
+	const input = view.container.querySelector<HTMLElement>(kind === 'biography' ? '.entity-detail-body textarea' : '.note-body textarea')!;
 	const read = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
 	const real = fetch;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -222,6 +222,20 @@ it.each(['biography', 'attached note'])('asks before undoing %s with a lost repl
 	expect((await saved(key)).data.body).toBe(key === note ? 'Ink' : undefined);
 });
 
+it('an already open editor asks before discarding a released biography', async () => {
+	const next = open(), first = open();
+	offline();
+	await type(first.container.querySelector('.entity-detail-body textarea')!, 'Only copy');
+	await first.findByText('Retry');
+	first.unmount();
+	await fireEvent.click(next.getByText('Cancel'));
+	const question = next.getByRole('alertdialog');
+	await fireEvent.click(within(question).getByText('Keep editing'));
+	expect(next.getByDisplayValue('Only copy')).toBeVisible();
+	expect(next.getByText('Retry')).toBeVisible();
+	expect(requireSavedEntryDrafts).toThrow(/Cass/);
+});
+
 it('Cancel skips a note deleted in Notes even when its last saved body was empty', async () => {
 	const { view, note } = await withNote();
 	await type(view.getByPlaceholderText('Write the note…'), '');
@@ -236,17 +250,19 @@ it('Cancel skips a note deleted in Notes even when its last saved body was empty
 	await flushPendingWrites();
 });
 
-it.each(['Done', 'Cancel'])('%s leaves a deleted note’s failed text available to copy in Wiki', async action => {
+it.each(['Done', 'Cancel', 'Cancel before refresh'])('%s leaves a deleted note’s failed text available to copy in Wiki', async action => {
 	const { view, note } = await withNote();
 	offline();
 	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
 	await view.findByText('Retry');
 	await deleteNote(event(undefined, note));
-	await entities.applyNoteMutation({ deletedId: note });
-	await reload();
+	if (action !== 'Cancel before refresh') {
+		await entities.applyNoteMutation({ deletedId: note });
+		await reload();
+	}
 	await type(view.getByPlaceholderText('Affiliation'), 'Away');
-	await fireEvent.click(view.getByText(action));
-	await view.findByText('Edit');
+	if (action === 'Cancel before refresh') await undo(view);
+	else { await fireEvent.click(view.getByText(action)); await view.findByText('Edit'); }
 	expect((await saved()).data.affiliation).toBe(action === 'Done' ? 'Away' : 'Guild');
 	const recovery = render(Wiki, { windowId: 'wiki', entityId: id }).getByRole('region', { name: 'Unsaved Wiki drafts' });
 	expect(within(recovery).getByDisplayValue('Only copy')).toHaveAttribute('readonly');
