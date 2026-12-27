@@ -52,6 +52,57 @@ afterEach(async () => {
 });
 
 for (const graph of ['story', 'focused']) {
+	const open = () => graph === 'story' ? render(StoryGraph) : render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+
+	it(`${graph}: a second window cannot repair over the first window's move`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		open();
+		await screen.findByRole('button', { name: /Open Brine/ });
+		open();
+		await vi.waitFor(() => expect(screen.getAllByRole('button', { name: /Open Brine/ })).toHaveLength(2));
+		const [first, second] = screen.getAllByRole('button', { name: /Open Cinder/ });
+		const brine = screen.getAllByRole('button', { name: /Open Brine/ })[1];
+		vi.useFakeTimers();
+		try {
+			await fireEvent.keyDown(first, { key: 'ArrowRight', shiftKey: true });
+			await vi.advanceTimersByTimeAsync(500);
+			if (graph === 'focused') {
+				await fireEvent.keyDown(first, { key: 'ContextMenu' });
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Pin to canvas' }));
+			}
+			await flushPositions();
+			expect(rows.get('Cinder')).toMatchObject({ x: 32, y: 58 });
+			await fireEvent.keyDown(brine, { key: 'ArrowRight', shiftKey: true });
+			await vi.advanceTimersByTimeAsync(500);
+			await flushPositions();
+			expect(writes.at(-1)!.map(row => row.entityId)).toEqual(['Brine']);
+			expect(rows.get('Cinder')).toMatchObject({ x: 32, y: 58, pinned: Number(graph === 'focused') });
+			expect(second.parentElement!.style.left).toBe('32px');
+			const before = reads.length;
+			await fireEvent.keyDown(brine, { key: 'ArrowRight' });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(reads).toHaveLength(before);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it(`${graph}: a refused repair read saves just the writer's move and retries the repair later`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		open();
+		const card = await screen.findByRole('button', { name: /Open Brine/ });
+		const respond = fetch;
+		vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url.startsWith('/api/canvas-positions') && !init?.method
+			? Promise.resolve(new Response('Unavailable', { status: 503 })) : respond(url, init));
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(writes[0].map(row => row.entityId)).toEqual(['Brine']);
+		expect(rows.get('Cinder')!.y).toBe(0);
+		vi.stubGlobal('fetch', respond);
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(rows.get('Cinder')!.y).toBe(58);
+		expect(rows.get('Brine')!.x).toBe(16);
+	});
+
 	it(`${graph}: clicking an unmoved card does not save its fallback position`, async () => {
 		if (graph === 'story') render(StoryGraph);
 		else render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
@@ -135,15 +186,51 @@ it.each([0, 1])('Apply reserves another window’s newer move (pinned: %s)', asy
 	expect(position('Cinder')).not.toEqual([0, 0]);
 });
 
-it('a former neighbour cannot displace a saved card after Apply', async () => {
-	rows.set('Delta', { entityId: 'Delta', x: 0, y: 0, pinned: 1 });
+it.each(['relationships first', 'positions first', 'retry'])('a pinned neighbour wins a pile: %s', async order => {
+	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: 0, y: 0, pinned: 1 });
+	const respond = fetch;
+	if (order !== 'relationships first') {
+		vi.stubGlobal('fetch', () => Promise.resolve(Response.json([])));
+		await relationships.load();
+	}
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/relationships') {
+			await held;
+			if (order === 'retry') return new Response('Unavailable', { status: 503 });
+		}
+		return respond(url, init);
+	});
+	const pending = order !== 'relationships first' && relationships.load().catch(() => {});
+	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+	try { await vi.waitFor(() => expect(reads).toHaveLength(1)); } finally { release(); }
+	await pending;
+	vi.stubGlobal('fetch', respond);
+	if (order === 'retry') await fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	expect(position('Cinder')).toEqual([0, 0]);
+	expect(position('Brine')).toEqual([0, 58]);
+	await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+	await flushPositions();
+	expect(writes[0].map(row => row.entityId)).toEqual(['Brine']);
+	expect(rows.get('Cinder')).toMatchObject({ x: 0, y: 0, pinned: 1 });
+});
+
+it.each([0, -120])('a former neighbour at x=%s cannot displace a saved card after Apply', async x => {
+	rows.set('Delta', { entityId: 'Delta', x, y: 0, pinned: 1 });
 	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned: 0 });
 	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
 	await screen.findByRole('button', { name: /Open Brine/ });
 	expect(position('Brine')).toEqual([0, 0]);
-	await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight' });
+	await fireEvent.click(button('Toggle layout settings'));
+	await fireEvent.click(button('Apply layout'));
 	await flushPositions();
-	expect(writes[0].map(row => row.entityId)).toEqual(['Cinder']);
+	expect(writes[0].map(row => row.entityId).sort()).toEqual(['Brine', 'Cinder']);
+	expect(position('Brine')[1]).toBe(0);
+	expect(position('Cinder')[1]).toBe(0);
+	expect(rows.get('Delta')).toMatchObject({ x, y: 0, pinned: 1 });
 });
 
 it('closing before the debounce keeps the whole repaired layout', async () => {

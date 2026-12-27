@@ -77,7 +77,12 @@ test('a piled pair stays apart after the first move is refused and retried', asy
 	await expect(shifted).toHaveCSS('top', '58px');
 	const stored = async () => (await request.get(url)).json();
 	expect((await stored()).every((r: { y: number }) => r.y === 0)).toBe(true);
-	await page.route(url, route => route.fulfill({ status: 400 }), { times: 1 });
+	let refuse = true;
+	await page.route(url, route => {
+		if (!refuse || route.request().method() !== 'PUT') return route.continue();
+		refuse = false;
+		return route.fulfill({ status: 400 });
+	});
 	await card.press('Shift+ArrowRight');
 	await expect(graph.getByRole('alert')).toContainText(/save/i);
 	const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
@@ -91,6 +96,45 @@ test('a piled pair stays apart after the first move is refused and retried', asy
 	await expect(shifted).toHaveCSS('top', '58px');
 	await expect(graph.locator('.node-shell').filter({ hasText: first.name })).toHaveCSS('left', '64px');
 });
+
+for (const action of ['sign out', 'switch stories']) {
+	test(`saving the two cards separately clears a refused pile save before ${action}`, async ({ page, request }) => {
+		const cards: { id: string; name: string }[] = await (await request.get('/api/entities')).json();
+		const [first, second] = cards.sort((a, b) => a.id.localeCompare(b.id));
+		for (const { id } of cards) expect((await request.put(url, { data: { entityId: id, x: 0, y: 0 } })).ok()).toBe(true);
+		const graph = await openStory(page);
+		const move = async (name: string) => {
+			const saved = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'PUT');
+			await graph.getByRole('button', { name: `Open ${name} Character` }).press('Shift+ArrowRight');
+			return saved;
+		};
+		await expect(graph.locator('.node')).toHaveCount(2);
+		await page.route(url, route => route.request().method() === 'PUT' ? route.fulfill({ status: 400 }) : route.continue());
+		const refused = await move(first.name);
+		expect(refused.status()).toBe(400);
+		expect(refused.request().postDataJSON()).toHaveLength(2);
+		await page.unroute(url);
+		await expect(graph.getByRole('alert')).toContainText(/save/i);
+		for (const { name } of [second, first]) {
+			const saved = await move(name);
+			expect(saved.ok()).toBe(true);
+			expect(saved.request().postDataJSON()).toHaveLength(1);
+			if (name === second.name) await expect(graph.getByRole('alert')).toBeVisible();
+		}
+		await page.getByTitle('Settings', { exact: true }).click();
+		const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+		if (action === 'switch stories') {
+			const target = await (await request.post('/api/stories', { data: { name: `Repair ${Date.now()}` } })).json();
+			await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+			await settings.getByRole('button', { name: `Open ${target.name}` }).click();
+			await expect(page).toHaveURL(new RegExp(`story=${target.id}`));
+		} else {
+			await settings.getByRole('button', { name: 'Account', exact: true }).click();
+			await settings.getByRole('button', { name: 'Sign out', exact: true }).click();
+			await expect(page).toHaveURL(/\/auth\/login$/);
+		}
+	});
+}
 
 test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
 	const [from, to] = await (await request.get('/api/entities')).json();
