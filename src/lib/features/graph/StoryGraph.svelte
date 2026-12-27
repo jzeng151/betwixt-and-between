@@ -1,8 +1,8 @@
 <script module lang="ts">
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
-  // All Story Graph windows share one layout. Coalesce in move order,
-  // not the order the windows happen to flush when leaving.
+  // All Story Graph windows share one layout. Flush in move order, using
+  // the originating window's loaded positions to check any corrections.
   const pendingMoves = new Map<string, NodePosition>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let flushOwner: (() => void) | undefined;
@@ -329,9 +329,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rows)
       }, 'canvas:', !!atClick).catch(() => null);
-      if (saved) for (const [id, p] of batch) {
-        stored.set(id, p);
-        repairs.delete(id);
+      if (saved) for (const row of rows) {
+        stored.set(row.entityId, row);
+        repairs.delete(row.entityId);
       }
       if (saved && atClick) {
         // Only this batch was confirmed. A newer drag still owns its card.

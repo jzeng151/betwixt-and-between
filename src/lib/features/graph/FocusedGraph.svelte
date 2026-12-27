@@ -330,7 +330,8 @@
     await positionsSaved(layoutKey);
     const rows = await readPositions(layoutKey);
     // We can't distinguish a pinned neighbour from a former one before this read.
-    if (!rows || (rows.length && !await (retry ? relationships.load() : relationships.whenLoaded()).then(() => true, () => false))) {
+    const neighbors = retry ? relationships.load : relationships.whenLoaded;
+    if (!rows || (rows.length && !await neighbors().then(() => true, () => false))) {
       readFailed = true;
       return;
     }

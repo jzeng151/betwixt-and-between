@@ -8,7 +8,9 @@ export function aliasTrades(aliases: RenderAlias[], t: number | null, outOfScope
 	const trades = new Map<string, string>();
 	if (t === null || !aliases.length) return trades;
 	const visible = new Set(nodes.map(node => node.id));
-	for (const { primaryEntityId: a, aliasEntityId: b, revealedAtPosition } of aliases) {
+	// At most one partner can occupy a slot. Break ties independently of read order.
+	const ordered = [...aliases].sort((a, b) => a.primaryEntityId.localeCompare(b.primaryEntityId) || a.aliasEntityId.localeCompare(b.aliasEntityId));
+	for (const { primaryEntityId: a, aliasEntityId: b, revealedAtPosition } of ordered) {
 		if (outOfScope.has(b) || (revealedAtPosition !== null && t < revealedAtPosition)) continue;
 		if (!visible.has(a) || !visible.has(b) || trades.has(a) || trades.has(b)) continue;
 		trades.set(a, b);

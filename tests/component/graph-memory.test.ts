@@ -8,6 +8,7 @@ import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
 import { entityAliases } from '$lib/stores/entity-aliases.js';
+import { intervals } from '$lib/features/timeline/intervals-store.js';
 import { flushPositions } from '$lib/features/graph/position-queue.js';
 import { failedWrites } from '$lib/stores/pending-writes.js';
 
@@ -106,6 +107,25 @@ for (const graph of ['story', 'focused']) {
 		expect(rows.get('Brine')!.x).toBe(16);
 	});
 
+	it(`${graph}: a refused batch clears only after both separate retries`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		open();
+		await screen.findByRole('button', { name: /Open Brine/ });
+		const move = async (name: string) => {
+			await fireEvent.keyDown(button(new RegExp(`Open ${name}`)), { key: 'ArrowRight' });
+			await flushPositions();
+		};
+		fail = true;
+		await move('Brine');
+		expect(writes[0]).toHaveLength(2);
+		fail = false;
+		await move('Cinder');
+		expect(get(failedWrites)).toHaveLength(1);
+		await move('Brine');
+		expect(writes.map(batch => batch.length)).toEqual([2, 1, 1]);
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 	it(`${graph}: saving a refused separated card with the next move clears its failure`, async () => {
 		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
 		open();
@@ -178,6 +198,38 @@ for (const graph of ['story', 'focused']) {
 		await vi.waitFor(() => expect(pair()).toEqual(shown));
 		playhead.scrubTo(0);
 		await vi.waitFor(() => expect(pair()).toEqual([shown[1], shown[0]]));
+	});
+
+	it.each(['aliases', 'intervals'])(`${graph}: late %s project a repaired pair without changing saved slots`, async late => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		await Promise.all([entityAliases.load(), intervals.load()]);
+		const respond = fetch;
+		let release!: () => void;
+		const held = new Promise<void>(resolve => { release = resolve; });
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (url === (late === 'aliases' ? '/api/entity-aliases' : '/api/intervals')) await held;
+			if (url === '/api/entity-aliases') return Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]);
+			if (url === '/api/intervals') return Response.json([{ id: 'c', entityId: 'Cinder', startPosition: 0, endPosition: 1 }]);
+			return respond(url, init);
+		});
+		playhead.scrubTo(1);
+		const view = open();
+		try {
+			await screen.findByRole('button', { name: /Open Cinder/ });
+			expect(position('Cinder')).toEqual([0, late === 'aliases' ? 58 : 0]);
+		} finally { release(); }
+		await vi.waitFor(() => expect(position('Cinder')).toEqual([0, 58]));
+		playhead.scrubTo(0);
+		await vi.waitFor(() => expect(position('Cinder')).toEqual([0, 0]));
+		expect(writes).toEqual([]);
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+		view.unmount();
+		await flushPositions();
+		expect(rows.get('Brine')).toMatchObject({ x: 0, y: 0 });
+		expect(rows.get('Cinder')).toMatchObject({ x: 8, y: 58 });
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await vi.waitFor(() => expect(position('Brine')).toEqual([8, 58]));
 	});
 
 	it(`${graph}: clicking an unmoved card does not save its fallback position`, async () => {

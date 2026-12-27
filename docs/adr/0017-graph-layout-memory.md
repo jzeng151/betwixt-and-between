@@ -4,4 +4,6 @@ A writer can close a graph and return to the same arrangement on another device.
 
 Loading never writes. Separate saved cards less than half a card apart on both axes, giving pins priority. Include those corrections with the next explicit save, not on Reset or close alone. Only explicit pin changes update existing pin flags. The queue orders saves and subsequent reads within one tab; it does not serialize other tabs.
 
+Read again before saving automatic corrections. Drop corrections where the stored position changed; if the read fails, send the writer’s own move and keep corrections pending. Layout slots always hold untraded positions. Alias reveals project those slots onto the visible pair; the partner’s slot travels with a save under the same guard. Pin flags never trade places. A refused batch is settled as its individual cards are saved.
+
 Layouts for abandoned opening sets may accumulate. As an exception to ADR 0009, omit the entire `windowCanvasState` list and report this in `omitted.windowCanvasState` if it exceeds the row limit or would take the export over budget. Keep the limits on the remaining tables.
