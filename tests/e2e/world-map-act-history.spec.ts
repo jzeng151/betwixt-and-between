@@ -75,17 +75,28 @@ test('a failed history refresh preserves paint and Undo until Try again succeeds
 	await redo.click();
 	await expect.poll(events).toHaveLength(3);
 	await page.route(`**${path}/events`, route => route.fulfill({ status: 503 }), { times: 1 });
+	// The creation receipt arrives before the siblings' updated positions.
+	// Don't let that second notification recover the map before we can retry.
+	const siblings = Promise.withResolvers<void>();
+	await page.route('**/api/entities', async route => {
+		if (route.request().method() === 'GET') await siblings.promise;
+		await route.continue();
+	});
 	const first = timeline.locator('.act-col-header').first();
-	await first.hover();
-	await first.locator('.insert-btn').click();
-	await first.locator('.insert-input').fill('Prologue');
-	await first.locator('.insert-input').press('Enter');
-	await expect(first).toContainText('Prologue');
 	const retry = maps.getByRole('button', { name: 'Try again' });
-	await expect(retry).toBeVisible();
-	await expect(maps.locator('.map-loading-overlay')).toBeHidden();
-	await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
-	await retry.click();
+	try {
+		await first.hover();
+		await first.locator('.insert-btn').click();
+		await first.locator('.insert-input').fill('Prologue');
+		await first.locator('.insert-input').press('Enter');
+		await expect(retry).toBeVisible();
+		await expect(maps.locator('.map-loading-overlay')).toBeHidden();
+		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+		await retry.click();
+	} finally {
+		siblings.resolve();
+	}
+	await expect(first).toContainText('Prologue');
 	await expect(retry).toBeHidden();
 	const saved = await snapshot(page, maps, path);
 	expect(saved.tPosition).toBe(2);
