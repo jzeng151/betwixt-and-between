@@ -53,7 +53,7 @@ test('Keep editing is the safe keyboard choice before undoing saved prose', asyn
 	await expect(question).not.toBeVisible();
 	await expect(body).toHaveValue('Changed');
 	await cancel.click();
-	await question.getByText('Undo changes').click();
+	await question.getByRole('button', { name: 'Undo changes', exact: true }).click();
 	await expect(edit).toBeVisible();
 	expect(await stored()).toBe('Original [[River]]');
 });
