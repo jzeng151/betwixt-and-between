@@ -67,6 +67,29 @@ test('a failed read never shows a writable grid; retry restores the saved positi
 	expect(writes).toEqual([]);
 });
 
+test('saved cards fit when entries arrive last, and Reset fits the grid', async ({ page, request }) => {
+	const cards: { id: string }[] = await (await request.get('/api/entities')).json();
+	for (const [i, { id }] of cards.entries()) {
+		expect((await request.put(url, { data: { entityId: id, x: -450 + 240 * i, y: 0 } })).ok()).toBe(true);
+	}
+	const graph = await openStory(page);
+	const nodes = graph.locator('.node');
+	await expect(nodes).toHaveCount(2);
+	let release!: () => void;
+	const held = new Promise<void>(resolve => { release = resolve; });
+	await page.route('/api/entities', async route => { await held; await route.continue(); });
+	const saved = page.waitForResponse(r => r.url().endsWith(url));
+	try {
+		await page.reload();
+		await (await saved).finished();
+		await expect(graph.getByRole('button', { name: 'Reset view' })).toBeEnabled();
+	} finally { release(); }
+	await expect(nodes).toHaveCount(2);
+	for (const node of await nodes.all()) await expect(node).toBeInViewport({ ratio: 1 });
+	await graph.getByRole('button', { name: 'Reset view' }).click();
+	for (const node of await nodes.all()) await expect(node).toBeInViewport({ ratio: 1 });
+});
+
 test('a piled pair stays apart after the first move is refused and retried', async ({ page, request }) => {
 	const cards: { id: string; name: string }[] = await (await request.get('/api/entities')).json();
 	const [first, second] = cards.sort((a, b) => a.id.localeCompare(b.id));

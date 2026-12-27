@@ -6,6 +6,8 @@ import FocusedGraph from '$lib/features/graph/FocusedGraph.svelte';
 import { windowStore } from '$lib/os/windows-store.js';
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
+import { playhead } from '$lib/features/timeline/playhead-store.js';
+import { entityAliases } from '$lib/stores/entity-aliases.js';
 import { flushPositions } from '$lib/features/graph/position-queue.js';
 import { failedWrites } from '$lib/stores/pending-writes.js';
 
@@ -45,6 +47,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	cleanup();
+	playhead.dismiss();
 	for (const win of get(windowStore)) windowStore.close(win.id);
 	await flushPositions();
 	failedWrites.set([]);
@@ -101,6 +104,76 @@ for (const graph of ['story', 'focused']) {
 		await flushPositions();
 		expect(rows.get('Cinder')!.y).toBe(58);
 		expect(rows.get('Brine')!.x).toBe(16);
+	});
+
+	it(`${graph}: saving a refused separated card with the next move clears its failure`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		open();
+		const cinder = await screen.findByRole('button', { name: /Open Cinder/ });
+		fail = true;
+		await fireEvent.keyDown(cinder, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+		await flushPositions();
+		expect(rows.get('Cinder')).toMatchObject({ x: 8, y: 58 });
+		expect(get(failedWrites)).toEqual([]);
+	});
+
+	it(`${graph}: delayed entries fit once without refitting later arrivals`, async () => {
+		const respond = fetch;
+		vi.stubGlobal('fetch', () => Promise.resolve(Response.json([])));
+		await entities.load();
+		vi.stubGlobal('fetch', respond);
+		rows.set('Brine', { entityId: 'Brine', x: -450, y: 0, pinned: 0 });
+		rows.set('Cinder', { entityId: 'Cinder', x: -210, y: 0, pinned: 0 });
+		const view = open();
+		await vi.waitFor(() => expect(button('Reset view')).toBeEnabled());
+		await entities.load();
+		await screen.findByRole('button', { name: /Open Brine/ });
+		const canvas = view.container.querySelector<HTMLElement>('.canvas')!;
+		expect(canvas.style.transform).toContain('scale(0.2)');
+		await fireEvent.wheel(canvas, { deltaY: -1, clientX: 50, clientY: 50 });
+		const zoomed = canvas.style.transform;
+		await entities.load();
+		expect(canvas.style.transform).toBe(zoomed);
+	});
+
+	it.each(['Cinder', 'Brine', 'Apply', ...(graph === 'focused' ? ['pin'] : [])])(`${graph}: %s while revealed saves both untraded places`, async action => {
+		rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+		rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: 0 });
+		const respond = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (url === '/api/entity-aliases') return Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 1 }]);
+			if (url === '/api/intervals') return Response.json([{ entityId: 'Brine', startPosition: 0, endPosition: 1 }]);
+			return respond(url, init);
+		});
+		const pair = () => [position('Brine'), position('Cinder')];
+		playhead.scrubTo(0);
+		const view = open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await entityAliases.load();
+		playhead.scrubTo(1);
+		await vi.waitFor(() => expect(pair()).toEqual([[-120, 0], [120, 0]]));
+		if (action === 'Apply') {
+			await fireEvent.click(button('Toggle layout settings'));
+			await fireEvent.click(button('Apply layout'));
+		} else if (action === 'pin') {
+			await fireEvent.keyDown(button(/Open Cinder/), { key: 'ContextMenu' });
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Pin to canvas' }));
+		} else await fireEvent.keyDown(button(new RegExp(`Open ${action}`)), { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		const shown = pair();
+		expect(writes.at(-1)!.map(row => row.entityId)).toEqual(expect.arrayContaining(['Brine', 'Cinder']));
+		expect(rows.get('Brine')).toMatchObject({ x: shown[1][0], y: shown[1][1], pinned: 0 });
+		expect(rows.get('Cinder')).toMatchObject({ x: shown[0][0], y: shown[0][1], pinned: Number(action === 'pin') });
+		view.unmount();
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await vi.waitFor(() => expect(pair()).toEqual(shown));
+		playhead.scrubTo(0);
+		await vi.waitFor(() => expect(pair()).toEqual([shown[1], shown[0]]));
 	});
 
 	it(`${graph}: clicking an unmoved card does not save its fallback position`, async () => {
