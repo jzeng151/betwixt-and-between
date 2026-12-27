@@ -796,6 +796,7 @@ export type EventInput = {
 	kind: EventKind;
 	payloadJsonb: unknown;
 	sourceEventId?: string | null;
+	redoOf?: string; // Request only: the original event returned by Undo.
 	// Slice 3 outside-voice B5 — chunked-stroke grouping. Client generates
 	// one UUIDv4 per brush stroke; every chunked paint_cells event in that
 	// stroke carries the same commandId. Undo treats rows sharing a
@@ -1156,8 +1157,10 @@ async function validateMoveEntityPayload(
 // Undo refreshes grid dimensions even for legacy paints. Their current values
 // are checked under the map lock; compare everything else, including the cause.
 async function matchesUndo(tx: Db, worldMapId: string, input: EventInput, snapshotId?: string) {
+	if (!input.redoOf) return false;
 	const stripGrid = input.kind === 'paint_cells' ? sql`- '{grid_type,grid_cells_x,grid_cells_y}'::text[]` : sql``;
 	const [original] = await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
+		eq(mapEvents.id, input.redoOf),
 		eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.tPosition, input.tPosition),
 		eq(mapEvents.kind, input.kind),
 		sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
@@ -1177,6 +1180,7 @@ export async function createMapEvent(
 ): Promise<typeof mapEvents.$inferSelect & { invalidatedAnchorIds: string[]; checkpointCreated: boolean }> {
 	await assertMapOwnership(db, storyId, worldMapId);
 	assertObjectBody(input);
+	if (input.redoOf !== undefined) assertUuid(input.redoOf, 'Original edit ID');
 	if (!Number.isFinite(input.tPosition)) error(400, 'tPosition must be a finite number');
 	if (!EVENT_KINDS.includes(input.kind)) {
 		error(400, `Unknown event kind: ${input.kind}`);

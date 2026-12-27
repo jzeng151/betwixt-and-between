@@ -137,6 +137,13 @@ test('Redo explains a refused edit and retries the next stroke after losing the 
 	await page.route(`**${path}/events`, (route) => route.abort(), { times: 1 });
 	await button('Redo').click();
 	await expect(alert).toContainText(/redo failed.*try again/i);
+	for (const [status, reason] of [[401, /sign in/i], [408, /timed out/i], [429, /too many/i]] as const) {
+		await page.route(`**${path}/events`, (route) => route.fulfill({ status }), { times: 1 });
+		await button('Redo').click();
+		await expect(alert).toContainText(reason);
+		await expect(alert).not.toContainText(/lost/i);
+		await expect(button('Redo')).toBeEnabled();
+	}
 	await button('Redo').click();
 	await expect(alert).toBeHidden();
 	await expect(button('Redo')).toBeDisabled();
