@@ -170,7 +170,10 @@ it('Wiki recovery calls the failed Timeline snippet by its label', async () => {
 
 async function allies() {
 	const toId = await add('Character', 'Lin');
-	for (const label of ['Tide patrol', 'Mutiny']) await link(event({ type: 'allied_with', fromId: id, toId, label }));
+	for (const [position, label] of ['Tide patrol', 'Mutiny'].entries()) {
+		const startActId = await add('Act', position ? 'Flood' : 'Ebb', { position });
+		await link(event({ type: 'allied_with', fromId: id, toId, label, startActId, endActId: startActId }));
+	}
 	await reload();
 	return open();
 }

@@ -7,6 +7,8 @@
 -->
 
 <script lang="ts">
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry();
 	import { entities } from '$lib/stores/entities.js';
 	import { relationships, type Relationship } from '$lib/stores/relationships.js';
 	import EntityLink from '$lib/components/EntityLink.svelte';
@@ -70,9 +72,18 @@
 		);
 	}
 
-	async function removeRelationship(id: string) {
+	function describe(other: Entity, rel: Relationship) {
+		const name = (id: string | null) => $entities.find(row => row.id === id)?.name;
+		const start = name(rel.startSceneId ?? rel.startActId);
+		const end = name(rel.endSceneId ?? rel.endActId);
+		return [other.name, rel.label, start === end ? start : `${start}–${end}`].filter(Boolean).join(' · ');
+	}
+
+	async function removeRelationship(id: string, label: string) {
+		const edit = session?.current;
 		try {
 			await relationships.deleteRelationship(id);
+			edit?.keep(`removed link to ${label}`);
 		} catch {
 			onError("Couldn't remove relationship.");
 		}
@@ -80,8 +91,10 @@
 
 	async function pickEntity(relType: RelationshipType, targetId: string) {
 		pickerGroup = null;
+		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
 			await relationships.createRelationship(entityId, targetId, relType);
+			edit?.keep(`the link to ${name}`);
 		} catch {
 			onError("Couldn't add relationship.");
 		}
@@ -104,11 +117,12 @@
 		<p class="section-label">{group.label}</p>
 		<div class="chip-row">
 			{#each linked as link (link.rel.id)}
+				{@const label = describe(link.other, link.rel)}
 				<EntityLink
 					id={link.other.id}
-					name={link.other.name}
+					name={label}
 					relationshipType={group.type}
-					onRemove={!readOnly ? () => removeRelationship(link.rel.id) : undefined}
+					onRemove={!readOnly ? () => removeRelationship(link.rel.id, label) : undefined}
 				/>
 			{/each}
 			<div class="picker-wrap">

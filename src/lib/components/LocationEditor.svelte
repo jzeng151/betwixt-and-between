@@ -15,6 +15,8 @@
 -->
 
 <script lang="ts">
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry();
 	import { onMount } from 'svelte';
 	import EntityFields from './EntityFields.svelte';
 	import EditableField from './EditableField.svelte';
@@ -92,13 +94,14 @@
 		// for the same child). If the new edge fails server validation we
 		// restore the old one so a failed edit can't leave the Location stranded
 		// without a parent.
-		const previous = currentPartOfRel;
+		const previous = currentPartOfRel, edit = session?.current;
 		if (previous) {
 			await relationships.deleteRelationship(previous.id);
 		}
-		if (!newParentId) return;
+		if (!newParentId) return edit?.keep('cleared Part of');
 		try {
 			await relationships.createRelationship(entityId, newParentId, 'part_of');
+			edit?.keep('Part of');
 		} catch (err) {
 			if (previous) {
 				try {

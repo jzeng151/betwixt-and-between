@@ -1,3 +1,4 @@
+import { get } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
 import { rowWriteQueue, sharedList } from '$lib/stores/pending-writes.js';
 import type { RelationshipType } from '$lib/server/db/schema.js';
@@ -82,19 +83,26 @@ function createRelationshipStore() {
 
 	async function deleteRelationship(id: string): Promise<void> {
 		const finish = list.begin(id);
+		const previous = get(list).find(row => row.id === id);
 		deleting.add(id);
 		update((all) => all.filter((r) => r.id !== id));
-		try {
-			const res = await storyFetch(`/api/relationships/${id}`, { method: 'DELETE' });
-			if (!res.ok) throw new Error(await res.text());
-		} catch (err) {
+		return list.observe(async removed => {
+			try {
+				const res = await storyFetch(`/api/relationships/${id}`, { method: 'DELETE' });
+				if (!res.ok) throw new Error(await res.text());
+			} catch (err) {
+				// Keep the chip even when the recovery read also fails, unless an endpoint went away.
+				if (previous && !removed.has(id) && !removed.has(`entity:${previous.fromId}`) && !removed.has(`entity:${previous.toId}`)) {
+					update(all => all.some(row => row.id === id) ? all : [...all, previous]);
+				}
+				deleting.delete(id);
+				await finish(true);
+				throw err;
+			}
+			list.remove(id);
 			deleting.delete(id);
-			await finish(true);
-			throw err;
-		}
-		list.remove(id);
-		deleting.delete(id);
-		void finish();
+			void finish();
+		});
 	}
 
 	function removeEntity(id: string) {
