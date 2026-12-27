@@ -327,8 +327,9 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('share
 		}
 		if (action === 'during load') await mapEventsStore.undo('map-a');
 		const id = action === 'same map' ? 'map-a' : 'map-b';
+		const previous = get(mapEventsStore);
 		const second = open(id, windowStore.open('world-map', 'town'));
-		await vi.waitFor(() => expect(reads.at(-1)).toBe(id));
+		await vi.waitFor(() => expect(reads.slice(-2)).toEqual(['map-a', id]));
 		if (action === 'during load') {
 			second.close();
 			delayed.resolve();
@@ -337,7 +338,8 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window'])('share
 			expect(get(mapEventsStore.redoStack)).toHaveLength(1);
 			return;
 		}
-		await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+		await vi.waitFor(() => expect(get(mapEventsStore)).not.toBe(previous));
+		expect(get(mapEventsStore)).toEqual(maps[id].events);
 		if (action === 'retry') {
 			await fireEvent.click(atlas.view.getByRole('button', { name: 'Try again' }));
 			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));

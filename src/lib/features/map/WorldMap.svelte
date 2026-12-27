@@ -1,3 +1,6 @@
+<script module lang="ts">
+	const historyViews = new Set<{ id: string | null; reload(): void }>();
+</script>
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
 	import { onMount } from 'svelte';
@@ -568,6 +571,16 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
+		const view = { get id() { return activeMapId; }, reload: () => retryHistory++ };
+		historyViews.add(view);
+		return () => {
+			historyViews.delete(view);
+			const owner = mapEventsStore.loadedMapId;
+			if (!owner || [...historyViews].some(v => v.id === owner)) return;
+			mapAnchorsStore.reset();
+			mapEventsStore.reset();
+			[...historyViews].find(v => v.id)?.reload();
+		};
 	});
 
 	// Cinematic Spotlight (Slice 8) PR1 — track prefers-reduced-motion for the
@@ -637,15 +650,14 @@
 	let previousActOrder: string | undefined;
 	let previousMapId: string | null = null;
 	let refreshFailed = $state(false);
-	let retryHistory = $state(0);
+	let retryHistory = $state(0), lastRetry = 0;
 	async function refreshHistory() {
-		const order = actOrder;
 		if (historyError.includes('The acts changed since')) historyError = '';
 		if (strokeError.includes('The acts changed since')) strokeError = '';
 		if (placementError.includes('The acts changed since')) placementError = '';
 		try {
 			await entities.refreshAfterMutation();
-			if (order === actOrder) retryHistory++;
+			retryHistory++;
 		} catch { refreshFailed = true; }
 	}
 
@@ -661,7 +673,8 @@
 		});
 	}
 	$effect(() => {
-		void retryHistory;
+		const retry = lastRetry !== retryHistory;
+		lastRetry = retryHistory;
 		const id = activeMapId;
 		const switching = previousMapId !== id;
 		const order = actOrder;
@@ -680,6 +693,7 @@
 			cyclePreloadedMapId = null;
 		}
 		if (!id) {
+			if (!switching) return; // A new window hasn't chosen a map yet.
 			mapAnchorsStore.reset();
 			mapEventsStore.reset();
 			layerPrefs.reset();
@@ -687,15 +701,10 @@
 			anchorsEventsSettled = false;
 			return;
 		}
-		// Staged-prefetch commit (#505) already applied this map's anchors/events/
-		// layer-prefs and marked them healthy. Skip the redundant reload — crucially
-		// the layerPrefs.load() below would otherwise flash an empty 'loading' state
-		// over the just-committed prefs. One-shot: consume the flag so a later genuine
-		// switch to the same map reloads normally (Codex PR #72).
+		// commitCycle already installed healthy history and layer preferences.
+		// Consume this once; a later switch or retry must read again.
 		if (id === cyclePreloadedMapId) {
 			cyclePreloadedMapId = null;
-			projectionCtxHealthy = true;
-			anchorsEventsSettled = true;
 			return;
 		}
 		let cancelled = false;
@@ -706,8 +715,8 @@
 		}
 		// Stage both halves without holding the command queue. If a write
 		// overlapped the read, fetch again rather than undoing its result.
-		// A refresh must not take the shared stores back from another window.
-		const stale = () => cancelled || (!switching && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
+		// Only switches and explicit retries may take the stores from another map.
+		const stale = () => cancelled || (!switching && !retry && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
 		const loadHistory = async (): Promise<void> => {
 			const pending = mapEventsStore.pending;
 			await pending;
