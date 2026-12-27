@@ -187,4 +187,19 @@ test('a focused pin, move and Apply survive explicit close and opening on the or
 	await open();
 	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(1);
 	expect(await positions()).toEqual(shown);
+
+	// Another tab moved the pinned card since this window read it.
+	const endpoint = batch.url().replace(/\/batch$/, '');
+	const entries = await (await request.get('/api/entities')).json();
+	const entityId = entries.find((entry: { name: string }) => entry.name === 'Brine').id;
+	expect((await request.put(endpoint, { data: { entityId, x: -450, y: 32 } })).ok()).toBe(true);
+	await brine.click({ button: 'right' });
+	const unpin = page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'PUT');
+	await page.getByRole('menuitem', { name: 'Unpin from canvas' }).click();
+	expect((await unpin).ok()).toBe(true);
+	await expect(brine.locator('..')).toHaveCSS('left', '-450px');
+	await focus.getByRole('button', { name: 'Close', exact: true }).click();
+	await open();
+	await expect(brine.locator('..')).toHaveCSS('left', '-450px');
+	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(0);
 });

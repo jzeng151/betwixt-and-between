@@ -232,6 +232,49 @@ for (const graph of ['story', 'focused']) {
 		await vi.waitFor(() => expect(position('Brine')).toEqual([8, 58]));
 	});
 
+	it(`${graph}: after Reset moving a revealed alias leaves its partner's saved slot intact`, async () => {
+		rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+		rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: 0 });
+		const respond = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases'
+			? Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]) : respond(url, init));
+		playhead.scrubTo(1);
+		const view = open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await vi.waitFor(() => expect(position('Cinder')).toEqual([120, 0]));
+		await fireEvent.click(button('Reset view'));
+		expect(position('Brine')).not.toEqual([-120, 0]);
+		await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight', shiftKey: true });
+		const moved = position('Cinder');
+		await flushPositions();
+		expect(writes[0].map(row => row.entityId)).toEqual(['Brine']);
+		view.unmount();
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		expect(position('Brine')).toEqual([-120, 0]);
+		expect(position('Cinder')).toEqual(moved);
+	});
+
+	it(`${graph}: Reset and a cancelled drag do not replace a pending pile correction`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		const view = open();
+		const card = await screen.findByRole('button', { name: /Open Cinder/ });
+		await fireEvent.click(button('Reset view'));
+		card.setPointerCapture = vi.fn();
+		const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+		await fireEvent.pointerDown(card, pointer);
+		await fireEvent.pointerMove(card, { ...pointer, clientX: 25 });
+		await fireEvent.pointerCancel(card, pointer);
+		await flushPositions();
+		expect(writes).toEqual([]);
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+		await flushPositions();
+		view.unmount();
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		expect(position('Cinder')).toEqual([0, 58]);
+	});
+
 	it(`${graph}: clicking an unmoved card does not save its fallback position`, async () => {
 		if (graph === 'story') render(StoryGraph);
 		else render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
@@ -279,6 +322,107 @@ for (const graph of ['story', 'focused']) {
 		expect(position('Cinder')).toEqual([0, 58]);
 	});
 }
+
+const focused = () => render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine']) });
+async function toggle(name: RegExp, pinned = false) {
+	await fireEvent.keyDown(button(name), { key: 'ContextMenu' });
+	await fireEvent.click(screen.getByRole('menuitem', { name: pinned ? 'Unpin from canvas' : 'Pin to canvas' }));
+	await flushPositions();
+}
+
+it.each(['unpin', 'alias pin', 'Reset pin', 'failed read'])('uses the current saved slot for %s, including after reopening', async action => {
+	const alias = action === 'alias pin';
+	const unpin = action === 'unpin';
+	const respond = fetch;
+	if (alias) {
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases'
+			? Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]) : respond(url, init));
+		playhead.scrubTo(1);
+	}
+	rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: Number(unpin) });
+	const second = focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	if (alias || unpin) {
+		const first = focused();
+		await vi.waitFor(() => expect(screen.getAllByRole('button', { name: /Open Cinder/ })).toHaveLength(2));
+		await fireEvent.keyDown(screen.getAllByRole('button', { name: /Open Cinder/ })[1], { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		first.unmount();
+	} else if (action === 'Reset pin') await fireEvent.click(button('Reset view'));
+	else vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url.startsWith('/api/canvas-positions') && !init?.method
+		? new Response('Unavailable', { status: 503 }) : respond(url, init));
+	const expected = alias ? 152 : unpin ? -88 : -120;
+	const id = alias ? 'Brine' : 'Cinder';
+	expect(rows.get(id)?.x).toBe(expected);
+	await toggle(alias ? /Open Brine/ : /Open Cinder/, unpin);
+	if (action === 'failed read') {
+		expect(writes).toEqual([]);
+		expect(screen.getByRole('alert')).toHaveTextContent(/pin/i);
+		expect(screen.queryByLabelText('Pinned')).toBeNull();
+		vi.stubGlobal('fetch', respond);
+		await toggle(/Open Cinder/);
+		expect(screen.queryByRole('alert')).toBeNull();
+	}
+	expect(rows.get(id)).toMatchObject({ x: expected, y: 0, pinned: Number(!unpin) });
+	expect(position('Cinder')).toEqual([expected, 0]);
+	second.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	expect(position('Cinder')).toEqual([expected, 0]);
+	expect(!!screen.queryByLabelText('Pinned')).toBe(!unpin);
+});
+
+it('keeps the later focused move when the second window closes before debounce', async () => {
+	rows.set('Brine', { entityId: 'Brine', x: 120, y: 0, pinned: 0 });
+	const first = focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	const second = focused();
+	await vi.waitFor(() => expect(screen.getAllByRole('button', { name: /Open Brine/ })).toHaveLength(2));
+	const [a, b] = screen.getAllByRole('button', { name: /Open Brine/ });
+	await fireEvent.keyDown(a, { key: 'ArrowLeft' });
+	await fireEvent.keyDown(b, { key: 'ArrowRight' });
+	second.unmount();
+	first.unmount();
+	await flushPositions();
+	focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	expect(position('Brine')).toEqual([128, 0]);
+});
+
+it.each(['another read', 'timeout'])('a stalled relationship read yields to %s and reopens with the pinned neighbour', async action => {
+	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: Number(entityId === 'Cinder') });
+	const respond = fetch;
+	const held = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/relationships') await held.promise;
+		return respond(url, init);
+	});
+	const pending = relationships.load();
+	vi.useFakeTimers();
+	try {
+		const view = focused();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(reads).toHaveLength(1);
+		expect(button('Reset view')).toBeDisabled();
+		vi.stubGlobal('fetch', respond);
+		if (action === 'timeout') {
+			await vi.advanceTimersByTimeAsync(30_000);
+			await fireEvent.click(button('Try again'));
+		} else await relationships.load();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(button('Reset view')).toBeEnabled();
+		expect(position('Cinder')).toEqual([0, 0]);
+		view.unmount();
+		focused();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(position('Brine')).toEqual([0, 58]);
+	} finally {
+		held.resolve();
+		await pending;
+		vi.useRealTimers();
+	}
+});
 
 it.each(['pin', 'unpin', 'Apply'])('preserves the pinned card first and commits the separation on %s', async action => {
 	rows.set('Brine', { entityId: 'Brine', x: 0, y: 0, pinned: 0 });
