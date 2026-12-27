@@ -36,6 +36,7 @@
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
   import EntityColorPopover from '$lib/components/EntityColorPopover.svelte';
+  import { relationshipError } from '$lib/features/graph/relationship-error.js';
   import EditRelationshipModal from '$lib/components/EditRelationshipModal.svelte';
   import {
     entityAliases,
@@ -405,6 +406,7 @@
   // ── Connect → rel-form ─────────────────────────────────────────────────────
   let saveError = $state('');
   let relFormElement = $state<HTMLDivElement>();
+  let formHeight = $state(0);
   const pendingVisible = $derived(pending && visibleEntityIds.has(pending.fromId) && visibleEntityIds.has(pending.toId));
 
   // Filtering cancels an unsubmitted connection. After a POST, only success
@@ -474,14 +476,7 @@
       clearPending();
       await restoreGraphFocus(focusId);
     } catch (err) {
-      // Surface the failure (was previously silently swallowed). Most
-      // common cause: a relationship of this type between this pair
-      // already exists (UNIQUE violation surfaces as a 400 from the API).
-      // Show a short message and let the user pick a different type.
-      const msg = (err as Error)?.message ?? 'Save failed';
-      saveError = msg.includes('unique') || msg.includes('duplicate')
-        ? `A "${relType.replace(/_/g, ' ')}" relationship between these already exists.`
-        : 'Couldn\'t save — pick a different type or try again.';
+      saveError = relationshipError(err, relType);
     } finally {
       saving = false;
     }
@@ -880,7 +875,9 @@
   <div
 	bind:this={relFormElement}
     class="rel-form"
-    style="left:{pending.sx}px; top:{pending.sy}px"
+    bind:offsetHeight={formHeight}
+    style:left="clamp(0px, {pending.sx}px, 100% - 260px)"
+    style:top="clamp(0px, {pending.sy}px, 100% - {formHeight}px)"
     onkeydown={onRelFormKeydown}
     role="dialog"
     tabindex="-1"
@@ -1232,9 +1229,15 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    min-width: 180px;
+    box-sizing: border-box;
+    width: min(260px, 100%);
+    max-height: 100%;
+    overflow: auto;
+    overflow-wrap: anywhere;
     z-index: 10;
   }
+
+  .rel-form > * { flex-shrink: 0; }
 
   .rel-form-heading {
     margin: 0;
@@ -1274,6 +1277,7 @@
     flex-shrink: 0;
   }
   .rel-form-temporal-row select {
+    min-width: 0;
     flex: 1;
   }
 

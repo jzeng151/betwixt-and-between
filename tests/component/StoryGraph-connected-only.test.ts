@@ -37,7 +37,7 @@ function holdFirstWrite(path: string, method: 'PUT' | 'POST') {
 
 beforeEach(async () => {
 	positions.length = 0;
-	vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url === '/api/entities') {
 			if (init?.method === 'POST') return Response.json({ id: 'act', data: {}, ...JSON.parse(String(init.body)) });
