@@ -56,7 +56,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		const rows = [...edit.rows.values()];
 		const results = await Promise.allSettled(rows.map(form => form.cancel()));
 		if (edit.closed || current !== edit) return false;
-		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name() ?? 'missing entry'] : []);
+		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name()] : []);
 		if (failures.length) {
 			notice = rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
 				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;

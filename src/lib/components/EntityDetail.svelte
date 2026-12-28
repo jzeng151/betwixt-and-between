@@ -45,7 +45,7 @@
 	import { relationships } from '$lib/stores/relationships.js';
 	import { entrySession } from '$lib/util/entry-session.svelte.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
-	import { retireEntryDrafts } from '$lib/util/pending-commit.js';
+	import { entryName, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
 	import TitleRecovery from './TitleRecovery.svelte';
 	import ActEditor from './ActEditor.svelte';
@@ -295,10 +295,9 @@
 
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
-	<!-- The modal can borrow focus from a different entry window. Its blur is not a save. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
-		onblurcapture={e => { if (document.querySelector('dialog.entry-undo[open]')) e.stopPropagation(); }}
+		onblurcapture={e => { if (session.controls.question?.open) e.stopPropagation(); }}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
@@ -349,9 +348,9 @@
 			{#if session.notice}<p role="alert">{session.notice}</p>{/if}
 			{#if session.kept}<p role="status">{session.kept}</p>{/if}
 			{#if mode === 'edit' && !draft}
-				<dialog class="entry-undo" onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
-					<strong id={questionId}>Undo changes to {entity.name}?</strong>
-					<p id="{questionId}-why">This will undo your writing in the body or an attached note, including changes already saved.</p>
+				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
+					<strong id={questionId}>Undo changes to {entryName(entity)}?</strong>
+					<p id="{questionId}-why">This includes writing in the body or an attached note, even if it was already saved. Newer changes from elsewhere stay.</p>
 					<button type="button" class="keep-editing" onclick={() => session.controls.question?.close()}>Keep editing</button>
 					<button type="button" class="undo" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
 				</dialog>
@@ -364,7 +363,7 @@
 				{#if mode === 'edit' && title}
 					<InlineEdit value={entity.name} editor={title} forceEditing />
 				{:else}
-					<span class="entity-detail-title-text">{entity.name}</span>
+					<span class="entity-detail-title-text">{entryName(entity)}</span>
 				{/if}
 			</div>
 			<TitleRecovery {title} readOnly={mode === 'view'} />
@@ -443,7 +442,7 @@
 			{#if confirmingDelete}
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
-						Delete <strong>{entity.name}</strong>?
+						Delete <strong>{entryName(entity)}</strong>?
 					</span>
 					<div class="delete-confirm-btns">
 						<button

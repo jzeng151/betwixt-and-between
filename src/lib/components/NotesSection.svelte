@@ -21,7 +21,7 @@
 	const draft = getCharacterDraft();
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
-	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
+	import { entityField, entryName, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import EditableField from './EditableField.svelte';
 	import InlineEdit from './InlineEdit.svelte';
 	import TitleRecovery from './TitleRecovery.svelte';
@@ -108,11 +108,11 @@
 				{@const isOpen = openSet.has(note.id)}
 				{@const title = session?.row(note.id).field() ?? entityField(entities, note.id)}
 				{@const body = session?.row(note.id).field('body') ?? entityField(entities, note.id, 'body')}
-				<TitleRecovery {title} {readOnly} note={session && note.name} />
+				<TitleRecovery {title} {readOnly} note={session && entryName(note)} />
 				{#if !isOpen && body.conflict}
-					<p role="alert">{note.name}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Open the note to compare.'}</p>
+					<p role="alert">{entryName(note)}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Open the note to compare.'}</p>
 				{:else if !isOpen && body.failed}
-					<p role="alert">{note.name}: body was not saved. {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
+					<p role="alert">{entryName(note)}: body was not saved. {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
 				{/if}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary
@@ -127,7 +127,7 @@
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
 						<span class="note-title" onclick={(e) => e.stopPropagation()}>
 							{#if readOnly}
-								<span class="note-title-text">{note.name}</span>
+								<span class="note-title-text">{entryName(note)}</span>
 							{:else}
 								<InlineEdit value={title.value} editor={title} />
 							{/if}

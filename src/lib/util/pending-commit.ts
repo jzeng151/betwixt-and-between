@@ -88,6 +88,8 @@ export function retireEntryDrafts(entities: EntityStore, id: string) {
 	}
 }
 
+export const entryName = (entry?: Entity) => entry?.name || (entry?.type === 'Note' ? 'Untitled note' : entry?.type ?? 'missing entry');
+
 export function draftLabel(field?: string) {
 	return field === 'notes' ? 'Timeline snippet' : field ?? 'title';
 }
@@ -268,7 +270,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		edit(value: string, prior?: string) {
 			const draft = drafts.get(key);
 			const entry = row();
-			owner.name ||= entry?.name ?? '';
+			owner.name ||= entryName(entry);
 			const current = textOf(entry);
 			const base = draft?.base ?? prior ?? current;
 			if (prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
@@ -421,7 +423,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		}
 	}
 	function cancel() {
-		const name = row()?.name;
+		const name = entryName(row());
 		replay.clear();
 		const result = restore();
 		restoring = result;
@@ -436,8 +438,8 @@ export function entityForm(entities: EntityStore, id: string) {
 	function needsQuestion() {
 		if (!row()) return false;
 		const receipt = written.get('body');
-		const state = discardable(fields.get('body'))?.state;
-		return state?.kind === 'saving' || state?.kind === 'failed' ||
+		const body = discardable(fields.get('body'));
+		return (body && (body.state.kind !== 'typing' || body.value !== body.base)) ||
 			(receipt && receipt.text !== receipt.prior && (receipt.unconfirmedBase !== undefined || receipt.text === stored('body')));
 	}
 	function edit(key: string, text: string) {
@@ -450,7 +452,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		for (const [key, { text, prior }] of replay) if (!field(key).draft) field(key).edit(text, prior);
 		save();
 	}
-	return { name: () => row()?.name, field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
+	return { name: () => entryName(row()), field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
 		get owned() { return !!row() && [...fields.values()].some(f => f.owned); },
 		get pending() {
 			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
