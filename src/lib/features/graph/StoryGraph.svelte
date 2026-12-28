@@ -32,7 +32,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, aliasTrades, rememberPartners } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, rememberPartners } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -325,7 +325,7 @@
       const rows = batch.map(([entityId, p]) => ({
         entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
-      const fields = batch.filter(([id, p]) => requested.has(id) || lastMove.get(id) === p).map(([id]) => id);
+      const fields = batch.filter(([id, p]) => requested.has(id) || samePlace(lastMove.get(id), p)).map(([id]) => id);
       const saved = await positionRequest('/api/canvas-positions', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows)
       }, 'canvas:', fields, !!atClick).catch(() => null);

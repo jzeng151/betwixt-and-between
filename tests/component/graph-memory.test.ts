@@ -218,6 +218,31 @@ for (const graph of ['story', 'focused']) {
 		await vi.waitFor(() => expect(pair()).toEqual([shown[1], shown[0]]));
 	});
 
+	it.each(graph === 'focused' ? ['move', 'pin'] : ['move'])(`${graph}: %s retries the refused place of a revealed alias partner`, async action => {
+		const respond = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases'
+			? Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 1 }]) : respond(url, init));
+		playhead.scrubTo(0);
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await entityAliases.load();
+		const place = { entityId: 'Cinder', x: graph === 'focused' ? 352 : 272, y: graph === 'focused' ? 40 : 60 };
+		playhead.scrubTo(1);
+		await vi.waitFor(() => expect(position('Brine')).toEqual([place.x - 32, place.y]));
+		fail = true;
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		expect(writes[0].find(row => row.entityId === 'Cinder')).toMatchObject(place);
+		expect(rows.size).toBe(0);
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+		if (action === 'pin') await toggle(/Open Brine/);
+		else await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		expect(rows.get('Cinder')).toMatchObject(place);
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 	it(`${graph}: seeding a missing alias partner does not settle its refused move`, async () => {
 		const respond = fetch;
 		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases'

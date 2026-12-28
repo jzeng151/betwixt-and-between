@@ -67,10 +67,11 @@ export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePositi
 	return positions;
 }
 
-interface Point {
-	x: number;
-	y: number;
-}
+type Point = { x: number; y: number };
+
+// The canvas can return a proxy. Compare the coordinates the save actually sends.
+export const samePlace = (a: Point | undefined, b: Point) =>
+	!!a && Math.round(a.x) === Math.round(b.x) && Math.round(a.y) === Math.round(b.y);
 
 /** Shift only the newly computed cards, as a group, preserving row order and spacing. */
 export function shiftClearOfOccupied(newCards: Point[], occupied: readonly Point[]) {

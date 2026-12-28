@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -368,7 +368,7 @@
     for (const [entityId, p] of extras) {
       if (byId.has(entityId) || !members.has(entityId)) continue;
       byId.set(entityId, { entityId, x: p.x, y: p.y });
-      if (lastMove.get(entityId)?.move?.p === p) fields.push(entityId);
+      if (samePlace(lastMove.get(entityId)?.move?.p, p)) fields.push(entityId);
     }
     if (!byId.size) return true;
     const rows = [...byId.values()].map(({ x, y, ...row }) => ({
