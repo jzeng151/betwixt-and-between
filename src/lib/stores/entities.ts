@@ -292,6 +292,7 @@ function createEntityStore() {
 		update((all) => all.map((row) => row.id === id ? { ...row, ...edit.optimistic } : row));
 
 		let conflict = false;
+		let waitForRefresh = !expected;
 		const controller = expected && new AbortController();
 		const run = enqueue(id, async () => {
 			const base = expected && await expected;
@@ -302,6 +303,7 @@ function createEntityStore() {
 				body: JSON.stringify(body), signal: controller?.signal
 			}, { retryKey, fields: edit.fields, required: !expected }).then(async res => {
 				conflict = !!expected && res.status === 409;
+				if (res.status === 404) waitForRefresh = true;
 				if (!res.ok && !conflict) throw Object.assign(new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text()), { status: res.status });
 				return (await res.json()) as Entity;
 			});
@@ -318,8 +320,8 @@ function createEntityStore() {
 			const visible = edit.finish(updated);
 			if (visible) update((all) => all.map((row) => row.id === id ? visible : row));
 			const recovery = finish(!updated && !edit.queued());
-			// A refused text edit is already rolled back. Its list refresh is not a write.
-			if (!updated && !expected) await recovery;
+			// Only a missing row needs the recovery read before Done checks for unsaved notes.
+			if (!updated && waitForRefresh) await recovery;
 		}
 		// A structural edit recomputes bars and scene-anchored links even
 		// when the writer immediately follows it with a rename.
