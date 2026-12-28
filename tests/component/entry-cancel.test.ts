@@ -919,6 +919,27 @@ it.each(['Save my draft', 'Use saved text', 'newer read', 'typing elsewhere'])(
 		expect(requireSavedEntryDrafts).not.toThrow();
 	});
 
+it('continuing to type after a lost reply retires the replay but keeps the recovered base', async () => {
+	const view = open();
+	const field = view.getByLabelText('Motivation');
+	await type(field, 'First');
+	patch.mockImplementationOnce(async (key, body) => {
+		await PATCH(event(body, key));
+		await fireEvent.input(field, { target: { value: 'Lat' } });
+		throw new TypeError('Lost undo reply');
+	});
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText(/Couldn't undo/);
+	await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('Home'));
+	expect(field).toHaveValue('Lat');
+	await type(field, 'Later');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites().catch(() => {});
+	expect((await saved()).data.motivation).toBe('Later');
+	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
 it('a delayed colour counts only after success and only in the editor that sent it', async () => {
 	const view = open();
 	const hold = Promise.withResolvers<void>();
