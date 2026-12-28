@@ -36,8 +36,6 @@ interface Draft {
 		onSaved?: (receipt?: Receipt) => void;
 		name: string;
 		retryKey: string;
-		cancel: () => void;
-		compare: () => { saved: string; changed: boolean; useSaved: () => void; keepDraft: () => void } | undefined;
 	};
 	base: string;
 	state:
@@ -106,7 +104,7 @@ export function requireSavedEntryDrafts() {
 	throw new Error(`${notices[0].message} Review unsaved changes in Account.`);
 }
 
-// An attached note may have no other editor after its host is deleted.
+// All entries is a separate editor. Its decisions must not enter another window’s undo list.
 export function recoverableDrafts(entities: EntityStore, rows: { id: string }[]) {
 	const notices = fromStore(failedWrites);
 	return [...drafts.values()].flatMap(({ owner, state, value }) => {
@@ -114,7 +112,7 @@ export function recoverableDrafts(entities: EntityStore, rows: { id: string }[])
 		const missing = !rows.some(row => row.id === owner.id);
 		if (!missing && state.kind === 'conflict') return [];
 		if (!missing && state.kind === 'typing' && !notices.current.some(f => f.retryKey === owner.retryKey)) return [];
-		return [{ owner, value, missing }];
+		return [{ owner, value, missing, editor: entityField(entities, owner.id, owner.field) }];
 	});
 }
 
@@ -122,7 +120,7 @@ export function recoverableDrafts(entities: EntityStore, rows: { id: string }[])
 export function conflictingDrafts(entities: EntityStore, rows: { id: string }[]) {
 	return [...drafts.values()].flatMap(({ owner, state, value }) =>
 		owner.entities === entities && state.kind === 'conflict' && rows.some(row => row.id === owner.id)
-			? [{ owner, value, ...owner.compare()! }] : []
+			? [{ owner, value, ...entityField(entities, owner.id, owner.field).conflict! }] : []
 	);
 }
 
@@ -148,7 +146,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 } = {}) {
 	const retryKey = fieldKey(id, field);
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare, onSaved };
+	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, onSaved };
 	function textOf(entry?: Entity) {
 		const value = field === undefined ? entry?.name : entry?.data[field];
 		return typeof value === 'string' ? value : '';
@@ -265,7 +263,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			if (draft.owner === owner && draft.value === prior) dropDraft(key);
 			else setDraft(key, { ...draft, base: prior });
 		},
-		get conflict() { return drafts.get(key)?.owner.compare(); },
+		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, prior?: string) {
 			const draft = drafts.get(key);

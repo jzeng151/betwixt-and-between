@@ -234,15 +234,15 @@
 				<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
 				<button type="button" disabled={$entityLoadStatus === 'loading'} onclick={() => entities.load().catch(() => {})}>Reload entries</button>
 			{/if}
-			{#each unsaved as { owner, value, missing } (owner)}
+			{#each unsaved as { owner, value, missing, editor } (owner)}
 				<label>
 					{owner.name} – {draftLabel(owner.field)}
 					<textarea readonly {value}></textarea>
 				</label>
 				{#if !missing}
-					<button type="button" onclick={() => owner.commitNow().catch(() => {})}>Save my draft</button>
+					<button type="button" onclick={() => editor.save(true)}>Save my draft</button>
 				{/if}
-				<button type="button" onclick={owner.cancel}>Discard draft</button>
+				<button type="button" onclick={editor.cancel}>Discard draft</button>
 			{/each}
 		</section>
 	{/if}
