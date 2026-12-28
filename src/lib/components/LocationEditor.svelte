@@ -17,7 +17,7 @@
 <script lang="ts">
 	import { editingEntry } from '$lib/util/entry-session.svelte.js';
 	const session = editingEntry();
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import EntityFields from './EntityFields.svelte';
 	import EditableField from './EditableField.svelte';
 	import EntityLink, { linkLabel } from './EntityLink.svelte';
@@ -88,20 +88,22 @@
 		$relationships.find((r) => r.type === 'part_of' && r.fromId === entityId) ?? null
 	);
 
+	let parentAtEdit: string | null;
+	$effect(() => { if (session?.current.active) parentAtEdit = untrack(() => parentId); });
 	async function setParent(newParentId: string | null) {
 		// Single-parent: must clear the existing edge before creating a new one
 		// (server's single-parent invariant rejects two simultaneous part_of rows
 		// for the same child). If the new edge fails server validation we
 		// restore the old one so a failed edit can't leave the Location stranded
 		// without a parent.
-		const previous = currentPartOfRel, edit = session?.current;
+		const previous = currentPartOfRel, edit = session?.current, original = parentAtEdit;
 		if (previous) {
 			await relationships.deleteRelationship(previous.id);
 		}
-		if (!newParentId) return edit?.keep('cleared Part of');
+		if (!newParentId) return edit?.keep('cleared Part of', 'part_of', !!original);
 		try {
 			await relationships.createRelationship(entityId, newParentId, 'part_of');
-			edit?.keep('Part of');
+			edit?.keep('Part of', 'part_of', original !== newParentId);
 		} catch (err) {
 			if (previous) {
 				try {

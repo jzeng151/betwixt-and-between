@@ -190,7 +190,7 @@
 		if (Object.keys(next).length === 0) delete data.style;
 		else data.style = next;
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:style.${field}`, ['style']);
-		edit.keep('appearance');
+		edit.appearance('style', data.style);
 	}
 
 	async function setInPalette(v: boolean) {
@@ -201,7 +201,7 @@
 		if (v) delete data.is_asset;
 		else data.is_asset = false;
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`, ['is_asset']);
-		edit.keep('palette membership');
+		edit.keep('palette membership', 'is_asset', v !== (edit.initial?.is_asset !== false));
 	}
 
 	const title = $derived(titleId ? session.row(titleId).field() : undefined);

@@ -66,7 +66,7 @@
 		for (const k of keys) if (!next[k]) delete next[k];
 		try {
 			await entities.updateEntity(id, { data: next }, key, keys);
-			edit.keep('appearance');
+			for (const k of keys) edit.appearance(k, next[k]);
 			if (appearance.get(key) === attempt) appearance.delete(key);
 		} catch {
 			if (appearance.get(key) === attempt) appearance.set(key, { ...attempt, retry: () => changeAppearance(change) });

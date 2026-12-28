@@ -19,7 +19,17 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		rows: new Map<string, ReturnType<typeof entityForm>>(),
 		cancelling: undefined as Promise<boolean> | undefined,
 		kept: new SvelteMap<string, string>(),
-		keep(what: string, key = what) { this.kept.set(key, what); }
+		initial: untrack(() => active && id && 'confirmed' in entities ? entities.confirmed(id)?.data : undefined),
+		keep(what: string, key = what, changed = true) {
+			if (changed) this.kept.set(key, what);
+			else this.kept.delete(key);
+		},
+		appearance(key: string, value: unknown) {
+			// Style and timeline label are flat objects; property order is not a change.
+			const before = this.initial?.[key] ?? (key === 'timelineLabel' ? { mode: 'name-and-note' } : undefined);
+			const compare = (v: unknown) => typeof v === 'object' && v ? JSON.stringify(v, Object.keys(v).sort()) : v;
+			this.keep('appearance', key, compare(before) !== compare(value));
+		}
 	}));
 	// A write can be acknowledged after Cancel returned to view.
 	let cancelled = $state.raw<typeof current>();
