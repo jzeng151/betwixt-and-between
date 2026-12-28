@@ -155,13 +155,29 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 	}
 	const row = confirmedRow(entities, id);
 
+	function restored(text: string, prior: string) {
+		// Advance the base after undo, but leave another editor’s draft and Retry intact.
+		const draft = drafts.get(key);
+		if (!draft || draft.base !== text) return;
+		if (draft.owner === owner && draft.value === prior) dropDraft(key);
+		else setDraft(key, { ...draft, base: prior });
+	}
+
+	function supersedeReplay() {
+		const receipt = replays.get(key);
+		if (!receipt) return;
+		replays.delete(key);
+		// A recovery read may already show the undo beneath newer typing.
+		if (textOf(row()) === receipt.prior) restored(receipt.text, receipt.prior);
+	}
+
 	async function commitNow(submit?: SubmitField, choosing = false): Promise<void> {
+		if (drafts.has(key)) supersedeReplay();
 		const draft = drafts.get(key);
 		if (!draft) return;
 		const { state, value, base } = draft;
 		owner.name ||= draft.owner.name;
 		if (state.kind === 'conflict') throw new Error(conflictMessage);
-		replays.delete(key);
 		const sent = field === undefined ? value.trim() : value;
 		const pending = state.kind === 'saving' ? state : undefined;
 		if (field === undefined && !sent) {
@@ -268,17 +284,11 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
 		},
 		submit: commitNow,
-		restored(text: string, prior: string) {
-			// Advance the base after undo, but leave another editor’s draft and Retry intact.
-			const draft = drafts.get(key);
-			if (!draft || draft.base !== text) return;
-			if (draft.owner === owner && draft.value === prior) dropDraft(key);
-			else setDraft(key, { ...draft, base: prior });
-		},
+		restored,
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, prior?: string) {
-			replays.delete(key);
+			supersedeReplay();
 			const draft = drafts.get(key);
 			const entry = row();
 			owner.name ||= entryName(entry);
@@ -337,13 +347,6 @@ export function entityForm(entities: EntityStore, id: string) {
 	const stored = (key: string) => (key ? row()?.data[key] : row()?.name) ?? '';
 	function save(retry = false, group?: string[]) {
 		if (!row()) return; // Deletion hides the row before it retires the drafts.
-		// A recovery read may already show the undo beneath newer typing.
-		for (const [key, f] of fields) {
-			if (!f.owned || !f.replay) continue;
-			const { text, prior } = f.replay;
-			if (stored(key) === prior) f.restored(text, prior);
-			f.replay = undefined;
-		}
 		const active = (group?.map(field) ?? [...fields.values()]).filter(f =>
 			f.draft && !cancelling.has(f.draft.edit) && (f.failed ? retry || (group && f.owned) : f.owned && !f.conflict));
 		if (!active.some(f => f.changed || (retry && f.failed))) return;
