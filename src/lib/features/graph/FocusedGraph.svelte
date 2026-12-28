@@ -411,6 +411,8 @@
     flushMoves();
     const p = canvas?.getPosition(id) ?? initialPositions[id];
     const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
+    const partner = trades.get(id);
+    const other = partner ? lastMove.get(partner) : undefined;
     rememberPartners([id], trades, repairs, confirmed, canvas);
     const press = { pin: Symbol(), move: lastMove.get(id)?.move };
     lastMove.set(id, press);
@@ -438,9 +440,15 @@
           confirmed.set(id, row);
         }
         if (lastMove.get(id) === press) {
-          const { x, y } = confirmed.get(id)!;
-          initialPositions[id] = { ...p, x, y };
-          canvas?.reseed({ [id]: initialPositions[id] }, { fit: x !== Math.round(p.x) || y !== Math.round(p.y) });
+          // A revealed card is shown in its partner's slot. Don't replace a pending move there.
+          const pair = partner !== undefined && lastMove.get(partner) === other && !other?.move?.failed && !repairs.has(partner);
+          for (const slot of pair ? [id, partner] : [id]) {
+            const saved = confirmed.get(slot), shown = canvas?.getPosition(slot);
+            if (!saved || !shown) continue;
+            const fit = saved.x !== Math.round(shown.x) || saved.y !== Math.round(shown.y);
+            initialPositions[slot] = { ...shown, x: saved.x, y: saved.y };
+            canvas?.reseed({ [slot]: initialPositions[slot] }, { fit });
+          }
         }
       } catch (err) {
         if (lastMove.get(id)?.pin === press.pin) showPin(!newPinned);

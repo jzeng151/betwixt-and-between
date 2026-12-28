@@ -10,6 +10,7 @@ const moves = new Set<() => void>();
 const timedOut = new SvelteSet<string>();
 
 export function timeoutWarning(prefix: string) {
+	if ([...timedOut].some(key => key.startsWith(`${prefix}pin:`))) return "Couldn't confirm the pin change. Try it again, or reload to check.";
 	if ([...timedOut].some(key => key.startsWith(prefix))) return "Couldn't confirm that the last card positions were saved. Move the cards again, or reload to check.";
 }
 
@@ -62,21 +63,25 @@ export function positionRequest(url: string, init?: RequestInit, graph?: string,
 		timer = setTimeout(() => { resolve(null); controller.abort(); }, init ? 30_000 : 28_000);
 	});
 	const request = storyFetch(url, { ...init, signal: controller.signal }, { required: false }).then(async response => {
-		if (!response.ok) throw new Error('Could not save graph positions. Try moving the cards again.');
+		if (!response.ok) throw new Error('Could not save graph positions or pins. Try the change again.');
 		return response.json();
 	});
 	const bounded = Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 	// Report settled results to Account, not the wait. A timeout neither
 	// blocks leaving nor proves that an earlier failure was repaired.
 	if (!graph) return bounded;
-	// Track refusals by card so separate saves can settle a failed batch.
-	const cards: string[] = [JSON.parse(String(init?.body))].flat().map(row => graph + row.entityId);
+	// An initial slot only seeds a missing row. It never retries a writer's move.
+	const fields: string[] = [JSON.parse(String(init?.body))].flat().flatMap(row => [
+		...(row.x !== undefined && !row.initial ? [graph + row.entityId] : []),
+		...(row.pinned !== undefined ? [`${graph}pin:${row.entityId}`] : [])
+	]);
 	return bounded.then(result => {
 		if (result === null) {
-			for (const key of layout ? [`${graph}layout`] : cards) timedOut.add(key);
+			for (const key of layout ? [`${graph}layout`] : fields) timedOut.add(key);
 			return null;
 		}
-		for (const key of [...cards, `${graph}layout`]) timedOut.delete(key);
-		return trackWrite(Promise.resolve(result), graph, undefined, cards);
-	}, error => trackWrite(Promise.reject(error), graph, undefined, cards));
+		for (const key of fields) timedOut.delete(key);
+		if (fields.some(key => !key.startsWith(`${graph}pin:`))) timedOut.delete(`${graph}layout`);
+		return trackWrite(Promise.resolve(result), graph, undefined, fields);
+	}, error => trackWrite(Promise.reject(error), graph, undefined, fields));
 }

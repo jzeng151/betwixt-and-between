@@ -159,6 +159,58 @@ for (const action of ['sign out', 'switch stories']) {
 	});
 }
 
+for (const slot of ['saved', 'initial']) test(`${slot} pin after close cannot settle a refused move when switching stories or signing out`, async ({ page, request }) => {
+	const entries = await (await request.get('/api/entities')).json();
+	const entityId = entries.find((e: { name: string }) => e.name === 'Brine').id;
+	const endpoint = `${url}/window/fg-${entityId}`;
+	if (slot === 'saved') expect((await request.put(endpoint, { data: { entityId, x: -120, y: 0 } })).ok()).toBe(true);
+	const story = await openStory(page);
+	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
+	const card = focus.getByRole('button', { name: 'Open Brine Character' });
+	const open = async () => {
+		await story.getByRole('button', { name: 'Open Brine Character' }).press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Open Focused Graph' }).click();
+		await expect(card).toBeVisible();
+	};
+	await open();
+	const x = await card.evaluate(el => parseFloat(el.parentElement!.style.left));
+	if (slot === 'saved') expect(x).toBe(-120);
+	await page.route(`**${endpoint}`, route => route.fulfill({ status: 400 }), { times: 1 });
+	const put = () => page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === 'PUT');
+	const refused = put();
+	await card.press('Shift+ArrowRight');
+	await focus.getByRole('button', { name: 'Close', exact: true }).click();
+	expect((await refused).status()).toBe(400);
+	expect((await refused).request().postDataJSON()).toMatchObject({ entityId, x: x + 32 });
+	await open();
+	await expect(card.locator('..')).toHaveCSS('left', `${x}px`);
+	await expect(focus.getByRole('alert')).toContainText(/save/i);
+	const pinned = put();
+	await card.press('Shift+F10');
+	await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
+	expect((await pinned).ok()).toBe(true);
+	const body = (await pinned).request().postDataJSON();
+	if (slot === 'saved') expect(body).toEqual({ entityId, pinned: 1 });
+	else expect(body).toMatchObject({ entityId, pinned: 1, initial: true, x });
+	expect(await (await request.get(endpoint)).json()).toMatchObject([{ entityId, x, pinned: 1 }]);
+	const target = await (await request.post('/api/stories', { data: { name: `Pin ${Date.now()}` } })).json();
+	const before = page.url();
+	await page.getByTitle('Settings', { exact: true }).click();
+	const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+	const button = (name: string) => settings.getByRole('button', { name, exact: true });
+	await button('Stories').click();
+	await button(`Open ${target.name}`).click();
+	await expect(settings.getByText(/Review them in Account/)).toBeVisible();
+	await expect(page).toHaveURL(before);
+	await button('Account').click();
+	await button('Sign out').click();
+	await expect(settings.getByRole('alert')).toContainText('Review them in Account');
+	await expect(page).toHaveURL(before);
+	await button('Acknowledge failed changes').click();
+	await button('Sign out').click();
+	await expect(page).toHaveURL(/\/auth\/login$/);
+});
+
 for (const source of ['Story Graph', 'Wiki', 'Whiteboard']) test(`${source} returns to the same minimised graph with a refused move`, async ({ page }) => {
 	const story = await openStory(page);
 	let entry = story.getByRole('button', { name: 'Open Brine Character' });
