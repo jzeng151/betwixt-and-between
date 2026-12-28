@@ -833,6 +833,92 @@ it('Cancel names the note whose undo failed and does not replay a restored biogr
 	expect((await saved(note)).data.body).toBe('New ink');
 });
 
+const replayFields = {
+	biography: ['.entity-detail-body textarea', 'body', ''],
+	note: ['.note-body textarea', 'body', 'Ink'],
+	title: ['.entity-detail-title input', 'name', 'Cass'],
+	motivation: ['[placeholder="What drives this character?"]', 'motivation', 'Home']
+} as const;
+
+async function lostUndo(kind: keyof typeof replayFields = 'biography') {
+	const { view, note } = await withNote();
+	const [selector, field, prior] = replayFields[kind];
+	const target = kind === 'note' ? note : id;
+	const input = view.container.querySelector<HTMLElement>(selector)!;
+	await type(input, 'Full chapter');
+	patch.mockImplementationOnce(async (key, body) => { await PATCH(event(body, key)); throw new TypeError('Lost undo reply'); });
+	await fireEvent.click(view.getByText('Cancel'));
+	if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+	await view.findByText(/Couldn't undo/);
+	await flushPendingWrites().catch(() => {});
+	const read = (row: ReturnType<typeof entities.confirmed>) => field === 'name' ? row?.name : row?.data[field] ?? '';
+	await vi.waitFor(() => expect(read(entities.confirmed(target))).toBe(prior));
+	expect(read(await saved(target))).toBe(prior);
+	expect(input).toHaveValue('Full chapter');
+	patch.mockClear();
+	return { view, input, prior, stored: async () => read(await saved(target)) };
+}
+
+for (const kind of ['biography', 'note', 'title', 'motivation'] as const) {
+	it.each(['Done', 'close', 'switch'])(`clearing the ${kind} replay back to stored text survives %s`, async action => {
+		const other = await add('Character', 'Lin');
+		const { view, input, prior, stored } = await lostUndo(kind);
+		input.focus();
+		await fireEvent.input(input, { target: { value: '' } });
+		if (prior) await fireEvent.input(input, { target: { value: prior } });
+		input.blur();
+		await flushPendingWrites().catch(() => {});
+		if (action === 'Done') {
+			await fireEvent.click(view.getByText('Done'));
+			await view.findByText('Edit');
+		} else if (action === 'switch') await view.rerender({ entityId: other });
+		else view.unmount();
+		await flushPendingWrites().catch(() => {});
+		expect(await stored()).toBe(prior);
+		expect(patch).not.toHaveBeenCalled();
+		expect(requireSavedEntryDrafts).not.toThrow();
+	});
+}
+
+it('Done keeps an untouched replay after a lost undo reply', async () => {
+	const { view, stored } = await lostUndo();
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect(await stored()).toBe('Full chapter');
+});
+
+it.each(['Save my draft', 'Use saved text', 'newer read', 'typing elsewhere'])(
+	'Done retires the old replay after %s', async action => {
+		const { view, input, stored } = await lostUndo();
+		if (action === 'typing elsewhere') {
+			const other = open().container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
+			await fireEvent.input(other, { target: { value: 'Second' } });
+			await type(other, '');
+		} else {
+			await PATCH(event({ data: { body: 'Outside' }, fields: ['body'] }));
+			if (action === 'newer read') await reload();
+			else {
+				await type(input, 'Second');
+				await view.findByText('Save my draft');
+				const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
+				const region = within(container).getByRole('region', { name: 'Compare Wiki drafts' });
+				await fireEvent.click(within(region).getByText(action));
+				await flushPendingWrites().catch(() => {});
+			}
+		}
+		const expected = action === 'typing elsewhere' ? '' : action === 'Save my draft' ? 'Second' : 'Outside';
+		expect(await stored()).toBe(expected);
+		expect(requireSavedEntryDrafts).not.toThrow();
+		patch.mockClear();
+		await fireEvent.click(view.getByText('Done'));
+		await view.findByText('Edit');
+		await flushPendingWrites().catch(() => {});
+		expect(await stored()).toBe(expected);
+		expect(patch).not.toHaveBeenCalled();
+		expect(requireSavedEntryDrafts).not.toThrow();
+	});
+
 it('a delayed colour counts only after success and only in the editor that sent it', async () => {
 	const view = open();
 	const hold = Promise.withResolvers<void>();
