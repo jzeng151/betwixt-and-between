@@ -90,12 +90,12 @@
 		}
 	}
 
-	async function pickEntity(relType: RelationshipType, targetId: string) {
+	async function pickEntity(group: typeof REL_GROUPS[number], targetId: string) {
 		pickerGroup = null;
 		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
-			const link = await relationships.createRelationship(entityId, targetId, relType);
-			edit?.keepLink(linkKey(link), name ?? 'another entry', 1);
+			const link = await relationships.createRelationship(entityId, targetId, group.type);
+			edit?.keepLink(linkKey(link), `${name ?? 'another entry'} (${group.label})`, 1);
 		} catch {
 			onError("Couldn't add relationship.");
 		}
@@ -123,7 +123,7 @@
 					id={link.other.id}
 					name={label}
 					relationshipType={group.type}
-					onRemove={!readOnly ? () => removeRelationship(link.rel, label) : undefined}
+					onRemove={!readOnly ? () => removeRelationship(link.rel, `${label} (${group.label})`) : undefined}
 				/>
 			{/each}
 			<div class="picker-wrap">
@@ -142,7 +142,7 @@
 							<p class="picker-empty">Nothing available to add.</p>
 						{:else}
 							{#each opts as opt}
-								<button class="picker-item" onclick={() => pickEntity(group.type, opt.id)}>
+								<button class="picker-item" onclick={() => pickEntity(group, opt.id)}>
 									<span class="picker-name">{opt.name}</span>
 									<span class="picker-type">{opt.type}</span>
 								</button>
