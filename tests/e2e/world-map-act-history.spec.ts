@@ -107,6 +107,75 @@ for (const action of ['Undo', 'Redo', 'snapshot']) {
 	});
 }
 
+for (const via of ['button', 'Ctrl+Y']) {
+	test(`Redo via ${via} waits for a slow Undo with an empty stack`, async ({ page, request }) => {
+		const { maps, path, events, redo } = await openHistory(page, request);
+		await redo.click();
+		await expect(redo).toBeDisabled();
+		await expect.poll(events).toHaveLength(3);
+		const release = Promise.withResolvers<void>();
+		await page.route(`**${path}/events/undo`, async route => {
+			const response = await route.fetch();
+			await release.promise;
+			await route.fulfill({ response });
+		});
+		try {
+			await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+			await expect.poll(events).toHaveLength(2);
+			if (via === 'button') {
+				await expect(redo).toBeEnabled();
+				await redo.click();
+			} else await page.keyboard.press('Control+y');
+		} finally { release.resolve(); }
+		await expect.poll(events).toHaveLength(3);
+		await expect(redo).toBeDisabled();
+	});
+}
+
+test('reload warns during a manual retry and until the queued Undo finishes', async ({ page, request }) => {
+	const { maps, path, events } = await openHistory(page, request);
+	const before = await events();
+	const first = Promise.withResolvers<void>(), retry = Promise.withResolvers<void>(), undo = Promise.withResolvers<void>();
+	const bodies: string[] = [];
+	await page.route(`**${path}/events`, async route => {
+		if (route.request().method() !== 'POST') return route.continue();
+		const response = await route.fetch();
+		const attempt = bodies.push(route.request().postData()!);
+		if (attempt === 1) await first.promise;
+		if (attempt < 3) return route.abort('failed');
+		await retry.promise;
+		await route.fulfill({ response });
+	});
+	await page.route(`**${path}/events/undo`, async route => {
+		const response = await route.fetch();
+		await undo.promise;
+		await route.fulfill({ response });
+	});
+	const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+	try {
+		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		await maps.locator('.pixi-stage canvas').click();
+		await expect.poll(() => bodies.length).toBe(1);
+		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+		expect(await warns()).toBe(false);
+		first.resolve();
+		await maps.getByRole('button', { name: 'Try again' }).click();
+		await expect.poll(() => bodies.length).toBe(3);
+		expect(new Set(bodies).size).toBe(1);
+		const warning = page.waitForEvent('dialog');
+		const reload = page.reload().catch(() => null);
+		const dialog = await Promise.race([warning, reload.then(() => null)]);
+		expect(dialog?.type()).toBe('beforeunload');
+		await dialog!.dismiss();
+		await reload;
+		retry.resolve();
+		await expect.poll(events).toEqual(before);
+		expect(await warns()).toBe(true);
+	} finally { first.resolve(); retry.resolve(); undo.resolve(); }
+	await expect.poll(warns).toBe(false);
+});
+
 test('Undo follows a queued Redo through a gateway error and closing the last map', async ({ page, request }) => {
 	const { path, maps, events, redo } = await openHistory(page, request);
 	const before = await events();

@@ -494,7 +494,7 @@ it('a movement receipt survives unlinking; a new movement still needs the locati
 });
 
 for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot']) {
-	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape'])(`${action}: %s stores one press once`, async loss => {
+	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape', 'wrong receipt'])(`${action}: %s stores one press once`, async loss => {
 		failedWrites.set([]);
 		const id = await newMap();
 		const move = action === 'movement' ? await movement(id) : null;
@@ -518,6 +518,7 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 			if (attempts.length === 1) {
 				if (loss.startsWith('HTML')) return new Response('<html>Gateway error</html>', { status: Number(loss.slice(-3)) });
 				if (loss.startsWith('JSON')) return Response.json({ message: 'Server error' }, { status: Number(loss.slice(-3)) });
+				if (loss === 'wrong receipt') return Response.json(action === 'Undo' ? [a] : a);
 				if (loss === 'wrong shape') return Response.json({ error: 'proxy' }, { status: 404 });
 				throw new TypeError('reply lost');
 			}
@@ -572,7 +573,7 @@ it('names the last visible commit, not the latest date or a later paint in a sec
 	expect(await (await undo(request(id))).json()).toMatchObject([{ id: c.id }]);
 });
 
-it.each(['close', 'switch', 'newer history'])('three presses name three commands before a delayed stroke settles: %s', async change => {
+it.each(['same picture', 'close', 'switch', 'newer history'])('three Undos use the history at their turn after a delayed stroke: %s', async change => {
 	const id = await newMap(), other = await newMap();
 	await open(id);
 	const a = await mapEventsStore.create(id, stroke(3));
@@ -597,13 +598,47 @@ it.each(['close', 'switch', 'newer history'])('three presses name three commands
 	try {
 		await paint(request(id, stroke(0.25)));
 		if (change === 'close') mapEventsStore.reset();
-		else await open(change === 'switch' ? other : id);
+		else if (change !== 'same picture') await open(change === 'switch' ? other : id);
 	} finally { release.resolve(); }
 	const [c, , grouped] = await Promise.all([painting, chunks, ...undos]);
 	expect(grouped?.commandId).toBe(commandId);
-	expect(targets.slice(1)).toEqual([c.id, b.id]);
+	// The second tab's stroke is unseen only while we keep the original picture.
+	const same = change === 'same picture';
+	expect(targets).toHaveLength(3);
+	expect(targets.at(-1)).toBe(same ? b.id : c.id);
 	await open(id);
-	expect(get(mapEventsStore)).toMatchObject([{ tPosition: 0.25 }, { id: a.id }]);
+	expect(get(mapEventsStore)).toMatchObject([same ? { tPosition: 0.25 } : { id: b.id }, { id: a.id }]);
+});
+
+it.each(['Undo', 'first Undo', 'new stroke', 'Undo then close'])('Redo waits for a slow %s to decide the branch', async action => {
+	const id = await newMap();
+	await open(id);
+	const a = await mapEventsStore.create(id, stroke(1));
+	const b = await mapEventsStore.create(id, stroke(2));
+	if (action !== 'first Undo') {
+		await mapEventsStore.create(id, stroke(3));
+		await mapEventsStore.undo(id);
+	}
+	const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (init?.method === 'POST') { sent.resolve(); await release.promise; }
+		return response;
+	});
+	const branch = action === 'new stroke';
+	const slow = branch ? mapEventsStore.create(id, stroke(3.5)) : mapEventsStore.undo(id);
+	await sent.promise;
+	const redo = mapEventsStore.redo(id);
+	if (action.endsWith('close')) mapEventsStore.reset();
+	release.resolve();
+	const [saved, restored] = await Promise.all([slow, redo]);
+	if (branch) {
+		expect(restored).toBeNull();
+		expect((await history(id)).e).toEqual([a, b, saved]);
+	} else {
+		expect(restored).toMatchObject(stroke(2));
+		expect((await history(id)).e).toEqual([a, restored]);
+	}
 });
 
 it.each(['close', 'switch'])('Redo keeps its target across %s before the queue runs', async change => {
@@ -1046,6 +1081,24 @@ it.each(['slow DELETE', 'slow Redo POST', 'snapshot', 'second tab'])('does not w
 	expect((await history(id)).e).toMatchObject([stroke(-0.9)]);
 	expect(shown(0).strokes).toHaveLength(1);
 	expect((await history(id)).a.every(a => a.tPosition < 0)).toBe(true);
+});
+
+it('a delayed Undo receipt cannot restore an old date after a new act order has loaded', async () => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	await mapEventsStore.create(id, stroke(1.25));
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		if (url.endsWith('/undo')) {
+			await deleteAct(request(act0));
+			await open(id);
+		}
+		return response;
+	});
+	await mapEventsStore.undo(id);
+	await expect(mapEventsStore.redo(id)).rejects.toMatchObject({ status: 409 });
+	expect((await history(id)).e).toEqual([]);
 });
 
 it.each([false, true])('an act cut between attempts refuses only a new write (first committed: %s)', async committed => {

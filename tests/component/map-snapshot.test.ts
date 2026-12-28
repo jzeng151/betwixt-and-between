@@ -13,6 +13,7 @@ import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
 import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
 import { projectState, type ProjectionEvent, type RenderedState } from '$lib/features/map/projection.js';
+import * as projection from '$lib/features/map/projection.js';
 import * as story from '$lib/story-structure.js';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
 import { windowStore } from '$lib/os/windows-store.js';
@@ -291,7 +292,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt', 'same rows', 'repeated 500'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	const posts: string[] = [];
@@ -312,6 +313,11 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 				posts.push(command || 'redo');
 				if (!command) return Response.json({ ...data.events.at(-1), id: 'redone' });
 			} else if (posts.length) return Response.json({ rows: data.events.slice(0, -1) });
+		}
+		if (command === 'undo' && action === 'repeated 500') {
+			posts.push(String(init?.body));
+			if (posts.length === 1) await delayed.promise;
+			if (posts.length <= 3) return Response.json({ message: 'Server error' }, { status: 500 });
 		}
 		if (command === 'undo' && action.startsWith('unconfirmed')) {
 			posts.push(url + init?.body);
@@ -334,6 +340,37 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 	const atlas = open('map-a', 'world-map');
 	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
 	try {
+		if (action === 'same rows') {
+			const project = vi.spyOn(projection, 'projectState');
+			const rows = get(mapEventsStore);
+			mapEventsStore.applyPrefetched('map-a', rows.slice());
+			mapAnchorsStore.applyPrefetched('map-a', get(mapAnchorsStore).slice());
+			await tick();
+			expect.soft(project).not.toHaveBeenCalled();
+			mapEventsStore.applyPrefetched('map-a', rows.slice(1));
+			await tick();
+			expect(project).toHaveBeenCalled();
+			return;
+		}
+		if (action === 'repeated 500') {
+			const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+			const saving = mapEventsStore.undo('map-a');
+			await vi.waitFor(() => expect(posts).toHaveLength(1));
+			expect.soft(reload()).toBe(true);
+			expect.soft(atlas.view.getByRole('button', { name: 'Redo' })).toBeEnabled();
+			delayed.resolve();
+			const retry = () => atlas.view.findByRole('button', { name: 'Try again' });
+			await fireEvent.click(await retry());
+			await vi.waitFor(() => expect(posts).toHaveLength(3));
+			await retry();
+			expect.soft(atlas.view.container.textContent).toMatch(/reload/i);
+			failedWrites.set([]); // Acknowledge is not a receipt.
+			expect.soft(reload()).toBe(false);
+			await fireEvent.click(await retry());
+			await saving;
+			expect(reload()).toBe(true);
+			return;
+		}
 		if (action === 'retimed receipt') {
 			await mapEventsStore.create('map-a', { kind: 'paint_stroke', tPosition: 1.25, payloadJsonb: fillStroke() });
 			await vi.waitFor(() => expect(reads).toEqual(['map-a', 'map-a']));
