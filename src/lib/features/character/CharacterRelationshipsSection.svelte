@@ -10,6 +10,7 @@
 	import { editingEntry } from '$lib/util/entry-session.svelte.js';
 	const session = editingEntry();
 	import { entities } from '$lib/stores/entities.js';
+	import { DIRECTION } from '$lib/features/graph/edge-policy.js';
 	import { relationships, type Relationship } from '$lib/stores/relationships.js';
 	import EntityLink, { linkLabel } from '$lib/components/EntityLink.svelte';
 	import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
@@ -73,15 +74,17 @@
 	}
 
 	function linkKey(r: Relationship) {
-		return r.label || r.startActId || r.endActId || r.startPosition != null || r.endPosition != null || r.revealedAtPosition != null
-			? r.id : `${r.type}:${r.fromId}:${r.toId}`;
+		if (r.label || r.startActId || r.endActId || r.startPosition != null || r.endPosition != null || r.revealedAtPosition != null) return r.id;
+		const pair = [r.fromId, r.toId];
+		if (DIRECTION[r.type] === 'symmetric') pair.sort();
+		return `${r.type}:${pair.join(':')}`;
 	}
 
 	async function removeRelationship(link: Relationship, label: string) {
 		const edit = session?.current;
 		try {
 			await relationships.deleteRelationship(link.id);
-			edit?.keep(`removed link to ${label}`, linkKey(link));
+			edit?.keepLink(linkKey(link), label, -1);
 		} catch {
 			onError("Couldn't remove relationship.");
 		}
@@ -92,7 +95,7 @@
 		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
 			const link = await relationships.createRelationship(entityId, targetId, relType);
-			edit?.keep(`the link to ${name}`, linkKey(link));
+			edit?.keepLink(linkKey(link), name ?? 'another entry', 1);
 		} catch {
 			onError("Couldn't add relationship.");
 		}

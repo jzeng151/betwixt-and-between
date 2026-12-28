@@ -25,6 +25,14 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 			if (changed ?? !this.kept.has(key)) this.kept.set(key, what);
 			else this.kept.delete(key);
 		},
+		// Both directions of one mutual link can exist at Edit.
+		linkCounts: new Map<string, number>(),
+		keepLink(key: string, name: string, change: 1 | -1) {
+			const n = (this.linkCounts.get(key) ?? 0) + change;
+			this.linkCounts.set(key, n);
+			const action = n > 0 ? 'the link' : n < -1 ? `removed ${-n} links` : 'removed link';
+			this.keep(`${action} to ${name}`, key, n !== 0);
+		},
 		appearance(key: string, value: unknown) {
 			// Style and timeline label are flat objects; property order is not a change.
 			const before = this.initial?.[key] ?? (key === 'timelineLabel' ? { mode: 'name-and-note' } : undefined);
