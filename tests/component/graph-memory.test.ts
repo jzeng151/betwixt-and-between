@@ -609,6 +609,93 @@ it('first places: Reset cannot put a newer ally over a saved move, even on the n
 	expect(rows.get('Aster')).not.toMatchObject({ x: 320, y: 40 });
 });
 
+it.each(['saved', 'awaiting reply'])('latest move: changing focus and Reset keep both slots (insert %s)', async phase => {
+	const held = Promise.withResolvers<void>();
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities') return Response.json(['Cinder', 'Brine'].map((name, i) => ({ id: String(i + 1), name, type: 'Character', data: {} })));
+		if (url === '/api/relationships') return Response.json([{ id: 'BC', fromId: '2', toId: '1', type: 'allied_with' }]);
+		const response = await respond(url, init);
+		if (url.endsWith('/batch') && JSON.parse(String(init?.body)).initial) await held.promise;
+		return response;
+	});
+	await Promise.all([entities.load(), relationships.load()]);
+	const open = () => render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['2']) });
+	const view = open();
+	const right = { key: 'ArrowRight', shiftKey: true };
+	await screen.findByRole('button', { name: /Open Brine/ });
+	vi.useFakeTimers();
+	try {
+		if (phase === 'saved') held.resolve();
+		await fireEvent.keyDown(button(/Open Brine/), right);
+		await vi.advanceTimersByTimeAsync(501);
+		expect(rows.get('1')).toMatchObject({ x: 320, y: 40 });
+		await fireEvent.keyDown(button(/Open Cinder/), { key: 'ContextMenu' });
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Add to focal set' }));
+		await fireEvent.click(button('Remove Brine from focal set'));
+		await fireEvent.click(button('Reset view'));
+		await fireEvent.keyDown(button(/Open Brine/), right);
+		expect(position('Brine')).toEqual([352, 40]);
+		expect(position('Cinder')).toEqual([320, 200]);
+		await vi.advanceTimersByTimeAsync(501);
+		expect(rows.get('2')).toMatchObject({ x: 352, y: 40 });
+	} finally {
+		held.resolve();
+		vi.useRealTimers();
+	}
+	await flushPositions();
+	view.unmount();
+	open();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	expect.soft(position('Brine')).toEqual([352, 40]);
+	expect.soft(position('Cinder')).toEqual([320, 200]);
+	await fireEvent.keyDown(button(/Open Cinder/), right);
+	await flushPositions();
+	expect(rows.get('2')).toMatchObject({ x: 352, y: 40 });
+});
+
+for (const graph of ['story', 'focused']) {
+	const open = () => graph === 'story' ? render(StoryGraph) : focused();
+	it.each(graph === 'story' ? ['chosen', 'newer', 'hidden'] : ['chosen', 'newer', 'hidden', 'pinned', 'first pin'])(`${graph} latest move: Reset puts a card on a %s slot`, async mode => {
+		const pin = mode === 'first pin';
+		const hidden = mode === 'hidden';
+		const x = graph === 'story' ? (hidden ? 92 : 272) : 320 + (pin ? 0 : 32);
+		const y = graph === 'story' ? 60 : 40;
+		const pinned = Number(mode === 'pinned' || (hidden && graph === 'focused'));
+		rows.set('Brine', { entityId: 'Brine', x, y, pinned });
+		if (hidden) {
+			const respond = fetch;
+			vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/intervals'
+				? Promise.resolve(Response.json([{ id: 'b', entityId: 'Brine', startPosition: 0, endPosition: 1 }])) : respond(url, init));
+			await intervals.load();
+			playhead.scrubTo(3);
+			hideOutOfScope.set(true);
+		}
+		const view = open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await fireEvent.click(button('Reset view'));
+		if (hidden) expect(screen.queryByRole('button', { name: /Open Brine/ })).toBeNull();
+		if (mode === 'newer') rows.get('Brine')!.x = 900;
+		if (pin) await toggle(/Open Cinder/);
+		else await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+		expect(position('Cinder')).toEqual([x, y]);
+		const other = hidden ? [x, y] : mode === 'newer' ? [900, y] : graph === 'story' ? [60, 60] : [320, 200];
+		expect.soft(rows.get('Brine')).toMatchObject({ x: other[0], y: other[1], pinned });
+		if (!hidden && mode !== 'newer' && !pin) expect.soft(writes[0]).toHaveLength(2);
+		view.unmount();
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		expect(position('Cinder')).toEqual([x, y]);
+		if (!hidden) expect(position('Brine')).toEqual(other);
+		else {
+			await fireEvent.keyDown(button(/Open Cinder/), { key: 'ArrowRight' });
+			await flushPositions();
+			expect(rows.get('Brine')).toMatchObject({ x, y, pinned });
+		}
+	});
+}
+
 it.each(['reopen', 'Apply'])('first places: a slow reply lets the next move through but holds %s and leaving', async action => {
 	const view = focused();
 	const card = await screen.findByRole('button', { name: /Open Cinder/ });
@@ -637,6 +724,7 @@ it.each(['reopen', 'Apply'])('first places: a slow reply lets the next move thro
 		let left = false;
 		const leaving = flushPositions().then(() => { left = true; });
 		await vi.advanceTimersByTimeAsync(500);
+		await vi.dynamicImportSettled();
 		expect(left).toBe(false);
 		expect(reads).toHaveLength(before);
 		held.resolve();

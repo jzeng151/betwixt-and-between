@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, makeRoom, samePlace, aliasTrades, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -287,7 +287,7 @@
   let initialPositions = $state<Record<string, NodePosition>>({});
   let pinnedSet = $state<Set<string>>(new Set());
   const repairs = new Map<string, NodePosition>();
-  const confirmed = new Map<string, SavedCard>();
+  const confirmed = new Map<string, SavedCard>(), inserting = new Map<string, SavedCard>();
   let sending = new Set<string>();
   // Closing removes the window from the store before its last save runs.
   let members = new Set<string>();
@@ -319,7 +319,7 @@
     if (rows.length) {
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
       for (const row of rows) confirmed.set(row.entityId, row);
-      initialPositions = restoreLayout(rows, repairs, displaySet);
+      initialPositions = restoreLayout(rows, repairs, displayEntityIds.size ? renderedEntityIds : displaySet);
       radialSeeded = true;
     }
     winMapLoaded = true;
@@ -364,7 +364,7 @@
     const layout = kind === 'layout';
     const byId = new Map(changes.map(row => [row.entityId, row]));
     const extras = kind === 'move' && repairs.size
-      ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas) : repairs;
+      ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas, inserting) : repairs;
     for (const [entityId, p] of extras) {
       if (byId.has(entityId) || !members.has(entityId)) continue;
       byId.set(entityId, { entityId, x: p.x, y: p.y });
@@ -402,6 +402,7 @@
   }
 
   function onNodePositionChange(id: string, p: NodePosition) {
+    makeRoom(id, p, renderedEntityIds, confirmed, repairs, canvas, inserting);
     const initial = firstPlaces(id);
     const move = { p, failed: false };
     lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
@@ -413,7 +414,7 @@
       saveTimers.delete(id);
       return queuePositions(layoutKey, async () => {
         move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }], 'move').catch(() => null);
-        if (!move.failed) void saveFirstPlaces(layoutKey, initial, confirmed);
+        if (!move.failed) void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
       }, 'edit');
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
@@ -430,6 +431,7 @@
     flushMoves();
     const p = canvas?.getPosition(id) ?? initialPositions[id];
     const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
+    if (before || !confirmed.has(id) || repairs.has(id)) makeRoom(id, before ?? repairs.get(id) ?? p, renderedEntityIds, confirmed, repairs, canvas, inserting);
     const partner = trades.get(id);
     const other = partner ? lastMove.get(partner) : undefined;
     const initial = firstPlaces(id);
@@ -441,7 +443,7 @@
           const rows = await readPositions(layoutKey);
           layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
           if (!rows) throw new Error(layoutReadError);
-          checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
+          checkedRepairs(rows, repairs, confirmed, lastMove, canvas, inserting);
         }
         const warned = (key: string) => timeoutWarning(key) || get(failedWrites).some(f => f.fields?.includes(key));
         const retry = press.move?.failed && warned(`${layoutKey}:${id}`) ? press.move.p : undefined;
@@ -466,9 +468,8 @@
           for (const slot of pair ? [id, partner] : [id]) {
             const saved = confirmed.get(slot), shown = canvas?.getPosition(slot);
             if (!saved || !shown) continue;
-            const fit = saved.x !== Math.round(shown.x) || saved.y !== Math.round(shown.y);
             initialPositions[slot] = { ...shown, x: saved.x, y: saved.y };
-            canvas?.reseed({ [slot]: initialPositions[slot] }, { fit });
+            canvas?.reseed({ [slot]: initialPositions[slot] }, { fit: !samePlace(saved, shown) });
           }
         }
       } catch (err) {
@@ -478,7 +479,7 @@
       }
       // A pin-only PUT cannot carry corrections for other cards.
       if (repairs.size) await saveCards([], 'move');
-      void saveFirstPlaces(layoutKey, initial, confirmed);
+      void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
     }, 'edit');
   }
 
@@ -565,7 +566,7 @@
         initialPositions = { ...initialPositions, ...updates };
         canvas?.reseed(updates);
         const partners = initial.filter(({ entityId }) => movingIds.has(slot(entityId)) && !lastMove.has(entityId));
-        void saveFirstPlaces(layoutKey, partners, confirmed);
+        void saveFirstPlaces(layoutKey, partners, confirmed, inserting);
       } catch (err) {
         console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {

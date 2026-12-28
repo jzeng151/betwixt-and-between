@@ -32,7 +32,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, rememberPartners } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, makeRoom, samePlace, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -298,7 +298,7 @@
   let initialPositions = $state<Record<string, NodePosition>>({});
   let loadState = $state<'loading' | 'failed' | 'ready'>('loading');
   const repairs = new Map<string, NodePosition>();
-  const stored = new Map<string, { x: number; y: number }>();
+  const stored = new Map<string, SavedCard>();
 
   async function loadPositions() {
     loadState = 'loading';
@@ -308,7 +308,7 @@
       loadState = 'failed';
       return;
     }
-    initialPositions = restoreLayout(rows, repairs);
+    initialPositions = restoreLayout(rows, repairs, $entities.length ? visibleEntityIds : undefined);
     for (const row of rows) stored.set(row.entityId, row);
     loadState = 'ready';
   }
@@ -363,6 +363,7 @@
   });
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    makeRoom(id, p, visibleEntityIds, stored, repairs, canvas);
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
     if (repairs.has(id)) repairs.set(id, p);

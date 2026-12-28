@@ -32,14 +32,16 @@ export function rememberPartners(ids: string[], trades: ReadonlyMap<string, stri
 
 // A repair is not an edit. Never let one undo a newer move in another window.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
-	stored: ReadonlyMap<string, Point>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas) {
+	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>) {
 	if (!rows) return [] as [string, NodePosition][];
 	const current = new Map(rows.map(r => [r.entityId, r]));
 	for (const id of repairs.keys()) {
-		const row = current.get(id), prior = stored.get(id);
+		const row = current.get(id), prior = stored.get(id) ?? inserting?.get(id);
 		if (row?.x === prior?.x && row?.y === prior?.y) continue;
 		repairs.delete(id);
-		if (row && !moved.has(id)) canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
+		if (!row || moved.has(id)) continue;
+		stored.set(id, row);
+		canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
 	}
 	return repairs;
 }
@@ -48,6 +50,17 @@ export type SavedCard = { entityId: string; x: number; y: number; pinned?: numbe
 
 export function pilesUp({ x, y }: Point, occupied: Point[]) {
 	return occupied.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2);
+}
+
+export function makeRoom(id: string, p: Point, visible: ReadonlySet<string>, stored: ReadonlyMap<string, Point>,
+	repairs: Map<string, NodePosition>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, Point>) {
+	const target = [{ x: Math.round(p.x), y: Math.round(p.y) }];
+	for (const key of visible) {
+		const old = stored.get(key) ?? inserting?.get(key);
+		if (key === id || !old || !pilesUp(old, target)) continue;
+		const shown = canvas?.getPosition(key, true);
+		if (shown && !pilesUp(shown, target)) repairs.set(key, shown);
+	}
 }
 
 export function freeFirstPlaces<T extends SavedCard>(cards: T[], stored: Iterable<SavedCard>) {
@@ -66,7 +79,7 @@ export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePositi
 	const positions: Record<string, NodePosition> = {};
 	const occupied: Point[] = [...rows];
 	const kept: Point[] = [];
-	// A former neighbour can reappear, but cannot displace a current card.
+	// A hidden card or former neighbour cannot displace a visible card.
 	const priority = (row: SavedCard) => members && !members.has(row.entityId) ? -1 : row.pinned ?? 0;
 	for (const { entityId, x, y } of rows.sort((a, b) =>
 		priority(b) - priority(a) || a.entityId.localeCompare(b.entityId))) {
@@ -74,7 +87,7 @@ export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePositi
 		if (pilesUp(p, kept)) {
 			shiftClearOfOccupied([p], occupied);
 			occupied.push(p);
-			repairs.set(entityId, p);
+			if (!members || members.has(entityId)) repairs.set(entityId, p);
 		} else kept.push(p);
 		positions[entityId] = p;
 	}

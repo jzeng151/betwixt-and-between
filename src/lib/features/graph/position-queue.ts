@@ -62,20 +62,20 @@ export async function readPositions(key?: string) {
 
 // Save the writer's edit first. These separate inserts can safely be retried
 // after a lost reply, even if another tab has since moved or pinned a card.
-export function saveFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
-	if (cards.length) return queuePositions(`initial:${key}`, () => insertFirstPlaces(key, cards, confirmed));
-}
-
-async function insertFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
-	const missing = freeFirstPlaces(cards, confirmed.values());
-	for (let i = 0; i < missing.length; i += MAX_POSITION_BATCH) {
-		const initial = missing.slice(i, i + MAX_POSITION_BATCH);
-		const added = await positionRequest(`/api/canvas-positions/window/${key}/batch`, {
-			method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initial })
-		}).catch(() => null);
-		if (!Array.isArray(added)) return;
-		for (const row of added) if (!confirmed.has(row.entityId)) confirmed.set(row.entityId, row);
-	}
+export function saveFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>, inserting = new Map<string, SavedCard>()) {
+	if (cards.length) return queuePositions(`initial:${key}`, async () => {
+		const missing = freeFirstPlaces(cards, confirmed.values());
+		for (let i = 0; i < missing.length; i += MAX_POSITION_BATCH) {
+			const initial = missing.slice(i, i + MAX_POSITION_BATCH);
+			for (const row of initial) inserting.set(row.entityId, row);
+			const added = await positionRequest(`/api/canvas-positions/window/${key}/batch`, {
+				method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initial })
+			}).catch(() => null);
+			inserting.clear();
+			if (!Array.isArray(added)) return;
+			for (const row of added) if (!confirmed.has(row.entityId)) confirmed.set(row.entityId, row);
+		}
+	});
 }
 
 export function positionRequest(url: string, init?: RequestInit, graph?: string, requested: string[] = [], layout = false) {
