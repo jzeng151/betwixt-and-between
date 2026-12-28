@@ -605,14 +605,13 @@ it('Wiki recovery calls the failed Timeline snippet by its label', async () => {
 	expect(wiki.getByRole('region', { name: 'Unsaved Wiki drafts' })).toHaveTextContent('Cass – Timeline snippet');
 });
 
-it.each(['plain', 'label', 'dates', 'reveal', 'reversed', 'different kind'])(
+it.each(['plain', 'label', 'dates', 'reveal', 'different kind'])(
 	'Kept compares a removed and re-added link with Edit: %s', async kind => {
 		const lin = await add('Character', 'Lin');
 		const act = kind === 'dates' ? await add('Act', 'Ebb', { position: 0 }) : undefined;
 		const extra = kind === 'label' ? { label: 'Tide patrol' } : act
 			? { startActId: act, endActId: act } : kind === 'reveal' ? { revealedAtPosition: 0 } : {};
-		const [fromId, toId] = kind === 'reversed' ? [lin, id] : [id, lin];
-		await link(event({ type: 'allied_with', fromId, toId, ...extra }));
+		await link(event({ type: 'allied_with', fromId: id, toId: lin, ...extra }));
 		await reload();
 		const view = open();
 		const remove = () => view.queryByRole('button', { name: /Remove Lin/ });
@@ -629,6 +628,54 @@ it.each(['plain', 'label', 'dates', 'reveal', 'reversed', 'different kind'])(
 		if (kind === 'plain') expect(view.queryByText(/Kept:/)).toBeNull();
 		else expect(view.getByText(/Kept:/)).toHaveTextContent(/removed link to Lin.*the link to Lin/);
 	});
+
+it.each([
+	['Allies', 'allied_with', 'Character', false],
+	['Rivals', 'rivals', 'Character', false],
+	['Others', 'other', 'Character', false],
+	['Locations', 'located_at', 'Location', true],
+	['Key Events', 'takes_place_at', 'Event', true]
+] as const)('Kept counts a reversal only for directed links: %s', async (group, type, target, directed) => {
+	const other = await add(target, 'Dawnreeve');
+	await link(event({ type, fromId: other, toId: id }));
+	await reload();
+	const view = open();
+	const chip = () => view.queryByRole('button', { name: 'Remove Dawnreeve' });
+	await fireEvent.click(chip()!);
+	await waitFor(() => expect(chip()).toBeNull());
+	await fireEvent.click(view.getByTitle(`Add ${group}`));
+	await fireEvent.click(view.container.querySelector('.picker-item')!);
+	await waitFor(() => expect(chip()).toBeVisible());
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(await (await edges(event())).json()).toMatchObject([{ type, fromId: id, toId: other }]);
+	if (directed) expect(view.getByText(/Kept:/)).toHaveTextContent('removed link to Dawnreeve, the link to Dawnreeve');
+	else expect(view.queryByText(/Kept:/)).toBeNull();
+});
+
+it.each([false, true])('Kept counts both copies of a mutual link removed in one edit; restore one: %s', async restore => {
+	const lin = await add('Character', 'Lin');
+	await link(event({ type: 'allied_with', fromId: lin, toId: id }));
+	await link(event({ type: 'allied_with', fromId: id, toId: lin }));
+	await reload();
+	const view = open();
+	const chips = () => view.queryAllByRole('button', { name: /Remove Lin/ });
+	expect(chips()).toHaveLength(2);
+	for (const remaining of [1, 0]) {
+		await fireEvent.click(chips()[0]);
+		await flushPendingWrites();
+		await waitFor(() => expect(chips()).toHaveLength(remaining));
+	}
+	if (restore) {
+		await fireEvent.click(view.getByTitle('Add Allies'));
+		await fireEvent.click(view.container.querySelector('.picker-item')!);
+		await waitFor(() => expect(chips()).toHaveLength(1));
+	}
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(await (await edges(event())).json()).toHaveLength(restore ? 1 : 0);
+	expect(view.getByText(/Kept:/).textContent).toBe(restore ? 'Kept: removed link to Lin.' : 'Kept: removed 2 links to Lin.');
+});
 
 it('Kept omits a new note removed again, but counts a replacement as a different note', async () => {
 	const { view, note } = await withNote();
