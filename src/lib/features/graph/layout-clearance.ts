@@ -32,18 +32,19 @@ export function rememberPartners(ids: string[], trades: ReadonlyMap<string, stri
 
 // A repair is not an edit. Never let one undo a newer move in another window.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
-	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>) {
+	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>, extras = repairs) {
 	if (!rows) return [] as [string, NodePosition][];
 	const current = new Map(rows.map(r => [r.entityId, r]));
-	for (const id of repairs.keys()) {
+	for (const id of extras.keys()) {
 		const row = current.get(id), prior = stored.get(id) ?? inserting?.get(id);
 		if (row?.x === prior?.x && row?.y === prior?.y) continue;
 		repairs.delete(id);
+		extras.delete(id);
 		if (!row || moved.has(id)) continue;
 		stored.set(id, row);
 		canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
 	}
-	return repairs;
+	return extras;
 }
 
 export type SavedCard = { entityId: string; x: number; y: number; pinned?: number };
@@ -52,15 +53,22 @@ export function pilesUp({ x, y }: Point, occupied: Point[]) {
 	return occupied.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2);
 }
 
-export function makeRoom(id: string, p: Point, visible: ReadonlySet<string>, stored: ReadonlyMap<string, Point>,
+export function makeRoom(targets: Map<string, Point>, visible: ReadonlySet<string>, stored: ReadonlyMap<string, Point>,
 	repairs: Map<string, NodePosition>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, Point>) {
-	const target = [{ x: Math.round(p.x), y: Math.round(p.y) }];
-	for (const key of visible) {
-		const old = stored.get(key) ?? inserting?.get(key);
-		if (key === id || !old || !pilesUp(old, target)) continue;
-		const shown = canvas?.getPosition(key, true);
-		if (shown && !pilesUp(shown, target)) repairs.set(key, shown);
+	const extras = new Map(repairs);
+	// Map iteration visits new landings too. Each slot joins this save at most once.
+	for (const p of targets.values()) {
+		const target = [{ x: Math.round(p.x), y: Math.round(p.y) }];
+		for (const key of visible) {
+			const old = stored.get(key) ?? inserting?.get(key);
+			if (targets.has(key) || !old || !pilesUp(old, target)) continue;
+			const shown = canvas?.getPosition(key, true);
+			if (!shown || pilesUp(shown, target)) continue;
+			targets.set(key, shown);
+			extras.set(key, shown);
+		}
 	}
+	return extras;
 }
 
 export function freeFirstPlaces<T extends SavedCard>(cards: T[], stored: Iterable<SavedCard>) {

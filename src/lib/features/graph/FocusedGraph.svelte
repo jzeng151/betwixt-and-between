@@ -291,7 +291,9 @@
   let sending = new Set<string>();
   // Closing removes the window from the store before its last save runs.
   let members = new Set<string>();
+  let view: { ids: ReadonlySet<string>; canvas: GraphCanvas };
   $effect(() => { if (win) members = displayEntityIds; });
+  $effect(() => { if (win && canvas) view = { ids: renderedEntityIds, canvas }; });
   let layoutKey = $state('');
   let readFailed = $state(false);
   let winMapLoaded = $state(false);
@@ -360,11 +362,12 @@
     }, `${layoutKey}:`, fields, layout);
   }
 
-  async function saveCards(changes: SavedCard[], kind: 'move' | 'pin' | 'layout', fields = changes.map(r => r.entityId)) {
-    const layout = kind === 'layout';
+  async function saveCards(changes: SavedCard[], { layout = false, fields = changes.map(r => r.entityId), landing = changes[0], checked }:
+    { layout?: boolean; fields?: string[]; landing?: SavedCard; checked?: SavedCard[] } = {}) {
     const byId = new Map(changes.map(row => [row.entityId, row]));
-    const extras = kind === 'move' && repairs.size
-      ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas, inserting) : repairs;
+    const candidates = layout || !landing ? repairs : makeRoom(new Map([[landing.entityId, landing]]), view.ids, confirmed, repairs, view.canvas, inserting);
+    const extras = !layout && candidates.size
+      ? checkedRepairs(checked ?? await readPositions(layoutKey), repairs, confirmed, lastMove, canvas, inserting, candidates) : candidates;
     for (const [entityId, p] of extras) {
       if (byId.has(entityId) || !members.has(entityId)) continue;
       byId.set(entityId, { entityId, x: p.x, y: p.y });
@@ -402,7 +405,6 @@
   }
 
   function onNodePositionChange(id: string, p: NodePosition) {
-    makeRoom(id, p, renderedEntityIds, confirmed, repairs, canvas, inserting);
     const initial = firstPlaces(id);
     const move = { p, failed: false };
     lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
@@ -413,7 +415,7 @@
     const commit = () => {
       saveTimers.delete(id);
       return queuePositions(layoutKey, async () => {
-        move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }], 'move').catch(() => null);
+        move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }]).catch(() => null);
         if (!move.failed) void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
       }, 'edit');
     };
@@ -431,16 +433,16 @@
     flushMoves();
     const p = canvas?.getPosition(id) ?? initialPositions[id];
     const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
-    if (before || !confirmed.has(id) || repairs.has(id)) makeRoom(id, before ?? repairs.get(id) ?? p, renderedEntityIds, confirmed, repairs, canvas, inserting);
     const partner = trades.get(id);
     const other = partner ? lastMove.get(partner) : undefined;
     const initial = firstPlaces(id);
     const press = { pin: Symbol(), move: lastMove.get(id)?.move };
     lastMove.set(id, press);
     void queuePositions(layoutKey, async () => {
+      let first: SavedCard | undefined;
       try {
-        if (repairs.has(id)) {
-          const rows = await readPositions(layoutKey);
+        const rows = repairs.has(id) ? await readPositions(layoutKey) : undefined;
+        if (rows !== undefined) {
           layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
           if (!rows) throw new Error(layoutReadError);
           checkedRepairs(rows, repairs, confirmed, lastMove, canvas, inserting);
@@ -451,14 +453,14 @@
         const fields = [`pin:${id}`];
         const pin = { entityId: id, pinned: Number(newPinned) };
         if (point) {
-          const kind = repairs.has(id) ? 'pin' : 'move';
           if (retry) fields.push(id);
-          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], kind, fields)) throw new Error('Pin change timed out');
+          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], { checked: rows, fields })) throw new Error('Pin change timed out');
         } else {
           const row = await write(confirmed.has(id) ? pin : {
             ...pin, initial: true, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
           }, fields);
           if (!row) throw new Error('Pin change timed out');
+          if (!confirmed.has(id) && samePlace(row, p)) first = row;
           confirmed.set(id, row);
         }
         if (lastMove.get(id) === press) {
@@ -478,7 +480,7 @@
         return;
       }
       // A pin-only PUT cannot carry corrections for other cards.
-      if (repairs.size) await saveCards([], 'move');
+      if (first || repairs.size) await saveCards([], { landing: first });
       void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
     }, 'edit');
   }
@@ -555,7 +557,7 @@
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
         sending = movingIds;
-        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), 'layout');
+        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), { layout: true });
         if (!res) return;
         for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.

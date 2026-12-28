@@ -99,6 +99,9 @@
 
   // Reference to the canvas so the per-node overlay UI can trigger connect drags.
   let canvas = $state<GraphCanvas>();
+  // The queued save can run after unmount has cleared the canvas binding.
+  let view: { ids: ReadonlySet<string>; canvas: GraphCanvas };
+  $effect(() => { if (canvas) view = { ids: visibleEntityIds, canvas }; });
 
   // ── Store-derived data ─────────────────────────────────────────────────────
   const displayEntities = $derived($entities.filter((e) => e.type !== 'Note'));
@@ -315,9 +318,10 @@
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
     const requested = new Set(entries.map(([id]) => id));
-    if (repairs.size) {
+    const candidates = atClick ? repairs : makeRoom(new Map(entries), view.ids, stored, repairs, view.canvas);
+    if (candidates.size) {
       const ids = new Set($entities.map(e => e.id));
-      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, canvas);
+      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, canvas, undefined, candidates);
       entries = [...new Map([...extras, ...entries])].filter(([id]) => ids.has(id));
     }
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
@@ -363,7 +367,6 @@
   });
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
-    makeRoom(id, p, visibleEntityIds, stored, repairs, canvas);
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
     if (repairs.has(id)) repairs.set(id, p);
