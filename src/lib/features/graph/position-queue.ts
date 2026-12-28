@@ -37,8 +37,10 @@ export async function flushPositions(limit = 29_000) {
 
 // An edit can pass a slow insert, but a read or departure needs both queues.
 export async function positionsSaved(id: string, kind?: 'edit') {
-	await tails.get(id);
-	if (kind !== 'edit') await tails.get(`initial:${id}`);
+	const pending = tails.get(id);
+	if (pending) await pending;
+	const inserts = kind !== 'edit' && tails.get(`initial:${id}`);
+	if (inserts) await inserts;
 }
 
 export function queuePositions(id: string, save: () => Promise<unknown>, kind?: 'edit') {
