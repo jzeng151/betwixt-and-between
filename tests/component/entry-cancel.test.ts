@@ -649,7 +649,7 @@ it.each([
 	await fireEvent.click(view.getByText('Cancel'));
 	await view.findByText('Edit');
 	expect(await (await edges(event())).json()).toMatchObject([{ type, fromId: id, toId: other }]);
-	if (directed) expect(view.getByText(/Kept:/)).toHaveTextContent('removed link to Dawnreeve, the link to Dawnreeve');
+	if (directed) expect(view.getByText(/Kept:/)).toHaveTextContent(`removed link to Dawnreeve (${group}), the link to Dawnreeve (${group})`);
 	else expect(view.queryByText(/Kept:/)).toBeNull();
 });
 
@@ -674,7 +674,7 @@ it.each([false, true])('Kept counts both copies of a mutual link removed in one 
 	await fireEvent.click(view.getByText('Cancel'));
 	await view.findByText('Edit');
 	expect(await (await edges(event())).json()).toHaveLength(restore ? 1 : 0);
-	expect(view.getByText(/Kept:/).textContent).toBe(restore ? 'Kept: removed link to Lin.' : 'Kept: removed 2 links to Lin.');
+	expect(view.getByText(/Kept:/).textContent).toBe(restore ? 'Kept: removed link to Lin (Allies).' : 'Kept: removed 2 links to Lin (Allies).');
 });
 
 it('Kept omits a new note removed again, but counts a replacement as a different note', async () => {
@@ -938,6 +938,178 @@ it('continuing to type after a lost reply retires the replay but keeps the recov
 	await flushPendingWrites().catch(() => {});
 	expect((await saved()).data.motivation).toBe('Later');
 	expect(requireSavedEntryDrafts).not.toThrow();
+});
+
+// The undo PATCH has finished. Hold only the snapshot it triggered, including its stale payload.
+async function duringRecovery(kind: keyof typeof replayFields, answer: 'First' | 'prior' | 'Outside' | 'offline',
+	check: (s: { view: ReturnType<typeof open>; input: HTMLElement; prior: string; read: () => Promise<void>;
+		typeIn: (value: string) => Promise<void>; stored: () => Promise<unknown> }) => Promise<void>) {
+	const { view, note } = await withNote();
+	const [selector, field, prior] = replayFields[kind];
+	const target = kind === 'note' ? note : id;
+	const input = view.container.querySelector<HTMLElement>(selector)!;
+	const stored = async () => {
+		const row = await saved(target);
+		return field === 'name' ? row.name : row.data[field] ?? '';
+	};
+	await type(input, 'First');
+	const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+	const online = fetch;
+	patch.mockImplementationOnce(async (key, body) => {
+		if (answer !== 'First') await PATCH(event(body, key));
+		if (answer === 'Outside') await PATCH(event({ fields: [field], data: { [field]: 'Outside' } }, key));
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (url !== '/api/entities') return online(url, init);
+			vi.stubGlobal('fetch', online);
+			const snapshot = await list(event());
+			started.resolve();
+			await gate.promise;
+			if (answer === 'offline') throw new TypeError('Read failed');
+			return snapshot;
+		});
+		throw new TypeError('Undo reply lost');
+	});
+	try {
+		await fireEvent.click(view.getByText('Cancel'));
+		if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+		await view.findByRole('alert');
+		await started.promise;
+		const recovery = entities.load().catch(() => {});
+		const read = () => { gate.resolve(); return recovery; };
+		const typeIn = async (value: string) => { input.focus(); await fireEvent.input(input, { target: { value } }); };
+		expect(input).toHaveValue('First');
+		patch.mockClear();
+		await check({ view, input, prior, read, typeIn, stored });
+	} finally {
+		gate.resolve();
+		await flushPendingWrites().catch(() => {});
+		await entities.load().catch(() => {});
+	}
+}
+
+it.each(['biography', 'note', 'title', 'motivation'] as const)('open undo: Done sends %s typed back to First before the read', async kind => {
+	await duringRecovery(kind, 'prior', async ({ view, input, typeIn, stored, read }) => {
+		await typeIn('First!');
+		await typeIn('First');
+		expect(input).toHaveValue('First');
+		await fireEvent.click(view.getByText('Done'));
+		await flushPendingWrites();
+		expect(await stored()).toBe('First');
+		expect(patch).toHaveBeenCalledOnce();
+		await read();
+		await view.findByText('Edit');
+		expect(requireSavedEntryDrafts).not.toThrow();
+	});
+});
+
+for (const answer of ['First', 'prior', 'offline'] as const) {
+	it.each(['blur', 'Done', 'close', 'Cancel', 'back to prior', 'read then blur'])(`open undo: %s with ${answer}`, async action => {
+		await duringRecovery('motivation', answer, async ({ view, input, typeIn, prior, stored, read }) => {
+			await typeIn('La');
+			if (action === 'read then blur' || answer === 'offline') await read();
+			const value = action === 'back to prior' ? prior : 'Later';
+			await typeIn(value);
+			expect(input).toHaveValue(value);
+			if (action === 'close') view.unmount();
+			else if (action === 'Cancel') await fireEvent.click(view.getByText('Cancel'));
+			else if (action.includes('blur')) input.blur();
+			else await fireEvent.click(view.getByText('Done'));
+			if (action === 'Cancel') await read();
+			await flushPendingWrites().catch(() => {});
+			expect(await stored()).toBe(action === 'Cancel' ? prior : value);
+			if (action === 'back to prior') expect(patch).toHaveBeenCalledOnce();
+			if (action === 'close') await expect(flushPendingWrites()).rejects.toThrow(/Account/);
+			else if (action.includes('blur')) {
+				expect(input).toHaveValue('Later');
+				await fireEvent.click(view.getByText('Done'));
+			}
+			await read();
+			if (action !== 'close') { await view.findByText('Edit'); await flushPendingWrites(); }
+			expect(entities.confirmed(id)?.data.motivation).toBe(action === 'Cancel' ? prior : value);
+			expect(requireSavedEntryDrafts).not.toThrow();
+		});
+	});
+}
+
+it.each(['First', 'prior'] as const)('closed undo: a read of %s ends uncertainty, including for equal typing', async answer => {
+	await duringRecovery('motivation', answer, async ({ view, typeIn, prior, stored, read }) => {
+		await read();
+		const value = answer === 'First' ? 'First' : prior;
+		await typeIn('Later');
+		await typeIn(value);
+		await fireEvent.click(view.getByText('Done'));
+		await view.findByText('Edit');
+		await flushPendingWrites();
+		expect(patch).not.toHaveBeenCalled();
+		expect(await stored()).toBe(value);
+	});
+});
+
+it.each(['Save my draft', 'Use saved text'] as const)('open undo: only Outside asks, and Wiki decides: %s', async choice => {
+	await duringRecovery('motivation', 'Outside', async ({ view, typeIn, stored, read }) => {
+		await typeIn('La');
+		if (choice === 'Use saved text') await read();
+		await typeIn('Later');
+		await fireEvent.blur(view.getByLabelText('Motivation'));
+		await flushPendingWrites().catch(() => {});
+		expect(await stored()).toBe('Outside');
+		expect(requireSavedEntryDrafts).toThrow(/Motivation/i);
+		await read();
+		const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+		const region = within(wiki.getByRole('region', { name: 'Compare Wiki drafts' }));
+		await fireEvent.click(region.getByText(choice));
+		await flushPendingWrites().catch(() => {});
+		await fireEvent.click(view.getByText('Done'));
+		await view.findByText('Edit');
+		await flushPendingWrites().finally(requireSavedEntryDrafts);
+		expect(await stored()).toBe(choice === 'Save my draft' ? 'Later' : 'Outside');
+	});
+});
+
+it('closed undo: later changes to the old undo target still need a choice', async () => {
+	await duringRecovery('motivation', 'First', async ({ view, typeIn, prior, stored, read }) => {
+		await typeIn('La');
+		await read();
+		await PATCH(event({ fields: ['motivation'], data: { motivation: prior } }));
+		await reload();
+		await typeIn('Later');
+		await fireEvent.blur(view.getByLabelText('Motivation'));
+		await flushPendingWrites().catch(() => {});
+		expect(await stored()).toBe(prior);
+		expect(view.getByText('Use saved text')).toBeVisible();
+	});
+});
+
+it('open undo: a third text between the refusal and the checked retry wins', async () => {
+	await duringRecovery('motivation', 'prior', async ({ view, typeIn, stored, read }) => {
+		await typeIn('Later');
+		patch.mockImplementationOnce(async (key, body) => {
+			const response = await PATCH(event(body, key));
+			await PATCH(event({ fields: ['motivation'], data: { motivation: 'Outside' } }, key));
+			return response;
+		});
+		await fireEvent.blur(view.getByLabelText('Motivation'));
+		await flushPendingWrites().catch(() => {});
+		await read();
+		expect(await stored()).toBe('Outside');
+		expect(entities.confirmed(id)?.data.motivation).toBe('Outside');
+		expect(view.getByText('Use saved text')).toBeVisible();
+		expect(view.getByLabelText('Motivation')).toHaveValue('Later');
+	});
+});
+
+it('Kept names both kinds when removing an ally and a rival to the same entry', async () => {
+	const lin = await add('Character', 'Lin');
+	for (const type of ['allied_with', 'rivals']) await link(event({ type, fromId: id, toId: lin }));
+	await reload();
+	const view = open();
+	for (const chip of view.getAllByRole('button', { name: 'Remove Lin' })) {
+		await fireEvent.click(chip);
+		await flushPendingWrites();
+	}
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.getByText(/Kept:/)).toHaveTextContent(/removed link to Lin \(Allies\).*removed link to Lin \(Rivals\)/);
 });
 
 it('a delayed colour counts only after success and only in the editor that sent it', async () => {

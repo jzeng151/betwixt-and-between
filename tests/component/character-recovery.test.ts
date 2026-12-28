@@ -622,7 +622,7 @@ it.each(['Cancel', 'Done'])('a failed check remembers the lost submission for %s
 		await fireEvent.click(view.getByText('Cancel'));
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
 		expect(view.getByText(undoWarning)).toBeVisible();
-		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('undo your changes to Cass')]);
+		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('confirm the undo for Cass')]);
 	} finally { check.mockRestore(); }
 	await fireEvent.click(view.getByText(action));
 	await view.findByText('Edit');
@@ -925,7 +925,8 @@ it.each(failures.flatMap(reason => ['Cancel', 'Done', 'Acknowledge'].map(action 
 		} finally { gate.release(); }
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
 		expect(get(failedWrites)).toHaveLength(1);
-		expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+		expect(account.getByText(reason === '503' ? "Couldn't undo your changes to Cass. Open the character to check."
+			: "Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 		const again = open();
 		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge failed changes'));
 		else {
