@@ -345,7 +345,7 @@
 			{#if copyStatus === 'failed'}
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
-			{#if session.notice}<p role="alert">{session.notice}{#if session.unconfirmed}<strong> No reply came back. We couldn't confirm the undo. Check the entry.</strong>{/if}</p>{/if}
+			{#if session.notice}<p role="alert">{session.notice}</p>{/if}
 			{#if session.kept}<p role="status">{session.kept}</p>{/if}
 			{#if mode === 'edit' && !draft}
 				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">

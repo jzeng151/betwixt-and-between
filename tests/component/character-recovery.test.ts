@@ -485,6 +485,7 @@ it.each([false, true])('Done waits for Cancel and saves the newer typing (refuse
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
+const unknownUndo = "We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check the entry before leaving.";
 const undoWarning = "Couldn't undo your changes. Press Cancel to try again, or Done to keep them.";
 
 it.each(['before reply', 'after reply', 'failed Done'])('Done keeps a new snippet after a refused undo: %s', async when => {
@@ -621,7 +622,7 @@ it.each(['Cancel', 'Done'])('a failed check remembers the lost submission for %s
 	try {
 		await fireEvent.click(view.getByText('Cancel'));
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
-		expect(view.getByText(undoWarning)).toBeVisible();
+		expect(view.getByText(unknownUndo)).toBeVisible();
 		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('confirm the undo for Cass')]);
 	} finally { check.mockRestore(); }
 	await fireEvent.click(view.getByText(action));
@@ -881,7 +882,7 @@ async function failedCancel(reason: string) {
 	failUndo(reason).release();
 	await fireEvent.click(view.getByText('Cancel'));
 	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
-	expect.soft(await view.findByRole('alert')).toHaveTextContent(undoWarning);
+	expect.soft(await view.findByRole('alert')).toHaveTextContent(reason === '503' ? undoWarning : unknownUndo);
 	expect((await saved()).data.motivation).toBe(reason === 'lost after storing' ? 'Home' : 'First');
 	return view;
 }
@@ -971,7 +972,7 @@ it('Done replays after a committed undo times out even if the recovery read fail
 		throw new DOMException('Timed out', 'TimeoutError');
 	});
 	await fireEvent.click(view.getByText('Cancel'));
-	await view.findByText(undoWarning);
+	await view.findByText(unknownUndo);
 	expect((await saved()).data.motivation).toBe('Home');
 	await fireEvent.click(view.getByText('Done'));
 	await view.findByText('Edit');

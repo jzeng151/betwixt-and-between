@@ -10,7 +10,7 @@ export const editingEntry = () => getContext<ReturnType<typeof entrySession> | u
 export function entrySession(entities: Parameters<typeof entityForm>[0], target: () => string | null | undefined,
 	editing: () => boolean, view: () => void) {
 	let revision = 0, keptName: string | undefined;
-	let notice = $state(''), unconfirmed = $state(false);
+	let notice = $state('');
 	let checkNote = $state.raw<{ id: string }>();
 	const id = $derived(target());
 	const active = $derived(editing());
@@ -52,7 +52,6 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		if (!edit.active && untrack(() => cancelled?.id) === edit.id) return;
 		notice = keptName && keptName === edit.id && !edit.active ? 'Kept the name because it cannot be empty.' : '';
 		keptName = undefined;
-		unconfirmed = false;
 		cancelled = checkNote = undefined;
 		if (!edit.active) return;
 		untrack(() => { for (const form of edit.rows.values()) form.mounted = true; });
@@ -68,10 +67,12 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		const results = await Promise.allSettled(rows.map(form => form.cancel()));
 		if (edit.closed || current !== edit) return false;
 		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name()] : []);
-		unconfirmed = results.some(r => r.status === 'rejected' && !r.reason?.current && !r.reason?.status);
+		const unconfirmed = results.some(r => r.status === 'rejected' && !r.reason?.current && !r.reason?.status);
 		if (failures.length) {
-			notice = rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
-				: `Couldn't ${unconfirmed ? 'confirm the undo for' : 'undo changes to'} ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
+			notice = unconfirmed
+				? `We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check ${rows.length === 1 ? 'the entry' : failures.join(', ')} before leaving.`
+				: rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
+				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
 			return false;
 		}
 		notice = results.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : [])[0] ?? '';
@@ -82,7 +83,6 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	const session = {
 		row, get current() { return current; },
 		get notice() { return notice; },
-		get unconfirmed() { return unconfirmed && current.rows.size === 1; },
 		get checkNote() { return checkNote; },
 		get kept() {
 			if (!cancelled || cancelled.id !== id) return '';

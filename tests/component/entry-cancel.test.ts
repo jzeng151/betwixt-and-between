@@ -508,6 +508,8 @@ it('uses Untitled note for a blank entry in the question and the draft warning',
 	expect(requireSavedEntryDrafts).toThrow(/Untitled note/);
 });
 
+const unknownUndo = (name: string) => `We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check ${name} before leaving.`;
+
 it('names a blank attached note on failure, collapsed, open and in the undo notice', async () => {
 	const { view, note } = await withNote();
 	await renameNote(event({ name: '' }, note));
@@ -522,7 +524,7 @@ it('names a blank attached note on failure, collapsed, open and in the undo noti
 	disconnected = true;
 	await fireEvent.click(view.getByText('Cancel'));
 	await fireEvent.click(view.getByText('Undo changes'));
-	await view.findByText(/Couldn't confirm the undo for Untitled note/);
+	await view.findByText(unknownUndo("Untitled note"));
 });
 
 it('a failed undo read does not count as deletion', async () => {
@@ -531,7 +533,7 @@ it('a failed undo read does not count as deletion', async () => {
 	disconnected = true;
 	await fireEvent.click(view.getByText('Cancel'));
 	await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
-	await view.findByText(/Couldn't confirm the undo for Letter/);
+	await view.findByText(unknownUndo("Letter"));
 	expect(view.getByText('Done')).toBeVisible();
 	disconnected = false;
 	await undo(view);
@@ -849,7 +851,7 @@ async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 	patch.mockImplementationOnce(async (key, body) => { await PATCH(event(body, key)); throw new TypeError('Lost undo reply'); });
 	await fireEvent.click(view.getByText('Cancel'));
 	if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
-	await view.findByText(/Couldn't confirm the undo/);
+	await view.findByText(/couldn't confirm whether your changes were undone/);
 	await flushPendingWrites().catch(() => {});
 	const read = (row: ReturnType<typeof entities.confirmed>) => field === 'name' ? row?.name : row?.data[field] ?? '';
 	await vi.waitFor(() => expect(read(entities.confirmed(target))).toBe(prior));
@@ -910,6 +912,8 @@ it.each(['Save my draft', 'Use saved text', 'typing elsewhere'])(
 		if (action === 'typing elsewhere') {
 			const other = open().container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
 			await fireEvent.input(other, { target: { value: 'Second' } });
+			expect(input).toHaveValue('Second');
+			expect(view.getByRole('alert')).toHaveTextContent(/couldn't confirm whether/);
 			await type(other, '');
 		} else {
 			await PATCH(event({ data: { body: 'Outside' }, fields: ['body'] }));
@@ -942,7 +946,7 @@ it('keeps typing begun during the undo after its reply is lost', async () => {
 		throw new TypeError('Lost undo reply');
 	});
 	await fireEvent.click(view.getByText('Cancel'));
-	await view.findByText(/Couldn't undo/);
+	await view.findByText(/couldn't confirm whether your changes were undone/);
 	await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('Home'));
 	expect(field).toHaveValue('Lat');
 	await type(field, 'Later');
@@ -1143,7 +1147,7 @@ it('a refused undo does not authorise overwriting the original if it reappears',
 	patch.mockResolvedValueOnce(new Response('Refused', { status: 400 }));
 	await fireEvent.click(view.getByText('Cancel'));
 	await expect(flushPendingWrites()).rejects.toThrow();
-	expect(view.getByRole('alert')).not.toHaveTextContent(/confirm the undo/i);
+	expect(view.getByRole('alert')).not.toHaveTextContent(/confirm whether/i);
 	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Home' } }));
 	await type(field, 'Later');
 	await view.findByText('Use saved text');
@@ -1194,7 +1198,7 @@ it('explains the kept character name on Done even if the empty input blurred fir
 
 it('does not send kept text on a sibling blur or show a second recovery draft', async () => {
 	const { view, stored } = await lostUndo();
-	expect(view.getByRole('alert')).toHaveTextContent(/confirm the undo/i);
+	expect(view.getByRole('alert')).toHaveTextContent(/confirm whether/i);
 	expect(requireSavedEntryDrafts).not.toThrow();
 	expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
 	const other = open();

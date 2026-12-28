@@ -10,27 +10,36 @@ const A = 'First', B = 'Home', C = 'Outside';
 const input = { type: 'Later', A, B, clear: '', append: 'First!' };
 const remounts = ['minimise', 'close', 'done-edit'];
 const drain = () => flushPendingWrites().catch(() => {});
-async function play(events: string[], original = B) {
-	const key = original ? 'motivation' : 'body';
+const originals = { motivation: B, biography: '', note: 'Ink', title: 'Cass', group: B };
+type Kind = keyof typeof originals;
+type Exits = Record<string, number>;
+async function play(events: string[], exits: Exits, kind: Kind) {
+	const original = originals[kind], key = kind === 'title' ? '' : kind === 'note' || kind === 'biography' ? 'body' : 'motivation';
 	const id = 'cass';
-	let stored = original, outside = false, overwritten = false;
-	const row = () => ({ id, name: 'Cass', type: 'Character', data: { [key]: stored } });
+	let stored: string = original, sibling = 'Guild', outside = false, overwritten = false;
+	const row = () => ({ id, name: key ? 'Cass' : stored, type: kind === 'note' ? 'Note' : 'Character',
+		data: { ...(key ? { [key]: stored } : {}), affiliation: sibling } });
 	const sent = Promise.withResolvers<void>();
 	const reply = Promise.withResolvers<void>(), read = Promise.withResolvers<void>();
-	let pause = false, lost = false, recovering = false;
+	let pause = false, lost = false, recovering = false, refused = false, grouped = false;
 	vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
 		if (!init) {
 			const snapshot = [row()];
 			if (recovering) await read.promise;
 			return Response.json(snapshot);
 		}
-		const { data, expected } = JSON.parse(String(init.body));
-		const next = data[key] ?? '';
-		const matches = [next, expected.data[key]].flat().includes(stored);
+		const { data, name, expected } = JSON.parse(String(init.body));
+		if (lost && events[0] === 'offline') { lost = false; recovering = true; throw new TypeError('offline'); }
+		if (lost && events[0] === 'refuse') { lost = false; refused = true; return new Response(null, { status: 400 }); }
+		const next = key ? data[key] ?? '' : name;
+		const other = expected.data?.affiliation;
+		const matches = [next, key ? expected.data[key] : expected.name].flat().includes(stored) &&
+			(other === undefined || [other, data.affiliation].flat().includes(sibling));
 		if (matches) {
 			overwritten ||= stored === C && next !== C;
 			stored = next;
-		}
+			if (other !== undefined) { sibling = data.affiliation; grouped ||= key in expected.data; }
+		} else refused = true;
 		const response = Response.json(row(), { status: matches ? 200 : 409 });
 		if (pause) { sent.resolve(); await reply.promise; }
 		if (lost) { lost = false; recovering = true; throw new TypeError('lost reply'); }
@@ -44,51 +53,126 @@ async function play(events: string[], original = B) {
 	}
 	try {
 		await entities.load();
+		const [start, mode] = events;
 		let form = mount(), second: ReturnType<typeof mount> | undefined;
+		lost = start === 'lose-save';
 		form.edit(key, A);
 		await form.save();
-		let target = A, undoTo = original;
-		if (events[0] === 'lose-undo') {
+		let target: string = A, undoTo: string = original;
+		if (start !== 'saved' && start !== 'lose-save') {
 			lost = true;
 			await form.cancel().catch(() => {});
 		}
-		pause = true;
-		let cancel: Promise<unknown> | undefined;
-		// Each run ends with one explicit decision. The held write can
-		// settle either side of that decision, including after adoption.
-		for (const event of events.slice(1)) {
-			if (event in input) {
-				target = input[event as keyof typeof input];
-				form.edit(key, target);
-			} else if (event === 'blur') form.save();
-			else if (event === 'second') { second = mount(); second.edit(key, 'Island draft'); }
-			else if (remounts.includes(event)) {
-				if (event === 'done-edit') form.done();
-				else form.save();
-				if (events[0] === 'saved') undoTo = A;
-				form.mounted = false;
-				form = mount();
-			} else if (event === 'C') { outside = true; stored = C; }
-			else if (event === 'read' && recovering) { read.resolve(); await entities.load(); }
-			else if (event === 'answer' || event === 'lose') {
-				lost = event === 'lose' && !!form.pending.length;
-				reply.resolve();
-				await drain();
-			} else if (event === 'Done') {
-				if (second) { form = second; target = 'Island draft'; }
-				form.done();
-			}
-			else if (event === 'Cancel') { target = undoTo; cancel = form.cancel(); }
-			if (event === 'blur' && form.pending.length) await sent.promise;
+		const editors = [form];
+		let error = '';
+		function check(label: string, want: string, got: string) {
+			if (want !== got) error ||= `${label}: wanted ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
 		}
-		read.resolve(); reply.resolve();
-		await cancel;
+		if (mode === 'pair') {
+			if (start !== 'lose-save') { read.resolve(); await entities.load(); }
+			second = mount();
+			editors.push(second);
+			const before = editors.map(editor => editor.value(key));
+			check('owner', A, before[0]);
+			check('other', start === 'lose-undo' ? original : A, before[1]);
+			const undo = [original, before[1]];
+			let last = -1, pending: string | undefined;
+			for (const step of events.slice(2)) {
+				const who = Number(step[0]), action = step.slice(1), editor = editors[who];
+				if (action === 'type' || action === 'back') {
+					before[who] = editor.value(key);
+					if (last !== who && last !== -1) undo[who] = before[who];
+					editor.edit(key, action === 'back' ? original : who ? 'Second' : 'Later');
+					if (kind === 'group') editor.edit('affiliation', 'Town');
+				} else if (action === 'hold') {
+					last = who;
+					pending = editor.value(key);
+					pause = true;
+					editor.save();
+					await sent.promise;
+				} else if (action === 'Escape') {
+					editor.field(key).cancel();
+					check('Escape', before[who], editor.value(key));
+				} else if (action === 'Cancel') {
+					read.resolve();
+					const otherWon = last !== -1 && last !== who;
+					const expected = otherWon ? pending ?? stored : undo[who];
+					const answer = editor.cancel();
+					reply.resolve();
+					await answer;
+					check('Cancel', expected, stored);
+					if (kind === 'group' && !otherWon) check('group Cancel', 'Guild', sibling);
+				} else {
+					const shown = editor.value(key);
+					const untouched = editor.field(key).draft?.state.kind === 'kept' && action !== 'Done';
+					if (action === 'Done') editor.done(); else editor.save();
+					if (action !== 'blur') editor.mounted = false;
+					reply.resolve();
+					await drain();
+					if (!untouched && start !== 'lose-save') check(action, shown, stored);
+					if (action !== 'blur') editors[who] = mount();
+					last = who;
+					pending = undefined;
+				}
+			}
+			read.resolve(); await entities.load();
+			if (kind === 'group' && !grouped) error ||= 'missing joint write';
+			if (kind === 'group' && events.at(-1)?.endsWith('Cancel') === false) check('group save', 'Town', sibling);
+		} else {
+			pause = true;
+			let cancel: Promise<unknown> | undefined;
+			// Each run ends with one explicit decision. The held write can
+			// settle either side of that decision, including after adoption.
+			for (const event of events.slice(1)) {
+				if (event in input) {
+					target = input[event as keyof typeof input];
+					form.edit(key, target);
+				} else if (event === 'blur') form.save();
+				else if (event === 'second') { second = mount(); second.edit(key, 'Island draft'); }
+				else if (remounts.includes(event)) {
+					if (event === 'done-edit') form.done();
+					else form.save();
+					if (events[0] === 'saved') undoTo = A;
+					form.mounted = false;
+					form = mount();
+				} else if (event === 'C') { outside = true; stored = C; }
+				else if (event === 'read' && recovering) { read.resolve(); await entities.load(); }
+				else if (event === 'answer' || event === 'lose') {
+					lost = event === 'lose' && !!form.pending.length;
+					reply.resolve();
+					await drain();
+				} else if (event === 'Done') {
+					if (second) { form = second; target = 'Island draft'; }
+					if (!outside) check('screen at Done', target, form.value(key));
+					form.done();
+				}
+				else if (event === 'Cancel') { target = undoTo; cancel = form.cancel(); }
+				if (event === 'blur' && form.pending.length) await sent.promise;
+			}
+			read.resolve(); reply.resolve();
+			await cancel;
+			await drain();
+			if (second) editors.push(second);
+			if (cancel && second) check('second', 'Island draft', second.value(key));
+			if (!outside && !form.field(key).failed && !form.field(key).conflict) check('exit', target, stored);
+		}
 		await drain();
 		const field = form.field(key);
-		if (overwritten || (outside && stored !== C)) return 'overwrote C';
-		if (cancel && second && second.value(key) !== 'Island draft') return 'lost second editor typing';
-		if (get(failedWrites).length || field.failed || field.conflict) return;
-		if (!outside && stored !== target) return `wanted ${JSON.stringify(target)}, stored ${JSON.stringify(stored)}`;
+		if (overwritten || (outside && stored !== C)) error ||= 'overwrote C';
+		// C can land after the last response. Deliver a snapshot taken *after* C, not a reused older read.
+		if (outside) await entities.refreshAfterMutation();
+		const warning = get(failedWrites).length > 0;
+		const conflict = !!field.conflict;
+		const draft = field.draft && field.draft.state.kind !== 'kept';
+		// Count each exit once. A comparison or Retry is more specific than its Account warning.
+		const exit = conflict ? outside ? 'outsideConflict' : 'unexpectedConflict'
+			: draft ? field.failed ? 'retry' : 'typing' : warning ? 'warning' : 'clean';
+		exits[exit] = (exits[exit] ?? 0) + 1;
+		if (conflict && !outside) error ||= 'unnecessary conflict';
+		if ((warning || field.failed) && !recovering && !refused) error ||= 'spurious warning';
+		if (draft && !warning && !second && !outside) error ||= 'stranded draft';
+		if (!draft && !warning) for (const editor of editors) check('display', stored, editor.value(key));
+		return error;
 	} finally {
 		read.resolve(); reply.resolve();
 		await drain();
@@ -121,20 +205,44 @@ function next(path: string[]) {
 it('stores the last edit or shows a draft or warning across delayed saves and handovers', async () => {
 	const failures: string[] = [];
 	let count = 0;
-	async function check(path: string[], original = B) {
+	const exits: Exits = {};
+	async function check(path: string[], kind: Kind = 'motivation') {
 		count++;
-		const error = await play(path, original);
-		if (error) failures.push(`${path.join(' ')}: ${error}`);
+		const error = await play(path, exits, kind);
+		if (error) failures.push(`${kind} ${path.join(' ')}: ${error}`);
+	}
+	for (const kind of Object.keys(originals) as Kind[]) {
+		await check(['lose-save', 'pair', '0back', '0blur'], kind);
+		for (const start of ['saved', 'offline', 'lose-undo', 'refuse']) for (const who of [0, 1]) {
+			for (const end of ['blur', 'Done', 'Cancel', 'minimise', 'close']) {
+				const path = [start, 'pair', `${who}type`];
+				await check([...path, `${who}blur`, `${who}${end}`], kind);
+				if (kind !== 'group') await check([...path, `${who}Escape`, `${who}${end}`], kind);
+				if (kind !== 'group') {
+					await check([...path, `${who}hold`, `${1 - who}type`, `${1 - who}${end}`], kind);
+					await check([...path, `${who}hold`, `${1 - who}type`, `${1 - who}Escape`, `${1 - who}${end}`], kind);
+				}
+				if (kind !== 'group' && end === 'Cancel') {
+					for (const finish of [who, 1 - who]) {
+						await check([...path, `${who}blur`, `${1 - who}type`, `${1 - who}blur`, `${finish}Cancel`], kind);
+					}
+					await check([...path, `${who}blur`, `${1 - who}type`, `${1 - who}Escape`, `${1 - who}Done`], kind);
+				}
+			}
+		}
 	}
 	for (const end of ['Done', 'Cancel']) {
 		for (const text of ['clear', 'B', 'type']) {
-			await check(['lose-undo', 'append', 'A', 'blur', text, 'read', end], '');
+			await check(['lose-undo', 'append', 'A', 'blur', text, 'read', end], 'biography');
 		}
 		for (const via of remounts) for (const reply of [[], ['answer']]) {
 			await check(['lose-undo', 'type', 'blur', via, ...reply, end]);
 		}
 		for (const text of ['type', 'B', 'clear']) for (const via of ['blur', ...remounts]) {
-			await check(['saved', text, via, 'lose', 'A', end]);
+			for (const after of ['A', 'B', 'clear', 'type']) {
+				await check(['saved', text, via, 'lose', after, end]);
+				await check(['saved', text, via, after, 'lose', end]);
+			}
 		}
 	}
 	async function walk(path: string[], depth: number) {
@@ -154,6 +262,6 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		}
 		await check([...path, pick(2) ? 'Done' : 'Cancel']);
 	}
-	console.info(`${count} schedules, ${failures.length} failures`, failures.slice(0, 12));
+	console.info(`${count} schedules, ${failures.length} failures`, exits, failures.slice(0, 12));
 	expect(failures.slice(0, 20)).toEqual([]);
 }, 15000);
