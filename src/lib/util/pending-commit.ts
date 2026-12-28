@@ -187,7 +187,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		const emptyPrior = field !== undefined && entry?.data[field] === '';
 		async function write() {
 			if (!entry) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
-			if (!pending && alt === undefined && saved !== base && saved !== sent) throw new Error(conflictMessage);
+			if (!pending && alt === undefined && saved !== base && saved !== sent) throw Object.assign(new Error(conflictMessage), { current: entry });
 			if (field === undefined) await entities.updateEntity(id, { name: sent }, retryKey, undefined, expected.then(name => ({ name })));
 			else if (submit) await submit(field, sent, expected);
 			else await entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
@@ -203,7 +203,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			const current = drafts.get(key);
 			if (!current) return;
 			const sender = attempt.sender.released ? current.owner : attempt.sender;
-			const ok = start !== undefined, unknown = !!sender.onSaved && !ok && !error?.current && !error?.status;
+			const ok = start !== undefined, unknown = !!entry && !!sender.onSaved && !ok && !error?.current && !error?.status;
 			if (ok || unknown) sender.onSaved?.({ text: sent, prior: start ?? initial, emptyPrior, unconfirmedBase: unknown ? base : undefined });
 			if (current.state !== attempt) {
 				if (ok) setDraft(key, { ...current, base: sent, alt: undefined });
