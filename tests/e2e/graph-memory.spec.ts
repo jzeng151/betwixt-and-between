@@ -363,7 +363,7 @@ for (const scenario of ['pile repair', 'alias pin', 'concurrent pin']) test(`ano
 	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(1);
 });
 
-test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
+async function alliedPair(page: Page, request: APIRequestContext) {
 	const [from, to] = await (await request.get('/api/entities')).json();
 	expect((await request.post('/api/relationships', { data: { fromId: from.id, toId: to.id, type: 'allied_with' } })).ok()).toBe(true);
 	const graph = await openStory(page);
@@ -374,12 +374,46 @@ test('a focused pin, move and Apply survive explicit close and opening on the or
 		await expect(focus.locator('.node')).toHaveCount(2);
 	};
 	await open();
+	return { open, focus };
+}
+
+test('dragging only the upper ally keeps the pair side by side after reopening', async ({ page, request }) => {
+	const { open, focus } = await alliedPair(page, request);
+	await focus.getByRole('button', { name: 'Maximize', exact: true }).click();
+	const upper = focus.getByRole('button', { name: 'Open Cinder Character' });
+	const lower = focus.getByRole('button', { name: 'Open Brine Character' });
+	const place = (card: typeof upper) => card.evaluate(e => {
+		const { left, top } = e.parentElement!.style;
+		return [Math.round(parseFloat(left)), Math.round(parseFloat(top))];
+	});
+	await expect.poll(() => place(upper)).toEqual([320, 40]);
+	const a = (await upper.boundingBox())!, b = (await lower.boundingBox())!;
+	const save = page.waitForResponse(r => r.url().includes(`${url}/window/`) && r.request().method() === 'PUT');
+	await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+	await page.mouse.down();
+	await page.mouse.move(b.x + b.width * 1.9, b.y + b.height / 2, { steps: 6 });
+	await page.mouse.up();
+	expect((await save).ok()).toBe(true);
+	const pair = () => Promise.all([place(upper), place(lower)]);
+	const shown = await pair();
+	expect(Math.abs(shown[0][1] - shown[1][1])).toBeLessThanOrEqual(1);
+	expect(shown[0][0] - shown[1][0]).toBeGreaterThan(142);
+	await focus.getByRole('button', { name: 'Close', exact: true }).click();
+	await open();
+	expect(await pair()).toEqual(shown);
+	await page.reload();
+	await expect(focus.locator('.node')).toHaveCount(2);
+	expect(await pair()).toEqual(shown);
+});
+
+test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
+	const { open, focus } = await alliedPair(page, request);
 	const brine = focus.getByRole('button', { name: 'Open Brine Character' });
 	await brine.click({ button: 'right' });
 	await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
 	await brine.press('Shift+ArrowDown');
 	await focus.getByRole('button', { name: 'Toggle layout settings' }).click();
-	const saved = page.waitForResponse(r => r.url().endsWith('/batch') && r.request().method() === 'POST');
+	const saved = page.waitForResponse(r => r.url().endsWith('/batch') && r.request().method() === 'POST' && Array.isArray(r.request().postDataJSON()));
 	await focus.getByRole('button', { name: 'Apply layout' }).click();
 	const batch = await saved;
 	expect(batch.ok()).toBe(true);

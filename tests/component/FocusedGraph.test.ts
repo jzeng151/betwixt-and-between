@@ -29,6 +29,7 @@ beforeEach(async () => {
 			return Response.json(['AB', 'BC', 'CD'].map(id => ({ id, fromId: id[0], toId: id[1], type: 'allied_with' })));
 		}
 		if (url.startsWith('/api/canvas-positions/window/') && init?.method) writes.push(init.method);
+		if (init?.method === 'POST' && url.endsWith('/batch')) return Response.json(JSON.parse(String(init.body)).initial ?? []);
 		return Response.json([]);
 	});
 	await Promise.all([entities.load(), relationships.load()]);
@@ -50,13 +51,13 @@ it('saves the final move when closed before the debounce fires', async () => {
 	vi.useFakeTimers();
 	await fireEvent.keyDown(card, { key: 'ArrowRight' });
 	await drainPendingCommit(true);
-	expect(writes).toEqual(['PUT']);
+	expect(writes).toEqual(['PUT', 'POST']);
 	await fireEvent.keyDown(card, { key: 'ArrowDown' });
 	windowStore.close(windowId);
 	view.unmount();
 	await drainPendingCommit(true);
 	await vi.runAllTimersAsync();
-	expect(writes).toEqual(['PUT', 'PUT']);
+	expect(writes).toEqual(['PUT', 'POST', 'PUT']);
 });
 
 function workspace() {
@@ -234,9 +235,9 @@ it('waits for a closed graph’s save on reopen without holding up another graph
 	await flushPositions();
 	await flushPendingWrites();
 	await vi.advanceTimersByTimeAsync(0);
-	expect(before).toEqual(['PUT', 'PUT']);
+	expect(before).toEqual(['PUT', 'PUT', 'POST']);
 	expect(stale).toBeNull();
-	expect(writes).toEqual(['PUT', 'PUT']);
+	expect(writes).toEqual(['PUT', 'PUT', 'POST', 'POST']);
 	expect(left(graphButton(/Open A/))).toBe(328);
 });
 
@@ -329,7 +330,7 @@ it('keeps a new move of the same card when an old window delete is still running
 	await flushPendingWrites();
 	expect(during).toBe(expected);
 	expect(saved.get(path)).toBe(expected);
-	expect(writes).toEqual(['PUT', 'DELETE']);
+	expect(writes).toEqual(['PUT', 'POST', 'DELETE']);
 });
 
 it('recovers the same card after a refused save without hiding failures in another graph', async () => {
@@ -433,6 +434,7 @@ it.each(['refused', 'stalled', 'moved while stalled', 'saved'])('preserves moves
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url.endsWith('/batch') && init?.method === 'POST') {
 			const rows = JSON.parse(String(init.body));
+			if (rows.initial) return respond(url, init);
 			posted.push(...rows.map((r: { entityId: string }) => r.entityId));
 			if (outcome === 'refused') return new Response('Refused', { status: 400 });
 			if (outcome.includes('stalled')) return new Promise<Response>(() => {});
@@ -526,7 +528,7 @@ it.each(['refused', 'stalled'])('blocks layout and edits until retry restores a 
 	await fireEvent.keyDown(card()!, { key: 'ArrowRight' });
 	await drainPendingCommit(true);
 	expect(stored).toMatchObject({ x: 328, pinned: 1 });
-	expect(writes).toEqual(['PUT']);
+	expect(writes).toEqual(['PUT', 'POST']);
 });
 
 type Row = { entityId: string; x: number; y: number; pinned?: number };
@@ -544,6 +546,7 @@ async function pendingLayout(graph: string, pinned = 0, stall = false) {
 		if (!url.startsWith('/api/canvas-positions') || init?.method === 'DELETE') return respond(url, init);
 		if (!init?.method) return Response.json([...stored.values()]);
 		const body = JSON.parse(String(init.body));
+		if (Array.isArray(body.initial)) return respond(url, init);
 		const rows: Row[] = Array.isArray(body) ? body : [body];
 		if (init.method === 'POST' || rows.length > 1) {
 			layouts.push(rows);

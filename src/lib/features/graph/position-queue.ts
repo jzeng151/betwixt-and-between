@@ -1,4 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
+import { MAX_POSITION_BATCH } from './defaults.js';
 import type { SavedCard } from './layout-clearance.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { trackWrite } from '$lib/stores/pending-writes.js';
@@ -55,12 +56,27 @@ export async function readPositions(key?: string) {
 	return rows;
 }
 
+// Save the writer's edit first. These separate inserts can safely be retried
+// after a lost reply, even if another tab has since moved or pinned a card.
+export async function saveFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
+	const missing = cards.filter(card => !confirmed.has(card.entityId));
+	for (let i = 0; i < missing.length; i += MAX_POSITION_BATCH) {
+		const initial = missing.slice(i, i + MAX_POSITION_BATCH);
+		const added = await positionRequest(`/api/canvas-positions/window/${key}/batch`, {
+			method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initial })
+		}).catch(() => null);
+		if (!Array.isArray(added)) return;
+		for (const row of added) confirmed.set(row.entityId, row);
+	}
+}
+
 export function positionRequest(url: string, init?: RequestInit, graph?: string, requested: string[] = [], layout = false) {
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
-		// Leave a second to send the move before sign-out if its correction read stalls.
-		timer = setTimeout(() => { resolve(null); controller.abort(); }, init ? 30_000 : 28_000);
+		// A stalled first-placement batch must leave time for the next edit before sign-out.
+		const limit = !init ? 28_000 : init.method === 'POST' && !graph ? 3_000 : 30_000;
+		timer = setTimeout(() => { resolve(null); controller.abort(); }, limit);
 	});
 	const request = storyFetch(url, { ...init, signal: controller.signal }, { required: false }).then(async response => {
 		if (!response.ok) throw new Error('Could not save graph positions or pins. Try the change again.');

@@ -2,7 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions, saveFirstPlaces } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, samePlace, aliasTrades, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -385,8 +385,24 @@
   }
 
   const lastMove = new Map<string, { move?: { p: NodePosition; failed: boolean }; pin?: symbol }>();
+
+  // Take the visible slots at the gesture, before a filter, Reset or close can change them.
+  function firstPlaces(id?: string) {
+    const cards = [];
+    for (const { id: entityId } of graphNodes) {
+      if (entityId === id || confirmed.has(entityId)) continue;
+      const p = canvas?.getPosition(entityId, true);
+      if (!p) continue;
+      const move = lastMove.get(entityId)?.move;
+      if (!move) cards.push({ entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H });
+      // Resending a partner's own move is a retry, not an automatic insert.
+      else if (id && trades.get(id) === entityId && samePlace(move.p, p)) repairs.set(entityId, p);
+    }
+    return cards;
+  }
+
   function onNodePositionChange(id: string, p: NodePosition) {
-    rememberPartners([id], trades, repairs, confirmed, canvas);
+    const initial = firstPlaces(id);
     const move = { p, failed: false };
     lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
     sending.delete(id);
@@ -397,6 +413,7 @@
       saveTimers.delete(id);
       return queuePositions(layoutKey, async () => {
         move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }], 'move').catch(() => null);
+        if (!move.failed) await saveFirstPlaces(layoutKey, initial, confirmed);
       });
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
@@ -415,7 +432,7 @@
     const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
     const partner = trades.get(id);
     const other = partner ? lastMove.get(partner) : undefined;
-    rememberPartners([id], trades, repairs, confirmed, canvas);
+    const initial = firstPlaces(id);
     const press = { pin: Symbol(), move: lastMove.get(id)?.move };
     lastMove.set(id, press);
     void queuePositions(layoutKey, async () => {
@@ -461,6 +478,7 @@
       }
       // A pin-only PUT cannot carry corrections for other cards.
       if (repairs.size) await saveCards([], 'move');
+      await saveFirstPlaces(layoutKey, initial, confirmed);
     });
   }
 
@@ -474,6 +492,7 @@
     const atClick = new Map(lastMove);
     const visibleAtClick = graphNodes;
     const pairs = trades;
+    const initial = pairs.size ? firstPlaces() : [];
     const slot = (id: string) => pairs.get(id) ?? id;
     const pinsAtClick = pinnedSet;
     const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
@@ -524,7 +543,6 @@
         // Reset changes only the canvas. Reserve both positions for pins and
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
-        rememberPartners([...movingIds], pairs, repairs, confirmed, canvas);
         if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
         const fixed = rows.filter(r => members.has(r.entityId) && !movingIds.has(r.entityId))
           .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
@@ -546,6 +564,8 @@
         }
         initialPositions = { ...initialPositions, ...updates };
         canvas?.reseed(updates);
+        const partners = initial.filter(({ entityId }) => movingIds.has(slot(entityId)) && !lastMove.has(entityId));
+        await saveFirstPlaces(layoutKey, partners, confirmed);
       } catch (err) {
         console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {

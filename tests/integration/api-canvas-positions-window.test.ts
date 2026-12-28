@@ -414,6 +414,21 @@ describe('/api/canvas-positions/window/[windowId]/batch POST', () => {
 		userId = _user.id;
 	});
 
+	it('first places insert only missing rows, never pins or cards of another story', async () => {
+		const params = { windowId: 'focused' };
+		const prior = { entityId: await makeEntity('Brine'), x: 400, y: 0, pinned: 1 };
+		const fresh = { entityId: await makeEntity('Cinder'), x: 320, y: 200 };
+		await route.PUT(mkEvent({ params, body: prior }));
+		const body = { initial: [{ ...fresh, entityId: prior.entityId }, fresh] };
+		const event = mkEvent({ params, body });
+		const [other] = await currentDb.insert(stories).values({ userId, name: 'Elsewhere' }).returning();
+		event.url.searchParams.set('story', other.id);
+		await expect(batchRoute.POST(event)).rejects.toMatchObject({ status: 400 });
+		await expect(batchRoute.POST(mkEvent({ params, body: { initial: [{ ...fresh, pinned: 1 }] } }))).rejects.toMatchObject({ status: 400 });
+		expect(await readJson(await batchRoute.POST(mkEvent({ params, body })))).toMatchObject([{ ...fresh, pinned: 0 }]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toContainEqual(expect.objectContaining(prior));
+	});
+
 	it('inserts N rows atomically (happy path)', async () => {
 		const ids = await Promise.all([
 			makeEntity('a'),

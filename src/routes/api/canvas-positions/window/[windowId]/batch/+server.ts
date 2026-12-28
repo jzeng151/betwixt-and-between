@@ -3,11 +3,8 @@ import { entities, windowCanvasState } from '$lib/server/db/schema.js';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { isUuid, coercePinned } from '$lib/server/validation.js';
+import { MAX_POSITION_BATCH } from '$lib/features/graph/defaults.js';
 import type { RequestHandler } from './$types';
-
-// ≈8 bind params per row × 2000 = 16000, comfortably under Postgres's 65535
-// statement-parameter ceiling; far above any realistic node count in one window.
-const MAX_CANVAS_BATCH = 2000;
 
 /**
  * Atomic multi-row upsert for one window. Wrapped in a single transaction so
@@ -20,15 +17,17 @@ export const POST: RequestHandler = async (event) => {
 	const { windowId } = event.params;
 	if (!windowId) error(400, 'windowId is required');
 
-	const body = await event.request.json().catch(() => null);
-	if (!Array.isArray(body)) error(400, 'body must be an array');
+	const payload = await event.request.json().catch(() => null);
+	const initial = Array.isArray(payload?.initial);
+	const body = initial ? payload.initial : payload;
+	if (!Array.isArray(body)) error(400, 'body must be an array or an initial batch');
 	// Bound the batch so the single multi-row upsert (≈8 bind params/row) and the
 	// ownership IN(...) below can't exceed Postgres's 65535-parameter statement
 	// limit (2026-06 audit follow-up). A window never holds this many nodes; an
 	// oversized batch is a bug or abuse, so reject rather than chunk (chunking
 	// would break the single-statement atomicity this route relies on).
-	if (body.length > MAX_CANVAS_BATCH) {
-		error(400, `batch too large: ${body.length} rows (max ${MAX_CANVAS_BATCH})`);
+	if (body.length > MAX_POSITION_BATCH) {
+		error(400, `batch too large: ${body.length} rows (max ${MAX_POSITION_BATCH})`);
 	}
 
 	const pinChanges = new Set<string>();
@@ -38,6 +37,7 @@ export const POST: RequestHandler = async (event) => {
 		if (!isUuid(entityId)) error(400, `row ${i}: entityId must be a uuid`);
 		if (typeof x !== 'number' || typeof y !== 'number')
 			error(400, `row ${i}: x and y must be numbers`);
+		if (initial && pinned !== undefined) error(400, 'initial places cannot change pins');
 		if (pinned === undefined) pinChanges.delete(entityId as string);
 		else pinChanges.add(entityId as string);
 		return {
@@ -74,9 +74,9 @@ export const POST: RequestHandler = async (event) => {
 	// has one row per *unique* entityId rather than one per input element, so a
 	// client must key the response by entityId, not by request index.
 	const byEntity = new Map(rows.map((r) => [r.entityId, r]));
-	const upserted = await db
-		.insert(windowCanvasState)
-		.values([...byEntity.values()])
+	const insert = db.insert(windowCanvasState).values([...byEntity.values()]);
+	if (initial) return json(await insert.onConflictDoNothing().returning());
+	const upserted = await insert
 		.onConflictDoUpdate({
 			target: [windowCanvasState.windowId, windowCanvasState.entityId],
 			set: {

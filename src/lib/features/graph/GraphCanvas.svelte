@@ -186,18 +186,18 @@
 		// initialPositions[id] if the server happens to know about a node
 		// that the auto-place loop is processing (rare but possible if
 		// a new entity arrives between seed and now).
-		const missing = nodes.filter((n) => !untrack(() => slots[n.id]));
+		const missing = nodes.flatMap((n, i) => untrack(() => slots[n.id]) ? [] : [{ n, i }]);
 		if (missing.length > 0) {
 			const current = untrack(() => slots);
 			const occupied = Object.values(current);
-			const idx = occupied.length;
 			const additions: Record<string, NodePosition> = {};
 			const grid: NodePosition[] = [];
-			missing.forEach((n, i) => {
+			// Saved cards still count at their original index in the fallback grid.
+			missing.forEach(({ n, i }) => {
 				const seed = initialPositions[n.id];
 				const position = seed ?? {
-					x: 60 + ((idx + i) % 4) * 180,
-					y: 60 + Math.floor((idx + i) / 4) * 100,
+					x: 60 + (i % 4) * 180,
+					y: 60 + Math.floor(i / 4) * 100,
 					w: NODE_W,
 					h: NODE_H
 				};
@@ -612,8 +612,8 @@
 	}
 
 	/** Hosts read and write canonical slots. Capture uses the displayed positions. */
-	export function getPosition(id: string): NodePosition | undefined {
-		return slots[id];
+	export function getPosition(id: string, committed = false): NodePosition | undefined {
+		return committed && draggingNode?.slot === id ? draggingNode.restore : slots[id];
 	}
 
 	export function capture(): GraphCapture {
