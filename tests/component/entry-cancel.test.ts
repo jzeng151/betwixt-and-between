@@ -321,6 +321,72 @@ it.each(['body', 'title'])('a closed editor’s shared note keeps its failed %s 
 	expect(await saved(note)).toMatchObject({ name: 'Letter', data: { body: 'Ink' } });
 });
 
+for (const field of ['body', 'title']) {
+	it.each(['same host', 'another host', 'note window'])(`Save my draft credits the new editor for a closed note ${field} conflict: %s`, async host => {
+		const { view, note } = await withNote();
+		const other = await add('Character', 'Lin');
+		await link(event({ type: 'note_of', fromId: note, toId: other }));
+		await reload();
+		const title = field === 'title';
+		if (title) await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+		const input = view.container.querySelector<HTMLElement>(title ? '.note-title input' : '.note-body textarea')!;
+		input.focus();
+		await fireEvent.input(input, { target: { value: 'Mine' } });
+		await renameNote(event(title ? { name: 'Outside' } : { body: 'Outside' }, note));
+		input.blur();
+		await view.findByText('Save my draft');
+		view.unmount();
+		await flushPendingWrites().catch(() => {});
+		await reload();
+		const next = open(host === 'note window' ? note : host === 'same host' ? id : other);
+		if (host !== 'note window') await fireEvent.click(next.container.querySelector('.note-summary')!);
+		await fireEvent.click(next.getByText('Save my draft'));
+		await flushPendingWrites();
+		const read = async () => title ? (await saved(note)).name : (await saved(note)).data.body;
+		expect(await read()).toBe('Mine');
+		if (title) { await fireEvent.click(next.getByText('Cancel')); await next.findByText('Edit'); }
+		else await undo(next);
+		expect(await read()).toBe('Outside');
+	});
+}
+
+it.each(['Save my draft', 'Use saved text', 'list conflict', 'list retry'])(
+	'Cancel in the author window cannot undo a choice finished in Wiki: %s', async choice => {
+		const { view, note } = await withNote();
+		view.unmount();
+		const author = open(note);
+		offline();
+		await type(author.container.querySelector('.entity-detail-body textarea')!, 'My writing');
+		await author.findByText('Retry');
+		if (choice !== 'list retry') {
+			await renameNote(event({ body: 'Notes copy' }, note));
+			await fireEvent.click(author.getByText('Retry'));
+			await author.findByText('Save my draft');
+		}
+		const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
+		const wiki = within(container);
+		if (choice.startsWith('list')) {
+			const region = wiki.getByRole('region', { name: choice === 'list retry' ? 'Unsaved Wiki drafts' : 'Compare Wiki drafts' });
+			await fireEvent.click(within(region).getByText('Save my draft'));
+		} else {
+			await fireEvent.click(wiki.getByText('Edit'));
+			await fireEvent.click(container.querySelector('.note-summary')!);
+			await fireEvent.click(within(container.querySelector<HTMLElement>('.note-body')!).getByText(choice));
+			await fireEvent.click(wiki.getByText('Done'));
+			await wiki.findByText('Edit');
+		}
+		await flushPendingWrites();
+		const kept = choice === 'Use saved text' ? 'Notes copy' : 'My writing';
+		expect((await saved(note)).data.body).toBe(kept);
+		expect(requireSavedEntryDrafts).not.toThrow();
+		await fireEvent.click(author.getByText('Cancel'));
+		const question = author.queryByRole('alertdialog');
+		if (question) await fireEvent.click(within(question).getByText('Undo changes'));
+		await author.findByText('Edit');
+		expect((await saved(note)).data.body).toBe(kept);
+		expect(question).toBeNull();
+	});
+
 it('Escape in a second note field does not discard the first editor’s failed text', async () => {
 	const { view } = await withNote();
 	offline();
@@ -542,8 +608,9 @@ it('Wiki recovery calls the failed Timeline snippet by its label', async () => {
 it.each(['plain', 'label', 'dates', 'reveal', 'reversed', 'different kind'])(
 	'Kept compares a removed and re-added link with Edit: %s', async kind => {
 		const lin = await add('Character', 'Lin');
-		const extra = kind === 'label' ? { label: 'Tide patrol' } : kind === 'dates'
-			? { startActId: await add('Act', 'Ebb', { position: 0 }) } : kind === 'reveal' ? { revealedAtPosition: 0 } : {};
+		const act = kind === 'dates' ? await add('Act', 'Ebb', { position: 0 }) : undefined;
+		const extra = kind === 'label' ? { label: 'Tide patrol' } : act
+			? { startActId: act, endActId: act } : kind === 'reveal' ? { revealedAtPosition: 0 } : {};
 		const [fromId, toId] = kind === 'reversed' ? [lin, id] : [id, lin];
 		await link(event({ type: 'allied_with', fromId, toId, ...extra }));
 		await reload();
