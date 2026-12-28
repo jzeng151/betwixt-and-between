@@ -477,6 +477,29 @@ it.each(['direct', 'after Apply', 'concurrent'])('keeps a second window’s newe
 	await reopenCinder(a, [-120, 32]);
 });
 
+it('does not retry an old move when a later pin gets a new warning in the same window', async () => {
+	rows.set('Cinder', { entityId: 'Cinder', x: -300, y: 0, pinned: 0 });
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Cinder/ });
+	fail = true;
+	await fireEvent.keyDown(card, { key: 'ArrowRight' });
+	await flushPositions();
+	expect(get(failedWrites)).toHaveLength(1);
+	fail = false;
+	await fireEvent.click(button('Toggle layout settings'));
+	await fireEvent.click(button('Apply layout'));
+	await flushPositions();
+	const saved = position('Cinder');
+	expect(get(failedWrites)).toEqual([]);
+	fail = true;
+	await toggle(/Open Cinder/);
+	expect(get(failedWrites)).toHaveLength(1);
+	fail = false;
+	await toggle(/Open Cinder/);
+	expect(writes.at(-1)).toEqual([{ entityId: 'Cinder', pinned: 1 }]);
+	await reopenCinder(view, saved);
+});
+
 it.each(['pin', 'unpin', 'refused pin', 'fractional drag'])('preserves the correct slot through Apply: %s', async action => {
 	const sending = action === 'fractional drag';
 	const unpin = action === 'unpin';
