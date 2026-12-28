@@ -32,19 +32,24 @@ export function rememberPartners(ids: string[], trades: ReadonlyMap<string, stri
 
 // A repair is not an edit. Never let one undo a newer move in another window.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
-	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, unknown>, canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>, extras = repairs) {
+	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, NodePosition | { move?: { p: NodePosition } }>,
+	canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>,
+	room?: (current: Map<string, SavedCard>) => Map<string, NodePosition>) {
 	if (!rows) return [] as [string, NodePosition][];
 	const current = new Map(rows.map(r => [r.entityId, r]));
-	for (const id of extras.keys()) {
+	for (const id of room ? new Set([...repairs.keys(), ...current.keys()]) : repairs.keys()) {
 		const row = current.get(id), prior = stored.get(id) ?? inserting?.get(id);
 		if (row?.x === prior?.x && row?.y === prior?.y) continue;
 		repairs.delete(id);
-		extras.delete(id);
-		if (!row || moved.has(id)) continue;
+		// Keep a local gesture on screen, but only its own lost reply can join the chain.
+		const local = moved.get(id);
+		if (row && local && !samePlace('x' in local ? local : local.move?.p, row)) current.delete(id);
+		if (!row || local) continue;
 		stored.set(id, row);
 		canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
 	}
-	return extras;
+	// A newer place can break or extend the chain. Rebuild it after adopting changes.
+	return room ? room(current) : repairs;
 }
 
 export type SavedCard = { entityId: string; x: number; y: number; pinned?: number };

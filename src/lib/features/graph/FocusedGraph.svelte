@@ -365,9 +365,10 @@
   async function saveCards(changes: SavedCard[], { layout = false, fields = changes.map(r => r.entityId), landing = changes[0], checked }:
     { layout?: boolean; fields?: string[]; landing?: SavedCard; checked?: SavedCard[] } = {}) {
     const byId = new Map(changes.map(row => [row.entityId, row]));
-    const candidates = layout || !landing ? repairs : makeRoom(new Map([[landing.entityId, landing]]), view.ids, confirmed, repairs, view.canvas, inserting);
-    const extras = !layout && candidates.size
-      ? checkedRepairs(checked ?? await readPositions(layoutKey), repairs, confirmed, lastMove, canvas, inserting, candidates) : candidates;
+    const room = (fresh?: Map<string, SavedCard>) => !landing ? repairs : makeRoom(
+      new Map([[landing.entityId, landing]]), view.ids, fresh ?? confirmed, repairs, view.canvas, fresh ? undefined : inserting);
+    const extras = !layout && (checked || room().size)
+      ? checkedRepairs(checked ?? await readPositions(layoutKey), repairs, confirmed, lastMove, view.canvas, inserting, landing ? room : undefined) : repairs;
     for (const [entityId, p] of extras) {
       if (byId.has(entityId) || !members.has(entityId)) continue;
       byId.set(entityId, { entityId, x: p.x, y: p.y });

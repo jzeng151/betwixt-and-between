@@ -849,6 +849,77 @@ it.each(['three', 'four', 'cycle'])('story room for one save: %s cards and an un
 	ids.forEach((id, i) => expect(position(id)).toEqual([i < count ? [92, 240, 420, 600][i] : xs[i], 60]));
 });
 
+it('fresh chain: the other Story window moved Cinder clear, so Delta stays put', async () => {
+	rows.set('Brine', { entityId: 'Brine', x: -400, y: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: 92, y: 60 });
+	rows.set('Delta', { entityId: 'Delta', x: 240, y: 60 });
+	render(StoryGraph);
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	render(StoryGraph);
+	await vi.waitFor(() => expect(screen.getAllByRole('button', { name: /Open Cinder/ })).toHaveLength(2));
+	const first = screen.getAllByRole('button', { name: /Open Cinder/ })[0];
+	for (let i = 0; i < 2; i++) await fireEvent.keyDown(first, { key: 'ArrowDown', shiftKey: true });
+	await flushPositions();
+	expect(rows.get('Cinder')).toMatchObject({ x: 92, y: 124 });
+	expect(reads).toHaveLength(2);
+	await fireEvent.click(screen.getAllByRole('button', { name: 'Reset view' })[1]);
+	await fireEvent.keyDown(screen.getAllByRole('button', { name: /Open Brine/ })[1], { key: 'ArrowRight', shiftKey: true });
+	await flushPositions();
+	expect(reads).toHaveLength(3);
+	expect(rows.get('Brine')).toMatchObject({ x: 92, y: 60 });
+	expect(screen.getAllByRole('button', { name: /Open Cinder/ })[1].parentElement!.style.top).toBe('124px');
+	expect.soft(rows.get('Delta')).toMatchObject({ x: 240, y: 60 });
+	expect(writes.at(-1)!.map(r => r.entityId)).toEqual(['Brine']);
+});
+
+it.each(['shorter', 'longer'])('fresh chain: a lost Focused move reply makes the chain %s', async mode => {
+	const longer = mode === 'longer';
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/relationships') return Response.json(['Cinder', 'Delta'].map(toId => ({ id: toId, fromId: 'Brine', toId, type: 'allied_with' })));
+		const result = await respond(url, init);
+		if (init?.method === 'PUT') throw new Error('lost reply');
+		return result;
+	});
+	await relationships.load();
+	rows.set('Brine', { entityId: 'Brine', x: -400, y: 0, pinned: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: 352, y: 200, pinned: 0 });
+	rows.set('Delta', { entityId: 'Delta', x: 320, y: longer ? -24 : 40, pinned: 1 });
+	focused();
+	const card = await screen.findByRole('button', { name: longer ? /Open Delta/ : /Open Cinder/ });
+	for (let i = 0; i < 2; i++) await fireEvent.keyDown(card, { key: 'ArrowDown', shiftKey: true });
+	await flushPositions();
+	expect(get(failedWrites)).toHaveLength(1);
+	expect(rows.get(longer ? 'Delta' : 'Cinder')!.y).toBe(longer ? 40 : 264);
+	vi.stubGlobal('fetch', respond);
+	await fireEvent.click(button('Reset view'));
+	expect(position('Cinder')).toEqual([320, 40]);
+	await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight', shiftKey: true });
+	await flushPositions();
+	expect(reads).toHaveLength(2);
+	expect(rows.get('Brine')).toMatchObject({ x: 352, y: 200 });
+	expect(rows.get('Cinder')).toMatchObject(longer ? { x: 320, y: 40 } : { x: 352, y: 264 });
+	expect.soft(rows.get('Delta')).toMatchObject({ x: 320, y: longer ? 360 : 40, pinned: 1 });
+	expect(writes.at(-1)!.map(r => r.entityId).sort()).toEqual(longer ? ['Brine', 'Cinder', 'Delta'] : ['Brine']);
+	expect(get(failedWrites)).toHaveLength(1);
+});
+
+it('fresh chain: an old local nudge cannot pull a newer remote place into the save', async () => {
+	rows.set('Brine', { entityId: 'Brine', x: -400, y: 0 });
+	rows.set('Cinder', { entityId: 'Cinder', x: 92, y: 28 });
+	render(StoryGraph);
+	const cinder = await screen.findByRole('button', { name: /Open Cinder/ });
+	await fireEvent.keyDown(cinder, { key: 'ArrowDown', shiftKey: true });
+	await flushPositions();
+	expect(rows.get('Cinder')).toMatchObject({ x: 92, y: 60 });
+	rows.get('Cinder')!.x = 100; // The other tab's move is still close enough to cover.
+	await fireEvent.click(button('Reset view'));
+	await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight', shiftKey: true });
+	await flushPositions();
+	expect(rows.get('Cinder')).toMatchObject({ x: 100, y: 60 });
+	expect(writes.at(-1)!.map(r => r.entityId)).toEqual(['Brine']);
+});
+
 it.each(['reopen', 'Apply'])('first places: a slow reply lets the next move through but holds %s and leaving', async action => {
 	const view = focused();
 	const card = await screen.findByRole('button', { name: /Open Cinder/ });

@@ -318,10 +318,10 @@
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
     const requested = new Set(entries.map(([id]) => id));
-    const candidates = atClick ? repairs : makeRoom(new Map(entries), view.ids, stored, repairs, view.canvas);
-    if (candidates.size) {
+    const room = (places = stored) => makeRoom(new Map(entries), view.ids, places, repairs, view.canvas);
+    if (atClick ? repairs.size : room().size) {
       const ids = new Set($entities.map(e => e.id));
-      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, canvas, undefined, candidates);
+      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, view.canvas, undefined, atClick ? undefined : room);
       entries = [...new Map([...extras, ...entries])].filter(([id]) => ids.has(id));
     }
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
