@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { squareGridCounts } from './grid-dims.js';
 	import {
 		worldMapStore,
@@ -84,7 +84,7 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
-	import { historyViews, mapPending, mapRetries, Refusal } from '$lib/features/map/history-page.js';
+	import { historyViews, mapPending, mapRetries, pendingMaps, Refusal } from '$lib/features/map/history-page.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
@@ -201,7 +201,8 @@
 	// redo stack the store maintains.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
 	let canUndo = $derived($mapEventsStore.length > 0);
-	let canRedo = $derived($mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
+	let canRedo = $derived(!!activeMapId && ($pendingMaps.has(activeMapId) ||
+		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId)));
 
 	async function handleUndo() {
 		if (!activeMapId) return;
@@ -832,15 +833,16 @@
 
 	// Another window can take the shared stores. Keep this view's last frame
 	// until it reloads, but never project it onto a different map.
+	function ownRows<T extends { worldMapId: string }>(rows: T[], previous?: T[]) {
+		const own = rows.filter(row => row.worldMapId === activeMapId);
+		return previous && previous.length === own.length && own.every((row, i) => row === previous[i]) ? previous : own;
+	}
 	let frame = $state.raw<{ id: string; anchors: MapAnchor[]; events: MapEvent[] }>();
 	$effect.pre(() => {
 		const events = $mapEventsStore, anchors = $mapAnchorsStore;
 		if (activeMapId && mapEventsStore.loadedMapId === activeMapId) {
-			frame = {
-				id: activeMapId,
-				events: events.filter(row => row.worldMapId === activeMapId),
-				anchors: anchors.filter(row => row.worldMapId === activeMapId)
-			};
+			const prior = untrack(() => frame);
+			frame = { id: activeMapId, events: ownRows(events, prior?.events), anchors: ownRows(anchors, prior?.anchors) };
 		}
 	});
 	const viewEvents = $derived(frame && frame.id === activeMapId ? frame.events : []);
@@ -2828,7 +2830,8 @@
 			<div class="placement-error" role="alert" style:z-index={201}>
 				{#if refreshFailed}The map could not be refreshed. {/if}
 				Couldn't confirm that this was saved.
-				<button type="button" onclick={() => { retrySave?.(); if (refreshFailed) void refreshHistory(); }}>Try again</button>
+				{#if retrySave.repeated}Reload to leave without confirming this save.{/if}
+				<button type="button" onclick={() => { retrySave?.retry(); if (refreshFailed) void refreshHistory(); }}>Try again</button>
 			</div>
 		{:else if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">

@@ -54,7 +54,10 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows: b
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	// Redo now accepts a press before the Undo reply arrives.
+	const undone = page.waitForResponse(r => r.url().endsWith(`${path}/events/undo`));
 	await maps.first().getByRole('button', { name: 'Undo', exact: true }).click();
+	expect((await undone).ok()).toBe(true);
 	await expect(redo.first()).toBeEnabled();
 	return history;
 }

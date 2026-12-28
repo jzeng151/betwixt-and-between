@@ -126,7 +126,7 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		globalThis.fetch = vi.fn(async (url, init) => {
 			if (String(url).endsWith('/undo')) return resp([oldEvent]);
 			if (init?.method === 'POST') return resp({
-				...oldEvent, id: 'e2', checkpointCreated: true,
+				...oldEvent, id: JSON.parse(String(init.body)).id, checkpointCreated: true,
 				invalidatedAnchorIds: operation === 'first checkpoint' ? [] : ['old']
 			});
 			return resp({ rows: [anchor('replacement', 'A')], next_cursor: null });

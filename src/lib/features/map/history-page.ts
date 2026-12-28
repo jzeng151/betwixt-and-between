@@ -1,22 +1,20 @@
 import { get, writable } from 'svelte/store';
 import { storyFetch } from '$lib/story-fetch.js';
-import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+import { trackWrite } from '$lib/stores/pending-writes.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 
 // Keep whole gestures, snapshots and geometry changes in order, even while
 // the writer is deciding whether to retry. Other maps can still be opened.
 const queues = new Map<string, { tail: Promise<void>; readable: Promise<void>; refused: number }>();
 export const historyViews = new Set<{ id: string | null; reload(): void; refresh(): void }>();
-export const mapRetries = writable(new Map<string, () => void>());
+export const mapRetries = writable(new Map<string, { retry(): void; repeated: boolean }>());
+export const pendingMaps = writable(new Set<string>());
+// Acknowledging an error or clicking Try again doesn't settle the queue.
+const unconfirmed = new Set<string>();
 function warn(event: BeforeUnloadEvent) {
-	if (!get(failedWrites).some(f => String(f.retryKey).startsWith('map:'))) return;
 	event.preventDefault();
 	event.returnValue = '';
 }
-if (typeof window !== 'undefined') mapRetries.subscribe(retries => {
-	if (retries.size) window.addEventListener('beforeunload', warn);
-	else window.removeEventListener('beforeunload', warn);
-});
 const idle = Promise.resolve();
 // Reads can proceed when a save pauses. Retain this promise until the next
 // start so a retry that overtook a read can still be detected.
@@ -47,11 +45,19 @@ export function mapCommand<T>(id: string, task: () => Promise<T>, dependsOnHisto
 		if (dependsOnHistory && previous !== queue.refused) throw new Error('The map changed. Check it before trying again.');
 		return task();
 	});
-	const done = result.then(() => {}, () => { queue.refused++; });
+	function finish() {
+		if (queue.tail !== done) return;
+		stop(id);
+		if (unconfirmed.delete(id) && !unconfirmed.size && typeof window !== 'undefined') {
+			window.removeEventListener('beforeunload', warn);
+		}
+		pendingMaps.update(ids => { ids.delete(id); return ids; });
+	}
+	const done = result.then(finish, () => { queue.refused++; finish(); });
 	queue.tail = done;
 	queues.set(id, queue);
 	start(id);
-	void done.then(() => { if (queue.tail === done) stop(id); });
+	pendingMaps.update(ids => ids.add(id));
 	return result;
 }
 
@@ -77,7 +83,9 @@ export async function postHistory<T>(
 		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
 		// A gateway page or a server error can replace a successful commit.
 		const data = await res.json().catch(() => null);
-		if (res.ok && (part === 'events/undo' ? Array.isArray(data) && data[0]?.id : data?.id)) {
+		const matches = 'id' in input ? data?.id === input.id
+			: Array.isArray(data) && data.some(row => row?.id === input.eventId);
+		if (res.ok && matches) {
 			if (data.actsChanged) [...historyViews].find(view => view.id === mapId)?.refresh();
 			return data as T;
 		}
@@ -93,7 +101,9 @@ export async function postHistory<T>(
 			if (err instanceof Refusal) throw err;
 			if (!tries) continue;
 			stop(mapId);
-			await new Promise<void>(resolve => mapRetries.update(retries => retries.set(mapId, resolve)));
+			unconfirmed.add(mapId);
+			if (typeof window !== 'undefined') window.addEventListener('beforeunload', warn);
+			await new Promise<void>(retry => mapRetries.update(retries => retries.set(mapId, { retry, repeated: tries > 1 })));
 			mapRetries.update(retries => { retries.delete(mapId); return retries; });
 			start(mapId);
 		}

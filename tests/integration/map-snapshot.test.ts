@@ -530,7 +530,7 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 			: action === 'chunks' ? mapEventsStore.createCommand(id, parts) : mapEventsStore.create(id, move ?? stroke(1));
 		if (loss === 'both replies lost') {
 			await vi.waitFor(() => expect(get(mapRetries).has(id)).toBe(true));
-			const retry = get(mapRetries).get(id)!;
+			const { retry } = get(mapRetries).get(id)!;
 			try {
 				expect(attempts).toHaveLength(2);
 				expect(get(mapEventsStore)).toHaveLength(action === 'Undo' || action === 'snapshot' ? 1 : action === 'chunks' ? 3 : 2);
@@ -709,7 +709,10 @@ it.each(['already undone', 'refused'])('queued Undo cannot take the preceding st
 		}
 		return dispatch(url, init);
 	});
-	const [saved, popped] = await Promise.allSettled([mapEventsStore.create(id, stroke(2)), mapEventsStore.undo(id)]);
+	const [saved, popped, restored] = await Promise.allSettled([
+		mapEventsStore.create(id, stroke(2)), mapEventsStore.undo(id), mapEventsStore.redo(id)
+	]);
+	expect(restored.status).toBe('rejected');
 	expect(saved.status).toBe(reason === 'refused' ? 'rejected' : 'fulfilled');
 	expect(popped.status).toBe('rejected');
 	expect((await history(id)).e).toEqual([a]);
@@ -751,7 +754,7 @@ it('keeps queued Undo behind an unconfirmed stroke and retries just its own map'
 	try {
 		await mapEventsStore.create(other, stroke(1));
 		expect((await history(id)).e).toEqual([b, a]);
-	} finally { get(mapRetries).get(id)!(); }
+	} finally { get(mapRetries).get(id)!.retry(); }
 	expect((await first)?.id).toBe((await c).id);
 	expect((await second)?.id).toBe(b.id);
 	expect((await history(id)).e).toEqual([a]);
@@ -825,7 +828,7 @@ it('repeated 5xx leaves Undo queued and offers recovery or Account acknowledgeme
 				failedWrites.set([]); // Account: Acknowledge failed changes
 				await flushPendingWrites();
 			}
-		} finally { get(mapRetries).get(id)!(); }
+		} finally { get(mapRetries).get(id)!.retry(); }
 	}
 	await done;
 	expect((await undoing)?.id).toBe((await painting).id);

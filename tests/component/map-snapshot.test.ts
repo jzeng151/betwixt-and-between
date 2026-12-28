@@ -311,7 +311,7 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 		if (action === 'owner after Undo' && map === 'map-a' && part === 'events') {
 			if (init?.method === 'POST') {
 				posts.push(command || 'redo');
-				if (!command) return Response.json({ ...data.events.at(-1), id: 'redone' });
+				if (!command) return Response.json({ ...data.events.at(-1), id: JSON.parse(String(init.body)).id });
 			} else if (posts.length) return Response.json({ rows: data.events.slice(0, -1) });
 		}
 		if (command === 'undo' && action === 'repeated 500') {
@@ -554,7 +554,7 @@ it('closing a window cannot stall another map’s paint behind a geometry GET', 
 		if (!part && stall) await geometry.promise;
 		if (init?.method === 'POST' && part === 'events') {
 			sent(map);
-			return Response.json(maps['map-b'].events[0], { status: 201 });
+			return Response.json({ ...maps['map-b'].events[0], id: JSON.parse(String(init.body)).id }, { status: 201 });
 		}
 		const data = maps[map as MapId];
 		return Response.json(part ? { rows: part === 'anchors' ? data.anchors : data.events } : data);
@@ -586,7 +586,10 @@ it('closing a window cannot stall another map’s paint behind a geometry GET', 
 it.each(['story write', 'brush command between chunks'])('only a pending map command blocks snapshots: %s', async (kind) => {
 	const chunk = Promise.withResolvers<void>();
 	const cell = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
-	vi.stubGlobal('fetch', async () => ({ ok: true, json: () => chunk.promise.then(() => maps['map-b'].events[0]) }));
+	vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+		await chunk.promise;
+		return Response.json({ ...maps['map-b'].events[0], id: JSON.parse(String(init.body)).id });
+	});
 	const save = vi.spyOn(mapAnchorsStore, 'create').mockResolvedValue(baseline);
 	const task = kind === 'story write' ? trackWrite(chunk.promise) : mapEventsStore.createCommand('map-b', [cell, cell]);
 	const { snapshot, view } = await openMap(projectState(2.25, [baseline], events, ctx));
