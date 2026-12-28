@@ -1098,6 +1098,79 @@ it('open undo: a third text between the refusal and the checked retry wins', asy
 	});
 });
 
+it('checks both possible starting texts per field in the same UPDATE, never a third', async () => {
+	const change = { name: 'Done', data: { body: 'Later', affiliation: 'Town', motivation: 'Work' },
+		expected: { name: ['First', 'Cass'], data: { body: ['Ink', ''], affiliation: 'Guild', motivation: ['Home', 'Away'] } } };
+	for (const bad of [[], ['Cass'], ['Cass', 'Lin', 'Ash'], ['Cass', null], ['Cass', 1], ['Cass', ['Lin']], ['Cass', 'a\0b']]) {
+		await expect(PATCH(event({ name: 'Done', expected: { name: bad } }))).rejects.toMatchObject({ status: 400 });
+		await expect(PATCH(event({ data: {}, expected: { data: { body: bad } } }))).rejects.toMatchObject({ status: 400 });
+	}
+	expect((await PATCH(event(change))).status).toBe(200);
+	expect((await PATCH(event(change))).status).toBe(200); // already applied
+	for (const outside of [{ name: 'Outside' }, { data: { body: 'Outside' } }, { data: { body: '["Ink",""]' } }, { data: { affiliation: 'Outside' } }]) {
+		await PATCH(event({ name: outside.name ?? 'First', data: { body: 'Ink', motivation: 'Away', affiliation: 'Guild', ...outside.data } }));
+		const before = await saved();
+		const result = await PATCH(event(change));
+		expect(result.status).toBe(409);
+		expect(await result.json()).toEqual(before);
+		expect(await saved()).toEqual(before);
+	}
+});
+
+it('counts two indistinguishable removed links to namesakes', async () => {
+	for (let n = 0; n < 2; n++) await link(event({ type: 'allied_with', fromId: id, toId: await add('Character', 'Lin') }));
+	await reload();
+	const view = open();
+	for (const chip of view.getAllByRole('button', { name: 'Remove Lin' })) {
+		await fireEvent.click(chip);
+		await flushPendingWrites();
+	}
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.getByText(/Kept:/)).toHaveTextContent('removed 2 links to Lin (Allies)');
+});
+
+it('explains the kept character name on Done even if the empty input blurred first', async () => {
+	const view = open();
+	await type(view.container.querySelector<HTMLElement>('.entity-detail-title input')!, '');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	expect((await saved()).name).toBe('Cass');
+	expect(view.getByRole('alert')).toHaveTextContent(/kept.*name.*cannot be empty/i);
+});
+
+it('does not send kept text on a sibling blur or show a second recovery draft', async () => {
+	const { view, stored } = await lostUndo();
+	expect(view.getByRole('alert')).toHaveTextContent(/confirm the undo/i);
+	expect(requireSavedEntryDrafts).not.toThrow();
+	expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+	const other = open();
+	expect(other.container.querySelector('.entity-detail-body textarea')).toHaveValue('');
+	const wiki = render(Wiki, { windowId: 'wiki', entityId: id });
+	expect(within(wiki.container).queryByRole('region', { name: 'Unsaved Wiki drafts' })).toBeNull();
+	await type(view.getByLabelText('Motivation'), 'Work');
+	expect(await stored()).toBe('');
+	await fireEvent.click(view.getByText('Done'));
+	await flushPendingWrites();
+	expect(await stored()).toBe('Full chapter');
+});
+
+it('sends one checked group with an alternative for only the uncertain field and survives a legacy 400', async () => {
+	const { view, input, stored } = await lostUndo('motivation');
+	await fireEvent.input(input, { target: { value: 'Later' } });
+	await fireEvent.input(view.getByPlaceholderText('Affiliation'), { target: { value: 'Town' } });
+	patch.mockResolvedValueOnce(new Response('Expected text or null.', { status: 400 }));
+	await fireEvent.click(view.getByText('Done'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(patch).toHaveBeenCalledOnce();
+	expect(patch.mock.calls[0][1]).toMatchObject({ expected: { data: { motivation: ['Full chapter', 'Home'], affiliation: 'Guild' } } });
+	expect(requireSavedEntryDrafts).toThrow();
+	await fireEvent.click(await view.findByText('Retry'));
+	await flushPendingWrites().finally(requireSavedEntryDrafts);
+	expect(await stored()).toBe('Later');
+	expect((await saved()).data.affiliation).toBe('Town');
+});
+
 it('Kept names both kinds when removing an ally and a rival to the same entry', async () => {
 	const lin = await add('Character', 'Lin');
 	for (const type of ['allied_with', 'rivals']) await link(event({ type, fromId: id, toId: lin }));
