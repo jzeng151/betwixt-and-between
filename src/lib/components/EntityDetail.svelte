@@ -295,9 +295,10 @@
 
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
+	<!-- The modal can borrow focus from a different entry window. Its blur is not a save. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
-		onblurcapture={e => { if (session.controls.question?.open) e.stopPropagation(); }}
+		onblurcapture={e => { if (document.querySelector('dialog.entry-undo[open]')) e.stopPropagation(); }}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
@@ -348,7 +349,7 @@
 			{#if session.notice}<p role="alert">{session.notice}</p>{/if}
 			{#if session.kept}<p role="status">{session.kept}</p>{/if}
 			{#if mode === 'edit' && !draft}
-				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
+				<dialog class="entry-undo" onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
 					<strong id={questionId}>Undo changes to {entity.name}?</strong>
 					<p id="{questionId}-why">This will undo your writing in the body or an attached note, including changes already saved.</p>
 					<button type="button" class="keep-editing" onclick={() => session.controls.question?.close()}>Keep editing</button>
