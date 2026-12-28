@@ -166,9 +166,11 @@ test('reload warns during a manual retry and until the queued Undo finishes', as
 		await maps.getByRole('button', { name: 'Try again' }).click();
 		await expect.poll(() => bodies.length).toBe(3);
 		expect(new Set(bodies).size).toBe(1);
+		// Firefox's protocol reload bypasses beforeunload. Reload from the document.
 		const warning = page.waitForEvent('dialog');
-		const reload = page.reload().catch(() => null);
-		const dialog = await Promise.race([warning, reload.then(() => null)]);
+		const left = page.waitForEvent('framenavigated').then(() => null);
+		const reload = page.evaluate(() => window.location.reload());
+		const dialog = await Promise.race([warning, left]);
 		expect(dialog?.type()).toBe('beforeunload');
 		await dialog!.dismiss();
 		await reload;

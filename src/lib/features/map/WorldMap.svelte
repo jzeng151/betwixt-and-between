@@ -201,7 +201,7 @@
 	// redo stack the store maintains.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
 	let canUndo = $derived($mapEventsStore.length > 0);
-	let canRedo = $derived(!!activeMapId && ($pendingMaps.has(activeMapId) ||
+	let canRedo = $derived.by(() => !!activeMapId && ($pendingMaps.has(activeMapId) ||
 		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId)));
 
 	async function handleUndo() {
