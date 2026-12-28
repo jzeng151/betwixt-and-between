@@ -45,6 +45,8 @@ interface Draft {
 		| { kind: 'conflict'; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
+// Only the editor whose undo failed can replay it, but any editor can supersede it.
+const replays = new SvelteMap<string, Receipt & { owner: Draft['owner'] }>();
 
 function warnAboutDrafts(event: BeforeUnloadEvent) {
 	event.preventDefault();
@@ -60,6 +62,7 @@ function dropDraft(key: string) {
 	const draft = drafts.get(key);
 	if (!draft) return;
 	drafts.delete(key);
+	replays.delete(key);
 	if (!drafts.size && typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 	const { retryKey } = draft.owner;
 	failedWrites.update(all => all.filter(f => f.retryKey !== retryKey));
@@ -138,10 +141,9 @@ type SubmitField = (key: string, value: string, base: Promise<string>) => Promis
 type Receipt = { text: string; prior: string; emptyPrior?: boolean; unconfirmedBase?: string };
 
 export function entityField(entities: EntityStore, id: string, field?: string, {
-	onSaved, replay, restoring
+	onSaved, restoring
 }: {
 	onSaved?: (receipt?: Receipt) => void;
-	replay?: () => Receipt | undefined;
 	restoring?: () => Promise<unknown> | undefined;
 } = {}) {
 	const retryKey = fieldKey(id, field);
@@ -159,6 +161,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		const { state, value, base } = draft;
 		owner.name ||= draft.owner.name;
 		if (state.kind === 'conflict') throw new Error(conflictMessage);
+		replays.delete(key);
 		const sent = field === undefined ? value.trim() : value;
 		const pending = state.kind === 'saving' ? state : undefined;
 		if (field === undefined && !sent) {
@@ -240,13 +243,22 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 
 	return {
 		get draft() { return drafts.get(key); },
+		get replay(): Receipt | undefined {
+			const receipt = replays.get(key);
+			return receipt?.owner === owner ? receipt : undefined;
+		},
+		set replay(receipt: Receipt | undefined) {
+			if (receipt) replays.set(key, { ...receipt, owner });
+			else if (this.replay) replays.delete(key);
+		},
 		get value() {
-			const saved = textOf(row()), receipt = replay?.();
+			const saved = textOf(row()), receipt = this.replay;
 			return drafts.get(key)?.value ?? (receipt?.prior === saved ? receipt.text : saved);
 		},
 		get owned() { return drafts.get(key)?.owner === owner; },
 		set mounted(value: boolean) {
 			owner.released = !value;
+			if (!value) this.replay = undefined;
 			const draft = drafts.get(key);
 			if (value && draft && row()?.type === 'Note') return;
 			if (value && draft?.owner.released) { owner.name = draft.owner.name; setDraft(key, { ...draft, owner }); }
@@ -266,6 +278,7 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, prior?: string) {
+			replays.delete(key);
 			const draft = drafts.get(key);
 			const entry = row();
 			owner.name ||= entryName(entry);
@@ -297,7 +310,6 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
 	const written = new Map<string, Receipt>();
-	const replay = new SvelteMap<string, Receipt>();
 	let restoring: Promise<unknown> | undefined;
 	const row = confirmedRow(entities, id);
 	const inherited = new Set<symbol>();
@@ -305,9 +317,8 @@ export function entityForm(entities: EntityStore, id: string) {
 	function field(key = '') {
 		if (!fields.has(key)) {
 			const editor = entityField(entities, id, key || undefined, {
-				replay: () => replay.get(key), restoring: () => restoring,
+				restoring: () => restoring,
 				onSaved(receipt) {
-					replay.delete(key);
 					const last = written.get(key);
 					if (!receipt) written.delete(key);
 					else if (last?.text === receipt.prior || last?.unconfirmedBase === receipt.prior) {
@@ -327,10 +338,11 @@ export function entityForm(entities: EntityStore, id: string) {
 	function save(retry = false, group?: string[]) {
 		if (!row()) return; // Deletion hides the row before it retires the drafts.
 		// A recovery read may already show the undo beneath newer typing.
-		for (const [key, { text, prior }] of replay) {
-			if (!field(key).owned) continue;
-			if (stored(key) === prior) field(key).restored(text, prior);
-			replay.delete(key);
+		for (const [key, f] of fields) {
+			if (!f.owned || !f.replay) continue;
+			const { text, prior } = f.replay;
+			if (stored(key) === prior) f.restored(text, prior);
+			f.replay = undefined;
 		}
 		const active = (group?.map(field) ?? [...fields.values()]).filter(f =>
 			f.draft && !cancelling.has(f.draft.edit) && (f.failed ? retry || (group && f.owned) : f.owned && !f.conflict));
@@ -422,13 +434,13 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 	function cancel() {
 		const name = entryName(row());
-		replay.clear();
+		for (const f of fields.values()) f.replay = undefined;
 		const result = restore();
 		restoring = result;
 		const settled = () => { restoring = undefined; };
 		void result.then(settled, settled);
 		void trackWrite(result.catch(() => {
-			for (const [key, { text, prior, unconfirmedBase }] of written) replay.set(key, { text, prior: unconfirmedBase ?? prior });
+			for (const [key, { text, prior, unconfirmedBase }] of written) field(key).replay = { text, prior: unconfirmedBase ?? prior };
 			throw new Error(`Couldn't undo your changes to ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
 		}), restoreKey);
 		return result;
@@ -440,14 +452,16 @@ export function entityForm(entities: EntityStore, id: string) {
 		return (body && (body.state.kind !== 'typing' || body.value !== body.base)) ||
 			(receipt && receipt.text !== receipt.prior && (receipt.unconfirmedBase !== undefined || receipt.text === stored('body')));
 	}
-	function edit(key: string, text: string) {
-		field(key).edit(text);
-		if (!field(key).draft) replay.delete(key);
-	}
+	const edit = (key: string, text: string) => field(key).edit(text);
 	function done() {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 		if (!row()) return;
-		for (const [key, { text, prior }] of replay) if (!field(key).draft) field(key).edit(text, prior);
+		for (const [key, f] of fields) {
+			if (f.draft || !f.replay) continue;
+			const { text, prior } = f.replay;
+			// The undo or its recovery read may have failed. Never replay over a third text.
+			if (stored(key) === prior || stored(key) === text) f.edit(text, prior);
+		}
 		save();
 	}
 	return { name: () => entryName(row()), field, value: (key: string) => field(key).value, edit, save, cancel, done, needsQuestion,
@@ -474,6 +488,7 @@ export async function drainPendingCommit(requireSuccess = false, { includeDrafts
 export function _resetPendingCommitRegistry(): void {
 	REGISTRY.clear();
 	drafts.clear();
+	replays.clear();
 	if (typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 }
 
