@@ -138,6 +138,93 @@ async function withNote() {
 	return { view, note };
 }
 
+it.each([
+	['body', '.entity-detail-body textarea'], ['name', '.entity-detail-title input'],
+	['motivation', '[placeholder="What drives this character?"]'], ['affiliation', '[placeholder="Affiliation"]'],
+	['note title', '.note-title input'], ['note body', '.note-body textarea']
+])('the question does not save the focused %s; Done still does', async (field, selector) => {
+	const { view, note } = await withNote();
+	await type(view.container.querySelector('.entity-detail-body textarea')!, 'One');
+	if (field === 'note title') await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	const input = view.container.querySelector<HTMLElement>(selector)!;
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Two' } });
+	patch.mockClear();
+	await fireEvent.click(view.getByText('Cancel'));
+	const keep = within(view.getByRole('alertdialog')).getByText('Keep editing');
+	expect(keep).toHaveFocus();
+	await fireEvent.click(keep);
+	await flushPendingWrites();
+	expect(patch).not.toHaveBeenCalled();
+	expect(input).toHaveValue('Two');
+	await fireEvent.click(view.getByText('Done'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	const row = await saved(field.startsWith('note') ? note : id);
+	expect(field === 'note title' || field === 'name' ? row.name : row.data[field === 'note body' ? 'body' : field]).toBe('Two');
+});
+
+it.each(['close', 'navigate', 'undo'])('unsent prose survives the question until %s', async action => {
+	const other = await add('Character', 'Lin');
+	await reload();
+	const view = open();
+	const input = view.container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
+	await type(input, 'One');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Two' } });
+	patch.mockClear();
+	await fireEvent.click(view.getByText('Cancel'));
+	await flushPendingWrites();
+	expect((await saved()).data.body).toBe('One');
+	if (action === 'undo') {
+		await fireEvent.click(view.getByText('Undo changes'));
+		await view.findByText('Edit');
+		expect((await saved()).data.body).toBeUndefined();
+	} else {
+		await fireEvent.click(view.getByText('Keep editing'));
+		if (action === 'navigate') await view.rerender({ entityId: other });
+		else view.unmount();
+		await flushPendingWrites();
+		expect((await saved()).data.body).toBe('Two');
+		expect((await saved(other)).data.body).toBeUndefined();
+	}
+	expect(patch).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+	['biography', 'Retry'], ['biography', 'Cancel'], ['note', 'Retry'], ['note', 'Cancel'], ['note', 'same as original']
+])('Wiki undoes its saved %s under a failed popout draft: %s', async (field, action) => {
+	const { view, note } = await withNote();
+	const attached = field === 'note';
+	const target = attached ? note : id;
+	const selector = attached ? '.note-body textarea' : '.entity-detail-body textarea';
+	const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
+	const wiki = within(container);
+	await fireEvent.click(wiki.getByText('Edit'));
+	if (attached) await fireEvent.click(container.querySelector('.note-summary')!);
+	await type(container.querySelector(selector)!, 'First');
+	expect((await saved(target)).data.body).toBe('First');
+	const draft = action === 'same as original' ? 'Ink' : 'Second';
+	offline();
+	const input = view.container.querySelector<HTMLElement>(selector)!;
+	await type(input, draft);
+	await view.findByText('Retry');
+	await fireEvent.click(wiki.getByText('Cancel'));
+	await fireEvent.click(within(wiki.getByRole('alertdialog')).getByText('Undo changes'));
+	await wiki.findByText('Edit');
+	await reload();
+	const prior = attached ? 'Ink' : undefined;
+	expect((await saved(target)).data.body).toBe(prior);
+	expect(input).toHaveValue(draft);
+	expect(requireSavedEntryDrafts).toThrow(/body/);
+	expect(view.getByText('Retry')).toBeVisible();
+	if (action === 'Cancel') await undo(view);
+	else await fireEvent.click(view.getByText('Retry'));
+	await flushPendingWrites();
+	expect(requireSavedEntryDrafts).not.toThrow();
+	expect((await saved(target)).data.body).toBe(action === 'Cancel' ? prior : draft);
+});
+
 it('Wiki Cancel leaves the newly added note and Retry in its popout', async () => {
 	const popout = open();
 	await fireEvent.click(popout.getByText('+ Add note'));
@@ -383,6 +470,59 @@ it('distinguishes two links and says what Cancel kept', async () => {
 	const kept = view.getByText(/Kept:/);
 	for (const item of ['Lin', 'Mutiny', 'appearance', '1 added note']) expect(kept).toHaveTextContent(item);
 	expect((await (await edges(event())).json()).map((r: any) => r.label)).toEqual(expect.arrayContaining(['Tide patrol']));
+});
+
+it.each(['Valley', 'Ridge'])('Kept compares Part of with the parent at Edit: %s', async name => {
+	id = await add('Location', 'Mill');
+	const valley = await add('Location', 'Valley');
+	const next = name === 'Valley' ? valley : await add('Location', 'Ridge');
+	await link(event({ fromId: id, toId: valley, type: 'part_of' }));
+	await reload();
+	const view = open();
+	const parent = view.getByLabelText('Select parent location');
+	await fireEvent.change(parent, { target: { value: '' } });
+	await waitFor(async () => expect(await (await edges(event())).json()).toHaveLength(0));
+	await fireEvent.change(parent, { target: { value: next } });
+	await waitFor(async () => expect(await (await edges(event())).json()).toMatchObject([{ toId: next }]));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.queryByText(/Kept:/)?.textContent).toBe(next === valley ? undefined : 'Kept: Part of.');
+});
+
+it.each(['palette', 'color', 'picture', 'style', 'timeline label', 'mixed'])('Kept omits %s changes set back before Cancel', async kind => {
+	const view = open();
+	const click = async (button: HTMLElement) => { await fireEvent.click(button); await flushPendingWrites(); };
+	if (kind === 'mixed') await click(view.getByTestId('char-color-#2dd4bf'));
+	if (kind === 'palette' || kind === 'mixed') {
+		const toggle = view.getByTestId('is-asset-toggle');
+		await click(toggle);
+		expect((await saved()).data.is_asset).toBe(false);
+		await click(toggle);
+	} else if (kind === 'color') {
+		await click(view.getByTestId('char-color-#2dd4bf'));
+		expect((await saved()).data.color).toBe('#2dd4bf');
+		await click(view.getByTestId('char-color-reset'));
+	} else if (kind === 'picture') {
+		await click(view.getByText('Pick icon'));
+		await click(view.container.querySelector('.icon-tile')!);
+		expect((await saved()).data.icon).toBeTruthy();
+		await click(view.getByText('Change icon'));
+		await click(view.getByText('Clear icon'));
+	} else if (kind === 'style') {
+		await click(view.container.querySelector('.entity-detail-style .swatch')!);
+		expect((await saved()).data.style.color).toBeTruthy();
+		await click(view.getByTitle('Reset to inherited'));
+	} else {
+		await click(view.getByTestId('char-tl-name-only'));
+		expect((await saved()).data.timelineLabel.mode).toBe('name-only');
+		await click(view.getByTestId('char-tl-name-and-note'));
+	}
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	const { timelineLabel, ...data } = (await saved()).data;
+	expect(timelineLabel?.mode ?? 'name-and-note').toBe('name-and-note');
+	expect(data).toEqual({ affiliation: 'Guild', motivation: 'Home', ...(kind === 'mixed' && { color: '#2dd4bf' }) });
+	expect(view.queryByText(/Kept:/)?.textContent).toBe(kind === 'mixed' ? 'Kept: appearance.' : undefined);
 });
 
 it('reports a cleared Part of link without undoing it', async () => {

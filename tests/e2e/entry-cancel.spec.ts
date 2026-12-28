@@ -29,6 +29,41 @@ for (const action of ['Done editing', 'Cancel']) {
 	});
 }
 
+test('Cancel borrows focus without saving; Escape and Keep editing return it until Tab or Done', async ({ page, request }) => {
+	const { id } = await (await request.post('/api/entities', { data: { type: 'Character', name: 'Cass' } })).json();
+	const stored = async () => (await (await request.get(`/api/entities/${id}`)).json()).data.body;
+	await page.goto('/app');
+	await page.getByRole('button', { name: 'Wiki', exact: true }).click();
+	const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
+	await wiki.getByRole('button', { name: 'Cass', exact: true }).click();
+	await wiki.getByRole('button', { name: 'Edit', exact: true }).click();
+	const body = wiki.locator('.entity-detail-body textarea');
+	await body.fill('One');
+	await body.press('Tab');
+	await expect.poll(stored).toBe('One');
+	const writes: string[] = [];
+	page.on('request', req => {
+		if (req.method() === 'PATCH' && req.url().endsWith(`/api/entities/${id}`)) writes.push(req.postDataJSON().data.body);
+	});
+	for (const escape of [true, false]) {
+		const next = escape ? 'Two' : 'Three';
+		await body.fill(next);
+		await wiki.getByRole('button', { name: 'Cancel', exact: true }).click();
+		const keep = page.getByRole('alertdialog').getByText('Keep editing');
+		await expect(keep).toBeFocused();
+		expect(await stored()).toBe(escape ? 'One' : 'Two');
+		if (escape) await page.keyboard.press('Escape');
+		else await keep.click();
+		await expect(body).toBeFocused();
+		await expect(body).toHaveValue(next);
+		expect(writes).toEqual(escape ? [] : ['Two']);
+		if (escape) await page.keyboard.press('Tab');
+		else await wiki.getByRole('button', { name: 'Done editing' }).click();
+		await expect.poll(stored).toBe(next);
+	}
+	expect(writes).toEqual(['Two', 'Three']);
+});
+
 test('Keep editing is the safe keyboard choice before undoing saved prose', async ({ page, request }) => {
 	const { id } = await (await request.post('/api/entities', { data: {
 		type: 'Location', name: 'Watermill', data: { body: 'Original [[River]]' }
