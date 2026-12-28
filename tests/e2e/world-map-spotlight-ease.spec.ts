@@ -228,6 +228,7 @@ test('SHIP GATE: a conquest outline pulse fires when a region owner flips during
 	request
 }) => {
 	await seed(request); // region owner flips at t=0.3 and t=0.6
+	await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
 
 	await page.addInitScript(() => {
 		localStorage.setItem('tutorial-dismissed', 'true');
@@ -254,78 +255,40 @@ test('SHIP GATE: a conquest outline pulse fires when a region owner flips during
 		})
 		.toBeLessThan(0.25);
 
-	// Reset the counter AFTER seeking — the scrub-back itself flips the owner
-	// (blue→neutral) and flashes, which is correct but not what we're asserting.
-	// We want a flash that fires during PLAYBACK crossing a flip forward.
+	// The camera can finish even while paused. Keep the two clicks from aging
+	// the ease and sample it before a second beat could replace a lost target.
+	await page.clock.pauseAt(new Date('2030-01-01T01:00:00Z'));
 	await page.evaluate(() => {
 		(window as unknown as { __spotlightFlashCount?: number }).__spotlightFlashCount = 0;
 	});
-
+	const moves = () => page.evaluate(
+		() => (window as unknown as { __spotlightCameraMoves?: number }).__spotlightCameraMoves ?? 0
+	);
 	const playBtn = playerWin.locator('.play-btn');
 	await playBtn.click();
 	await expect(playBtn).toHaveClass(/playing/);
+	await page.clock.fastForward(1984);
+	await page.clock.runFor(96); // 80 ms into the first 2 s scene change
+	expect(await page.evaluate(
+		() => (window as unknown as { __spotlightFlashCount?: number }).__spotlightFlashCount ?? 0
+	)).toBeGreaterThan(0);
+	expect(await moves()).toBeGreaterThan(0);
 
-	// As the playhead auto-advances across an owner-flip (0.3, then 0.6), the
-	// punctuation layer spawns a restrained outline pulse. Poll the legacy diag counter.
-	await expect
-		.poll(
-			async () =>
-				page.evaluate(
-					() => (window as unknown as { __spotlightFlashCount?: number }).__spotlightFlashCount ?? 0
-				),
-			{ timeout: 15000, intervals: [200] }
-		)
-		.toBeGreaterThan(0);
-
-	// The within-map camera follows: once a flip sets a target, the camera eases
-	// the viewport toward it during (unpinned) playback.
-	await expect
-		.poll(
-			async () =>
-				page.evaluate(
-					() =>
-						(window as unknown as { __spotlightCameraMoves?: number }).__spotlightCameraMoves ?? 0
-				),
-			{ timeout: 8000, intervals: [200] }
-		)
-		.toBeGreaterThan(0);
-
-	// An unchanged pause/resume keeps the in-flight target current, so follow
-	// continues instead of stopping halfway until the next story beat.
 	await playBtn.click();
 	await expect(playBtn).not.toHaveClass(/playing/);
 	await playBtn.click();
 	await expect(playBtn).toHaveClass(/playing/);
-	const movesAtResume = await page.evaluate(
-		() => (window as unknown as { __spotlightCameraMoves?: number }).__spotlightCameraMoves ?? 0
-	);
-	await expect
-		.poll(
-			() =>
-				page.evaluate(
-					() =>
-						(window as unknown as { __spotlightCameraMoves?: number })
-							.__spotlightCameraMoves ?? 0
-				),
-			{ timeout: 2000, intervals: [50] }
-		)
-		.toBeGreaterThan(movesAtResume);
+	const movesAtResume = await moves();
+	await page.clock.runFor(80);
+	expect(await moves()).toBeGreaterThan(movesAtResume);
 
-	// Scrubbing during the ease pauses and seeks atomically. That first manual
-	// playhead move must cancel the old target rather than keep panning toward
-	// action from the previous scene.
+	// Scrubbing during the ease pauses and seeks atomically, cancelling follow.
 	await page.mouse.click(rowsBox.x + rowsBox.width * 0.85, rowsBox.y + 30);
 	await expect(playBtn).not.toHaveClass(/playing/);
-	await page.waitForTimeout(100);
-	const movesAfterScrub = await page.evaluate(
-		() => (window as unknown as { __spotlightCameraMoves?: number }).__spotlightCameraMoves ?? 0
-	);
-	await page.waitForTimeout(400);
-	expect(
-		await page.evaluate(
-			() => (window as unknown as { __spotlightCameraMoves?: number }).__spotlightCameraMoves ?? 0
-		)
-	).toBe(movesAfterScrub);
+	await page.clock.runFor(100);
+	const movesAfterScrub = await moves();
+	await page.clock.runFor(400);
+	expect(await moves()).toBe(movesAfterScrub);
 });
 
 // NOTE: pin-on-interact via a VIEWPORT GESTURE (drag/pinch/wheel) is not
