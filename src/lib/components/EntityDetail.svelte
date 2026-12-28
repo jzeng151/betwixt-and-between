@@ -297,6 +297,7 @@
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+		onblurcapture={e => { if (session.controls.question?.open) e.stopPropagation(); }}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
