@@ -636,14 +636,17 @@ it('Kept omits a new note removed again, but counts a replacement as a different
 	await view.findByText('No notes yet.');
 	await fireEvent.click(view.getByText('+ Add note'));
 	await view.findByPlaceholderText('Write the note…');
-	await fireEvent.click(view.getByText('+ Add note'));
+	await fireEvent.click(await view.findByText('+ Add note'));
+	await view.findByText('+ Add note');
 	await waitFor(() => expect(view.getAllByLabelText('Remove note')).toHaveLength(2));
 	await fireEvent.click(view.getAllByLabelText('Remove note')[1]);
 	await waitFor(() => expect(view.getAllByLabelText('Remove note')).toHaveLength(1));
 	await fireEvent.click(view.getByText('Cancel'));
 	await view.findByText('Edit');
-	expect(view.getByText(/Kept:/)).toHaveTextContent('Kept: 1 removed note, 1 added note.');
-	expect((await (await edges(event())).json())[0].fromId).not.toBe(note);
+	await waitFor(() => expect(view.getByText(/Kept:/)).toHaveTextContent('Kept: 1 removed note, 1 added note.'));
+	const links = await (await edges(event())).json();
+	expect(links).toHaveLength(1);
+	expect(links[0].fromId).not.toBe(note);
 });
 
 async function allies() {
