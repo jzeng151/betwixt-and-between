@@ -198,17 +198,16 @@
 	// A press can use the result of an earlier command still in this map's queue.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
 	const waiting = $derived.by(() => activeMapId ? $pendingMaps.get(activeMapId) : undefined);
-	const canUndo = $derived($mapEventsStore.length > 0 || !!waiting?.some(k => k === 'edit' || k === 'redo'));
+	// Read the rows first: loadedMapId alone won't track a handoff between empty maps.
+	const canUndo = $derived.by(() => $mapEventsStore.length > 0 ||
+		(projectionCtxHealthy && mapEventsStore.loadedMapId !== activeMapId) ||
+		!!waiting?.some(k => k === 'edit' || k === 'redo'));
 	const canRedo = $derived.by(() => !!waiting?.includes('undo') ||
 		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
 
 	async function handleUndo() {
 		if (!activeMapId || !canUndo) return;
-		// codex P2: block undo while the map is loading. On a map switch
-		// activeMapId flips before mapEventsStore.load() clears the old map's
-		// rows, so canUndo can read true from the PREVIOUS map while the overlay
-		// is up — and undo would POST /events/undo against the NEW map, deleting
-		// its latest event. mapLoading stays true until anchors/events settle.
+		// A map being switched in is not yet a second window ready to fetch its own Undo target.
 		if (mapLoading || mapTransitionActive) return;
 		// Capture before await: undo/redo are keyboard-triggerable (no pointerdown to
 		// pin), so a cycle can move on mid-request; invalidate the mutated map's staged

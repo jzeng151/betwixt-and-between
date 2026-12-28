@@ -479,6 +479,91 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 	}
 });
 
+it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['different', 'second']])(
+	'Undo with two initially blank windows on %s maps, closing the %s', async (mode, close) => {
+	vi.stubGlobal('Blob', Blob);
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	const db = await createTestDb();
+	try {
+		const ctx = { db, userId: (await seedTestUser(db)).id };
+		timeline.location('town');
+		const make = async (name: string) => {
+			const response = await createMap(mkEvent(ctx, { body: { name } }));
+			return { ...await response.json(), width: 640, height: 480 };
+		};
+		const right = await make('Atlas'), left = mode === 'same' ? right : await make('Coast');
+		const targets: string[] = [];
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			const id = url.split('/')[3];
+			const req = mkEvent(ctx, { params: { id }, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+			if (url === '/api/maps') return Response.json(mode === 'same' ? [right] : [right, left]);
+			if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+			if (!url.startsWith('/api/maps/')) return Response.json([]);
+			if (url === `/api/maps/${id}`) return Response.json({ ...(id === right.id ? right : left), regions: [] });
+			if (url.endsWith('/undo')) {
+				targets.push(JSON.parse(String(init?.body)).eventId);
+				req.request = new Request('http://localhost/', init);
+				return undo(req);
+			}
+			if (url.endsWith('/events')) return init?.method === 'POST' ? record(req) : history(req);
+			return Response.json({ rows: [], actOrder: '' });
+		});
+		await worldMapStore.loadMaps();
+		async function open(id: string, windowId: string) {
+			const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
+			const button = (name: string) => within(view.container).getByRole('button', { name });
+			await waitFor(() => expect(button('Draw region')).toBeEnabled());
+			return { undo: button('Undo'), redo: button('Redo'), close() { view.unmount(); windowStore.close(windowId); } };
+		}
+		const atlas = await open(right.id, 'world-map');
+		expect(atlas.undo).toBeDisabled();
+		const second = await open(left.id, windowStore.open('world-map', 'town'));
+		expect(second.undo).toBeDisabled();
+		windowStore.focus('world-map');
+		if (mode === 'different') {
+			expect.soft(atlas.undo).toBeEnabled();
+			await fireEvent.click(atlas.undo);
+			await mapEventsStore.pending;
+			expect(targets).toEqual([]);
+			expect(document.querySelector('[role="alert"]')).toBeNull();
+		} else expect(atlas.undo).toBeDisabled();
+		const paint = () => mapEventsStore.create(right.id, { kind: 'paint_stroke', tPosition: 0, payloadJsonb: fillStroke() });
+		const first = await paint(), last = await paint();
+		await tick();
+		expect.soft(atlas.undo).toBeEnabled();
+		atlas.undo.click();
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }));
+		await mapEventsStore.pending;
+		expect(targets).toEqual([last.id, first.id]);
+		expect(second.undo).toBeDisabled();
+		expect(atlas.redo).toBeEnabled();
+		expect(second.redo.hasAttribute('disabled')).toBe(mode === 'different');
+		if (close === 'first') {
+			atlas.close();
+			await tick();
+			if (mode === 'different') {
+				expect(second.undo).toBeDisabled();
+				expect(second.redo).toBeDisabled();
+				return;
+			}
+			await fireEvent.click(second.redo);
+		} else {
+			second.close();
+			await waitFor(() => expect(atlas.undo).toBeDisabled());
+			await waitFor(() => expect(atlas.redo).toBeEnabled());
+			await fireEvent.click(atlas.redo);
+		}
+		await mapEventsStore.pending;
+		expect(get(mapEventsStore)).toMatchObject([{ worldMapId: right.id }]);
+	} finally {
+		cleanup();
+		timeline.change([]);
+		worldMapStore.maps.set([]);
+		await db.$client.close();
+	}
+});
+
 it.each([true, false])('unlinking during a paused movement leaves Undo usable (stored: %s)', async stored => {
 	vi.stubGlobal('Blob', Blob);
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });

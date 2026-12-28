@@ -476,9 +476,12 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 		expect((await loaded).ok()).toBe(true);
 		await expect(maps).toHaveCount(2);
 		const undo = maps.first().getByRole('button', { name: 'Undo', exact: true });
-		await expect(undo).toBeDisabled();
 		const second = maps.last();
+		await expect(second.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+		await expect(second.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+		await expect(undo).toBeEnabled();
 		const close = second.getByRole('button', { name: 'Close', exact: true });
+		const handoff = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'GET');
 		async function brush(win: Locator) {
 			await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
 			await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
@@ -498,6 +501,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 				await close.click();
 			} finally { release.resolve(); }
 			expect((await saved).status()).toBe(201);
+			expect((await handoff).ok()).toBe(true);
 			expect((await (await request.get(`${secondPath}/events`)).json()).rows).toMatchObject([{ kind: 'paint_stroke' }]);
 			await expect(undo).toBeEnabled();
 			expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
@@ -514,6 +518,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 			await page.mouse.down();
 			await move(0.6);
 			await close.evaluate((button: HTMLButtonElement) => button.click());
+			expect((await handoff).ok()).toBe(true);
 			await expect(undo).toBeEnabled();
 			expect(posts).toEqual([]);
 			await move(0.7);
@@ -525,6 +530,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 		}
 		await close.click();
 		await expect(maps).toHaveCount(1);
+		expect((await handoff).ok()).toBe(true);
 		if (action === 'Undo') {
 			await expect(undo).toBeEnabled();
 			await undo.click();
