@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { clearAll } from './helpers/db.js';
 import { E2E_USER_HEADERS } from './pglite-config.js';
 
@@ -193,6 +193,48 @@ for (const slot of ['saved', 'initial']) test(`${slot} pin after close cannot se
 	if (slot === 'saved') expect(body).toEqual({ entityId, pinned: 1 });
 	else expect(body).toMatchObject({ entityId, pinned: 1, initial: true, x });
 	expect(await (await request.get(endpoint)).json()).toMatchObject([{ entityId, x, pinned: 1 }]);
+	await expectLeavingBlocked(page, request);
+});
+
+for (const action of ['Story move', 'Focused move', 'Focused pin']) test(`${action}: an automatic correction cannot settle a refused move after close`, async ({ page, request }) => {
+	const cards: { id: string; name: string }[] = await (await request.get('/api/entities')).json();
+	const [a, b] = cards.sort((a, b) => a.id.localeCompare(b.id));
+	const focused = action.startsWith('Focused');
+	const endpoint = focused ? `${url}/window/fg-${a.id}` : url;
+	if (focused) expect((await request.post('/api/relationships', { data: { fromId: a.id, toId: b.id, type: 'allied_with' } })).ok()).toBe(true);
+	for (const { id } of cards) expect((await request.put(endpoint, { data: { entityId: id, x: 0, y: 0 } })).ok()).toBe(true);
+	const story = await openStory(page);
+	const graph = focused ? page.locator('.window').filter({ has: page.locator('.fg') }) : story;
+	const card = (name: string) => graph.getByRole('button', { name: `Open ${name} Character` });
+	const focus = async () => {
+		await story.getByRole('button', { name: `Open ${a.name} Character` }).press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Open Focused Graph' }).click();
+	};
+	if (focused) await focus();
+	await expect(card(b.name).locator('..')).toHaveCSS('top', '58px');
+	await page.route(endpoint, route => route.request().method() === 'PUT' ? route.fulfill({ status: 400 }) : route.continue());
+	const writeB = () => page.waitForResponse(r => r.url().includes(endpoint) && ['PUT', 'POST'].includes(r.request().method()) &&
+		[r.request().postDataJSON()].flat().some(row => row.entityId === b.id));
+	const refused = writeB();
+	await card(b.name).press('Shift+ArrowRight');
+	await graph.getByRole('button', { name: 'Close', exact: true }).click();
+	expect((await refused).status()).toBe(400);
+	expect([(await refused).request().postDataJSON()].flat()).toMatchObject([{ entityId: b.id, x: 32, y: 58 }]);
+	await page.unroute(endpoint);
+	if (focused) await focus();
+	else await page.getByTitle('Story Graph', { exact: true }).click();
+	await expect(graph.getByRole('alert')).toContainText(/save/i);
+	const correction = writeB();
+	if (action === 'Focused pin') {
+		await card(a.name).press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
+	} else await card(a.name).press('Shift+ArrowRight');
+	expect((await correction).ok()).toBe(true);
+	expect(await (await request.get(endpoint)).json()).toContainEqual(expect.objectContaining({ entityId: b.id, x: 0, y: 58 }));
+	await expectLeavingBlocked(page, request);
+});
+
+async function expectLeavingBlocked(page: Page, request: APIRequestContext) {
 	const target = await (await request.post('/api/stories', { data: { name: `Pin ${Date.now()}` } })).json();
 	const before = page.url();
 	await page.getByTitle('Settings', { exact: true }).click();
@@ -209,7 +251,7 @@ for (const slot of ['saved', 'initial']) test(`${slot} pin after close cannot se
 	await button('Acknowledge failed changes').click();
 	await button('Sign out').click();
 	await expect(page).toHaveURL(/\/auth\/login$/);
-});
+}
 
 for (const source of ['Story Graph', 'Wiki', 'Whiteboard']) test(`${source} returns to the same minimised graph with a refused move`, async ({ page }) => {
 	const story = await openStory(page);

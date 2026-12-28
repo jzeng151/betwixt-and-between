@@ -353,31 +353,33 @@
     };
   });
 
-  function write(body: object, layout = false) {
+  function write(body: object, fields: string[], layout = false) {
     const batch = Array.isArray(body);
     return positionRequest(`/api/canvas-positions/window/${layoutKey}${batch ? '/batch' : ''}`, {
       method: batch ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-    }, `${layoutKey}:`, layout);
+    }, `${layoutKey}:`, fields, layout);
   }
 
-  async function saveCards(changes: SavedCard[], kind: 'move' | 'pin' | 'layout') {
+  async function saveCards(changes: SavedCard[], kind: 'move' | 'pin' | 'layout', fields = changes.map(r => r.entityId)) {
     const layout = kind === 'layout';
     const byId = new Map(changes.map(row => [row.entityId, row]));
     const extras = kind === 'move' && repairs.size
       ? checkedRepairs(await readPositions(layoutKey), repairs, confirmed, lastMove, canvas) : repairs;
-    for (const [entityId, { x, y }] of extras) {
-      if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
+    for (const [entityId, p] of extras) {
+      if (byId.has(entityId) || !members.has(entityId)) continue;
+      byId.set(entityId, { entityId, x: p.x, y: p.y });
+      if (lastMove.get(entityId)?.move?.p === p) fields.push(entityId);
     }
     if (!byId.size) return true;
     const rows = [...byId.values()].map(({ x, y, ...row }) => ({
       ...row, x: Math.round(x), y: Math.round(y), width: NODE_W, height: NODE_H
     }));
-    const saved = await write(layout || rows.length > 1 ? rows : rows[0], layout);
+    const saved = await write(layout || rows.length > 1 ? rows : rows[0], fields, layout);
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
       confirmed.set(row.entityId, row);
       const move = lastMove.get(row.entityId)?.move;
-      if (move) move.failed = false;
+      if (move?.failed && fields.includes(row.entityId)) move.failed = false;
     }
     return saved;
   }
@@ -424,24 +426,26 @@
           if (!rows) throw new Error(layoutReadError);
           checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
         }
-        const key = `${layoutKey}:${id}`;
-        const move = press.move;
-        if (move?.failed && !timeoutWarning(key) && !get(failedWrites).some(f => f.fields?.includes(key))) move.failed = false;
-        const point = move?.failed ? move.p : before ?? repairs.get(id);
+        const warned = (key: string) => timeoutWarning(key) || get(failedWrites).some(f => f.fields?.includes(key));
+        const retry = press.move?.failed && warned(`${layoutKey}:${id}`) ? press.move.p : undefined;
+        const point = retry ?? before ?? repairs.get(id);
+        const fields = [`pin:${id}`];
         const pin = { entityId: id, pinned: Number(newPinned) };
         if (point) {
           const kind = repairs.has(id) ? 'pin' : 'move';
-          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], kind)) throw new Error('Pin change timed out');
+          if (retry) fields.push(id);
+          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], kind, fields)) throw new Error('Pin change timed out');
         } else {
           const row = await write(confirmed.has(id) ? pin : {
             ...pin, initial: true, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
-          });
+          }, fields);
           if (!row) throw new Error('Pin change timed out');
           confirmed.set(id, row);
         }
         if (lastMove.get(id) === press) {
           // A revealed card is shown in its partner's slot. Don't replace a pending move there.
-          const pair = partner !== undefined && lastMove.get(partner) === other && !other?.move?.failed && !repairs.has(partner);
+          const pair = partner !== undefined && lastMove.get(partner) === other && !repairs.has(partner) &&
+            !(other?.move?.failed && warned(`${layoutKey}:${partner}`));
           for (const slot of pair ? [id, partner] : [id]) {
             const saved = confirmed.get(slot), shown = canvas?.getPosition(slot);
             if (!saved || !shown) continue;

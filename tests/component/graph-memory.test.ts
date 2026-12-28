@@ -104,6 +104,25 @@ for (const graph of ['story', 'focused']) {
 		expect(rows.get('Brine')!.x).toBe(16);
 	});
 
+	it(`${graph}: retrying only the move settles a refused move and correction batch`, async () => {
+		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+		open();
+		const card = await screen.findByRole('button', { name: /Open Brine/ });
+		fail = true;
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(writes[0]).toHaveLength(2);
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+		const respond = fetch;
+		vi.stubGlobal('fetch', (url: string, init?: RequestInit) => init?.method ? respond(url, init) : Promise.resolve(new Response(null, { status: 503 })));
+		await fireEvent.keyDown(card, { key: 'ArrowRight' });
+		await flushPositions();
+		expect(writes[1].map(row => row.entityId)).toEqual(['Brine']);
+		expect(rows.get('Brine')!.x).toBe(16);
+		expect(get(failedWrites)).toEqual([]);
+	});
+
 	it(`${graph}: a refused batch clears only after both separate retries`, async () => {
 		for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
 		open();
@@ -197,6 +216,32 @@ for (const graph of ['story', 'focused']) {
 		await vi.waitFor(() => expect(pair()).toEqual(shown));
 		playhead.scrubTo(0);
 		await vi.waitFor(() => expect(pair()).toEqual([shown[1], shown[0]]));
+	});
+
+	it(`${graph}: seeding a missing alias partner does not settle its refused move`, async () => {
+		const respond = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases'
+			? Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 1 }]) : respond(url, init));
+		playhead.scrubTo(0);
+		const view = open();
+		const brine = await screen.findByRole('button', { name: /Open Brine/ });
+		fail = true;
+		await fireEvent.keyDown(brine, { key: 'ArrowRight', shiftKey: true });
+		view.unmount();
+		await flushPositions();
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+		open();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		await entityAliases.load();
+		const place = position('Brine');
+		playhead.scrubTo(1);
+		await vi.waitFor(() => expect(position('Cinder')).toEqual(place));
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+		await flushPositions();
+		expect(writes.at(-1)).toHaveLength(2);
+		expect(rows.get('Brine')).toMatchObject({ x: Math.round(place[0]), y: Math.round(place[1]) });
+		expect(get(failedWrites)).toHaveLength(1);
 	});
 
 	it.each(['aliases', 'intervals'])(`${graph}: late %s project a repaired pair without changing saved slots`, async late => {
@@ -331,7 +376,28 @@ async function toggle(name: RegExp, pinned = false) {
 	await flushPositions();
 }
 
-for (const name of ['Brine', 'Cinder']) it.each(['pin', 'unpin'])(`after Reset, %s ${name} restores both revealed slots without writing either`, async action => {
+it('a refused correction alone does not block leaving and travels with the next move', async () => {
+	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, { entityId, x: 0, y: 0, pinned: 0 });
+	focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	const respond = fetch;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (init?.method === 'PUT') fail = JSON.parse(String(init.body)).entityId === 'Cinder';
+		return respond(url, init);
+	});
+	await toggle(/Open Brine/);
+	expect(writes[1]).toMatchObject([{ entityId: 'Cinder', x: 0, y: 58 }]);
+	expect(rows.get('Brine')!.pinned).toBe(1);
+	expect(rows.get('Cinder')!.y).toBe(0);
+	expect.soft(get(failedWrites)).toEqual([]);
+	vi.stubGlobal('fetch', respond);
+	fail = false;
+	await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight' });
+	await flushPositions();
+	expect(rows.get('Cinder')!.y).toBe(58);
+});
+
+for (const name of ['Brine', 'Cinder']) it.each(['pin', 'unpin', 'pin after acknowledgement'])(`after Reset, %s ${name} restores both revealed slots without writing either`, async action => {
 	const unpin = action === 'unpin';
 	for (const entityId of ['Brine', 'Cinder']) rows.set(entityId, {
 		entityId, x: entityId === 'Brine' ? 120 : -120, y: 0, pinned: Number(unpin && entityId === name)
@@ -345,6 +411,15 @@ for (const name of ['Brine', 'Cinder']) it.each(['pin', 'unpin'])(`after Reset, 
 	playhead.scrubTo(1);
 	await vi.waitFor(() => expect(pair()).toEqual([[-120, 0], [120, 0]]));
 	const saved = pair();
+	if (action === 'pin after acknowledgement') {
+		fail = true;
+		await fireEvent.keyDown(button(new RegExp(`Open ${name}`)), { key: 'ArrowRight' });
+		await flushPositions();
+		expect(get(failedWrites)).toHaveLength(1);
+		failedWrites.set([]);
+		fail = false;
+		writes.length = 0;
+	}
 	await fireEvent.click(button('Reset view'));
 	expect(pair()).not.toEqual(saved);
 	await toggle(new RegExp(`Open ${name}`), unpin);
@@ -430,14 +505,15 @@ it.each(['refusal', 'timeout'])('a move cannot settle a pin %s, but a pin retry 
 	expect(screen.queryByRole('alert')).toBeNull();
 });
 
-it('a pin after reopening cannot settle a timed-out move', async () => {
+it.each(['pin', 'pin with correction'])('a %s after reopening cannot settle a timed-out move', async action => {
 	rows.set('Cinder', { entityId: 'Cinder', x: -120, y: 0, pinned: 0 });
+	if (action === 'pin with correction') rows.set('Brine', { entityId: 'Brine', x: -120, y: 0, pinned: 0 });
 	const view = focused();
 	const card = await screen.findByRole('button', { name: /Open Cinder/ });
 	const respond = fetch;
 	vi.useFakeTimers();
 	try {
-		vi.stubGlobal('fetch', () => new Promise<Response>(() => {}));
+		vi.stubGlobal('fetch', (url: string, init?: RequestInit) => init?.method === 'PUT' ? new Promise<Response>(() => {}) : respond(url, init));
 		await fireEvent.keyDown(card, { key: 'ArrowRight', shiftKey: true });
 		view.unmount();
 		await vi.advanceTimersByTimeAsync(30_500);
@@ -446,6 +522,7 @@ it('a pin after reopening cannot settle a timed-out move', async () => {
 	const reopened = await screen.findByRole('button', { name: /Open Cinder/ });
 	expect(screen.getByRole('alert')).toHaveTextContent(/confirm/);
 	await toggle(/Open Cinder/);
+	if (action === 'pin with correction') expect(rows.get('Cinder')).toMatchObject({ x: -120, y: 58, pinned: 1 });
 	expect.soft(screen.queryByRole('alert')).not.toBeNull();
 	await fireEvent.keyDown(reopened, { key: 'ArrowRight', shiftKey: true });
 	await flushPositions();

@@ -314,6 +314,7 @@
   }
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
+    const requested = new Set(entries.map(([id]) => id));
     if (repairs.size) {
       const ids = new Set($entities.map(e => e.id));
       const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, canvas);
@@ -324,11 +325,10 @@
       const rows = batch.map(([entityId, p]) => ({
         entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
+      const fields = batch.filter(([id, p]) => requested.has(id) || lastMove.get(id) === p).map(([id]) => id);
       const saved = await positionRequest('/api/canvas-positions', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(rows)
-      }, 'canvas:', !!atClick).catch(() => null);
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows)
+      }, 'canvas:', fields, !!atClick).catch(() => null);
       if (saved) for (const row of rows) {
         stored.set(row.entityId, row);
         repairs.delete(row.entityId);

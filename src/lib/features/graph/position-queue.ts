@@ -55,7 +55,7 @@ export async function readPositions(key?: string) {
 	return rows;
 }
 
-export function positionRequest(url: string, init?: RequestInit, graph?: string, layout = false) {
+export function positionRequest(url: string, init?: RequestInit, graph?: string, requested: string[] = [], layout = false) {
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
@@ -69,12 +69,9 @@ export function positionRequest(url: string, init?: RequestInit, graph?: string,
 	const bounded = Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 	// Report settled results to Account, not the wait. A timeout neither
 	// blocks leaving nor proves that an earlier failure was repaired.
-	if (!graph) return bounded;
-	// An initial slot only seeds a missing row. It never retries a writer's move.
-	const fields: string[] = [JSON.parse(String(init?.body))].flat().flatMap(row => [
-		...(row.x !== undefined && !row.initial ? [graph + row.entityId] : []),
-		...(row.pinned !== undefined ? [`${graph}pin:${row.entityId}`] : [])
-	]);
+	// Automatic rows neither create warnings nor settle a writer's failed changes.
+	if (!graph || !requested.length) return bounded;
+	const fields = requested.map(field => graph + field);
 	return bounded.then(result => {
 		if (result === null) {
 			for (const key of layout ? [`${graph}layout`] : fields) timedOut.add(key);
