@@ -179,8 +179,8 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		}
 		if (pending && !submit && pending.sent === value) return pending.done;
 
-		// The server also accepts the proposed text. A queued edit follows its predecessor’s receipt.
-		const comparison = ({ base, alt }: Draft): ExpectedText => alt === undefined ? base : sent === base ? alt : [base, alt];
+		// Retry already checks the proposed text, so keep the original single expectation.
+		const comparison = ({ base, alt }: Draft): ExpectedText => alt === undefined || (state.kind === 'failed' && sent === alt) ? base : sent === base ? alt : [base, alt];
 		const prior = pending ? pending.done.then(() => pending.sent, () => draft.start) : Promise.resolve(draft.start);
 		const expected = pending ? prior.then(() => comparison(drafts.get(key) ?? draft)) : Promise.resolve(comparison(draft));
 		const entry = row(), saved = textOf(entry);
