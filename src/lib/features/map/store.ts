@@ -4,7 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
-import { mapCommand } from './history-page.js';
+import { mapCommand, mapRetries } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -224,6 +224,7 @@ function createWorldMapStore() {
 			await loadMaps();
 			throw new Error('Failed to delete map');
 		}
+		get(mapRetries).get(id)?.retry(); // Let the deleted map's queue finish with a refusal.
 		commitMapMutation();
 		maps.update((all) => all.filter((m) => m.id !== id));
 		regions.update((all) => all.filter((r) => r.mapId !== id));

@@ -195,17 +195,15 @@
 	// loader effect below). Read by the `mapLoading` overlay gate.
 	let placementsLoading = $state(false);
 
-	// Slice 3 — undo/redo for map events (brush strokes, region transfers).
-	// The store + /events/undo endpoint existed but nothing in the UI called
-	// them. canUndo follows the live event log; canRedo follows the client
-	// redo stack the store maintains.
+	// A press can use the result of an earlier command still in this map's queue.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
-	let canUndo = $derived($mapEventsStore.length > 0);
-	let canRedo = $derived.by(() => !!activeMapId && ($pendingMaps.has(activeMapId) ||
-		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId)));
+	const waiting = $derived.by(() => activeMapId ? $pendingMaps.get(activeMapId) : undefined);
+	const canUndo = $derived($mapEventsStore.length > 0 || !!waiting?.some(k => k === 'edit' || k === 'redo'));
+	const canRedo = $derived.by(() => !!waiting?.includes('undo') ||
+		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
 
 	async function handleUndo() {
-		if (!activeMapId) return;
+		if (!activeMapId || !canUndo) return;
 		// codex P2: block undo while the map is loading. On a map switch
 		// activeMapId flips before mapEventsStore.load() clears the old map's
 		// rows, so canUndo can read true from the PREVIOUS map while the overlay
@@ -228,7 +226,7 @@
 		}
 	}
 	async function handleRedo() {
-		if (!activeMapId) return;
+		if (!activeMapId || !canRedo) return;
 		if (mapLoading || mapTransitionActive) return;
 		const mapId = activeMapId;
 		try {

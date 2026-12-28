@@ -8,9 +8,11 @@ import { errorMessage } from '$lib/util/api-error-message.js';
 const queues = new Map<string, { tail: Promise<void>; readable: Promise<void>; refused: number }>();
 export const historyViews = new Set<{ id: string | null; reload(): void; refresh(): void }>();
 export const mapRetries = writable(new Map<string, { retry(): void; repeated: boolean }>());
-export const pendingMaps = writable(new Set<string>());
+type Command = 'edit' | 'undo' | 'redo' | 'other';
+export const pendingMaps = writable(new Map<string, Command[]>());
 // Acknowledging an error or clicking Try again doesn't settle the queue.
 const unconfirmed = new Set<string>();
+export const hasUnconfirmedMaps = () => unconfirmed.size > 0;
 function warn(event: BeforeUnloadEvent) {
 	event.preventDefault();
 	event.returnValue = '';
@@ -37,27 +39,31 @@ export function cancelQueuedHistory(id: string) {
 	const queue = queues.get(id);
 	if (queue) queue.refused++;
 }
-export function mapCommand<T>(id: string, task: () => Promise<T>, dependsOnHistory = false): Promise<T> {
+export function mapCommand<T>(id: string, task: () => Promise<T>, kind: Command = 'other'): Promise<T> {
 	const queue = queues.get(id) ?? { tail: idle, readable: idle, refused: 0 };
 	const previous = queue.refused;
 	const result = queue.tail.then(() => {
 		// A queued Undo for a refused stroke must not fall through to its predecessor.
-		if (dependsOnHistory && previous !== queue.refused) throw new Error('The map changed. Check it before trying again.');
+		if ((kind === 'undo' || kind === 'redo') && previous !== queue.refused) throw new Error('The map changed. Check it before trying again.');
 		return task();
 	});
 	function finish() {
+		pendingMaps.update(maps => {
+			const remaining = maps.get(id)!.slice(1);
+			if (remaining.length) maps.set(id, remaining); else maps.delete(id);
+			return maps;
+		});
 		if (queue.tail !== done) return;
 		stop(id);
 		if (unconfirmed.delete(id) && !unconfirmed.size && typeof window !== 'undefined') {
 			window.removeEventListener('beforeunload', warn);
 		}
-		pendingMaps.update(ids => { ids.delete(id); return ids; });
 	}
 	const done = result.then(finish, () => { queue.refused++; finish(); });
 	queue.tail = done;
 	queues.set(id, queue);
 	start(id);
-	pendingMaps.update(ids => ids.add(id));
+	pendingMaps.update(maps => maps.set(id, [...(maps.get(id) ?? []), kind]));
 	return result;
 }
 
@@ -83,9 +89,10 @@ export async function postHistory<T>(
 		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
 		// A gateway page or a server error can replace a successful commit.
 		const data = await res.json().catch(() => null);
-		const matches = 'id' in input ? data?.id === input.id
-			: Array.isArray(data) && data.some(row => row?.id === input.eventId);
-		if (res.ok && matches) {
+		// Older servers assign their own IDs. Reposting a valid row there duplicates it.
+		const rows = 'id' in input ? [data] : data;
+		if (res.ok && Array.isArray(rows) && rows.length &&
+			rows.every(row => row?.worldMapId === mapId && typeof row.id === 'string')) {
 			if (data.actsChanged) [...historyViews].find(view => view.id === mapId)?.refresh();
 			return data as T;
 		}

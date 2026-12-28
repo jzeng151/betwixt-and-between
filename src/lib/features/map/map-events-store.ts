@@ -78,7 +78,7 @@ function createMapEventsStore() {
 	// Keep the whole stroke ahead of any queued Undo. IDs belong to individual
 	// rows: two chunks can have identical payloads and share one commandId.
 	function create(mapId: string, input: EventInput, order = actOrder): Promise<MapEvent> {
-		return mapCommand(mapId, () => createImpl(mapId, input, order, crypto.randomUUID()));
+		return mapCommand(mapId, () => createImpl(mapId, input, order, crypto.randomUUID()), 'edit');
 	}
 	function createCommand(mapId: string, inputs: EventInput[], order = actOrder): Promise<void> {
 		if (!inputs.length) return Promise.resolve();
@@ -95,7 +95,7 @@ function createMapEventsStore() {
 				if (!saved) throw err;
 				throw new Error(`Only part of the stroke was saved. Undo removes that part. ${err instanceof Error ? err.message : ''}`);
 			}
-		});
+		}, 'edit');
 	}
 	async function createImpl(mapId: string, input: EventInput, order: string | undefined, id: string, redoOf?: string): Promise<MapEvent> {
 		const optimistic: MapEvent = {
@@ -148,7 +148,7 @@ function createMapEventsStore() {
 	}
 
 	function undo(mapId: string): Promise<MapEvent | null> {
-		return mapCommand(mapId, () => undoImpl(mapId), true);
+		return mapCommand(mapId, () => undoImpl(mapId), 'undo');
 	}
 	async function undoImpl(mapId: string): Promise<MapEvent | null> {
 		// Earlier presses can change the branch, and the window may have closed.
@@ -160,13 +160,14 @@ function createMapEventsStore() {
 		const current = lastLoadedMapId === mapId ? get(store) : [];
 		const predicted = current.filter(r => target.commandId ? r.commandId === target.commandId : r.id === target.id);
 		const ids = new Set(predicted.map(r => r.id));
+		const restore = () => store.update(rows => [...rows.filter(r => !ids.has(r.id)), ...predicted].sort(compareEvents));
 		if (predicted.length) store.set(current.filter(r => !ids.has(r.id)));
 		let undone: MapEvent[];
 		try {
 			undone = await postHistory<MapEvent[]>(mapId, 'events/undo', { eventId: target.id });
 		} catch (err) {
 			if (lastLoadedMapId === mapId) {
-				store.update(rows => [...rows.filter(r => !ids.has(r.id)), ...predicted].sort(compareEvents));
+				restore();
 				if (err instanceof Refusal && err.status === 404) {
 					const token = loadToken;
 					const [events, anchors] = await Promise.all([prefetch(mapId), mapAnchorsStore.prefetch(mapId)]);
@@ -184,10 +185,13 @@ function createMapEventsStore() {
 		}
 		if (lastLoadedMapId === mapId) {
 			const undoneIds = new Set(undone.map(e => e.id));
+			// A legacy server may have popped a different command. Restore the prediction then.
+			if (!undoneIds.has(target.id) && order === actOrder) restore();
 			store.update(rows => rows.filter(r => !undoneIds.has(r.id)));
 			mapAnchorsStore.resyncAfterWrite(mapId);
 		}
 		// Redo still replays individual rows, oldest chunk first.
+		undone.sort((a, b) => compareCommit(b, a));
 		const redoable = undone.filter(row => row.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId));
 		redoStore.update(stack => [...stack, ...redoable.map(row => ({ ...row, actOrder: order }))]);
 		return undone[0];
@@ -214,7 +218,7 @@ function createMapEventsStore() {
 				if (err.status === 401) throw new Error('Sign in again, then try Redo.');
 				throw err;
 			}
-		}, true);
+		}, 'redo');
 	}
 
 	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>): void {

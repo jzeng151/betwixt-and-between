@@ -1,6 +1,7 @@
 import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
 import { writable } from 'svelte/store';
+import { hasUnconfirmedMaps } from '$lib/features/map/history-page.js';
 import { requireFinishedCharacter } from '$lib/features/character/draft-guard.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { flushBoards } from '$lib/features/whiteboard/store.js';
@@ -54,6 +55,8 @@ async function saveWorkspace(id: string) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}
+	// Stay is unsafe once the session may have been revoked, including in other tabs.
+	if (hasUnconfirmedMaps()) throw new Error('Try again on the map or reload before signing out.');
 	if (active && attempt === id) {
 		localStorage.setItem(workspaceId, id);
 		release?.();
