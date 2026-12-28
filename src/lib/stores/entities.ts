@@ -366,7 +366,7 @@ function createEntityStore() {
 		await refreshRelated();
 	}
 
-	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
+	return { subscribe, confirmed, get recovery() { return replacementPromise; }, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
 }
 
 export const entities = createEntityStore();

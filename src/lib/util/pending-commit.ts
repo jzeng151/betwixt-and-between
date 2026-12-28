@@ -46,7 +46,7 @@ interface Draft {
 }
 const drafts = new SvelteMap<string, Draft>();
 // Only the editor whose undo failed can replay it, but any editor can supersede it.
-const replays = new SvelteMap<string, Receipt & { owner: Draft['owner'] }>();
+const replays = new SvelteMap<string, Receipt & { owner: Draft['owner']; open: boolean }>();
 
 function warnAboutDrafts(event: BeforeUnloadEvent) {
 	event.preventDefault();
@@ -166,16 +166,18 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 	function supersedeReplay() {
 		const receipt = replays.get(key);
 		if (!receipt) return;
+		// Typing replaces the display, not the unanswered undo underneath it.
+		if (receipt.open && textOf(row()) === receipt.text) return receipt;
 		replays.delete(key);
-		// A recovery read may already show the undo beneath newer typing.
 		if (textOf(row()) === receipt.prior) restored(receipt.text, receipt.prior);
 	}
 
 	async function commitNow(submit?: SubmitField, choosing = false): Promise<void> {
-		if (drafts.has(key)) supersedeReplay();
+		const undo = drafts.has(key) && supersedeReplay();
 		const draft = drafts.get(key);
 		if (!draft) return;
-		const { state, value, base } = draft;
+		const { state, value, edit } = draft;
+		const base = undo && value === undo.text ? undo.prior : draft.base;
 		owner.name ||= draft.owner.name;
 		if (state.kind === 'conflict') throw new Error(conflictMessage);
 		const sent = field === undefined ? value.trim() : value;
@@ -206,10 +208,11 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		setDraft(key, { ...draft, owner, state: attempt });
 		return trackWrite(done, owner.retryKey);
 
-		function finish(prior?: string, error?: unknown) {
+		function finish(prior?: string, error?: { current?: Entity }) {
 			const current = drafts.get(key);
 			if (!current) return;
 			const ok = prior !== undefined;
+			if ((ok || error?.current) && undo && replays.get(key) === undo) replays.delete(key);
 			// New typing in another window doesn't transfer the sender's undo history.
 			if (ok) (owner.released ? current.owner : owner).onSaved?.({ text: sent, prior, emptyPrior });
 			if (current.state !== attempt) {
@@ -217,8 +220,13 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 				return;
 			}
 			if (!ok) {
-				const latest = (error as { current?: Entity } | undefined)?.current ?? row();
+				const latest = error?.current ?? row();
 				const text = textOf(latest);
+				// A checked refusal can itself confirm the undo. Retry once against that answer.
+				if (error?.current && undo && text === undo.prior && text !== base) {
+					setDraft(key, { ...current, base: text, state: { kind: 'typing' } });
+					return current.edit === edit ? commitNow() : undefined;
+				}
 				if (latest && text !== current.base && text !== sent) {
 					setDraft(key, { ...current, state: { kind: 'conflict', saved: choosing ? base : text } });
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
@@ -264,8 +272,13 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 			return receipt?.owner === owner ? receipt : undefined;
 		},
 		set replay(receipt: Receipt | undefined) {
-			if (receipt) replays.set(key, { ...receipt, owner });
-			else if (this.replay) replays.delete(key);
+			if (!receipt) { if (this.replay) replays.delete(key); return; }
+			const replay = { ...receipt, owner, open: true };
+			replays.set(key, replay);
+			if ('recovery' in entities) void entities.recovery?.then(() => {
+				replay.open = false;
+				if (replays.get(key) === replay && drafts.has(key)) supersedeReplay();
+			}, () => {});
 		},
 		get value() {
 			const saved = textOf(row()), receipt = this.replay;
@@ -274,8 +287,8 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		get owned() { return drafts.get(key)?.owner === owner; },
 		set mounted(value: boolean) {
 			owner.released = !value;
-			if (!value) this.replay = undefined;
 			const draft = drafts.get(key);
+			if (!value && !draft) this.replay = undefined;
 			if (value && draft && row()?.type === 'Note') return;
 			if (value && draft?.owner.released) { owner.name = draft.owner.name; setDraft(key, { ...draft, owner }); }
 		},
@@ -288,13 +301,13 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
 		edit(value: string, prior?: string) {
-			supersedeReplay();
+			const undo = supersedeReplay();
 			const draft = drafts.get(key);
 			const entry = row();
 			owner.name ||= entryName(entry);
 			const current = textOf(entry);
 			const base = draft?.base ?? prior ?? current;
-			if (prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
+			if (!undo && prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
 			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
 		},
 		// Standalone fields have no session; an entry's Escape only cancels its own input.
@@ -442,9 +455,10 @@ export function entityForm(entities: EntityStore, id: string) {
 		restoring = result;
 		const settled = () => { restoring = undefined; };
 		void result.then(settled, settled);
-		void trackWrite(result.catch(() => {
+		void trackWrite(result.catch(error => {
 			for (const [key, { text, prior, unconfirmedBase }] of written) field(key).replay = { text, prior: unconfirmedBase ?? prior };
-			throw new Error(`Couldn't undo your changes to ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
+			const message = error?.status || error?.current ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
+			throw new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
 		}), restoreKey);
 		return result;
 	}
@@ -460,10 +474,8 @@ export function entityForm(entities: EntityStore, id: string) {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
 		if (!row()) return;
 		for (const [key, f] of fields) {
-			if (f.draft || !f.replay) continue;
-			const { text, prior } = f.replay;
-			// The undo or its recovery read may have failed. Never replay over a third text.
-			if (stored(key) === prior || stored(key) === text) f.edit(text, prior);
+			const replay = f.replay;
+			if (replay && !f.draft && (stored(key) === replay.prior || stored(key) === replay.text)) f.edit(replay.text, replay.prior);
 		}
 		save();
 	}
