@@ -257,10 +257,10 @@ export function entityField(entities: EntityStore, id: string, field?: string, {
 		},
 		submit: commitNow,
 		restored(text: string, prior: string) {
-			// A confirmed undo advances the base of typing that began while it was in flight.
+			// Advance the base after undo, but leave another editor’s draft and Retry intact.
 			const draft = drafts.get(key);
 			if (!draft || draft.base !== text) return;
-			if (draft.value === prior) dropDraft(key);
+			if (draft.owner === owner && draft.value === prior) dropDraft(key);
 			else setDraft(key, { ...draft, base: prior });
 		},
 		get conflict() { return drafts.get(key)?.owner.compare(); },
@@ -394,7 +394,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		let name: string | undefined;
 		const expected: Record<string, string> = {};
 		for (const [key, receipt] of undo) {
-			if (written.get(key) !== receipt || field(key).draft) { undo.delete(key); continue; }
+			if (written.get(key) !== receipt || field(key).owned) { undo.delete(key); continue; }
 			// If the last submission never landed, undo only the earlier confirmed saves.
 			if (receipt.unconfirmedBase !== undefined && stored(key) === receipt.unconfirmedBase) receipt.text = receipt.unconfirmedBase;
 			delete receipt.unconfirmedBase;
