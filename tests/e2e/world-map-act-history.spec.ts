@@ -49,7 +49,7 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows: b
 	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
 	const events = async () => (await (await request.get(`${path}/events`)).json()).rows;
 	const history = { maps, timeline, path, events, redo, first, secondPath };
-	if (secondPath) return history;
+	if (secondPath || times.length === 1) return history;
 	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
@@ -132,6 +132,158 @@ for (const via of ['button', 'Ctrl+Y']) {
 		} finally { release.resolve(); }
 		await expect.poll(events).toHaveLength(3);
 		await expect(redo).toBeDisabled();
+	});
+}
+
+for (const via of ['buttons', 'keyboard']) {
+	for (const reply of ['slow', 'lost']) {
+		test(`one stripe: Undo, Redo, Undo by ${via} with a ${reply} reply`, async ({ page, request }) => {
+			const { maps, path, events, redo } = await openHistory(page, request, false, [0.5]);
+			const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+			const first = (await events())[0].id;
+			const release = Promise.withResolvers<void>();
+			const targets: string[] = [];
+			await page.route(`**${path}/events/undo`, async route => {
+				const response = await route.fetch();
+				targets.push(route.request().postDataJSON().eventId);
+				if (reply === 'lost' && targets.length === 1) return route.abort('failed');
+				await release.promise;
+				await route.fulfill({ response });
+			});
+			const press = (button: Locator, key: string) => via === 'buttons' ? button.click() : page.keyboard.press(key);
+			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			let restored: string | undefined;
+			page.on('request', r => {
+				if (r.url().endsWith(`${path}/events`) && r.method() === 'POST') restored = r.postDataJSON().id;
+			});
+			try {
+				await press(undo, 'Control+z');
+				await expect.poll(() => targets.length).toBe(reply === 'lost' ? 2 : 1);
+				await expect(redo).toBeEnabled();
+				await press(redo, 'Control+y');
+				if (via === 'buttons') await expect(undo).toBeEnabled();
+				await press(undo, 'Control+z');
+			} finally { release.resolve(); }
+			await expect.poll(() => restored).toBeTruthy();
+			expect(restored).not.toBe(first);
+			await expect.poll(() => targets).toEqual(reply === 'lost' ? [first, first, restored] : [first, restored]);
+			await expect.poll(events).toEqual([]);
+			await expect(undo).toBeDisabled();
+		});
+	}
+}
+
+async function brush(maps: Locator) {
+	await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+	await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+	return maps.locator('.pixi-stage canvas');
+}
+
+test('ordinary and slow strokes never light Redo; repeated presses keep focus', async ({ page, request }) => {
+	const { maps, path, events, redo } = await openHistory(page, request, false, [0.5]);
+	const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+	const canvas = await brush(maps);
+	await expect(redo).toBeDisabled();
+	await redo.evaluate(button => {
+		new MutationObserver(() => button.dataset.changed = 'yes').observe(button, { attributeFilter: ['disabled'] });
+	});
+	for (let i = 0; i < 5; i++) {
+		await canvas.click();
+		await expect.poll(events).toHaveLength(i + 2);
+	}
+	const release = Promise.withResolvers<void>();
+	await page.route(`**${path}/events`, async route => {
+		const response = await route.fetch();
+		await release.promise;
+		await route.fulfill({ response });
+	}, { times: 1 });
+	try {
+		await canvas.click();
+		await expect.poll(events).toHaveLength(7);
+		expect(await redo.isDisabled()).toBe(true);
+	} finally { release.resolve(); }
+	await expect(redo).toBeDisabled();
+	expect(await redo.getAttribute('data-changed')).toBeNull();
+	for (const button of [undo, undo, undo, redo, redo]) {
+		await button.click();
+		await expect(button).toBeFocused();
+	}
+	await expect.poll(events).toHaveLength(6);
+	await expect(redo).toBeFocused();
+});
+
+for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) {
+	test(`paused map: ${exit} leaves both strokes recoverable when staying`, async ({ page, request, context }) => {
+		const { maps, path, events } = await openHistory(page, request, false, [0.5]);
+		const canvas = await brush(maps);
+		const release = Promise.withResolvers<void>();
+		const ids: string[] = [];
+		await page.route(`**${path}/events`, async route => {
+			if (route.request().method() !== 'POST') return route.continue();
+			const response = await route.fetch();
+			ids.push(route.request().postDataJSON().id);
+			await release.promise;
+			if (ids.length <= 2) return route.abort('failed');
+			await route.fulfill({ response });
+		});
+		try {
+			await canvas.click();
+			await expect.poll(() => ids.length).toBe(1);
+			await canvas.click();
+		} finally { release.resolve(); }
+		const retry = maps.getByRole('button', { name: 'Try again' });
+		await expect(retry).toBeVisible();
+		const picker = page.getByRole('dialog', { name: 'Stories', exact: true });
+		const switcher = page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: /Switch stories:/ });
+		const name = `Next ${Date.now()}`;
+		const open = picker.getByRole('button', { name: `Open ${name}` });
+		if (exit === 'switch stories') {
+			expect((await request.post('/api/stories', { data: { name } })).ok()).toBe(true);
+			await switcher.click();
+			await open.click();
+			await expect(picker.getByRole('alert')).toContainText('Account');
+			await picker.getByRole('button', { name: 'Close stories' }).click();
+		}
+		async function account(tab: Page) {
+			await tab.getByTitle('Settings', { exact: true }).click();
+			const settings = tab.getByRole('dialog', { name: 'Settings', exact: true });
+			await settings.getByRole('button', { name: 'Account', exact: true }).click();
+			return settings;
+		}
+		const settings = await account(page);
+		await settings.getByRole('button', { name: 'Acknowledge failed changes' }).click();
+		if (exit !== 'sign out') await settings.getByRole('button', { name: 'Close', exact: true }).click();
+		if (exit === 'switch stories') {
+			await switcher.click();
+			const warning = page.waitForEvent('dialog');
+			const clicked = open.click({ noWaitAfter: true });
+			const dialog = await warning;
+			expect(dialog.type()).toBe('beforeunload');
+			await dialog.dismiss();
+			await clicked;
+			await expect(page.getByRole('dialog', { name: 'Switching stories' })).toBeHidden();
+			await expect(picker).toBeHidden();
+		} else {
+			const tab = exit === 'sign out' ? page : await context.newPage();
+			if (tab !== page) await tab.goto('/app');
+			const panel = tab === page ? settings : await account(tab);
+			let revocations = 0;
+			await tab.route('**/api/auth/sign-out', route => { revocations++; return route.abort(); });
+			await panel.getByRole('button', { name: 'Sign out', exact: true }).click();
+			await expect(panel.getByRole('alert')).toContainText(/try again on the map/i);
+			expect(revocations).toBe(0);
+			await panel.getByRole('button', { name: 'Close', exact: true }).click();
+		}
+		const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+		expect(await warns()).toBe(true);
+		await retry.click();
+		await expect.poll(warns).toBe(false);
+		expect(ids).toHaveLength(4);
+		expect(new Set(ids.slice(0, 3)).size).toBe(1);
+		expect(ids[0]).not.toBe(ids[3]);
+		const saved = await events();
+		expect(saved).toHaveLength(3);
+		expect(saved.map((row: { id: string }) => row.id)).toEqual(expect.arrayContaining([ids[0], ids[3]]));
 	});
 }
 

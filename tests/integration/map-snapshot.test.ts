@@ -12,7 +12,7 @@ import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js'
 import { POST as createEntity } from '../../src/routes/api/entities/+server.js';
 import { POST as faction } from '../../src/routes/api/factions/+server.js';
 import { POST as createMap } from '../../src/routes/api/maps/+server.js';
-import { GET as geometry, PATCH as resize } from '../../src/routes/api/maps/[id]/+server.js';
+import { GET as geometry, PATCH as resize, DELETE as deleteMap } from '../../src/routes/api/maps/[id]/+server.js';
 import { GET as anchors, POST as snapshot } from '../../src/routes/api/maps/[id]/anchors/+server.js';
 import { GET as events, POST as paint } from '../../src/routes/api/maps/[id]/events/+server.js';
 import { POST as undo } from '../../src/routes/api/maps/[id]/events/undo/+server.js';
@@ -77,6 +77,7 @@ async function handle(url: string, init?: RequestInit) {
 	const [, , , id, part, action] = url.split('?')[0].split('/');
 	const event = request(id, init?.body ? JSON.parse(String(init.body)) : undefined);
 	const post = init?.method === 'POST';
+	if (!part && init?.method === 'DELETE') return deleteMap(event);
 	if (part === 'anchors') return post ? snapshot(event) : anchors(event);
 	if (action === 'undo') {
 		event.request = new Request('http://localhost/', init);
@@ -411,6 +412,10 @@ it('replays every chunk of a grid stroke that was saved in a snapshot', async ()
 	await open(id);
 	await mapEventsStore.createCommand(id, chunks);
 	await mapAnchorsStore.create(id, { tPosition: 0 });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await dispatch(url, init);
+		return url.endsWith('/undo') ? Response.json((await response.json()).reverse()) : response;
+	});
 	await mapEventsStore.undo(id);
 	expect(get(mapEventsStore)).toEqual([]);
 	for (const chunk of chunks) expect((await mapEventsStore.redo(id))?.payloadJsonb).toMatchObject(chunk.payloadJsonb);
@@ -494,7 +499,7 @@ it('a movement receipt survives unlinking; a new movement still needs the locati
 });
 
 for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot']) {
-	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape', 'wrong receipt'])(`${action}: %s stores one press once`, async loss => {
+	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape', 'other map', 'old server'])(`${action}: %s stores one press once`, async loss => {
 		failedWrites.set([]);
 		const id = await newMap();
 		const move = action === 'movement' ? await movement(id) : null;
@@ -511,6 +516,12 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 			const body = String(init.body ?? 'null');
 			if (action === 'chunks' && JSON.parse(body).payloadJsonb.cells[0].x !== 2) return dispatch(url, init);
 			attempts.push(url + body);
+			if (loss === 'old server' && attempts.length === 1) {
+				// Before client IDs the server chose its own key and Undo ignored the body.
+				const legacy = JSON.parse(body);
+				delete legacy.id;
+				return dispatch(url, { ...init, body: action === 'Undo' ? undefined : JSON.stringify(legacy) });
+			}
 			if (attempts.length === 1 && loss === 'timeout') return new Response(null, { status: 408 });
 			if (attempts.length === 1 && loss === 'late original') late = () => dispatch(url, init);
 			if (attempts.length === 1 && (loss === 'request lost' || late)) throw new TypeError('offline');
@@ -518,7 +529,11 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 			if (attempts.length === 1) {
 				if (loss.startsWith('HTML')) return new Response('<html>Gateway error</html>', { status: Number(loss.slice(-3)) });
 				if (loss.startsWith('JSON')) return Response.json({ message: 'Server error' }, { status: Number(loss.slice(-3)) });
-				if (loss === 'wrong receipt') return Response.json(action === 'Undo' ? [a] : a);
+				if (loss === 'other map') {
+					const data = await response.json();
+					const foreign = { ...(action === 'Undo' ? data[0] : data), worldMapId: crypto.randomUUID() };
+					return Response.json(action === 'Undo' ? [...data, foreign] : foreign);
+				}
 				if (loss === 'wrong shape') return Response.json({ error: 'proxy' }, { status: 404 });
 				throw new TypeError('reply lost');
 			}
@@ -539,7 +554,7 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 		}
 		await saving;
 		vi.stubGlobal('fetch', dispatch);
-		expect(attempts).toHaveLength(loss === 'both replies lost' ? 3 : 2);
+		expect(attempts).toHaveLength(loss === 'old server' ? 1 : loss === 'both replies lost' ? 3 : 2);
 		expect(new Set(attempts).size).toBe(1);
 		if (late) expect((await late()).ok).toBe(true);
 		await flushPendingWrites();
@@ -547,6 +562,7 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 		expect(e.map(r => r.id)).toEqual(get(mapEventsStore).map(r => r.id));
 		expect(e).toContainEqual(a);
 		expect(e).toHaveLength(action === 'Undo' || action === 'snapshot' ? 1 : action === 'chunks' ? 4 : 2);
+		if (action === 'snapshot') expect(get(mapAnchorsStore).map(row => row.id)).toEqual(anchors.map(row => row.id));
 		expect(anchors.filter(row => row.tPosition === 2)).toHaveLength(action === 'snapshot' ? 1 : 0);
 		expect(get(mapEventsStore.redoStack).map(r => r.id)).toEqual(action === 'Undo' ? [b!.id] : []);
 		if (move) expect(e[0]).toMatchObject(move);
@@ -557,6 +573,44 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 		}
 	});
 }
+
+it('old server Undo accepts the rows actually removed and restores the prediction', async () => {
+	const id = await newMap();
+	await open(id);
+	const visible = await mapEventsStore.create(id, stroke(1));
+	const newer = await (await paint(request(id, stroke(2)))).json();
+	let posts = 0;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (url.endsWith('/undo')) { posts++; return dispatch(url, { method: 'POST' }); }
+		return dispatch(url, init);
+	});
+	expect((await mapEventsStore.undo(id))?.id).toBe(newer.id);
+	expect(posts).toBe(1);
+	expect(get(mapEventsStore)).toEqual([visible]);
+	expect((await history(id)).e).toEqual([visible]);
+	expect(get(mapEventsStore.redoStack).map(r => r.id)).toEqual([newer.id]);
+});
+
+it('deleting a paused map releases the waiting queue to receive its refusal', async () => {
+	const id = await newMap();
+	await open(id);
+	let offline = true;
+	vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+		if (offline) throw new TypeError('offline');
+		return dispatch(url, init);
+	});
+	const saving = mapEventsStore.create(id, stroke(1)).catch(error => error);
+	await vi.waitFor(() => expect(get(mapRetries).has(id)).toBe(true));
+	offline = false;
+	try {
+		await worldMapStore.deleteMap(id);
+		await vi.waitFor(() => expect(get(mapRetries).has(id)).toBe(false));
+	} finally {
+		get(mapRetries).get(id)?.retry();
+		expect(await saving).toMatchObject({ status: 404 });
+		failedWrites.set([]);
+	}
+});
 
 it('names the last visible commit, not the latest date or a later paint in a second tab', async () => {
 	const id = await newMap();
