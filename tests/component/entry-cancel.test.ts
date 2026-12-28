@@ -138,6 +138,34 @@ async function withNote() {
 	return { view, note };
 }
 
+it.each(['biography', 'attached note', 'standalone note'])('Cancel asks before discarding unsent %s, but not unchanged typing', async kind => {
+	const { view: host, note } = await withNote();
+	const view = kind === 'standalone note' ? open(note) : host;
+	const input = kind === 'attached note' ? view.getByPlaceholderText('Write the note…')
+		: view.container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
+	const initial = kind === 'biography' ? '' : 'Ink';
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Only copy' } });
+	await fireEvent.click(view.getByText('Cancel'));
+	const keep = within(view.getByRole('alertdialog')).getByText('Keep editing');
+	expect(keep).toHaveFocus();
+	await fireEvent.click(keep);
+	expect(input).toHaveValue('Only copy');
+	input.focus();
+	await fireEvent.input(input, { target: { value: initial } });
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	await fireEvent.click(view.getByText('Edit'));
+	const again = kind === 'attached note' ? view.getByPlaceholderText('Write the note…')
+		: view.container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
+	again.focus();
+	await fireEvent.input(again, { target: { value: 'Discard this' } });
+	await undo(view);
+	await flushPendingWrites();
+	expect(patch).not.toHaveBeenCalled();
+	expect((await saved(kind === 'biography' ? id : note)).data.body ?? '').toBe(initial);
+});
+
 it.each([
 	['body', '.entity-detail-body textarea'], ['name', '.entity-detail-title input'],
 	['motivation', '[placeholder="What drives this character?"]'], ['affiliation', '[placeholder="Affiliation"]'],
@@ -164,7 +192,7 @@ it.each([
 	expect(field === 'note title' || field === 'name' ? row.name : row.data[field === 'note body' ? 'body' : field]).toBe('Two');
 });
 
-it('a question in the Wiki does not blur-save the popout’s focused note; closing it still saves', async () => {
+it('leaving a popout for the Wiki question saves its focused note exactly once', async () => {
 	const { view, note } = await withNote();
 	const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
 	const wiki = within(container);
@@ -179,10 +207,11 @@ it('a question in the Wiki does not blur-save the popout’s focused note; closi
 	expect(keep).toHaveFocus();
 	await fireEvent.click(keep);
 	await flushPendingWrites();
-	expect(patch).not.toHaveBeenCalled();
-	expect(input).toHaveValue('Only copy');
+	expect(patch).toHaveBeenCalledTimes(1);
+	expect((await saved(note)).data.body).toBe('Only copy');
 	view.unmount();
 	await flushPendingWrites();
+	expect(patch).toHaveBeenCalledTimes(1);
 	expect((await saved(note)).data.body).toBe('Only copy');
 });
 
@@ -380,6 +409,56 @@ it.each(['Done', 'Cancel', 'Cancel before refresh'])('%s leaves a deleted note�
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
+it('one Done leaves Edit when the note save first discovers a deletion, keeping the copy in Wiki', async () => {
+	const { view, note } = await withNote();
+	const input = view.getByPlaceholderText('Write the note…');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Only copy' } });
+	await deleteNote(event(undefined, note));
+	// Convert the real handler’s thrown HTTP error to a response as Kit would.
+	patch.mockImplementationOnce(async (key, body) => {
+		try { return await PATCH(event(body, key)); }
+		catch (error) { return new Response(null, { status: (error as { status: number }).status }); }
+	});
+	await fireEvent.click(view.getByText('Done'));
+	await flushPendingWrites().catch(() => {});
+	expect((await patch.mock.results[0].value).status).toBe(404);
+	await view.findByText('Edit');
+	const wiki = render(Wiki, { windowId: 'wiki', entityId: id });
+	const recovery = wiki.getByRole('region', { name: 'Unsaved Wiki drafts' });
+	expect(within(recovery).getByDisplayValue('Only copy')).toHaveAttribute('readonly');
+	expect(requireSavedEntryDrafts).toThrow(/Letter/);
+});
+
+it('uses Untitled note for a blank entry in the question and the draft warning', async () => {
+	const note = await add('Note', 'Letter');
+	await renameNote(event({ name: '' }, note));
+	await reload();
+	const view = open(note);
+	offline();
+	await type(view.container.querySelector('.entity-detail-body textarea')!, 'My draft');
+	await fireEvent.click(view.getByText('Cancel'));
+	expect(view.getByRole('alertdialog')).toHaveAccessibleName('Undo changes to Untitled note?');
+	expect(requireSavedEntryDrafts).toThrow(/Untitled note/);
+});
+
+it('names a blank attached note on failure, collapsed, open and in the undo notice', async () => {
+	const { view, note } = await withNote();
+	await renameNote(event({ name: '' }, note));
+	await reload();
+	offline();
+	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
+	expect(view.getByRole('alert')).toHaveTextContent('Untitled note: body was not saved.');
+	await fireEvent.click(view.container.querySelector('.note-summary')!);
+	expect(view.getByRole('alert')).toHaveTextContent('Untitled note: body was not saved.');
+	await fireEvent.click(view.getByText('Done'));
+	await waitFor(() => expect(view.container.querySelector('details.note')).toHaveAttribute('open'));
+	disconnected = true;
+	await fireEvent.click(view.getByText('Cancel'));
+	await fireEvent.click(view.getByText('Undo changes'));
+	await view.findByText(/Couldn't undo changes to Untitled note/);
+});
+
 it('a failed undo read does not count as deletion', async () => {
 	const { view, note } = await withNote();
 	await type(view.getByPlaceholderText('Write the note…'), '');
@@ -458,6 +537,46 @@ it('Wiki recovery calls the failed Timeline snippet by its label', async () => {
 	view.unmount();
 	const wiki = render(Wiki, { windowId: 'wiki', entityId: id });
 	expect(wiki.getByRole('region', { name: 'Unsaved Wiki drafts' })).toHaveTextContent('Cass – Timeline snippet');
+});
+
+it.each(['plain', 'label', 'dates', 'reveal', 'reversed', 'different kind'])(
+	'Kept compares a removed and re-added link with Edit: %s', async kind => {
+		const lin = await add('Character', 'Lin');
+		const extra = kind === 'label' ? { label: 'Tide patrol' } : kind === 'dates'
+			? { startActId: await add('Act', 'Ebb', { position: 0 }) } : kind === 'reveal' ? { revealedAtPosition: 0 } : {};
+		const [fromId, toId] = kind === 'reversed' ? [lin, id] : [id, lin];
+		await link(event({ type: 'allied_with', fromId, toId, ...extra }));
+		await reload();
+		const view = open();
+		const remove = () => view.queryByRole('button', { name: /Remove Lin/ });
+		await fireEvent.click(remove()!);
+		await waitFor(() => expect(remove()).toBeNull());
+		await fireEvent.click(view.getByTitle(kind === 'different kind' ? 'Add Rivals' : 'Add Allies'));
+		await fireEvent.click(view.container.querySelector('.picker-item')!);
+		await waitFor(() => expect(remove()).toBeVisible());
+		await fireEvent.click(view.getByText('Cancel'));
+		await view.findByText('Edit');
+		expect(await (await edges(event())).json()).toMatchObject([{
+			fromId: id, toId: lin, type: kind === 'different kind' ? 'rivals' : 'allied_with', label: null, startActId: null, revealedAtPosition: null
+		}]);
+		if (kind === 'plain') expect(view.queryByText(/Kept:/)).toBeNull();
+		else expect(view.getByText(/Kept:/)).toHaveTextContent(/removed link to Lin.*the link to Lin/);
+	});
+
+it('Kept omits a new note removed again, but counts a replacement as a different note', async () => {
+	const { view, note } = await withNote();
+	await fireEvent.click(view.getByLabelText('Remove note'));
+	await view.findByText('No notes yet.');
+	await fireEvent.click(view.getByText('+ Add note'));
+	await view.findByPlaceholderText('Write the note…');
+	await fireEvent.click(view.getByText('+ Add note'));
+	await waitFor(() => expect(view.getAllByLabelText('Remove note')).toHaveLength(2));
+	await fireEvent.click(view.getAllByLabelText('Remove note')[1]);
+	await waitFor(() => expect(view.getAllByLabelText('Remove note')).toHaveLength(1));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(view.getByText(/Kept:/)).toHaveTextContent('Kept: 1 removed note, 1 added note.');
+	expect((await (await edges(event())).json())[0].fromId).not.toBe(note);
 });
 
 async function allies() {

@@ -39,6 +39,12 @@ test('Cancel borrows focus without saving; Escape and Keep editing return it unt
 	await wiki.getByRole('button', { name: 'Edit', exact: true }).click();
 	const body = wiki.locator('.entity-detail-body textarea');
 	await body.fill('One');
+	await wiki.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(page.getByRole('alertdialog').getByText('Keep editing')).toBeFocused();
+	expect(await stored()).toBeUndefined();
+	await page.keyboard.press('Escape');
+	await expect(body).toBeFocused();
+	await expect(body).toHaveValue('One');
 	await body.press('Tab');
 	await expect.poll(stored).toBe('One');
 	const writes: string[] = [];
@@ -82,7 +88,8 @@ test('Keep editing is the safe keyboard choice before undoing saved prose', asyn
 	const cancel = wiki.getByRole('button', { name: 'Cancel', exact: true });
 	await cancel.click();
 	const question = page.getByRole('alertdialog', { name: /Watermill/ });
-	await expect(question).toHaveAccessibleDescription(/already saved/);
+	await expect(question).toHaveAccessibleName('Undo changes to Watermill?');
+	await expect(question).toHaveAccessibleDescription('This includes writing in the body or an attached note, even if it was already saved. Newer changes from elsewhere stay.');
 	await expect(question.getByText('Keep editing')).toBeFocused();
 	await page.keyboard.press('Escape');
 	await expect(question).not.toBeVisible();
