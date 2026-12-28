@@ -186,6 +186,7 @@ function createWindowStore() {
 				const ids = new Set<string>();
 				for (const value of saved.windows) {
 					const win = readSessionWindow(value);
+					if (win?.layoutKey && restored.some(w => w.layoutKey === win.layoutKey)) win.layoutKey = undefined;
 					if (win && !ids.has(win.id)) { ids.add(win.id); restored.push(win); }
 				}
 			}
@@ -208,9 +209,7 @@ function createWindowStore() {
 	}
 
 	function open(appId: AppId, entityId: string | null = null): string {
-		// story-graph and focused-graph windows are always independent —
-		// each open call creates a new instance. Other apps dedupe by id
-		// (single timeline / wiki / entity-detail per entity).
+		// Keyed graphs are matched by opening set in openFocusedGraph.
 		const isMultiInstance = appId === 'story-graph' || appId === 'focused-graph';
 		const windowId = isMultiInstance
 			? `${appId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -314,20 +313,19 @@ function createWindowStore() {
 		return windowId;
 	}
 
-	/**
-	 * Open a fresh FocusedGraph window seeded with a focal set. Returns the
-	 * new window id so callers can pass it to <FocusedGraph windowId={...} />.
-	 * Each call creates an independent window; multiple FocusedGraph
-	 * instances are by design (Phase 1B C1).
-	 */
-	function openFocusedGraph(
-		focalSet: string[],
-		viewMode: FocusedGraphMode = 'their_worlds'
-	): string {
-		const windowId = open('focused-graph', null);
-		const opening = [...new Set(focalSet)];
+	// The opening set owns the window even after edits to its focal set.
+	function openFocusedGraph(focalSet: string[], viewMode: FocusedGraphMode = 'their_worlds'): string {
+		const opening = new Set(focalSet);
 		const layoutKey = `fg-${[...opening].sort().join(',')}`;
-		patchWindow(windowId, { focalSet: opening, viewMode, layoutKey });
+		const existing = get({ subscribe }).find(w => w.layoutKey === layoutKey);
+		if (existing) {
+			const current = existing.focalSet ?? [];
+			if (current.length !== opening.size || !current.every(id => opening.has(id))) setFocalSet(existing.id, [...opening]);
+			focus(existing.id);
+			return existing.id;
+		}
+		const windowId = open('focused-graph');
+		patchWindow(windowId, { focalSet: [...opening], viewMode, layoutKey });
 		return windowId;
 	}
 
@@ -381,7 +379,7 @@ function createWindowStore() {
 	}
 
 	function minimize(id: string) {
-		patchWindow(id, { minimized: true, parkedEditor: false });
+		patchWindow(id, { minimized: true, parkedEditor: get({ subscribe }).some(w => w.id === id && !!w.layoutKey) });
 	}
 
 	function showHome() {

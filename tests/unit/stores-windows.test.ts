@@ -415,6 +415,35 @@ describe('tab window restoration', () => {
 	});
 	afterEach(() => { stop?.(); stop = undefined; vi.unstubAllGlobals(); });
 
+	it('focuses the opening set without resetting its order or mode; restores changed membership', () => {
+		const id = windowStore.openFocusedGraph(['c', 'b', 'c'], 'shared');
+		windowStore.setTypeOrder(id, ['Location', 'Character']);
+		const original = windowStore.focusedWindow()!;
+		windowStore.open('wiki');
+		expect(windowStore.openFocusedGraph(['b', 'c'])).toBe(id);
+		expect(windowStore.focusedWindow()?.focalSet).toBe(original.focalSet);
+		windowStore.setFocalSet(id, ['d']);
+		const other = windowStore.openFocusedGraph(['d']);
+		expect(other).not.toBe(id);
+		windowStore.minimize(id);
+		expect(windowStore.openFocusedGraph(['b', 'c', 'b'])).toBe(id);
+		expect(windowStore.focusedWindow()).toMatchObject({ id, minimized: false, focalSet: ['b', 'c'], viewMode: 'shared', typeOrder: original.typeOrder });
+	});
+
+	it('restores all focused windows but assigns a shared opening key only to the first', () => {
+		const id = windowStore.openFocusedGraph(['c']);
+		const first = windowStore.focusedWindow()!;
+		saved.set('betwixt-windows-v1', JSON.stringify({ userId: 'user-a', windows: [first,
+			{ ...first, id: 'focused-graph-extra', focalSet: ['d'] },
+			{ ...first, id: 'focused-graph-legacy', layoutKey: undefined }
+		] }));
+		stop = windowStore.startSession('user-a');
+		expect(windowStore.openFocusedGraph(['c'])).toBe(id);
+		expect(get(windowStore).map(w => [w.id, w.layoutKey, w.focalSet])).toEqual([
+			[id, 'fg-c', ['c']], ['focused-graph-extra', undefined, ['d']], ['focused-graph-legacy', undefined, ['c']]
+		]);
+	});
+
 	it('restores entity selection, independent graph IDs, stacking and minimized state with visible geometry', () => {
 		stop = windowStore.startSession('user-a');
 		windowStore.open('wiki');

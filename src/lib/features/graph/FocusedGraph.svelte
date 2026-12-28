@@ -2,7 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, flushOtherMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -301,13 +301,6 @@
     void worldMapStore.loadMaps().catch(() => {});
   }
 
-  onMount(() => {
-    intervalsStore.load();
-    void entityAliases.load().catch(() => {});
-    loadMaps();
-    void loadPositions();
-  });
-
   async function loadPositions() {
     const retry = readFailed;
     readFailed = false;
@@ -348,7 +341,11 @@
     }
   }
   onMount(() => {
-    const unregister = registerMoves(flushMoves, () => layoutKey);
+    intervalsStore.load();
+    void entityAliases.load().catch(() => {});
+    loadMaps();
+    void loadPositions();
+    const unregister = registerMoves(flushMoves);
     return () => {
       unregister();
       if (layoutKey !== windowId || get(windowStore).some(w => w.id === windowId)) flushMoves();
@@ -372,11 +369,10 @@
       if (!byId.has(entityId) && members.has(entityId)) byId.set(entityId, { entityId, x, y });
     }
     if (!byId.size) return true;
-    const batch = layout || byId.size > 1;
     const rows = [...byId.values()].map(({ x, y, ...row }) => ({
       ...row, x: Math.round(x), y: Math.round(y), width: NODE_W, height: NODE_H
     }));
-    const saved = await write(batch ? rows : rows[0], layout);
+    const saved = await write(layout || rows.length > 1 ? rows : rows[0], layout);
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
       confirmed.set(row.entityId, row);
@@ -388,15 +384,13 @@
 
   const lastMove = new Map<string, { move?: { p: NodePosition; failed: boolean }; pin?: symbol }>();
   function onNodePositionChange(id: string, p: NodePosition) {
-    flushOtherMoves(flushMoves);
     rememberPartners([id], trades, repairs, confirmed, canvas);
     const move = { p, failed: false };
     lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
     sending.delete(id);
     if (repairs.has(id)) repairs.set(id, p);
     initialPositions[id] = p;
-    const existing = saveTimers.get(id);
-    if (existing) clearTimeout(existing.timer);
+    clearTimeout(saveTimers.get(id)?.timer);
     const commit = () => {
       saveTimers.delete(id);
       return queuePositions(layoutKey, async () => {
@@ -409,10 +403,9 @@
   function togglePin(id: string) {
     const newPinned = !pinnedSet.has(id);
     function showPin(pinned: boolean) {
-      const next = new Set(pinnedSet);
-      if (pinned) next.add(id);
-      else next.delete(id);
-      pinnedSet = next;
+      pinnedSet = new Set(pinnedSet);
+      if (pinned) pinnedSet.add(id);
+      else pinnedSet.delete(id);
     }
     showPin(newPinned);
     flushMoves();
@@ -462,7 +455,6 @@
   // Queue depth keeps the progress indicator on across consecutive Applies.
   let layoutReadError = $state('');
   let layoutQueueDepth = $state(0);
-  const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
     if (!winMapLoaded) return;
@@ -480,7 +472,7 @@
         const rows = await readPositions(layoutKey);
         layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
         if (!rows) return;
-        // A move already saved in another window wins over this stale view.
+        // A move already saved in another tab wins over this stale view.
         const changed = new Set<string>();
         const pins = new Set(pinnedSet);
         for (const row of rows) {
@@ -506,7 +498,7 @@
           id, type, width: Math.max(180, name.length * 9 + 100), height: NODE_H
         }));
         const positionsForCentroid = candidates.flatMap(({ id }) => {
-          const p = initialPositions[slot(id)];
+          const p = repairs.get(slot(id)) ?? confirmed.get(slot(id)) ?? initialPositions[slot(id)];
           return p ? [{ id, x: p.x, y: p.y }] : [];
         });
 
@@ -874,7 +866,7 @@
       </div>
     {/if}
 
-    {#if isLayingOut}
+    {#if layoutQueueDepth}
       <div class="fg-laying-out" aria-live="polite">Laying out…</div>
     {/if}
   </div>

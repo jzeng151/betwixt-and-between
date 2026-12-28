@@ -306,11 +306,13 @@
 	);
 
 	// ── Fit-to-view ────────────────────────────────────────────────────────────
+	let fittedSize = '';
 	function fitView(np: Record<string, NodePosition>) {
 		if (!viewport) return;
 		if (nodes.length === 0) return;
 		const vw = viewport.clientWidth,
 			vh = viewport.clientHeight;
+		fittedSize = `${vw}:${vh}`;
 		const xs = nodes.map((n) => np[n.id]?.x ?? 0);
 		const ys = nodes.map((n) => np[n.id]?.y ?? 0);
 		const minX = Math.min(...xs),
@@ -333,6 +335,8 @@
 
 	onMount(() => {
 		const ro = new ResizeObserver(() => {
+			// Hiding and restoring the same window isn't a resize.
+			if (!viewport.clientWidth || fittedSize === `${viewport.clientWidth}:${viewport.clientHeight}`) return;
 			fitView(untrack(() => nodePos));
 		});
 		ro.observe(viewport);

@@ -159,6 +159,116 @@ for (const action of ['sign out', 'switch stories']) {
 	});
 }
 
+for (const source of ['Story Graph', 'Wiki', 'Whiteboard']) test(`${source} returns to the same minimised graph with a refused move`, async ({ page }) => {
+	const story = await openStory(page);
+	let entry = story.getByRole('button', { name: 'Open Brine Character' });
+	if (source === 'Wiki') {
+		await page.getByTitle('Wiki', { exact: true }).click();
+		entry = page.getByRole('dialog', { name: 'Wiki', exact: true }).getByRole('complementary').getByRole('button', { name: 'Brine', exact: true });
+	} else if (source === 'Whiteboard') {
+		await entry.click({ button: 'right' });
+		await page.getByRole('menuitem', { name: /Send (entity )?to whiteboard…/ }).click();
+		const dialog = page.getByRole('dialog', { name: 'Send to whiteboard', exact: true });
+		await dialog.getByRole('combobox', { name: 'Destination board' }).selectOption('new');
+		await dialog.getByRole('textbox', { name: 'New board name' }).fill('Connections');
+		await dialog.getByRole('button', { name: 'Add to board', exact: true }).click();
+		entry = page.getByRole('button', { name: 'reference: Brine', exact: true });
+	}
+	const open = async () => {
+		await entry.press('Shift+F10');
+		await page.getByRole('menuitem', { name: source === 'Whiteboard' ? 'View connections' : /^Open focused graph$/i }).click();
+	};
+	await open();
+	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
+	const card = focus.getByRole('button', { name: 'Open Brine Character' });
+	const id = await focus.getAttribute('data-window-id');
+	const pin = async (name: string) => {
+		await card.press('Shift+F10');
+		const saved = page.waitForResponse(r => r.url().includes(`${url}/window/`) && r.request().method() === 'PUT');
+		await page.getByRole('menuitem', { name }).click();
+		expect((await saved).ok()).toBe(true);
+		return (await saved).request().postDataJSON();
+	};
+	const start = await pin('Pin to canvas');
+	await page.route('**/api/canvas-positions/window/*', route => route.fulfill({ status: 400 }), { times: 1 });
+	await card.press('Shift+ArrowRight');
+	await expect(focus.getByRole('alert')).toContainText(/save/i);
+	const canvas = focus.locator('.canvas');
+	const transform = () => canvas.evaluate(el => el.style.transform);
+	const before = await transform();
+	await canvas.dispatchEvent('wheel', { deltaY: 100, clientX: 100, clientY: 100 });
+	await expect.poll(transform).not.toBe(before);
+	const moved = await transform();
+	await open();
+	await expect(focus).toHaveAttribute('data-window-id', id!);
+	await focus.getByRole('button', { name: 'Minimize', exact: true }).click();
+	await expect(focus).toBeHidden();
+	await open();
+	await expect(focus).toBeVisible();
+	await expect(focus).toHaveAttribute('data-window-id', id!);
+	await expect(focus.getByLabel('Pinned', { exact: true })).toBeVisible();
+	await expect(focus.getByRole('alert')).toContainText(/save/i);
+	await expect(card.locator('..')).toHaveCSS('left', `${start.x + 32}px`);
+	expect(await transform()).toBe(moved);
+	expect(await pin('Unpin from canvas')).toMatchObject({ x: start.x + 32, pinned: 0 });
+	await expect(focus.getByRole('alert')).toBeHidden();
+});
+
+for (const scenario of ['pile repair', 'alias pin', 'concurrent pin']) test(`another tab's move survives a focused ${scenario}`, async ({ page, request }) => {
+	const entries: { id: string; name: string }[] = await (await request.get('/api/entities')).json();
+	const [a, b] = entries.sort((a, b) => a.id.localeCompare(b.id));
+	const endpoint = `${url}/window/fg-${a.id}`;
+	const pile = scenario === 'pile repair';
+	const alias = scenario === 'alias pin';
+	expect((await request.post('/api/relationships', { data: { fromId: a.id, toId: b.id, type: 'allied_with' } })).ok()).toBe(true);
+	if (alias) {
+		expect((await request.post('/api/entity-aliases', { data: { primaryEntityId: a.id, aliasEntityId: b.id, revealedAtPosition: 0 } })).ok()).toBe(true);
+		expect((await request.post('/api/entities', { data: { type: 'Act', name: 'Ebb', position: 0 } })).ok()).toBe(true);
+	}
+	expect((await request.post(`${endpoint}/batch`, { data: [
+		{ entityId: a.id, x: pile ? 0 : 120, y: 0 }, { entityId: b.id, x: pile ? 0 : -120, y: 0 }
+	] })).ok()).toBe(true);
+	const story = await openStory(page);
+	if (alias) {
+		await page.getByTitle('Timeline', { exact: true }).click();
+		const timeline = page.locator('.window[aria-label="Timeline"]');
+		await timeline.locator('.scrub-toggle').click();
+		await timeline.getByRole('button', { name: 'Minimize', exact: true }).click();
+	}
+	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
+	const open = async () => {
+		await story.getByRole('button', { name: `Open ${a.name} Character` }).press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Open Focused Graph' }).click();
+	};
+	await open();
+	const partner = focus.getByRole('button', { name: `Open ${b.name} Character` }).locator('..');
+	await expect(partner).toHaveCSS('left', pile ? '0px' : alias ? '120px' : '-120px');
+	const move = { entityId: pile ? b.id : a.id, x: pile ? 32 : 152, y: pile ? 58 : 0 };
+	const otherTab = () => request.put(endpoint, { data: pile ? { ...move, pinned: 1 } : move });
+	const card = focus.getByRole('button', { name: `Open ${a.name} Character` });
+	if (scenario === 'concurrent pin') {
+		await page.route(`**${endpoint}`, async route => {
+			expect((await otherTab()).ok()).toBe(true);
+			await route.continue();
+		}, { times: 1 });
+	} else expect((await otherTab()).ok()).toBe(true);
+	const saved = page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === 'PUT');
+	if (pile) await card.press('Shift+ArrowRight');
+	else {
+		await card.press('Shift+F10');
+		await page.getByRole('menuitem', { name: 'Pin to canvas' }).click();
+	}
+	expect((await saved).ok()).toBe(true);
+	if (!pile) expect((await saved).request().postDataJSON()).toEqual({ entityId: a.id, pinned: 1 });
+	const moved = pile || alias ? partner : card.locator('..');
+	await expect(moved).toHaveCSS('left', `${move.x}px`);
+	expect(await (await request.get(endpoint)).json()).toContainEqual(expect.objectContaining({ ...move, pinned: 1 }));
+	await focus.getByRole('button', { name: 'Close', exact: true }).click();
+	await open();
+	await expect(moved).toHaveCSS('left', `${move.x}px`);
+	await expect(focus.getByLabel('Pinned', { exact: true })).toHaveCount(1);
+});
+
 test('a focused pin, move and Apply survive explicit close and opening on the original entry', async ({ page, request }) => {
 	const [from, to] = await (await request.get('/api/entities')).json();
 	expect((await request.post('/api/relationships', { data: { fromId: from.id, toId: to.id, type: 'allied_with' } })).ok()).toBe(true);
