@@ -81,10 +81,11 @@ export async function postHistory<T>(
 ) {
 	const body = JSON.stringify(input);
 	const key = `map:${mapId}:${part}:${'id' in input ? input.id : input.eventId}`;
+	const missingReply = () => { throw new Error("Couldn't confirm that this was saved. Try again on the map."); };
 	async function attempt() {
 		const res = await storyFetch(`/api/maps/${mapId}/${part}`, {
 			method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000)
-		}, { required: false });
+		}, { required: false }).catch(missingReply);
 		if (res.status === 401) throw new Refusal(401, 'Sign in again, then try again.');
 		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
 		// A gateway page or a server error can replace a successful commit.
@@ -99,7 +100,7 @@ export async function postHistory<T>(
 		if (res.status >= 400 && res.status < 500 && res.status !== 408 && typeof data?.message === 'string') {
 			throw new Refusal(res.status, data.message);
 		}
-		throw new Error("Couldn't confirm that this was saved. Try again on the map.");
+		return missingReply();
 	}
 	for (let tries = 0; ; tries++) {
 		try {

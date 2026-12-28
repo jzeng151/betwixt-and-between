@@ -48,15 +48,17 @@ async function saveWorkspace(id: string) {
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([flushPositions(), notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
 	const pending = await Promise.allSettled([flushPendingWrites()]);
+	// Only the tab starting sign-out has a controller. Stay is unsafe after revocation.
+	if (hasUnconfirmedMaps()) throw new Error(controller
+		? 'Try again on the map or reload before signing out.'
+		: 'In that tab, try again on the map or reload before signing out.');
 	requireFinishedCharacter();
-	// Name the unfinished entry before reporting a generic write failure.
 	requireSavedEntryDrafts();
-	for (const result of [...pending, ...writes]) {
+	// Report specific recovery steps before the generic failed-write warning.
+	for (const result of [...writes, ...pending]) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}
-	// Stay is unsafe once the session may have been revoked, including in other tabs.
-	if (hasUnconfirmedMaps()) throw new Error('Try again on the map or reload before signing out.');
 	if (active && attempt === id) {
 		localStorage.setItem(workspaceId, id);
 		release?.();

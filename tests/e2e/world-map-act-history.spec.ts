@@ -212,6 +212,13 @@ test('ordinary and slow strokes never light Redo; repeated presses keep focus', 
 	await expect(redo).toBeFocused();
 });
 
+async function account(tab: Page) {
+	await tab.getByTitle('Settings', { exact: true }).click();
+	const settings = tab.getByRole('dialog', { name: 'Settings', exact: true });
+	await settings.getByRole('button', { name: 'Account', exact: true }).click();
+	return settings;
+}
+
 for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) {
 	test(`paused map: ${exit} leaves both strokes recoverable when staying`, async ({ page, request, context }) => {
 		const { maps, path, events } = await openHistory(page, request, false, [0.5]);
@@ -244,16 +251,13 @@ for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) 
 			await expect(picker.getByRole('alert')).toContainText('Account');
 			await picker.getByRole('button', { name: 'Close stories' }).click();
 		}
-		async function account(tab: Page) {
-			await tab.getByTitle('Settings', { exact: true }).click();
-			const settings = tab.getByRole('dialog', { name: 'Settings', exact: true });
-			await settings.getByRole('button', { name: 'Account', exact: true }).click();
-			return settings;
-		}
 		const settings = await account(page);
-		await settings.getByRole('button', { name: 'Acknowledge failed changes' }).click();
-		if (exit !== 'sign out') await settings.getByRole('button', { name: 'Close', exact: true }).click();
+		const acknowledge = settings.getByRole('button', { name: 'Acknowledge failed changes' });
+		await expect(acknowledge).toBeVisible();
+		expect.soft(await settings.getByRole('listitem').allTextContents()).toEqual(["Couldn't confirm that this was saved. Try again on the map."]);
 		if (exit === 'switch stories') {
+			await acknowledge.click();
+			await settings.getByRole('button', { name: 'Close', exact: true }).click();
 			await switcher.click();
 			const warning = page.waitForEvent('dialog');
 			const clicked = open.click({ noWaitAfter: true });
@@ -269,10 +273,17 @@ for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) 
 			const panel = tab === page ? settings : await account(tab);
 			let revocations = 0;
 			await tab.route('**/api/auth/sign-out', route => { revocations++; return route.abort(); });
-			await panel.getByRole('button', { name: 'Sign out', exact: true }).click();
-			await expect(panel.getByRole('alert')).toContainText(/try again on the map/i);
+			const message = tab === page ? 'Try again on the map or reload before signing out.'
+				: 'Another tab could not save its changes. In that tab, try again on the map or reload before signing out.';
+			for (const acknowledged of [false, true]) {
+				if (acknowledged) await acknowledge.click();
+				await panel.getByRole('button', { name: 'Sign out', exact: true }).click();
+				await expect(panel.getByRole('alert')).toBeVisible();
+				expect.soft(await panel.getByRole('alert').innerText()).toBe(message);
+			}
 			expect(revocations).toBe(0);
 			await panel.getByRole('button', { name: 'Close', exact: true }).click();
+			if (tab !== page) await settings.getByRole('button', { name: 'Close', exact: true }).click();
 		}
 		const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
 		expect(await warns()).toBe(true);
@@ -286,6 +297,40 @@ for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) 
 		expect(saved.map((row: { id: string }) => row.id)).toEqual(expect.arrayContaining([ids[0], ids[3]]));
 	});
 }
+
+test('paused map: resolving the map still leaves the failed note blocking sign-out', async ({ page, request }) => {
+	const { maps, path, events } = await openHistory(page, request, false, [0.5]);
+	const canvas = await brush(maps);
+	await page.route(`**${path}/events`, route => route.abort(), { times: 2 });
+	await canvas.click();
+	const retry = maps.getByRole('button', { name: 'Try again' });
+	await expect(retry).toBeVisible();
+	const folder = await (await request.post('/api/notes/folders', { data: { name: 'Map notes' } })).json();
+	const entry = await (await request.post('/api/notes/entries', { data: { name: 'Journey', body: '', parentId: folder.id } })).json();
+	await page.getByTitle('Notes', { exact: true }).click();
+	const notes = page.getByRole('dialog', { name: 'Notes', exact: true });
+	await notes.getByRole('button', { name: 'Map notes', exact: true }).click();
+	await notes.getByRole('button', { name: /Journey/ }).click();
+	await page.route(`**/api/notes/entries/${entry.id}`, route => route.request().method() === 'PATCH'
+		? route.fulfill({ status: 503 }) : route.continue());
+	await notes.getByPlaceholder('Start writing...').fill('Keep this draft.');
+	await expect(notes.getByRole('button', { name: 'Retry saving' })).toBeVisible();
+	await notes.getByRole('button', { name: 'Close', exact: true }).click();
+	let revocations = 0;
+	await page.route('**/api/auth/sign-out', route => { revocations++; return route.abort(); });
+	const settings = await account(page);
+	const signOut = settings.getByRole('button', { name: 'Sign out', exact: true });
+	await signOut.click();
+	await expect.soft(settings.getByRole('alert')).toHaveText('Try again on the map or reload before signing out.');
+	await settings.getByRole('button', { name: 'Close', exact: true }).click();
+	await retry.click();
+	await expect.poll(events).toHaveLength(2);
+	await account(page);
+	await signOut.click();
+	await expect(settings.getByRole('alert')).toHaveText("Couldn't save your notes. Retry saving in Notes before signing out.");
+	await expect(settings.getByRole('listitem')).toHaveText([/story change \(503\)/]);
+	expect(revocations).toBe(0);
+});
 
 test('reload warns during a manual retry and until the queued Undo finishes', async ({ page, request }) => {
 	const { maps, path, events } = await openHistory(page, request);

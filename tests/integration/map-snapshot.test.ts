@@ -550,6 +550,7 @@ for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot'
 				expect(attempts).toHaveLength(2);
 				expect(get(mapEventsStore)).toHaveLength(action === 'Undo' || action === 'snapshot' ? 1 : action === 'chunks' ? 3 : 2);
 				await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+				expect.soft(get(failedWrites).map(failure => failure.message)).toEqual(["Couldn't confirm that this was saved. Try again on the map."]);
 			} finally { retry(); }
 		}
 		await saving;
