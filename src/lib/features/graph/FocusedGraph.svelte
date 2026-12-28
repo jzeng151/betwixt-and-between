@@ -380,6 +380,8 @@
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
       confirmed.set(row.entityId, row);
+      const move = lastMove.get(row.entityId)?.move;
+      if (move) move.failed = false;
     }
     return saved;
   }
@@ -428,8 +430,9 @@
           checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
         }
         const key = `${layoutKey}:${id}`;
-        const retry = press.move?.failed && (timeoutWarning(key) || get(failedWrites).some(f => f.fields?.includes(key)));
-        const point = retry ? press.move!.p : before ?? repairs.get(id);
+        const move = press.move;
+        if (move?.failed && !timeoutWarning(key) && !get(failedWrites).some(f => f.fields?.includes(key))) move.failed = false;
+        const point = move?.failed ? move.p : before ?? repairs.get(id);
         const pin = { entityId: id, pinned: Number(newPinned) };
         if (point) {
           const kind = repairs.has(id) ? 'pin' : 'move';
@@ -498,19 +501,14 @@
         const candidates = visibleAtClick.filter(({ id }) =>
           members.has(id) && members.has(slot(id)) && !changed.has(slot(id)) && lastMove.get(slot(id)) === atClick.get(slot(id))
         );
-        // Over-estimate per-node rendered width: name @ ~9px/char +
-        // 100px constant covers padding, gap, and the type-tag suffix.
-        const layoutNodes = candidates.map((e) => ({
-          id: e.id,
-          type: e.type,
-          width: Math.max(180, e.name.length * 9 + 100),
-          height: NODE_H
+        // Allow ~9px per character plus padding and the type tag.
+        const layoutNodes = candidates.map(({ id, type, name }) => ({
+          id, type, width: Math.max(180, name.length * 9 + 100), height: NODE_H
         }));
-        // Ignore stale positions from earlier views when centering on the pins.
-        const layoutIds = new Set(layoutNodes.map((e) => e.id));
-        const positionsForCentroid = Object.entries(initialPositions)
-          .filter(([id]) => layoutIds.has(slot(id)))
-          .map(([id, p]) => ({ id: slot(id), x: p.x, y: p.y }));
+        const positionsForCentroid = candidates.flatMap(({ id }) => {
+          const p = initialPositions[slot(id)];
+          return p ? [{ id, x: p.x, y: p.y }] : [];
+        });
 
         const newPositions = runLayout({
           nodes: layoutNodes,
