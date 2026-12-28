@@ -447,7 +447,7 @@
         if (lastMove.get(id) === press) {
           const { x, y } = confirmed.get(id)!;
           initialPositions[id] = { ...p, x, y };
-          canvas?.reseed({ [id]: initialPositions[id] }, { fit: x !== p.x || y !== p.y });
+          canvas?.reseed({ [id]: initialPositions[id] }, { fit: x !== Math.round(p.x) || y !== Math.round(p.y) });
         }
       } catch (err) {
         if (lastMove.get(id)?.pin === press.pin) showPin(!newPinned);

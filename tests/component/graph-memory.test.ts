@@ -500,6 +500,47 @@ it('does not retry an old move when a later pin gets a new warning in the same w
 	await reopenCinder(view, saved);
 });
 
+it.each(['pin', 'unpin', 'first pin', 'pin after Reset'])('only refits for a different saved place: %s', async action => {
+	const first = action === 'first pin';
+	const unpin = action === 'unpin';
+	if (!first) {
+		rows.set('Brine', { entityId: 'Brine', x: 300, y: 0, pinned: 0 });
+		rows.set('Cinder', { entityId: 'Cinder', x: -300, y: 0, pinned: Number(unpin) });
+	}
+	const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+	const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(420);
+	try {
+		// Three focal cards give even an untouched card a fractional radial position.
+		const view = first ? render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine', 'Cinder', 'Delta']) }) : focused();
+		const card = await screen.findByRole('button', { name: /Open Cinder/ });
+		const canvas = view.container.querySelector<HTMLElement>('.canvas')!;
+		if (action === 'pin after Reset') await fireEvent.click(button('Reset view'));
+		else if (first) {
+			expect(rows.has('Cinder')).toBe(false);
+			expect(Number.isInteger(position('Cinder')[1])).toBe(false);
+		} else {
+			card.setPointerCapture = vi.fn();
+			const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+			await fireEvent.pointerDown(card, pointer);
+			await fireEvent.pointerMove(card, { ...pointer, clientX: 32 });
+			await fireEvent.pointerUp(card, pointer);
+			await flushPositions();
+			expect(position('Cinder')[0]).toBeCloseTo(-269.86, 1);
+			expect(rows.get('Cinder')?.x).toBe(-270);
+		}
+		const fitted = canvas.style.transform;
+		await fireEvent.wheel(canvas, { deltaY: -1, clientX: 82, clientY: 117 });
+		const zoomed = canvas.style.transform;
+		expect(zoomed).not.toBe(fitted);
+		await toggle(/Open Cinder/, unpin);
+		expect(rows.get('Cinder')?.pinned).toBe(Number(!unpin));
+		if (action === 'pin after Reset') {
+			expect(position('Cinder')).toEqual([-300, 0]);
+			expect(canvas.style.transform).not.toBe(zoomed);
+		} else expect(canvas.style.transform).toBe(zoomed);
+	} finally { width.mockRestore(); height.mockRestore(); }
+});
+
 it.each(['pin', 'unpin', 'refused pin', 'fractional drag'])('preserves the correct slot through Apply: %s', async action => {
 	const sending = action === 'fractional drag';
 	const unpin = action === 'unpin';
