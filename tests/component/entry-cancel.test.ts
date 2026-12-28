@@ -164,6 +164,28 @@ it.each([
 	expect(field === 'note title' || field === 'name' ? row.name : row.data[field === 'note body' ? 'body' : field]).toBe('Two');
 });
 
+it('a question in the Wiki does not blur-save the popout’s focused note; closing it still saves', async () => {
+	const { view, note } = await withNote();
+	const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
+	const wiki = within(container);
+	await fireEvent.click(wiki.getByText('Edit'));
+	await type(container.querySelector('.entity-detail-body textarea')!, 'First');
+	const input = view.getByPlaceholderText('Write the note…');
+	input.focus();
+	await fireEvent.input(input, { target: { value: 'Only copy' } });
+	patch.mockClear();
+	await fireEvent.click(wiki.getByText('Cancel'));
+	const keep = within(wiki.getByRole('alertdialog')).getByText('Keep editing');
+	expect(keep).toHaveFocus();
+	await fireEvent.click(keep);
+	await flushPendingWrites();
+	expect(patch).not.toHaveBeenCalled();
+	expect(input).toHaveValue('Only copy');
+	view.unmount();
+	await flushPendingWrites();
+	expect((await saved(note)).data.body).toBe('Only copy');
+});
+
 it.each(['close', 'navigate', 'undo'])('unsent prose survives the question until %s', async action => {
 	const other = await add('Character', 'Lin');
 	await reload();
