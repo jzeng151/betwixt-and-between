@@ -12,6 +12,7 @@ export const entitySnapshotReady = writable(false);
 
 export class CharacterRefreshFailed extends Error {}
 
+export type ExpectedText = string | [string, string];
 export type Entity = {
 	id: string;
 	type: EntityType;
@@ -263,7 +264,7 @@ function createEntityStore() {
 		}).finally(() => finish(siblings));
 	}
 
-	type Expected = { name?: string; data?: Record<string, string | null> };
+	type Expected = { name?: ExpectedText; data?: Record<string, ExpectedText | null> };
 	/**
 	 * Patch an entity. Locked 2026-04-29 — patch type now accepts
 	 * `parentId` and `position` (D19/Issue 13A). Optimistic update applies
@@ -366,7 +367,7 @@ function createEntityStore() {
 		await refreshRelated();
 	}
 
-	return { subscribe, confirmed, get recovery() { return replacementPromise; }, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
+	return { subscribe, confirmed, load, refreshAfterMutation, applyNoteMutation, createEntity, createEntities, updateEntity, deleteEntity };
 }
 
 export const entities = createEntityStore();

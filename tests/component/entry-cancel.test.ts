@@ -522,7 +522,7 @@ it('names a blank attached note on failure, collapsed, open and in the undo noti
 	disconnected = true;
 	await fireEvent.click(view.getByText('Cancel'));
 	await fireEvent.click(view.getByText('Undo changes'));
-	await view.findByText(/Couldn't undo changes to Untitled note/);
+	await view.findByText(/Couldn't confirm the undo for Untitled note/);
 });
 
 it('a failed undo read does not count as deletion', async () => {
@@ -531,7 +531,7 @@ it('a failed undo read does not count as deletion', async () => {
 	disconnected = true;
 	await fireEvent.click(view.getByText('Cancel'));
 	await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
-	await view.findByText(/Couldn't undo.*Letter/);
+	await view.findByText(/Couldn't confirm the undo for Letter/);
 	expect(view.getByText('Done')).toBeVisible();
 	disconnected = false;
 	await undo(view);
@@ -849,7 +849,7 @@ async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 	patch.mockImplementationOnce(async (key, body) => { await PATCH(event(body, key)); throw new TypeError('Lost undo reply'); });
 	await fireEvent.click(view.getByText('Cancel'));
 	if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
-	await view.findByText(/Couldn't undo/);
+	await view.findByText(/Couldn't confirm the undo/);
 	await flushPendingWrites().catch(() => {});
 	const read = (row: ReturnType<typeof entities.confirmed>) => field === 'name' ? row?.name : row?.data[field] ?? '';
 	await vi.waitFor(() => expect(read(entities.confirmed(target))).toBe(prior));
@@ -860,7 +860,7 @@ async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 }
 
 for (const kind of ['biography', 'note', 'title', 'motivation'] as const) {
-	it.each(['Done', 'close', 'switch'])(`clearing the ${kind} replay back to stored text survives %s`, async action => {
+	it.each(['Done', 'close', 'switch'])(`restoring ${kind} to the original still sends the checked draft on %s`, async action => {
 		const other = await add('Character', 'Lin');
 		const { view, input, prior, stored } = await lostUndo(kind);
 		input.focus();
@@ -875,12 +875,14 @@ for (const kind of ['biography', 'note', 'title', 'motivation'] as const) {
 		else view.unmount();
 		await flushPendingWrites().catch(() => {});
 		expect(await stored()).toBe(prior);
-		expect(patch).not.toHaveBeenCalled();
+		expect(patch).toHaveBeenCalledOnce();
+		const pair = ['Full chapter', prior];
+		expect(patch.mock.calls[0][1]).toMatchObject({ expected: kind === 'title' ? { name: pair } : { data: { [replayFields[kind][1]]: pair } } });
 		expect(requireSavedEntryDrafts).not.toThrow();
 	});
 }
 
-it('Done keeps an untouched replay after a lost undo reply', async () => {
+it('Done submits untouched text after a lost undo reply', async () => {
 	const { view, stored } = await lostUndo();
 	await fireEvent.click(view.getByText('Done'));
 	await view.findByText('Edit');
@@ -888,8 +890,22 @@ it('Done keeps an untouched replay after a lost undo reply', async () => {
 	expect(await stored()).toBe('Full chapter');
 });
 
-it.each(['Save my draft', 'Use saved text', 'newer read', 'typing elsewhere'])(
-	'Done retires the old replay after %s', async action => {
+it('a newer read cannot answer an undo: Done compares the visible text with Outside', async () => {
+	const { view, input, stored } = await lostUndo();
+	await PATCH(event({ data: { body: 'Outside' }, fields: ['body'] }));
+	await reload();
+	expect(input).toHaveValue('Full chapter');
+	await fireEvent.click(view.getByText('Done'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(await stored()).toBe('Outside');
+	expect(requireSavedEntryDrafts).toThrow();
+	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+	const comparison = wiki.getByRole('region', { name: 'Compare Wiki drafts' });
+	expect(within(comparison).getByText('Use saved text')).toBeVisible();
+});
+
+it.each(['Save my draft', 'Use saved text', 'typing elsewhere'])(
+	'Done leaves the decision in another editor alone: %s', async action => {
 		const { view, input, stored } = await lostUndo();
 		if (action === 'typing elsewhere') {
 			const other = open().container.querySelector<HTMLElement>('.entity-detail-body textarea')!;
@@ -897,15 +913,12 @@ it.each(['Save my draft', 'Use saved text', 'newer read', 'typing elsewhere'])(
 			await type(other, '');
 		} else {
 			await PATCH(event({ data: { body: 'Outside' }, fields: ['body'] }));
-			if (action === 'newer read') await reload();
-			else {
-				await type(input, 'Second');
-				await view.findByText('Save my draft');
-				const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
-				const region = within(container).getByRole('region', { name: 'Compare Wiki drafts' });
-				await fireEvent.click(within(region).getByText(action));
-				await flushPendingWrites().catch(() => {});
-			}
+			await type(input, 'Second');
+			await view.findByText('Save my draft');
+			const { container } = render(Wiki, { windowId: 'wiki', entityId: id });
+			const region = within(container).getByRole('region', { name: 'Compare Wiki drafts' });
+			await fireEvent.click(within(region).getByText(action));
+			await flushPendingWrites().catch(() => {});
 		}
 		const expected = action === 'typing elsewhere' ? '' : action === 'Save my draft' ? 'Second' : 'Outside';
 		expect(await stored()).toBe(expected);
@@ -919,7 +932,7 @@ it.each(['Save my draft', 'Use saved text', 'newer read', 'typing elsewhere'])(
 		expect(requireSavedEntryDrafts).not.toThrow();
 	});
 
-it('continuing to type after a lost reply retires the replay but keeps the recovered base', async () => {
+it('keeps typing begun during the undo after its reply is lost', async () => {
 	const view = open();
 	const field = view.getByLabelText('Motivation');
 	await type(field, 'First');
@@ -1002,6 +1015,31 @@ it.each(['biography', 'note', 'title', 'motivation'] as const)('open undo: Done 
 	});
 });
 
+it.each(['biography', 'note', 'title', 'motivation'] as const)('Done saves %s changed again while the first write is pending', async kind => {
+	await duringRecovery(kind, 'prior', async ({ view, input, typeIn, read, stored, prior }) => {
+		const reply = Promise.withResolvers<void>(), sent = Promise.withResolvers<void>();
+		patch.mockImplementationOnce(async (key, body) => {
+			const response = await PATCH(event(body, key));
+			sent.resolve();
+			await reply.promise;
+			return response;
+		});
+		try {
+			await typeIn('First!');
+			await typeIn('First');
+			input.blur();
+			await sent.promise;
+			await typeIn(prior);
+			await read();
+			expect(input).toHaveValue(prior);
+			await fireEvent.click(view.getByText('Done'));
+		} finally { reply.resolve(); }
+		await flushPendingWrites();
+		expect(await stored()).toBe(prior);
+		expect(requireSavedEntryDrafts).not.toThrow();
+	});
+});
+
 for (const answer of ['First', 'prior', 'offline'] as const) {
 	it.each(['blur', 'Done', 'close', 'Cancel', 'back to prior', 'read then blur'])(`open undo: %s with ${answer}`, async action => {
 		await duringRecovery('motivation', answer, async ({ view, input, typeIn, prior, stored, read }) => {
@@ -1031,7 +1069,7 @@ for (const answer of ['First', 'prior', 'offline'] as const) {
 	});
 }
 
-it.each(['First', 'prior'] as const)('closed undo: a read of %s ends uncertainty, including for equal typing', async answer => {
+it.each(['First', 'prior'] as const)('a read of %s never drops equal typing after an unanswered undo', async answer => {
 	await duringRecovery('motivation', answer, async ({ view, typeIn, prior, stored, read }) => {
 		await read();
 		const value = answer === 'First' ? 'First' : prior;
@@ -1040,7 +1078,7 @@ it.each(['First', 'prior'] as const)('closed undo: a read of %s ends uncertainty
 		await fireEvent.click(view.getByText('Done'));
 		await view.findByText('Edit');
 		await flushPendingWrites();
-		expect(patch).not.toHaveBeenCalled();
+		expect(patch).toHaveBeenCalledOnce();
 		expect(await stored()).toBe(value);
 	});
 });
@@ -1066,7 +1104,7 @@ it.each(['Save my draft', 'Use saved text'] as const)('open undo: only Outside a
 	});
 });
 
-it('closed undo: later changes to the old undo target still need a choice', async () => {
+it('even after a read, the exact undo target is still an allowed start', async () => {
 	await duringRecovery('motivation', 'First', async ({ view, typeIn, prior, stored, read }) => {
 		await typeIn('La');
 		await read();
@@ -1075,27 +1113,42 @@ it('closed undo: later changes to the old undo target still need a choice', asyn
 		await typeIn('Later');
 		await fireEvent.blur(view.getByLabelText('Motivation'));
 		await flushPendingWrites().catch(() => {});
-		expect(await stored()).toBe(prior);
-		expect(view.getByText('Use saved text')).toBeVisible();
+		expect(await stored()).toBe('Later');
+		expect(requireSavedEntryDrafts).not.toThrow();
 	});
 });
 
-it('open undo: a third text between the refusal and the checked retry wins', async () => {
+it('a third text just before the single checked write wins', async () => {
 	await duringRecovery('motivation', 'prior', async ({ view, typeIn, stored, read }) => {
 		await typeIn('Later');
 		patch.mockImplementationOnce(async (key, body) => {
-			const response = await PATCH(event(body, key));
 			await PATCH(event({ fields: ['motivation'], data: { motivation: 'Outside' } }, key));
-			return response;
+			return PATCH(event(body, key));
 		});
 		await fireEvent.blur(view.getByLabelText('Motivation'));
 		await flushPendingWrites().catch(() => {});
 		await read();
+		expect(patch).toHaveBeenCalledOnce();
 		expect(await stored()).toBe('Outside');
 		expect(entities.confirmed(id)?.data.motivation).toBe('Outside');
 		expect(view.getByText('Use saved text')).toBeVisible();
 		expect(view.getByLabelText('Motivation')).toHaveValue('Later');
 	});
+});
+
+it('a refused undo does not authorise overwriting the original if it reappears', async () => {
+	const view = open();
+	const field = view.getByLabelText('Motivation');
+	await type(field, 'First');
+	patch.mockResolvedValueOnce(new Response('Refused', { status: 400 }));
+	await fireEvent.click(view.getByText('Cancel'));
+	await expect(flushPendingWrites()).rejects.toThrow();
+	expect(view.getByRole('alert')).not.toHaveTextContent(/confirm the undo/i);
+	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Home' } }));
+	await type(field, 'Later');
+	await view.findByText('Use saved text');
+	expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: 'First' } } });
+	expect((await saved()).data.motivation).toBe('Home');
 });
 
 it('checks both possible starting texts per field in the same UPDATE, never a third', async () => {

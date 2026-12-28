@@ -87,28 +87,30 @@ export const PATCH: RequestHandler = async (event) => {
 			(name === undefined) !== (expected.name === undefined) || (data === undefined) !== (expected.data === undefined)) {
 			error(400, 'Send the starting text for each edited field, separately from moves.');
 		}
-		if (name !== undefined) {
-			if (!text(expected.name)) error(400, 'Expected name must be text.');
-			checks.push(sql`${entities.name} in (${expected.name}, ${name.trim()})`);
+		function options(value: unknown) {
+			if (text(value)) return [value];
+			if (Array.isArray(value) && value.length === 2 && value.every(text)) return value;
+			error(400, 'Expected one starting text or a pair of texts.');
 		}
+		if (name !== undefined) checks.push(sql`${entities.name} in ${[...options(expected.name), name.trim()]}`);
 		if (data !== undefined) {
 			if (!record(data) || !record(expected.data) || !Object.keys(expected.data).length) {
 				error(400, 'Choose at least one data field to compare.');
 			}
-			const changes = Object.create(null);
+			const changes = Object.create(null), allowed = Object.create(null);
 			for (const [key, prior] of Object.entries(expected.data)) {
-				if (!key || !text(key) || (prior !== null && !text(prior))) error(400, 'Expected text or null.');
-				if (!Object.hasOwn(data, key)) continue;
-				if (data[key] !== null && !text(data[key])) error(400, 'Only text fields can be compared.');
-				changes[key] = data[key];
+				if (!key || !text(key)) error(400, 'Expected a field name.');
+				const value = Object.hasOwn(data, key) ? data[key] : null;
+				if (value !== null && !text(value)) error(400, 'Only text fields can be compared.');
+				if (Object.hasOwn(data, key)) changes[key] = value;
+				allowed[key] = [...options(prior ?? ''), value ?? ''];
 			}
-			const prior = sql`${JSON.stringify(expected.data)}::jsonb`;
+			const prior = sql`${JSON.stringify(allowed)}::jsonb`;
 			const next = sql`${JSON.stringify(changes)}::jsonb`;
 			checks.push(sql`not exists (
-				select 1 from jsonb_each_text(${prior}) as old(key, value)
-				where (case when jsonb_typeof(${entities.data}->old.key) = 'string'
-					then ${entities.data}->>old.key else '' end) not in
-					(coalesce(old.value, ''), coalesce(${next}->>old.key, ''))
+				select 1 from jsonb_each(${prior}) as old(key, choices)
+				where not (old.choices ? (case when jsonb_typeof(${entities.data}->old.key) = 'string'
+					then ${entities.data}->>old.key else '' end))
 			)`);
 			// A named key omitted from the replacement is a removal (form Cancel).
 			merged = sql`(${entities.data} - array(select jsonb_object_keys(${prior}))) || ${next}`;

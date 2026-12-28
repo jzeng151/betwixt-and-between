@@ -133,6 +133,9 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		for (const via of remounts) for (const reply of [[], ['answer']]) {
 			await check(['lose-undo', 'type', 'blur', via, ...reply, end]);
 		}
+		for (const text of ['type', 'B', 'clear']) for (const via of ['blur', ...remounts]) {
+			await check(['saved', text, via, 'lose', 'A', end]);
+		}
 	}
 	async function walk(path: string[], depth: number) {
 		for (const end of ['Done', 'Cancel']) await check([...path, end]);

@@ -9,8 +9,8 @@ export const editingEntry = () => getContext<ReturnType<typeof entrySession> | u
 // Each Edit owns its receipts, even when two windows share the same drafts.
 export function entrySession(entities: Parameters<typeof entityForm>[0], target: () => string | null | undefined,
 	editing: () => boolean, view: () => void) {
-	let revision = 0;
-	let notice = $state('');
+	let revision = 0, keptName: string | undefined;
+	let notice = $state(''), unconfirmed = $state(false);
 	let checkNote = $state.raw<{ id: string }>();
 	const id = $derived(target());
 	const active = $derived(editing());
@@ -50,7 +50,9 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	$effect(() => {
 		const edit = current;
 		if (!edit.active && untrack(() => cancelled?.id) === edit.id) return;
-		notice = '';
+		notice = keptName && keptName === edit.id && !edit.active ? 'Kept the name because it cannot be empty.' : '';
+		keptName = undefined;
+		unconfirmed = false;
 		cancelled = checkNote = undefined;
 		if (!edit.active) return;
 		untrack(() => { for (const form of edit.rows.values()) form.mounted = true; });
@@ -66,9 +68,10 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		const results = await Promise.allSettled(rows.map(form => form.cancel()));
 		if (edit.closed || current !== edit) return false;
 		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name()] : []);
+		unconfirmed = results.some(r => r.status === 'rejected' && !r.reason?.current && !r.reason?.status);
 		if (failures.length) {
 			notice = rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
-				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
+				: `Couldn't ${unconfirmed ? 'confirm the undo for' : 'undo changes to'} ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
 			return false;
 		}
 		notice = results.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : [])[0] ?? '';
@@ -79,12 +82,14 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 	const session = {
 		row, get current() { return current; },
 		get notice() { return notice; },
+		get unconfirmed() { return unconfirmed && current.rows.size === 1; },
 		get checkNote() { return checkNote; },
 		get kept() {
 			if (!cancelled || cancelled.id !== id) return '';
 			const actions = [...cancelled.kept.values()];
 			const kept = [...new Set(actions)].map(what => {
 				const n = actions.filter(a => a === what).length;
+				if (n > 1 && what.startsWith('removed link to ')) return what.replace('removed link', `removed ${n} links`);
 				return what.endsWith(' note') ? `${n} ${what}${n > 1 ? 's' : ''}` : what;
 			});
 			return kept.length ? `Kept: ${kept.join(', ')}.` : '';
@@ -118,6 +123,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 				if (failed) { checkNote = { id: failed[0] }; return; }
 			}
 			cancelled = undefined;
+			if (edit.id && edit.rows.get(edit.id)?.field().emptyName) keptName = edit.id;
 			notice = '';
 			view();
 		}
