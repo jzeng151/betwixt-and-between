@@ -30,7 +30,7 @@ export function rememberPartners(ids: string[], trades: ReadonlyMap<string, stri
 	}
 }
 
-// A repair is not an edit. Never let one undo a newer move in another window.
+// Only a pending repair follows a newer row on screen. Check collisions against the current view.
 export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, NodePosition>,
 	stored: Map<string, SavedCard>, moved: ReadonlyMap<string, NodePosition | { move?: { p: NodePosition } }>,
 	canvas?: GraphCanvas, inserting?: ReadonlyMap<string, SavedCard>,
@@ -40,13 +40,13 @@ export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, No
 	for (const id of room ? new Set([...repairs.keys(), ...current.keys()]) : repairs.keys()) {
 		const row = current.get(id), prior = stored.get(id) ?? inserting?.get(id);
 		if (row?.x === prior?.x && row?.y === prior?.y) continue;
-		repairs.delete(id);
+		const wasRepair = repairs.delete(id);
 		// Keep a local gesture on screen, but only its own lost reply can join the chain.
 		const local = moved.get(id);
 		if (row && local && !samePlace('x' in local ? local : local.move?.p, row)) current.delete(id);
 		if (!row || local) continue;
 		stored.set(id, row);
-		canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
+		if (wasRepair) canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
 	}
 	// A newer place can break or extend the chain. Rebuild it after adopting changes.
 	return room ? room(current) : repairs;
