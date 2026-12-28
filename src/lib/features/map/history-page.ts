@@ -5,7 +5,8 @@ import { errorMessage } from '$lib/util/api-error-message.js';
 
 // Keep whole gestures, snapshots and geometry changes in order, even while
 // the writer is deciding whether to retry. Other maps can still be opened.
-const queues = new Map<string, { tail: Promise<void>; refused: number }>();
+const queues = new Map<string, { tail: Promise<void>; readable: Promise<void>; refused: number }>();
+export const historyViews = new Set<{ id: string | null; reload(): void; refresh(): void }>();
 export const mapRetries = writable(new Map<string, () => void>());
 function warn(event: BeforeUnloadEvent) {
 	if (!get(failedWrites).some(f => String(f.retryKey).startsWith('map:'))) return;
@@ -17,16 +18,18 @@ if (typeof window !== 'undefined') mapRetries.subscribe(retries => {
 	else window.removeEventListener('beforeunload', warn);
 });
 const idle = Promise.resolve();
-// Retain even a settled tail: a load compares identities to detect a write
-// that both started and finished while the load was in flight.
-export const mapPending = (id: string) => queues.get(id)?.tail ?? idle;
+// Reads can proceed when a save pauses. Retain this promise until the next
+// start so a retry that overtook a read can still be detected.
+export const mapPending = (id: string) => queues.get(id)?.readable ?? idle;
 // The leave guard waits for the whole queue, including gaps between chunks.
 // While waiting for a human, failedWrites blocks leaving instead.
 const active = new Map<string, () => void>();
-export const pendingCommands = () => Promise.all([...active.keys()].map(mapPending));
+export const pendingCommands = () => Promise.all([...active.keys()].map(id => queues.get(id)!.tail));
 function start(id: string) {
 	if (active.has(id) || get(mapRetries).has(id)) return;
-	void trackWrite(new Promise<void>(resolve => active.set(id, resolve)));
+	const readable = new Promise<void>(resolve => active.set(id, resolve));
+	queues.get(id)!.readable = readable;
+	void trackWrite(readable);
 }
 function stop(id: string) {
 	active.get(id)?.();
@@ -37,7 +40,7 @@ export function cancelQueuedHistory(id: string) {
 	if (queue) queue.refused++;
 }
 export function mapCommand<T>(id: string, task: () => Promise<T>, dependsOnHistory = false): Promise<T> {
-	const queue = queues.get(id) ?? { tail: idle, refused: 0 };
+	const queue = queues.get(id) ?? { tail: idle, readable: idle, refused: 0 };
 	const previous = queue.refused;
 	const result = queue.tail.then(() => {
 		// A queued Undo for a refused stroke must not fall through to its predecessor.
@@ -45,10 +48,10 @@ export function mapCommand<T>(id: string, task: () => Promise<T>, dependsOnHisto
 		return task();
 	});
 	const done = result.then(() => {}, () => { queue.refused++; });
-	start(id);
-	void done.then(() => { if (queue.tail === done) stop(id); });
 	queue.tail = done;
 	queues.set(id, queue);
+	start(id);
+	void done.then(() => { if (queue.tail === done) stop(id); });
 	return result;
 }
 
@@ -74,7 +77,10 @@ export async function postHistory<T>(
 		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
 		// A gateway page or a server error can replace a successful commit.
 		const data = await res.json().catch(() => null);
-		if (res.ok && (part === 'events/undo' ? Array.isArray(data) && data[0]?.id : data?.id)) return data as T;
+		if (res.ok && (part === 'events/undo' ? Array.isArray(data) && data[0]?.id : data?.id)) {
+			if (data.actsChanged) [...historyViews].find(view => view.id === mapId)?.refresh();
+			return data as T;
+		}
 		if (res.status >= 400 && res.status < 500 && res.status !== 408 && typeof data?.message === 'string') {
 			throw new Refusal(res.status, data.message);
 		}

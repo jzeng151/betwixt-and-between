@@ -62,6 +62,16 @@ export function mapHistoryPage<T>(db: Db, storyId: string, read: (tx: Db) => Pro
 	}), { isolationLevel: 'repeatable read' });
 }
 
+// Act edits retime stored rows in place. Only compare dates in the same
+// act order; signal a refresh rather than treating a receipt as a new edit.
+async function receipt<T extends { tPosition: number }>(tx: Db, storyId: string, input: Pick<AnchorInput, 'actOrder' | 'tPosition'>, row: T) {
+	if (typeof input.actOrder === 'string' && input.actOrder !== (await orderedActIds(tx, storyId)).join(',')) {
+		return { ...row, actsChanged: true };
+	}
+	if (row.tPosition !== input.tPosition) error(409, 'This change conflicts with an existing change.');
+	return row;
+}
+
 // Check after locking the map: an act edit may have committed while we waited.
 async function checkActOrder(tx: Db, storyId: string, actOrder?: string, tPosition?: number) {
 	if (actOrder === undefined) return;
@@ -597,8 +607,7 @@ async function snapshotCells(tx: Db, worldMapId: string, cells: AnchorCell[]) {
 	return kept;
 }
 
-async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string, input: AnchorInput) {
-	await assertMapOwnership(db, storyId, worldMapId);
+function validateSnapshotInput(input: AnchorInput): AnchorState | null {
 	assertObjectBody(input);
 	if (typeof input.tPosition !== 'number' || !isFinite(input.tPosition) || input.tPosition < 0) {
 		// Note: '-Infinity' sentinel is created by the 0012 backfill, not by
@@ -608,22 +617,18 @@ async function validateSnapshotInput(db: Db, storyId: string, worldMapId: string
 	}
 	if (input.stateJsonb === undefined) return null;
 	validateAnchorStateShape(input.stateJsonb);
-	await validateAnchorStateOwnership(db, storyId, worldMapId, input.stateJsonb);
 
 	const sanitizedStrokes: StoredStroke[] = [];
 	for (const stroke of input.stateJsonb.strokes ?? []) {
 		applyPaintStroke(sanitizedStrokes, stroke);
 	}
-	const normalizedStrokes = await normalizeStrokeLayerIds(db, storyId, worldMapId, sanitizedStrokes);
-	const normalizedState: AnchorState = {
+	return {
 		regions: input.stateJsonb.regions,
 		artifacts: input.stateJsonb.artifacts,
 		chains: input.stateJsonb.chains,
 		cells: input.stateJsonb.cells ?? [],
-		strokes: normalizedStrokes
+		strokes: sanitizedStrokes
 	};
-
-	return normalizedState;
 }
 
 export async function createMapAnchor(
@@ -632,7 +637,8 @@ export async function createMapAnchor(
 	worldMapId: string,
 	input: AnchorInput
 ): Promise<typeof mapAnchors.$inferSelect> {
-	const supplied = await validateSnapshotInput(db, storyId, worldMapId, input);
+	await assertMapOwnership(db, storyId, worldMapId);
+	const supplied = validateSnapshotInput(input);
 	if (input.id !== undefined) assertUuid(input.id, 'Snapshot ID');
 
 	// codex P2: a synthetic anchor (server cache row) may already sit at this
@@ -652,20 +658,30 @@ export async function createMapAnchor(
 	// insert 409s, so a duplicate-T failure doesn't strip synthetic anchors.
 	return await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
-		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 		// An implicit snapshot names the moment, not the result of projecting it again.
-		if (supplied) supplied.cells = await snapshotCells(tx, worldMapId, supplied.cells ?? []);
-		if (input.id) {
-			const [prior] = await tx.select({
-				row: mapAnchors, sameState: supplied ? eq(mapAnchors.stateJsonb, supplied) : sql`true`
-			}).from(mapAnchors).where(and(eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.id, input.id)));
-			if (prior) {
-				if (prior.row.isSynthetic || prior.row.tPosition !== input.tPosition || !prior.sameState) {
-					error(409, 'This change conflicts with an existing change.');
-				}
-				return prior.row;
+		const [prior] = input.id ? await tx.select({
+			row: mapAnchors, sameState: supplied ? eq(mapAnchors.stateJsonb, supplied) : sql`true`
+		}).from(mapAnchors).where(and(eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.id, input.id))) : [];
+		if (prior) {
+			if (prior.row.isSynthetic || !Number.isFinite(prior.row.tPosition)) {
+				error(409, 'This change conflicts with an existing change.');
 			}
+			if (prior.sameState) return receipt(tx, storyId, input, prior.row);
 		}
+		if (supplied) {
+			// Legacy explicit pictures may have been normalized on the first save.
+			supplied.strokes = await normalizeStrokeLayerIds(tx, storyId, worldMapId, supplied.strokes ?? []);
+			supplied.cells = await snapshotCells(tx, worldMapId, supplied.cells ?? []);
+			if (prior) {
+				const [same] = await tx.select({ id: mapAnchors.id }).from(mapAnchors).where(and(
+					eq(mapAnchors.worldMapId, worldMapId), eq(mapAnchors.id, prior.row.id), eq(mapAnchors.stateJsonb, supplied)
+				));
+				if (!same) error(409, 'This change conflicts with an existing change.');
+				return receipt(tx, storyId, input, prior.row);
+			}
+			await validateAnchorStateOwnership(tx, storyId, worldMapId, supplied);
+		}
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 		const normalizedState = supplied ?? await stateAt(tx, worldMapId, input.tPosition);
 		if (!supplied) {
 			// Geometry and links are current even when the prior snapshot only recorded owners.
@@ -858,9 +874,6 @@ async function validateEventPayload(
 	payload: unknown,
 	tPosition: number
 ): Promise<void> {
-	if (!payload || typeof payload !== 'object') {
-		error(400, 'payload_jsonb must be an object');
-	}
 	if (kind === 'transfer_region') {
 		const p = payload as Partial<TransferRegionPayload>;
 		assertUuid(p.region_id, 'transfer_region payload.region_id');
@@ -913,15 +926,7 @@ async function validateEventPayload(
 				`paint_cells payload.cells exceeds cap of ${PAINT_CELLS_MAX_PER_EVENT} cells per event`
 			);
 		}
-		// Grid bounds come from world_maps.grid_cells_x/y (Slice 3 T1';
-		// drizzle/0018). assertMapOwnership upstream guarantees this map
-		// belongs to storyId, so the single-row read is safe.
-		const [map] = await db
-			.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY })
-			.from(worldMaps)
-			.where(eq(worldMaps.id, worldMapId));
-		if (!map) error(404, 'world_map not found');
-		assertCellsInBounds(p.cells, map.x, map.y, 'paint_cells');
+
 		// command_complete is optional; when omitted, the auto-anchor
 		// path (T22) treats the event as a single-event stroke (eligible
 		// to trigger an anchor write). When present, must be a boolean.
@@ -1238,36 +1243,8 @@ export async function createMapEvent(
 	if (!EVENT_KINDS.includes(input.kind)) {
 		error(400, `Unknown event kind: ${input.kind}`);
 	}
-	await validateEventPayload(db, storyId, worldMapId, input.kind, input.payloadJsonb, input.tPosition);
-
-	// source_event_id: explicit type check, not a truthy check. Codex PR54#2:
-	// `if (input.sourceEventId)` would skip validation for the empty string,
-	// but `"" ?? null` is `""` (nullish coalescing only triggers on null/
-	// undefined), so the INSERT would still write the empty string and hit
-	// a DB error. Coerce explicitly.
-	if (input.sourceEventId !== null && input.sourceEventId !== undefined) {
-		if (typeof input.sourceEventId !== 'string' || input.sourceEventId === '') {
-			error(400, 'source_event_id must be a non-empty uuid string or null');
-		}
-		assertUuid(input.sourceEventId, 'source_event_id');
-		// Polymorphic FK invariant (CLAUDE.md). source_event_id must point at
-		// an entity of type='Event' owned by the caller. This is the second
-		// of the two required write-time enforcement points (the first lives
-		// in the migration test, the second is here at every writer site).
-		// assertSourceEventIdIsEvent throws plain Errors ("Entity not found",
-		// "Polymorphic FK violation") which SvelteKit surfaces as 500. The
-		// invariant violation is client input, not internal failure — convert
-		// to 400 so the API contract stays clean.
-		try {
-			await assertSourceEventIdIsEvent(db, input.sourceEventId, storyId);
-		} catch (err) {
-			const msg = (err as Error).message ?? 'source_event_id is invalid';
-			if (/Entity not found|Polymorphic FK violation/.test(msg)) {
-				error(400, 'Choose an event from this story or remove the link.');
-			}
-			throw err;
-		}
-	}
+	if (!input.payloadJsonb || typeof input.payloadJsonb !== 'object') error(400, 'payload_jsonb must be an object');
+	if (input.sourceEventId != null) assertUuid(input.sourceEventId, 'source_event_id');
 
 	// Slice 3 outside-voice B5 — commandId UUID format check + scope guard.
 	// Non-NULL commandId values group chunked paint_cells events; undo
@@ -1293,30 +1270,35 @@ export async function createMapEvent(
 		// concurrency control between the same user's own writes.
 		await tx.execute(sql`SELECT id FROM world_maps WHERE id = ${worldMapId} FOR UPDATE`);
 
-		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
 		if (input.id) {
-			const [saved] = await tx.select(eventFields).from(mapEvents).where(and(
-				eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.id, input.id),
-				eq(mapEvents.tPosition, input.tPosition), eq(mapEvents.kind, input.kind),
-				eq(mapEvents.payloadJsonb, input.payloadJsonb),
+			const [saved] = await tx.select({ row: eventFields, same: and(
+				eq(mapEvents.kind, input.kind), eq(mapEvents.payloadJsonb, input.payloadJsonb),
 				sql`${mapEvents.sourceEventId} IS NOT DISTINCT FROM ${input.sourceEventId ?? null}::uuid`,
 				sql`${mapEvents.commandId} IS NOT DISTINCT FROM ${commandId}::uuid`
-			));
-			// The first reply's checkpoint changes were lost too. Reconcile anchors.
-			if (saved) return { ...saved, invalidatedAnchorIds: [], checkpointCreated: false, replayed: true };
+			)! }).from(mapEvents).where(and(eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.id, input.id)));
+			if (saved) {
+				if (!saved.same) error(409, 'This change conflicts with an existing change.');
+				const row = await receipt(tx, storyId, input, saved.row);
+				return { ...row, invalidatedAnchorIds: [], checkpointCreated: false, replayed: true };
+			}
+		}
+		await checkActOrder(tx, storyId, input.actOrder, input.tPosition);
+		await validateEventPayload(tx, storyId, worldMapId, input.kind, input.payloadJsonb, input.tPosition);
+		if (input.sourceEventId) {
+			try {
+				await assertSourceEventIdIsEvent(tx, input.sourceEventId, storyId);
+			} catch (err) {
+				if (/Entity not found|Polymorphic FK violation/.test((err as Error).message)) {
+					error(400, 'Choose an event from this story or remove the link.');
+				}
+				throw err;
+			}
 		}
 		if (commandId && (await tx.select({ id: mapEvents.id }).from(mapEvents).where(and(
 			eq(mapEvents.worldMapId, worldMapId), eq(mapEvents.commandId, commandId), sql`${mapEvents.undoneAt} IS NOT NULL`
 		)).limit(1)).length) error(409, 'This stroke was already undone.');
 
-		// codex P2: re-validate paint_cells bounds UNDER the lock. The
-		// validateEventPayload() bounds check above ran before this transaction;
-		// a concurrent PATCH /api/maps/:id that shrinks grid_cells_x/y can commit
-		// between that read and acquiring this lock, and the PATCH's own shrink
-		// guard can't see this not-yet-inserted cell. Grid edits take the SAME
-		// world_maps FOR UPDATE lock, so re-reading the grid here sees their
-		// committed result — an out-of-bounds paint is rejected instead of
-		// slipping terrain outside the new bounds.
+		// Grid changes take this same lock. Check bounds against the locked grid.
 		if (input.kind === 'paint_cells') {
 			const [lockedGrid] = await tx
 				.select({ x: worldMaps.gridCellsX, y: worldMaps.gridCellsY, type: worldMaps.gridType })

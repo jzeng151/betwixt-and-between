@@ -483,6 +483,16 @@ async function movement(id: string) {
 		payloadJsonb: { placement_id: placement.id, position: { x: 0.2, y: 0.6 }, tween: 'linear' } };
 }
 
+it('a movement receipt survives unlinking; a new movement still needs the location', async () => {
+	const id = await newMap(), move = { ...await movement(id), id: crypto.randomUUID() };
+	const saved = await (await paint(request(id, move))).json();
+	expect((await resize(request(id, { locationId: null }))).ok).toBe(true);
+	await expect(paint(request(id, { ...move, id: crypto.randomUUID() }))).rejects.toMatchObject({ status: 400 });
+	expect(await (await paint(request(id, move))).json()).toMatchObject({ ...move, createdAt: saved.createdAt });
+	await expect(paint(request(id, { ...move, payloadJsonb: { ...move.payloadJsonb, tween: 'ease_in_out' } }))).rejects.toMatchObject({ status: 409 });
+	expect((await history(id)).e).toMatchObject([move]);
+});
+
 for (const action of ['stroke', 'chunks', 'movement', 'Undo', 'Redo', 'snapshot']) {
 	it.each(['reply lost', 'request lost', 'late original', 'both replies lost', 'timeout', 'HTML 502', 'JSON 503', 'JSON 500', 'HTML 409', 'wrong shape'])(`${action}: %s stores one press once`, async loss => {
 		failedWrites.set([]);
@@ -1038,7 +1048,7 @@ it.each(['slow DELETE', 'slow Redo POST', 'snapshot', 'second tab'])('does not w
 	expect((await history(id)).a.every(a => a.tPosition < 0)).toBe(true);
 });
 
-it.each([false, true])('an act cut between attempts refuses the stale date (first committed: %s)', async committed => {
+it.each([false, true])('an act cut between attempts refuses only a new write (first committed: %s)', async committed => {
 	const id = await freshMap();
 	const { act0 } = await seedActs(ctx.db, ctx.userId);
 	await open(id);
@@ -1054,10 +1064,34 @@ it.each([false, true])('an act cut between attempts refuses the stale date (firs
 		}
 		return dispatch(url, init);
 	});
-	await expect(mapEventsStore.create(id, stroke(1.25))).rejects.toThrow(/acts changed/i);
+	const result = mapEventsStore.create(id, stroke(1.25));
+	if (committed) await expect(result).resolves.toMatchObject({ tPosition: 0.25, actsChanged: true });
+	else await expect(result).rejects.toThrow(/acts changed/i);
 	expect(calls).toEqual([calls[0], calls[0]]);
 	await open(id);
 	expect(get(mapEventsStore).map(e => e.tPosition)).toEqual(committed ? [0.25] : []);
+});
+
+it('recognizes a supplied snapshot before trimming eraser marks for a smaller grid', async () => {
+	const id = await newMap();
+	const change = { id: crypto.randomUUID(), tPosition: 1,
+		stateJsonb: { regions: [], cells: [{ x: 24, y: 0, biome: 'unset' }] } };
+	const saved = await (await snapshot(request(id, change))).json();
+	expect(saved.stateJsonb.cells).toEqual(change.stateJsonb.cells);
+	expect((await resize(request(id, { gridCellsX: 16 }))).ok).toBe(true);
+	expect(await (await snapshot(request(id, change))).json()).toEqual(saved);
+});
+
+it('a retimed snapshot returns the stored row without taking another picture', async () => {
+	const id = await freshMap();
+	const { act0 } = await seedActs(ctx.db, ctx.userId);
+	await open(id);
+	const change = { id: crypto.randomUUID(), tPosition: 1.25, actOrder: mapEventsStore.actOrder };
+	const saved = await (await snapshot(request(id, change))).json();
+	await deleteAct(request(act0));
+	expect(await (await snapshot(request(id, change))).json()).toMatchObject({ id: change.id, tPosition: 0.25, createdAt: saved.createdAt, actsChanged: true });
+	await expect(snapshot(request(id, { ...change, id: crypto.randomUUID() }))).rejects.toMatchObject({ status: 409 });
+	expect((await history(id)).a.filter(a => a.tPosition >= 0)).toHaveLength(1);
 });
 
 it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo removes it', async () => {

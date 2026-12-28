@@ -1,6 +1,3 @@
-<script module lang="ts">
-	const historyViews = new Set<{ id: string | null; reload(): void }>();
-</script>
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
 	import { onMount } from 'svelte';
@@ -87,7 +84,7 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
-	import { mapPending, mapRetries, Refusal } from '$lib/features/map/history-page.js';
+	import { historyViews, mapPending, mapRetries, Refusal } from '$lib/features/map/history-page.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
@@ -351,7 +348,7 @@
 	// skipped (lazy-GC, matching the projection fold's tolerance).
 	let moveKeyframes = $derived.by<Map<string, ArtifactPosition[]>>(() => {
 		const byPlacement = new Map<string, Array<{ t: number; x: number; y: number }>>();
-		for (const ev of $mapEventsStore) {
+		for (const ev of viewEvents) {
 			if (ev.kind !== 'move_entity') continue;
 			const p = ev.payloadJsonb as { placement_id?: unknown; position?: { x?: unknown; y?: unknown } };
 			const pid = p?.placement_id;
@@ -576,7 +573,7 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
-		const view = { get id() { return activeMapId; }, reload: () => handoff++ };
+		const view = { get id() { return activeMapId; }, reload: () => handoff++, refresh: refreshHistory };
 		historyViews.add(view);
 		return () => {
 			historyViews.delete(view);
@@ -833,14 +830,30 @@
 		if ($playhead !== null) idleAuthoredTimes = {};
 	});
 
+	// Another window can take the shared stores. Keep this view's last frame
+	// until it reloads, but never project it onto a different map.
+	let frame = $state.raw<{ id: string; anchors: MapAnchor[]; events: MapEvent[] }>();
+	$effect.pre(() => {
+		const events = $mapEventsStore, anchors = $mapAnchorsStore;
+		if (activeMapId && mapEventsStore.loadedMapId === activeMapId) {
+			frame = {
+				id: activeMapId,
+				events: events.filter(row => row.worldMapId === activeMapId),
+				anchors: anchors.filter(row => row.worldMapId === activeMapId)
+			};
+		}
+	});
+	const viewEvents = $derived(frame && frame.id === activeMapId ? frame.events : []);
+	const viewAnchors = $derived(frame && frame.id === activeMapId ? frame.anchors : []);
+
 	let renderedState = $derived.by<RenderedState | null>(() => {
 		if (!projectionCtx) return null;
 		const latestHistoryT = Math.max(
-			$mapAnchorsStore.reduce(
+			viewAnchors.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			),
-			$mapEventsStore.reduce(
+			viewEvents.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			)
@@ -863,7 +876,7 @@
 						centroidByLocation: causalInput.centroidByLocation
 					}
 				: causalInput;
-		return projectState(t, $mapAnchorsStore, $mapEventsStore, projectionCtx, $placementsStore, causal);
+		return projectState(t, viewAnchors, viewEvents, projectionCtx, $placementsStore, causal);
 	});
 	$effect(() => {
 		if (
@@ -970,8 +983,8 @@
 		if (!projectionCtx) return null;
 		return projectState(
 			t,
-			$mapAnchorsStore,
-			$mapEventsStore,
+			viewAnchors,
+			viewEvents,
 			projectionCtx,
 			$placementsStore,
 			causalInput
@@ -2813,7 +2826,9 @@
 		     tool too (codex P2). -->
 		{#if retrySave}
 			<div class="placement-error" role="alert" style:z-index={201}>
-				Couldn't confirm that this was saved. <button type="button" onclick={() => retrySave?.()}>Try again</button>
+				{#if refreshFailed}The map could not be refreshed. {/if}
+				Couldn't confirm that this was saved.
+				<button type="button" onclick={() => { retrySave?.(); if (refreshFailed) void refreshHistory(); }}>Try again</button>
 			</div>
 		{:else if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">
