@@ -89,7 +89,7 @@
 			else await persistedEntities.deleteEntity(id);
 			retireEntryDrafts(entities, id);
 			edit?.rows.delete(id);
-			if (!edit?.kept.delete(id)) edit?.keep('removed note', id);
+			edit?.keep('removed note', id);
 		} catch {
 			// Surface via the inline create-error slot since failure is rare.
 			createError = "Couldn't remove note.";

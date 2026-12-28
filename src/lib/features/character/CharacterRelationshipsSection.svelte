@@ -72,11 +72,16 @@
 		);
 	}
 
-	async function removeRelationship(id: string, label: string) {
+	function linkKey(r: Relationship) {
+		return r.label || r.startActId || r.endActId || r.startPosition != null || r.endPosition != null || r.revealedAtPosition != null
+			? r.id : `${r.type}:${r.fromId}:${r.toId}`;
+	}
+
+	async function removeRelationship(link: Relationship, label: string) {
 		const edit = session?.current;
 		try {
-			await relationships.deleteRelationship(id);
-			if (!edit?.kept.delete(id)) edit?.keep(`removed link to ${label}`, id);
+			await relationships.deleteRelationship(link.id);
+			edit?.keep(`removed link to ${label}`, linkKey(link));
 		} catch {
 			onError("Couldn't remove relationship.");
 		}
@@ -87,7 +92,7 @@
 		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
 			const link = await relationships.createRelationship(entityId, targetId, relType);
-			edit?.keep(`the link to ${name}`, link.id);
+			edit?.keep(`the link to ${name}`, linkKey(link));
 		} catch {
 			onError("Couldn't add relationship.");
 		}
@@ -115,7 +120,7 @@
 					id={link.other.id}
 					name={label}
 					relationshipType={group.type}
-					onRemove={!readOnly ? () => removeRelationship(link.rel.id, label) : undefined}
+					onRemove={!readOnly ? () => removeRelationship(link.rel, label) : undefined}
 				/>
 			{/each}
 			<div class="picker-wrap">

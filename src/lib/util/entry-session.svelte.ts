@@ -20,8 +20,9 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		cancelling: undefined as Promise<boolean> | undefined,
 		kept: new SvelteMap<string, string>(),
 		initial: untrack(() => active && id && 'confirmed' in entities ? entities.confirmed(id)?.data : undefined),
-		keep(what: string, key = what, changed = true) {
-			if (changed) this.kept.set(key, what);
+		// Adding and removing the same membership cancel out; settings compare with Edit.
+		keep(what: string, key: string, changed?: boolean) {
+			if (changed ?? !this.kept.has(key)) this.kept.set(key, what);
 			else this.kept.delete(key);
 		},
 		appearance(key: string, value: unknown) {
