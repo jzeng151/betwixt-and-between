@@ -46,6 +46,20 @@ export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, No
 
 export type SavedCard = { entityId: string; x: number; y: number; pinned?: number };
 
+export function pilesUp({ x, y }: Point, occupied: Point[]) {
+	return occupied.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2);
+}
+
+export function freeFirstPlaces<T extends SavedCard>(cards: T[], stored: Iterable<SavedCard>) {
+	const occupied = [...stored];
+	const taken = new Set(occupied.map(row => row.entityId));
+	return cards.filter(card => {
+		if (taken.has(card.entityId) || pilesUp(card, occupied)) return false;
+		occupied.push(card);
+		return true;
+	});
+}
+
 // Keep the original spots reserved too: separating a pile must not displace
 // an unrelated card later in the list. Persist repairs only with a writer's save.
 export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePosition>, members?: ReadonlySet<string>) {
@@ -57,7 +71,7 @@ export function restoreLayout(rows: SavedCard[], repairs: Map<string, NodePositi
 	for (const { entityId, x, y } of rows.sort((a, b) =>
 		priority(b) - priority(a) || a.entityId.localeCompare(b.entityId))) {
 		const p = { x, y, w: NODE_W, h: NODE_H };
-		if (kept.some(q => Math.abs(q.x - x) < NODE_W / 2 && Math.abs(q.y - y) < NODE_H / 2)) {
+		if (pilesUp(p, kept)) {
 			shiftClearOfOccupied([p], occupied);
 			occupied.push(p);
 			repairs.set(entityId, p);

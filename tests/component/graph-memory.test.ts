@@ -502,6 +502,68 @@ it.each(['refused', 'lost'])('first places: a %s reply cannot fail a move or ove
 	expect(get(failedWrites)).toEqual([]);
 });
 
+const gridPlace = (i: number) => [60 + (i % 4) * 180, 60 + Math.floor(i / 4) * 100];
+const gridPositions = () => Object.fromEntries([...document.querySelectorAll<HTMLElement>('.node[data-entity-id]')].map(node => {
+	const { left, top } = node.parentElement!.style;
+	return [node.dataset.entityId!, [parseFloat(left), parseFloat(top)]];
+}));
+
+for (const count of [6, 30]) {
+	it.each(['Right', 'Left', 'Up', 'Down', 'drag', 'first', 'middle', 'last'])(`Story grid: %s with ${count} entries moves only a covered card`, async action => {
+		const names = ['Gale', 'Flint', 'Elm', ...Array.from({ length: count - 3 }, (_, i) => `Ally${i}`)];
+		const respond = fetch;
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entities'
+			? Response.json(names.map(id => ({ id, name: id, type: 'Character', data: {} }))) : respond(url, init));
+		await entities.load();
+		const view = render(StoryGraph);
+		const card = await screen.findByRole('button', { name: /Open Flint/ });
+		const insert = ['first', 'middle', 'last'].indexOf(action);
+		if (action === 'drag') {
+			card.setPointerCapture = vi.fn();
+			const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+			await fireEvent.pointerDown(card, pointer);
+			await fireEvent.pointerMove(card, { ...pointer, clientX: 46 });
+			await fireEvent.pointerUp(card, pointer);
+		} else await fireEvent.keyDown(card, { key: `Arrow${insert < 0 ? action : 'Right'}`, shiftKey: true });
+		await flushPositions();
+		const moved = gridPositions().Flint;
+		const targets: Record<string, number[]> = { drag: [420, 60], Left: [208, 60], Up: [240, 28], Down: [240, 92] };
+		expect(moved).toEqual(targets[action] ?? [272, 60]);
+		if (insert >= 0) {
+			names.splice([0, count / 2, count][insert], 0, 'Fennel');
+			await entities.load();
+			await screen.findByRole('button', { name: /Open Fennel/ });
+			expect(gridPositions().Fennel).toEqual(gridPlace(count));
+		}
+		view.unmount();
+		render(StoryGraph);
+		await screen.findByRole('button', { name: /Open Flint/ });
+		const shown = gridPositions();
+		expect(shown.Flint).toEqual(moved);
+		for (const [i, id] of names.entries()) {
+			if (id === 'Flint') continue;
+			if ((action === 'drag' && id === 'Elm') || (action === 'first' && i === 1)) {
+				expect(Math.abs(shown[id][1] - moved[1])).toBeGreaterThanOrEqual(42);
+			} else expect(shown[id]).toEqual(gridPlace(i));
+		}
+	});
+}
+
+it.each(['pinned', 'revealed alias'])('Focused grid: %s keeps six pixels of space without moving the other cards', async mode => {
+	const respond = fetch;
+	const alias = mode === 'revealed alias';
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => url === '/api/entity-aliases' && alias
+		? Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]) : respond(url, init));
+	if (alias) playhead.scrubTo(1);
+	await entityAliases.load();
+	rows.set('Cinder', { entityId: 'Cinder', x: 272, y: 60, pinned: Number(!alias) });
+	render(FocusedGraph, { windowId: windowStore.openFocusedGraph(['Brine', 'Delta']) });
+	await screen.findByRole('button', { name: /Open Delta/ });
+	expect(position(alias ? 'Brine' : 'Cinder')).toEqual([272, 60]);
+	expect(position(alias ? 'Cinder' : 'Brine')).toEqual([60, 60]);
+	expect(position('Delta')).toEqual([420, 60]);
+});
+
 it('Story keeps untouched grid slots when only the second card has a row', async () => {
 	const view = render(StoryGraph);
 	await screen.findByRole('button', { name: /Open Cinder/ });
@@ -517,9 +579,110 @@ it('Story keeps untouched grid slots when only the second card has a row', async
 	expect(position('Delta')).toEqual([420, 60]);
 });
 
+it('first places: Reset cannot put a newer ally over a saved move, even on the next save', async () => {
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Cinder/ });
+	const nudge = async (card: HTMLElement) => {
+		await fireEvent.keyDown(card, { key: 'ArrowRight', shiftKey: true });
+		await flushPositions();
+	};
+	await nudge(card);
+	expect(rows.get('Cinder')).toMatchObject({ x: 352, y: 40 });
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/entities') return Response.json(['Aster', 'Cinder', 'Brine'].map(id => ({ id, name: id, type: 'Character', data: {} })));
+		if (url === '/api/relationships') return Response.json(['Aster', 'Cinder'].map(toId => ({ id: toId, fromId: 'Brine', toId, type: 'allied_with' })));
+		return respond(url, init);
+	});
+	await Promise.all([entities.load(), relationships.load()]);
+	await screen.findByRole('button', { name: /Open Aster/ });
+	await fireEvent.click(button('Reset view'));
+	expect(position('Aster')).toEqual([320, 40]);
+	expect(position('Cinder')).toEqual([320, 360]);
+	await nudge(button(/Open Brine/));
+	view.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Aster/ });
+	expect.soft(position('Cinder')).toEqual([352, 40]);
+	await nudge(button(/Open Brine/));
+	expect(rows.get('Cinder')).toMatchObject({ x: 352, y: 40 });
+	expect(rows.get('Aster')).not.toMatchObject({ x: 320, y: 40 });
+});
+
+it.each(['reopen', 'Apply'])('first places: a slow reply lets the next move through but holds %s and leaving', async action => {
+	const view = focused();
+	const card = await screen.findByRole('button', { name: /Open Cinder/ });
+	const respond = fetch;
+	const held = Promise.withResolvers<void>();
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const response = await respond(url, init);
+		if (url.endsWith('/batch') && JSON.parse(String(init?.body)).initial) await held.promise;
+		return response;
+	});
+	vi.useFakeTimers();
+	try {
+		await fireEvent.keyDown(card, { key: 'ArrowRight', shiftKey: true });
+		await fireEvent.keyDown(button(/Open Brine/), { key: 'ArrowRight', shiftKey: true });
+		await vi.advanceTimersByTimeAsync(1150);
+		expect(seeds).toHaveLength(1);
+		expect(rows.get('Brine')).toMatchObject({ x: 352, y: 200 });
+		const before = reads.length;
+		if (action === 'reopen') {
+			view.unmount();
+			focused();
+		} else {
+			await fireEvent.click(button('Toggle layout settings'));
+			await fireEvent.click(button('Apply layout'));
+		}
+		let left = false;
+		const leaving = flushPositions().then(() => { left = true; });
+		await vi.advanceTimersByTimeAsync(500);
+		expect(left).toBe(false);
+		expect(reads).toHaveLength(before);
+		held.resolve();
+		await leaving;
+		await vi.advanceTimersByTimeAsync(0);
+		expect(reads).toHaveLength(before + 1);
+		if (action === 'reopen') expect(position('Brine')).toEqual([352, 200]);
+		else expect(writes.at(-1)?.map(row => row.entityId).sort()).toEqual(['Brine', 'Cinder']);
+	} finally {
+		held.resolve();
+		vi.useRealTimers();
+	}
+});
+
+it.each(['former neighbour', 'hidden card', 'revealed alias'])('first places: a %s still reserves its stored slot', async mode => {
+	const respond = fetch;
+	const alias = mode === 'revealed alias';
+	const entityId = mode === 'former neighbour' ? 'Delta' : 'Cinder';
+	rows.set(entityId, { entityId, x: 320, y: 200, pinned: 0 });
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/relationships' && !alias) return Response.json(['Cinder', 'Delta'].filter(id => id !== entityId || mode === 'hidden card').map(toId => ({ id: toId, fromId: 'Brine', toId, type: 'allied_with' })));
+		if (url === '/api/intervals' && mode === 'hidden card') return Response.json([{ id: 'c', entityId, startPosition: 0, endPosition: 1 }]);
+		if (url === '/api/entity-aliases' && alias) return Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]);
+		return respond(url, init);
+	});
+	await Promise.all([relationships.load(), intervals.load(), entityAliases.load()]);
+	playhead.scrubTo(3);
+	hideOutOfScope.set(mode === 'hidden card');
+	focused();
+	await screen.findByRole('button', { name: /Open Brine/ });
+	await fireEvent.click(button('Reset view'));
+	if (alias) {
+		expect(position('Cinder')).toEqual([320, 200]);
+		await toggle(/Open Cinder/);
+	} else {
+		expect(screen.queryByRole('button', { name: new RegExp(`Open ${entityId}`) })).toBeNull();
+		await fireEvent.keyDown(button(mode === 'hidden card' ? /Open Delta/ : /Open Cinder/), { key: 'ArrowRight' });
+		await flushPositions();
+	}
+	expect(rows.get(entityId)).toMatchObject({ x: 320, y: 200 });
+	expect(rows.has('Brine')).toBe(false);
+});
+
 it('first places: split 2,001 extras at the server limit', async () => {
 	const { saveFirstPlaces } = await import('$lib/features/graph/position-queue.js');
-	const cards = Array.from({ length: 2001 }, (_, x) => ({ entityId: `ally-${x}`, x, y: 0 }));
+	const cards = Array.from({ length: 2001 }, (_, i) => ({ entityId: `ally-${i}`, x: i * 180, y: 0 }));
 	const confirmed = new Map<string, Row>();
 	await saveFirstPlaces('fg-Brine', cards, confirmed);
 	expect(seeds.map(group => group.length)).toEqual([2000, 1]);

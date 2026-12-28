@@ -4,6 +4,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { isUuid, coercePinned } from '$lib/server/validation.js';
 import { MAX_POSITION_BATCH } from '$lib/features/graph/defaults.js';
+import { freeFirstPlaces } from '$lib/features/graph/layout-clearance.js';
 import type { RequestHandler } from './$types';
 
 /**
@@ -74,9 +75,15 @@ export const POST: RequestHandler = async (event) => {
 	// has one row per *unique* entityId rather than one per input element, so a
 	// client must key the response by entityId, not by request index.
 	const byEntity = new Map(rows.map((r) => [r.entityId, r]));
-	const insert = db.insert(windowCanvasState).values([...byEntity.values()]);
-	if (initial) return json(await insert.onConflictDoNothing().returning());
-	const upserted = await insert
+	const cards = [...byEntity.values()];
+	if (initial) {
+		// Another tab may have moved a card since this graph opened.
+		const stored = await db.select().from(windowCanvasState)
+			.where(and(eq(windowCanvasState.windowId, windowId), eq(windowCanvasState.storyId, storyId)));
+		const free = freeFirstPlaces(cards, stored);
+		return json(free.length ? await db.insert(windowCanvasState).values(free).onConflictDoNothing().returning() : []);
+	}
+	const upserted = await db.insert(windowCanvasState).values(cards)
 		.onConflictDoUpdate({
 			target: [windowCanvasState.windowId, windowCanvasState.entityId],
 			set: {

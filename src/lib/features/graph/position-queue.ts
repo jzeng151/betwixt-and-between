@@ -1,6 +1,6 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { MAX_POSITION_BATCH } from './defaults.js';
-import type { SavedCard } from './layout-clearance.js';
+import { freeFirstPlaces, type SavedCard } from './layout-clearance.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { trackWrite } from '$lib/stores/pending-writes.js';
 import { registerDirtyField, unregisterDirtyField } from '$lib/util/pending-commit.js';
@@ -32,15 +32,17 @@ export async function flushPositions(limit = 29_000) {
 	for (const send of moves) send();
 	let timer: ReturnType<typeof setTimeout>;
 	const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, limit); });
-	await Promise.race([Promise.all(tails.values()), deadline]).finally(() => clearTimeout(timer));
+	await Promise.race([Promise.all([...tails.keys()].map(id => positionsSaved(id))), deadline]).finally(() => clearTimeout(timer));
 }
 
-export function positionsSaved(id: string) {
-	return tails.get(id) ?? Promise.resolve();
+// An edit can pass a slow insert, but a read or departure needs both queues.
+export async function positionsSaved(id: string, kind?: 'edit') {
+	await tails.get(id);
+	if (kind !== 'edit') await tails.get(`initial:${id}`);
 }
 
-export function queuePositions(id: string, save: () => Promise<unknown>) {
-	const tail = positionsSaved(id).then(save).then(() => {}, () => {});
+export function queuePositions(id: string, save: () => Promise<unknown>, kind?: 'edit') {
+	const tail = positionsSaved(id, kind).then(save).then(() => {}, () => {});
 	tails.set(id, tail);
 	registerDirtyField(navigation);
 	return tail.finally(() => {
@@ -58,15 +60,19 @@ export async function readPositions(key?: string) {
 
 // Save the writer's edit first. These separate inserts can safely be retried
 // after a lost reply, even if another tab has since moved or pinned a card.
-export async function saveFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
-	const missing = cards.filter(card => !confirmed.has(card.entityId));
+export function saveFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
+	if (cards.length) return queuePositions(`initial:${key}`, () => insertFirstPlaces(key, cards, confirmed));
+}
+
+async function insertFirstPlaces(key: string, cards: SavedCard[], confirmed: Map<string, SavedCard>) {
+	const missing = freeFirstPlaces(cards, confirmed.values());
 	for (let i = 0; i < missing.length; i += MAX_POSITION_BATCH) {
 		const initial = missing.slice(i, i + MAX_POSITION_BATCH);
 		const added = await positionRequest(`/api/canvas-positions/window/${key}/batch`, {
 			method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initial })
 		}).catch(() => null);
 		if (!Array.isArray(added)) return;
-		for (const row of added) confirmed.set(row.entityId, row);
+		for (const row of added) if (!confirmed.has(row.entityId)) confirmed.set(row.entityId, row);
 	}
 }
 
@@ -74,7 +80,7 @@ export function positionRequest(url: string, init?: RequestInit, graph?: string,
 	const controller = new AbortController();
 	let timer: ReturnType<typeof setTimeout>;
 	const timeout = new Promise<null>(resolve => {
-		// A stalled first-placement batch must leave time for the next edit before sign-out.
+		// Bound the wait for optional inserts on reopen or sign-out.
 		const limit = !init ? 28_000 : init.method === 'POST' && !graph ? 3_000 : 30_000;
 		timer = setTimeout(() => { resolve(null); controller.abort(); }, limit);
 	});

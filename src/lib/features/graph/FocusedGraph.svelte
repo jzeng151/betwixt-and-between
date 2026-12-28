@@ -413,8 +413,8 @@
       saveTimers.delete(id);
       return queuePositions(layoutKey, async () => {
         move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }], 'move').catch(() => null);
-        if (!move.failed) await saveFirstPlaces(layoutKey, initial, confirmed);
-      });
+        if (!move.failed) void saveFirstPlaces(layoutKey, initial, confirmed);
+      }, 'edit');
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
@@ -478,8 +478,8 @@
       }
       // A pin-only PUT cannot carry corrections for other cards.
       if (repairs.size) await saveCards([], 'move');
-      await saveFirstPlaces(layoutKey, initial, confirmed);
-    });
+      void saveFirstPlaces(layoutKey, initial, confirmed);
+    }, 'edit');
   }
 
   // Queue depth keeps the progress indicator on across consecutive Applies.
@@ -565,7 +565,7 @@
         initialPositions = { ...initialPositions, ...updates };
         canvas?.reseed(updates);
         const partners = initial.filter(({ entityId }) => movingIds.has(slot(entityId)) && !lastMove.has(entityId));
-        await saveFirstPlaces(layoutKey, partners, confirmed);
+        void saveFirstPlaces(layoutKey, partners, confirmed);
       } catch (err) {
         console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {

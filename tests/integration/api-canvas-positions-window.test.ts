@@ -429,6 +429,21 @@ describe('/api/canvas-positions/window/[windowId]/batch POST', () => {
 		expect(await readJson(await route.GET(mkEvent({ params })))).toContainEqual(expect.objectContaining(prior));
 	});
 
+	it('first places reserve current rows, even after another tab moves, and never pile up within a batch', async () => {
+		const params = { windowId: 'focused' };
+		const entityId = await makeEntity('Cinder');
+		await route.PUT(mkEvent({ params, body: { entityId, x: 900, y: 40, pinned: 1 } }));
+		const initial = [
+			{ entityId: await makeEntity('Aster'), x: 320, y: 40 },
+			{ entityId: await makeEntity('Brine'), x: 423, y: 40 },
+			{ entityId: await makeEntity('Delta'), x: 426, y: 60 }
+		];
+		await route.PUT(mkEvent({ params, body: { entityId, x: 352, y: 40 } }));
+		const added = await readJson(await batchRoute.POST(mkEvent({ params, body: { initial } })));
+		expect(added).toMatchObject([initial[1]]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toContainEqual(expect.objectContaining({ entityId, x: 352, y: 40, pinned: 1 }));
+	});
+
 	it('inserts N rows atomically (happy path)', async () => {
 		const ids = await Promise.all([
 			makeEntity('a'),

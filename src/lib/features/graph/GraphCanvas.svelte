@@ -76,7 +76,7 @@
 	import { colorHex, type GraphCapture } from '$lib/features/whiteboard/graph-import.js';
 	import { NODE_COLOR } from '$lib/relationship-colors.js';
 	import { NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-	import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+	import { pilesUp, shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
 	import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
 	interface Props {
@@ -171,6 +171,7 @@
 	// fetch is network), we still need to apply server positions exactly
 	// once. A `nodePos.length === 0` guard would silently miss this.
 	let seededFromServer = $state(false);
+	let placed = false;
 
 	$effect(() => {
 		// Server seed: apply once, the first time initialPositions arrives
@@ -192,8 +193,10 @@
 			const occupied = Object.values(current);
 			const additions: Record<string, NodePosition> = {};
 			const grid: NodePosition[] = [];
-			// Saved cards still count at their original index in the fallback grid.
-			missing.forEach(({ n, i }) => {
+			// On opening use the original grid index. Append later arrivals as before.
+			const start = occupied.length;
+			missing.forEach(({ n, i: index }, offset) => {
+				const i = placed ? start + offset : index;
 				const seed = initialPositions[n.id];
 				const position = seed ?? {
 					x: 60 + (i % 4) * 180,
@@ -205,11 +208,12 @@
 				if (seed) occupied.push(seed);
 				else grid.push(position);
 			});
-			// After a filtered reset, returning nodes can lack a saved position.
-			// Move only their fallback grid, never a seed or an existing card.
-			shiftClearOfOccupied(grid, occupied);
+			// Reserve the other grid slots too, so one collision cannot move a neighbour.
+			const reserved = [...occupied, ...grid];
+			for (const card of grid) if (pilesUp(card, occupied)) shiftClearOfOccupied([card], reserved);
 			slots = { ...current, ...additions };
 		}
+		if (nodes.length) placed = true;
 	});
 
 	// ── Interaction state ──────────────────────────────────────────────────────
@@ -685,6 +689,7 @@
 	export function resetPositions() {
 		needsFit = true;
 		slots = {};
+		placed = false;
 		seededFromServer = false;
 	}
 
