@@ -516,7 +516,7 @@ it('names a blank attached note on failure, collapsed, open and in the undo noti
 	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
 	expect(view.getByRole('alert')).toHaveTextContent('Untitled note: body was not saved.');
 	await fireEvent.click(view.container.querySelector('.note-summary')!);
-	expect(view.getByRole('alert')).toHaveTextContent('Untitled note: body was not saved.');
+	expect(view.getByText('Untitled note: body was not saved. Open the note to retry.')).toBeVisible();
 	await fireEvent.click(view.getByText('Done'));
 	await waitFor(() => expect(view.container.querySelector('details.note')).toHaveAttribute('open'));
 	disconnected = true;

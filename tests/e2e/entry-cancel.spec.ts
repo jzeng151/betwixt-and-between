@@ -70,6 +70,38 @@ test('Cancel borrows focus without saving; Escape and Keep editing return it unt
 	expect(writes).toEqual(['Two', 'Three']);
 });
 
+test('clicking Wiki Cancel leaves the popout field and saves its note before undo', async ({ page, request }) => {
+	const act = await (await request.post('/api/entities', { data: { type: 'Act', name: 'Departure', position: 0 } })).json();
+	const note = await (await request.post('/api/entities', { data: { type: 'Note', name: 'Letter' } })).json();
+	await request.post('/api/relationships', { data: { type: 'note_of', fromId: note.id, toId: act.id } });
+	const stored = async (id: string) => (await (await request.get(`/api/entities/${id}`)).json()).data.body;
+	await page.goto('/app');
+	await page.locator('button[title="Timeline"]').click();
+	await page.locator(`.act-col-header[data-entity-id="${act.id}"]`).click();
+	const popout = page.getByRole('dialog', { name: 'Departure', exact: true });
+	await popout.getByLabel('Arrange window').selectOption('right');
+	await popout.getByRole('button', { name: 'Edit', exact: true }).click();
+	await page.getByRole('button', { name: 'Wiki', exact: true }).click();
+	const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
+	await wiki.getByLabel('Arrange window').selectOption('left');
+	await wiki.getByRole('button', { name: 'Departure', exact: true }).click();
+	const edit = wiki.getByRole('button', { name: 'Edit', exact: true });
+	await edit.click();
+	await wiki.locator('.entity-detail-body textarea').fill('First');
+	await popout.locator('.note-summary').click();
+	await expect.poll(() => stored(act.id)).toBe('First');
+	await popout.getByPlaceholder('Write the note…').fill('Only copy');
+	expect(await stored(note.id)).toBeUndefined();
+	await wiki.getByRole('button', { name: 'Cancel', exact: true }).click();
+	const question = page.getByRole('alertdialog');
+	await expect(question.getByText('Keep editing')).toBeFocused();
+	await expect.poll(() => stored(note.id)).toBe('Only copy');
+	await question.getByText('Undo changes', { exact: true }).click();
+	await expect(edit).toBeVisible();
+	expect(await stored(act.id)).toBeUndefined();
+	expect(await stored(note.id)).toBe('Only copy');
+});
+
 test('Keep editing is the safe keyboard choice before undoing saved prose', async ({ page, request }) => {
 	const { id } = await (await request.post('/api/entities', { data: {
 		type: 'Location', name: 'Watermill', data: { body: 'Original [[River]]' }
