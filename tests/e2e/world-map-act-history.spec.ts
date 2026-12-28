@@ -285,10 +285,9 @@ for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) 
 			await panel.getByRole('button', { name: 'Close', exact: true }).click();
 			if (tab !== page) await settings.getByRole('button', { name: 'Close', exact: true }).click();
 		}
-		const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
-		expect(await warns()).toBe(true);
+		expect(await warnsOnReload(page)).toBe(true);
 		await retry.click();
-		await expect.poll(warns).toBe(false);
+		await expect.poll(() => warnsOnReload(page)).toBe(false);
 		expect(ids).toHaveLength(4);
 		expect(new Set(ids.slice(0, 3)).size).toBe(1);
 		expect(ids[0]).not.toBe(ids[3]);
@@ -332,6 +331,79 @@ test('paused map: resolving the map still leaves the failed note blocking sign-o
 	expect(revocations).toBe(0);
 });
 
+function warnsOnReload(page: Page) {
+	return page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+}
+
+async function stayOnReload(page: Page) {
+	// Firefox's protocol reload bypasses beforeunload. Reload from the document.
+	const warning = page.waitForEvent('dialog');
+	const left = page.waitForEvent('framenavigated').then(() => null);
+	const reload = page.evaluate(() => window.location.reload());
+	const dialog = await Promise.race([warning, left]);
+	expect(dialog?.type()).toBe('beforeunload');
+	await dialog!.dismiss();
+	await reload;
+}
+
+test('Stay during slow paint keeps three stripes and every chunk of a wide stroke', async ({ page, request }) => {
+	await clearAll(request);
+	const map = await (await request.post('/api/maps', { data: { name: 'Grass' } })).json();
+	const path = `/api/maps/${map.id}`;
+	expect((await request.patch(path, { data: {
+		baseImageUrl: 'about:blank', width: 640, height: 480, gridCellsX: 128, gridCellsY: 96
+	} })).ok()).toBe(true);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	await page.goto('/app');
+	await page.getByTitle('World Map', { exact: true }).click();
+	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	await win.getByRole('button', { name: 'Maximize', exact: true }).click();
+	await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+	const canvas = win.locator('.pixi-stage canvas');
+	await expect(canvas).toBeVisible();
+	await expect(win.locator('.map-loading-overlay')).toBeHidden();
+	const box = (await canvas.boundingBox())!;
+	async function stripe(row: number, from = 40, to = 52) {
+		const x = (column: number) => box.x + box.width * (column + 0.5) / 128;
+		const y = box.y + box.height * (row + 0.5) / 96;
+		await page.mouse.move(x(from), y);
+		await page.mouse.down();
+		await page.mouse.move(x(to), y, { steps: to - from });
+		await page.mouse.up();
+	}
+	const rows = async () => (await (await request.get(`${path}/events`)).json()).rows;
+	await stripe(24);
+	await expect.poll(rows).toHaveLength(1);
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
+	for (const wide of [false, true]) {
+		if (wide) await win.getByTestId('brush-palette').locator('.size-button', { hasText: '5' }).click();
+		// Hold the committed reply until the writer answers the real browser prompt.
+		const release = Promise.withResolvers<void>();
+		await page.route(`**${path}/events`, async route => {
+			const response = await route.fetch();
+			await release.promise;
+			await route.fulfill({ response });
+		}, { times: 1 });
+		try {
+			if (wide) await stripe(60, 7, 120);
+			else { await stripe(32); await stripe(40); }
+			await expect.poll(rows).toHaveLength(wide ? 4 : 2);
+			await stayOnReload(page);
+		} finally { release.resolve(); }
+		await expect.poll(() => warnsOnReload(page)).toBe(false);
+		await expect.poll(rows).toHaveLength(wide ? 6 : 3);
+	}
+	const history = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'GET');
+	await page.reload();
+	await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	const saved: { commandId: string; payloadJsonb: { cells: { x: number; y: number }[]; command_complete: boolean } }[] = (await (await history).json()).rows;
+	expect(new Set(saved.map(row => row.commandId)).size).toBe(4);
+	expect(saved.map(row => row.payloadJsonb.command_complete)).toEqual([true, true, true, false, false, true]);
+	expect(saved.map(row => row.payloadJsonb.cells.length)).toEqual([13, 13, 13, 256, 256, 78]);
+	const cells = saved.flatMap(row => row.payloadJsonb.cells);
+	expect(new Set(cells.map(c => `${c.x},${c.y}`)).size).toBe(cells.length);
+});
+
 test('reload warns during a manual retry and until the queued Undo finishes', async ({ page, request }) => {
 	const { maps, path, events } = await openHistory(page, request);
 	const before = await events();
@@ -351,31 +423,23 @@ test('reload warns during a manual retry and until the queued Undo finishes', as
 		await undo.promise;
 		await route.fulfill({ response });
 	});
-	const warns = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
 	try {
 		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
 		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
 		await maps.locator('.pixi-stage canvas').click();
 		await expect.poll(() => bodies.length).toBe(1);
 		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
-		expect(await warns()).toBe(false);
+		expect(await warnsOnReload(page)).toBe(true);
 		first.resolve();
 		await maps.getByRole('button', { name: 'Try again' }).click();
 		await expect.poll(() => bodies.length).toBe(3);
 		expect(new Set(bodies).size).toBe(1);
-		// Firefox's protocol reload bypasses beforeunload. Reload from the document.
-		const warning = page.waitForEvent('dialog');
-		const left = page.waitForEvent('framenavigated').then(() => null);
-		const reload = page.evaluate(() => window.location.reload());
-		const dialog = await Promise.race([warning, left]);
-		expect(dialog?.type()).toBe('beforeunload');
-		await dialog!.dismiss();
-		await reload;
+		await stayOnReload(page);
 		retry.resolve();
 		await expect.poll(events).toEqual(before);
-		expect(await warns()).toBe(true);
+		expect(await warnsOnReload(page)).toBe(true);
 	} finally { first.resolve(); retry.resolve(); undo.resolve(); }
-	await expect.poll(warns).toBe(false);
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
 });
 
 test('Undo follows a queued Redo through a gateway error and closing the last map', async ({ page, request }) => {
@@ -397,8 +461,10 @@ test('Undo follows a queued Redo through a gateway error and closing the last ma
 		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
 		await maps.getByRole('button', { name: 'Close', exact: true }).click();
 		await expect(maps).toHaveCount(0);
+		expect(await warnsOnReload(page)).toBe(true);
 	} finally { release.resolve(); }
 	await expect.poll(events).toEqual(before);
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
 	expect(bodies).toEqual([bodies[0], bodies[0]]);
 });
 

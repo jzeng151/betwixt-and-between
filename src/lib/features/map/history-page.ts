@@ -51,19 +51,21 @@ export function mapCommand<T>(id: string, task: () => Promise<T>, kind: Command 
 		pendingMaps.update(maps => {
 			const remaining = maps.get(id)!.slice(1);
 			if (remaining.length) maps.set(id, remaining); else maps.delete(id);
+			if (!maps.size && typeof window !== 'undefined') window.removeEventListener('beforeunload', warn);
 			return maps;
 		});
 		if (queue.tail !== done) return;
 		stop(id);
-		if (unconfirmed.delete(id) && !unconfirmed.size && typeof window !== 'undefined') {
-			window.removeEventListener('beforeunload', warn);
-		}
+		unconfirmed.delete(id);
 	}
 	const done = result.then(finish, () => { queue.refused++; finish(); });
 	queue.tail = done;
 	queues.set(id, queue);
 	start(id);
-	pendingMaps.update(maps => maps.set(id, [...(maps.get(id) ?? []), kind]));
+	pendingMaps.update(maps => {
+		if (!maps.size && typeof window !== 'undefined') window.addEventListener('beforeunload', warn);
+		return maps.set(id, [...(maps.get(id) ?? []), kind]);
+	});
 	return result;
 }
 
@@ -110,7 +112,6 @@ export async function postHistory<T>(
 			if (!tries) continue;
 			stop(mapId);
 			unconfirmed.add(mapId);
-			if (typeof window !== 'undefined') window.addEventListener('beforeunload', warn);
 			await new Promise<void>(retry => mapRetries.update(retries => retries.set(mapId, { retry, repeated: tries > 1 })));
 			mapRetries.update(retries => { retries.delete(mapId); return retries; });
 			start(mapId);

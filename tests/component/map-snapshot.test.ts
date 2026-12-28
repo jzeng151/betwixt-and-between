@@ -11,13 +11,14 @@ import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
 import { worldMapStore } from '$lib/features/map/store.js';
 import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
+import { hasUnconfirmedMaps, mapRetries } from '$lib/features/map/history-page.js';
 import { mapAnchorsStore, type MapAnchor } from '$lib/features/map/map-anchors-store.js';
 import { projectState, type ProjectionEvent, type RenderedState } from '$lib/features/map/projection.js';
 import * as projection from '$lib/features/map/projection.js';
 import * as story from '$lib/story-structure.js';
 import { playhead } from '$lib/features/timeline/playhead-store.js';
 import { windowStore } from '$lib/os/windows-store.js';
-import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
+import { failedWrites, flushPendingWrites, trackWrite } from '$lib/stores/pending-writes.js';
 import { fillStroke, mkEvent } from '../helpers/map-test-harness.js';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { entities, mapPlacements } from '$lib/server/db/schema.js';
@@ -356,7 +357,7 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 			const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
 			const saving = mapEventsStore.undo('map-a');
 			await vi.waitFor(() => expect(posts).toHaveLength(1));
-			expect.soft(reload()).toBe(true);
+			expect.soft(reload()).toBe(false);
 			expect.soft(atlas.view.getByRole('button', { name: 'Redo' })).toBeEnabled();
 			delayed.resolve();
 			const retry = () => atlas.view.findByRole('button', { name: 'Try again' });
@@ -538,6 +539,67 @@ it.each([true, false])('unlinking during a paused movement leaves Undo usable (s
 		worldMapStore.maps.set([]);
 		await db.$client.close();
 	}
+});
+
+it('warns from the first map command until the last queue drains, not for reads', async () => {
+	const warns = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+	const geometry = Promise.withResolvers<void>();
+	const loading = Promise.withResolvers<void>();
+	const paint = { kind: 'paint_cells', tPosition: 0, payloadJsonb: { cells: [grass] } } as const;
+	let outcome = 'ok';
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (!init?.method) {
+			await loading.promise;
+			return Response.json({ rows: url.endsWith('/events') ? maps['map-a'].events : [] });
+		}
+		if (init.method === 'PATCH') await geometry.promise;
+		if (init.method === 'DELETE') return new Response(null, { status: 204 });
+		if (outcome === 'lost') throw new TypeError('offline');
+		if (outcome === 'refused') return Response.json({ message: 'Gone' }, { status: 404 });
+		if (url.endsWith('/undo')) return Response.json([{ ...maps['map-a'].events.at(-1), id: JSON.parse(String(init.body)).eventId }]);
+		return Response.json({ ...JSON.parse(String(init.body)), worldMapId: url.split('/')[3] });
+	});
+	const read = mapEventsStore.load('map-a');
+	expect(warns()).toBe(false);
+	loading.resolve();
+	await read;
+	for (const send of [() => mapEventsStore.undo('map-a'), () => mapEventsStore.redo('map-a'),
+		() => mapAnchorsStore.create('map-a', { tPosition: 1 }), () => mapEventsStore.create('map-a', paint)]) {
+		const writing = send();
+		expect.soft(warns()).toBe(true);
+		expect.soft(hasUnconfirmedMaps()).toBe(false);
+		await writing;
+		expect(warns()).toBe(false);
+	}
+	const resize = worldMapStore.updateMap('map-b', { width: 640 });
+	const stroke = mapEventsStore.create('map-a', paint);
+	const queued = mapEventsStore.undo('map-a');
+	const leave = vi.fn();
+	const draining = flushPendingWrites().then(leave);
+	windowStore.close('world-map');
+	await stroke;
+	expect.soft(warns()).toBe(true);
+	await queued;
+	expect.soft(warns()).toBe(true);
+	expect.soft(leave).not.toHaveBeenCalled();
+	geometry.resolve();
+	await Promise.all([resize, draining]);
+	expect(leave).toHaveBeenCalledOnce();
+	expect(warns()).toBe(false);
+	outcome = 'refused';
+	const refused = Promise.allSettled([mapEventsStore.create('map-a', paint), mapEventsStore.undo('map-a')]);
+	expect.soft(warns()).toBe(true);
+	expect((await refused).map(r => r.status)).toEqual(['rejected', 'rejected']);
+	expect(warns()).toBe(false);
+	outcome = 'lost';
+	const lost = mapEventsStore.create('map-a', paint);
+	await vi.waitFor(() => expect(get(mapRetries).has('map-a')).toBe(true));
+	expect(warns()).toBe(true);
+	outcome = 'refused';
+	const rejected = expect(lost).rejects.toThrow('Gone');
+	await worldMapStore.deleteMap('map-a');
+	await rejected;
+	expect(warns()).toBe(false);
 });
 
 it('closing a window cannot stall another map’s paint behind a geometry GET', async () => {
