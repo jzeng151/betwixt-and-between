@@ -129,17 +129,35 @@ it('a rename and small fields need no question; another writer keeps their name'
 	expect(view.getByText(/changed elsewhere/)).toBeVisible();
 });
 
-it('reports newer text immediately when the undo itself meets a conflict', async () => {
-	const view = open();
+it.each(['single', 'group', 'note', 'note group'])('explains what a second Cancel can undo after a 409: %s', async mode => {
+	const attached = mode.startsWith('note'), grouped = mode.endsWith('group');
+	const { view, note } = attached ? await withNote() : { view: open(), note: id };
 	await type(view.getByLabelText('Motivation'), 'First');
-	patch.mockImplementationOnce(async (key, body) => {
-		await PATCH(event({ fields: ['motivation'], data: { motivation: 'Other' } }, key));
+	if (attached) await type(view.getByPlaceholderText('Write the note…'), 'Mine');
+	if (grouped) {
+		if (attached) await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+		await type(view.container.querySelector(attached ? '.note-title input' : '.entity-detail-title input')!, 'Changed');
+	}
+	const field = attached ? 'body' : 'motivation';
+	patch.mockImplementation(async (key, body) => {
+		if (key === note) await PATCH(event({ fields: [field], data: { [field]: 'Other' } }, key));
 		return PATCH(event(body, key));
 	});
 	await fireEvent.click(view.getByText('Cancel'));
+	if (attached) await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
 	await flushPendingWrites().catch(() => {});
-	expect((await saved()).data.motivation).toBe('Other');
-	expect(view.getByRole('alert')).toHaveTextContent(/kept the newer text/i);
+	patch.mockReset();
+	expect((await saved(note)).data[field]).toBe('Other');
+	if (attached) expect((await saved()).data.motivation).toBe('Home');
+	if (grouped) expect((await saved(note)).name).toBe('Changed');
+	const message = 'Some text changed elsewhere, and we kept the newer version.';
+	expect.soft(view.getByRole('alert').textContent?.trim()).toBe(message + (grouped
+		? ' Press Cancel again to undo your other changes, or Done to keep them.' : ''));
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	await flushPendingWrites();
+	expect(patch).toHaveBeenCalledTimes(grouped ? 1 : 0);
+	expect(await saved(note)).toMatchObject({ name: attached ? 'Letter' : 'Cass', data: { [field]: 'Other' } });
 });
 
 async function withNote() {

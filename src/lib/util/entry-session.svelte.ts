@@ -73,7 +73,9 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 				? `We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check ${rows.length === 1 ? 'the entry' : failures.join(', ')} before leaving.`
 				: rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
 				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
-			if (results.some(r => r.status === 'rejected' && r.reason?.current)) notice = 'We kept the newer text. ' + notice;
+			const conflicts = results.filter(r => r.status === 'rejected' && r.reason?.current).length;
+			if (conflicts) notice = 'Some text changed elsewhere, and we kept the newer version.' + (conflicts < failures.length
+				? ' ' + notice : rows.some(r => r.canUndo) ? ' Press Cancel again to undo your other changes, or Done to keep them.' : '');
 			return false;
 		}
 		notice = results.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : [])[0] ?? '';

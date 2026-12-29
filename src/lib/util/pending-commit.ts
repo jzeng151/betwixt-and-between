@@ -454,12 +454,13 @@ export function entityForm(entities: EntityStore, id: string) {
 		}), restoreKey);
 		return result;
 	}
+	const undoable = (key: string, edit: History) => stored(key) !== edit.origin && edit.mine.has(stored(key));
 	function needsQuestion() {
 		if (!row()) return false;
 		const edit = history.get('body');
 		const body = discardable(fields.get('body'));
 		return (body && (body.alt !== undefined || body.state.kind !== 'typing' || body.value !== body.base)) ||
-			(edit && stored('body') !== edit.origin && edit.mine.has(stored('body')));
+			(edit && undoable('body', edit));
 	}
 	function done() {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
@@ -467,6 +468,7 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 	return { name: () => entryName(row()), field, value: (key: string) => field(key).value, save, cancel, done, needsQuestion,
 		edit: (key: string, text: string) => field(key).edit(text),
+		get canUndo() { return [...history].some(([key, edit]) => undoable(key, edit)); },
 		get owned() { return !!row() && [...fields.values()].some(f => f.owned); },
 		get pending() {
 			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
