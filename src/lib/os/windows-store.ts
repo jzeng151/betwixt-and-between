@@ -512,6 +512,7 @@ function createWindowStore() {
 		setDraftSaving: (id: string, draftSaving: boolean) => patchWindow(id, { draftSaving }),
 		openFocusedGraph,
 		openMap,
+		rememberMap: (windowId: string, id: string) => patchWindow(windowId, { mapTarget: { id } }),
 		setFocalSet,
 		setViewMode,
 		setTypeOrder,

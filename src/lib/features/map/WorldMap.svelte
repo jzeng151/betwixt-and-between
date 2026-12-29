@@ -574,6 +574,10 @@
 		const view = { get id() { return activeMapId; }, reload: () => handoff++, refresh: refreshHistory };
 		historyViews.add(view);
 		return () => {
+			// Minimize unmounts the stage. Restore the selection, not the first map in the list.
+			if (activeMapId && windowId && get(windowStore).some(w => w.id === windowId && w.minimized)) {
+				windowStore.rememberMap(windowId, activeMapId);
+			}
 			historyViews.delete(view);
 			const owner = mapEventsStore.loadedMapId;
 			if (!owner || [...historyViews].some(v => v.id === owner)) return;
