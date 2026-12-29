@@ -42,8 +42,8 @@ interface Draft {
 	state:
 		| { kind: 'typing' | 'kept'; held?: string }
 		| { kind: 'saving'; sender: Draft['owner']; sent: string; done: Promise<void> }
-		| { kind: 'failed'; sent: string }
-		| { kind: 'conflict'; saved: string };
+		| { kind: 'failed'; sender: Draft['owner']; sent: string }
+		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
 const unsaved = () => [...drafts.values()].filter(d => d.state.kind !== 'kept');
@@ -170,7 +170,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 		if (!draft || (draft.state.kind === 'kept' && !submit)) return;
 		const { state, value, base, alt, owner: author } = draft;
 		owner.name ||= draft.owner.name;
-		if (state.kind === 'conflict') throw new Error(conflictMessage);
+		if (state.kind === 'conflict' && !choosing) throw new Error(conflictMessage);
 		const sent = storedText(value);
 		const pending = state.kind === 'saving' ? state : undefined;
 		if (field === undefined && !sent) {
@@ -185,10 +185,11 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 		const entry = row(), saved = textOf(entry);
 		async function write() {
 			if (!entry) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
+			// Typing changes the draft owner, not who submitted the text being taken over.
+			const sender = 'sender' in state ? state.sender : author;
+			if (sender !== owner) sender.history?.get(label)?.mine.delete(sent);
 			if (!pending && (alt === undefined || state.kind === 'failed') && saved !== base && saved !== alt && saved !== sent)
 				throw Object.assign(new Error(conflictMessage), { current: entry });
-			// A takeover transfers the submitted text, not the sender’s earlier edits.
-			if (author !== owner) author.history?.get(label)?.mine.delete(sent);
 			if (author !== owner || !history?.has(label)) begin(saved);
 			const edit = history?.get(label);
 			if (history && edit) history.set(label, { ...edit, mine: edit.mine.add(sent) });
@@ -215,10 +216,10 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 				const latest = error?.current ?? row();
 				const text = textOf(latest);
 				if (latest && text !== current.base && text !== current.alt && text !== sent) {
-					setDraft(key, { ...current, state: { kind: 'conflict', saved: choosing ? base : text } });
+					setDraft(key, { ...current, state: { kind: 'conflict', sender: attempt.sender, saved: choosing ? base : text } });
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
 				}
-				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sent: value } });
+				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sender: attempt.sender, sent: value } });
 				throw new Error(error instanceof Error ? `${error.message} ${draftNotice(owner)}` : draftNotice(owner));
 			}
 			if (current.value === value) dropDraft(key);
@@ -235,7 +236,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 			if (!draft || drafts.get(key) !== draft || !latest || textOf(latest) !== saved) return;
 			if (!keep) return cancel();
 			history?.delete(label);
-			setDraft(key, { ...draft, base: saved, alt: undefined, state: { kind: 'typing' } });
+			setDraft(key, { ...draft, base: saved, alt: undefined });
 			void commitNow(undefined, true).catch(() => {});
 		}
 		return { saved, changed: saved !== draft.state.saved, useSaved: () => choose(false), keepDraft: () => choose(true) };

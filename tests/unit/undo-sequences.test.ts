@@ -36,7 +36,7 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 		const outcome = answer;
 		answer = '';
 		if (pause && (outcome === '400' || outcome === '500')) { sent.resolve(); await reply.promise; }
-		if (outcome === '400' || outcome === '500') return new Response(null, { status: Number(outcome) });
+		if (outcome === '400' || outcome === '500' || outcome === '503') return new Response(null, { status: Number(outcome) });
 		if (outcome === '409') stored = C;
 		const next = key ? data[key] ?? '' : name.trim();
 		const other = expected.data?.affiliation;
@@ -64,7 +64,7 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 	try {
 		await entities.load();
 		let form = mount(), second: ReturnType<typeof mount> | undefined;
-		if (mode === 'queue' || mode === 'transfer') {
+		if (mode === 'queue' || mode === 'transfer' || mode === 'edited') {
 			const other = mount(), first = form.value(key);
 			const write = (text: string) => {
 				form.edit(key, text);
@@ -94,6 +94,63 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 					}
 					await form.cancel();
 					check('Cancel', start === '409' ? before : first);
+				} else if (mode === 'edited') {
+					const draft = 'Stranded at home', back = events[4] === 'back';
+					const blur = (editor: typeof form, retry = false) => kind === 'motivation'
+						? editor.save(retry, [key]) : editor.field(key).save(retry);
+					const revise = (editor: typeof form) => {
+						if (editor.value(key) !== draft) throw new Error('missing shared draft');
+						editor.edit(key, draft + '!');
+						if (back) editor.edit(key, draft);
+					};
+					answer = start;
+					write(draft);
+					await drain();
+					await entities.load();
+					if (action === 'release') { form.mounted = false; form = mount(); }
+					revise(other);
+					const revised = other.value(key);
+					if (action === 'lateConflict') {
+						stored = C;
+						await entities.load();
+						await blur(other, true);
+						await drain();
+					}
+					if (start === '409' || action === 'lateConflict') {
+						decided = true;
+						const choice = action === 'list' ? conflictingDrafts(entities, [row()])[0] : other.field(key).conflict!;
+						choice.keepDraft();
+					} else if (action === 'list') await recoverableDrafts(entities, [row()])[0].editor.save(true);
+					else if (action === 'Done') other.done();
+					else if (action === 'blur') await blur(other);
+					else {
+						await blur(other);
+						await drain();
+						if (!other.field(key).failed) throw new Error('missing Retry');
+						if (action === 'twice') answer = '503';
+						await blur(action === 'sender' ? form : other, true);
+						await drain();
+						if (action === 'twice') {
+							const third = mount();
+							revise(third);
+							await blur(third, true);
+						}
+					}
+					await drain();
+					check('after decision', revised);
+					const author = whoCancels === 'author';
+					if (author) { other.done(); await drain(); }
+					const cancel = author ? form : other;
+					const sentHere = author ? action === 'sender' : !['sender', 'list', 'twice'].includes(action);
+					const undoTo = author ? first : decided ? C : draft;
+					const asks = cancel.needsQuestion();
+					await cancel.cancel();
+					check('edited Cancel', sentHere ? undoTo : revised);
+					if (!sentHere && asks) throw new Error('asked about adopted prose');
+					if (action === 'twice') {
+						await (author ? other : form).cancel();
+						check('second takeover', revised);
+					}
 				} else {
 					if (start !== 'recover') { write(A); await drain(); }
 					const conflict = start === 'keep' || start === 'use';
@@ -287,6 +344,13 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		if (error) failures.push(`${kind} ${path.join(' ')}: ${error}`);
 	}
 	for (const kind of ['motivation', 'biography', 'note', 'title', 'noteTitle'] as const) {
+		for (const first of ['503', '504', 'lost', '409']) for (const exit of ['author', 'other']) {
+			for (const edit of ['back', 'change']) {
+				const actions = first === '409' ? ['keep', 'list'] : edit === 'back'
+					? ['retry', 'list', 'sender', 'release', 'twice', 'lateConflict'] : ['blur', 'Done', 'list'];
+				for (const action of actions) await check([first, 'edited', action, exit, edit], kind);
+			}
+		}
 		for (const first of ['400', '409', '500', 'lost', '504', 'broken', 'ok']) {
 			for (const action of ['two', 'three']) for (const exit of ['author', 'other']) {
 				await check([first, 'queue', action, exit], kind);
@@ -349,6 +413,11 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		}
 		await check([...path, pick(2) ? 'Done' : 'Cancel']);
 	}
-	console.info(`${count} schedules, ${failures.length} failures`, exits, failures.slice(0, 12), failures.filter(f => /padded|retry transfer editor both|504 queue single/.test(f)));
+	console.info(`${count} schedules, ${failures.length} failures`, exits, failures.slice(0, 12), failures.reduce<Record<string, number>>((counts, error) => {
+		const [, start, mode, action, who, edit] = error.split(' ');
+		const path = [start, mode, action, who, edit].join(' ');
+		counts[path] = (counts[path] ?? 0) + 1;
+		return counts;
+	}, {}));
 	expect(failures.slice(0, 20)).toEqual([]);
 }, 15000);
