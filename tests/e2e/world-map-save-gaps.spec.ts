@@ -109,3 +109,26 @@ test('a lost grid answer does not strand the next stroke', async ({ page, reques
 	expect((await saved).status()).toBe(201);
 	await expect.poll(rows).toHaveLength(1);
 });
+
+test('placing a character recovers its stored row after a lost reply', async ({ page, request }) => {
+	const { win, canvas, locationId } = await openMap(page, request, 'hero');
+	const placements = async () => (await request.get(`/api/map-placements?locationId=${locationId}`)).json();
+	await win.getByTestId('map-tool-selector').locator('button', { hasText: 'Place' }).click();
+	const chip = win.getByTestId('placeable-palette').locator('.chip', { hasText: 'Scout' });
+	const bodies: string[] = [];
+	await page.route('**/api/map-placements', async route => {
+		bodies.push(route.request().postData()!);
+		if (bodies.length !== 1) return route.continue();
+		const response = await route.fetch();
+		expect(response.status()).toBe(201);
+		await route.abort();
+	});
+	await chip.click();
+	await canvas.click();
+	await expect.poll(placements).toHaveLength(1);
+	await expect.poll(() => bodies.length).toBe(2);
+	await expect.poll(() => warns(page)).toBe(false);
+	expect(bodies[1]).toBe(bodies[0]);
+	await page.reload();
+	expect(await placements()).toMatchObject([{ id: JSON.parse(bodies[0]).id }]);
+});

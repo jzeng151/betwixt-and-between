@@ -598,3 +598,19 @@ describe('placement isolation between accounts', () => {
 		expect(await currentDb.select().from(mapPlacements)).toEqual(before);
 	});
 });
+
+it('returns one placement for one map click, rejecting a changed or foreign receipt', async () => {
+	const mapId = (await seedMap()).id, placeableId = (await seedCharacter()).id;
+	const id = crypto.randomUUID();
+	const input = { id, mapId, placeableId, position: { x: 0.1223, y: 0.4 }, data: { label: 'Home' } };
+	const save = (fields: object = {}) => CREATE_PLACEMENT(mkEvent({ body: { ...input, ...fields } }));
+	const first = await readJson(await save());
+	expect(first).toMatchObject({ id, mapId, placeableId, ...input.position });
+	expect(await readJson(await save())).toEqual(first);
+	for (const change of [{ position: { ...input.position, x: 0.1 } }, { data: {} }, { mapId: (await seedMap()).id }]) {
+		await expect(save(change)).rejects.toMatchObject({ status: 409 });
+	}
+	userId = (await seedTestUser(currentDb)).id;
+	await expect(save({ mapId: (await seedMap()).id, placeableId: (await seedCharacter()).id })).rejects.toMatchObject({ status: 409 });
+	expect(await currentDb.select().from(mapPlacements)).toHaveLength(1);
+});

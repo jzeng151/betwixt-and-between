@@ -13,7 +13,7 @@
  */
 import { json, error } from '@sveltejs/kit';
 import { mapPlacements } from '$lib/server/db/schema.js';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { getStoryId } from '$lib/server/auth-gate.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isPgError } from '$lib/server/pg-errors.js';
@@ -72,8 +72,6 @@ export const POST: RequestHandler = async (event) => {
 		placeableId,
 		locationId,
 		mapId,
-		x,
-		y,
 		startActId,
 		startSceneId,
 		endActId,
@@ -81,6 +79,11 @@ export const POST: RequestHandler = async (event) => {
 		data
 	} = body;
 
+	// New map clicks deliberately omit top-level x/y so an old server
+	// rejects them before insertion instead of duplicating a retry.
+	const id = body.position === undefined ? undefined : body.id;
+	if (body.position !== undefined && (!isUuid(id) || !isUuid(mapId))) error(400, 'Invalid map placement ID.');
+	const { x, y } = body.position ?? body;
 	if (typeof x !== 'number' || typeof y !== 'number') {
 		error(400, 'x and y are required numbers');
 	}
@@ -147,10 +150,11 @@ export const POST: RequestHandler = async (event) => {
 				endPosition = bounds.endPosition;
 			}
 
+			const style = data && typeof data === 'object' ? data : {};
 			const [created] = await tx
 				.insert(mapPlacements)
 				.values({
-					storyId,
+					id, storyId,
 					placeableId,
 					locationId: locationId ?? null,
 					mapId: mapId ?? null,
@@ -162,9 +166,24 @@ export const POST: RequestHandler = async (event) => {
 					endSceneId: normalizedEndSceneId,
 					startPosition,
 					endPosition,
-					data: data && typeof data === 'object' ? data : {}
+					data: style
 				})
+				.onConflictDoNothing({ target: mapPlacements.id })
 				.returning();
+			if (!created) {
+				const p = mapPlacements;
+				const [saved] = await tx.select().from(p).where(and(
+					eq(p.storyId, storyId), eq(p.mapId, mapId), eq(p.id, id), eq(p.placeableId, placeableId),
+					eq(p.x, x), eq(p.y, y), eq(p.data, style),
+					sql`${p.locationId} IS NOT DISTINCT FROM ${locationId ?? null}::uuid`,
+					sql`${p.startActId} IS NOT DISTINCT FROM ${normalizedStartActId}::uuid`,
+					sql`${p.startSceneId} IS NOT DISTINCT FROM ${normalizedStartSceneId}::uuid`,
+					sql`${p.endActId} IS NOT DISTINCT FROM ${normalizedEndActId}::uuid`,
+					sql`${p.endSceneId} IS NOT DISTINCT FROM ${normalizedEndSceneId}::uuid`
+				));
+				if (!saved) error(409, 'This placement conflicts with an existing change. Check the map.');
+				return json(saved, { status: 201 });
+			}
 
 			return json(created, { status: 201 });
 		});

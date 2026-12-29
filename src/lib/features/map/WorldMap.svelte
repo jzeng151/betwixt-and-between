@@ -1726,7 +1726,7 @@
 			if (locationId) invalidateCycleCacheForLocation(locationId);
 			else if (mapId) invalidateCycleCache(mapId);
 		} catch (err) {
-			placementError = err instanceof Error ? err.message : String(err);
+			placementError = `Placement failed. ${err instanceof Error ? err.message : ''} Check the map before trying again.`;
 		}
 	}
 
