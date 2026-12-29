@@ -180,3 +180,40 @@ test('one Redo restores a whole wide stroke after reload', async ({ page, reques
 	await button('Undo').click();
 	await expect.poll(rows).toEqual([]);
 });
+
+for (const failure of ['refused', 'lost reply', 'two lost replies']) {
+	test(`Save Region: ${failure}`, async ({ page, request }) => {
+		const { button, canvas, path, detail } = await openMap(page, request);
+		await button('Draw region').click();
+		const box = (await canvas.boundingBox())!;
+		for (const [x, y] of [[0.3, 0.3], [0.7, 0.35], [0.5, 0.7]]) await page.mouse.click(box.x + x * box.width, box.y + y * box.height);
+		await page.keyboard.press('Enter');
+		const save = button('Save Region');
+		const bodies: string[] = [];
+		await page.route(`**${path}/regions`, async route => {
+			bodies.push(route.request().postData()!);
+			if (bodies.length > (failure === 'two lost replies' ? 2 : 1)) return route.continue();
+			if (failure === 'refused') return route.fulfill({ status: 422, json: { message: 'Check the outline' } });
+			const response = await route.fetch();
+			expect(response.status()).toBe(201);
+			await route.abort();
+		});
+		await save.click();
+		if (failure === 'refused') {
+			await expect(page.getByRole('alert').filter({ hasText: 'Check the outline' })).toBeVisible();
+			await save.click();
+		} else if (failure === 'two lost replies') {
+			const form = page.getByRole('dialog', { name: 'New Region' });
+			await expect(form.getByText(/Couldn't confirm/)).toBeVisible();
+			expect(await warns(page)).toBe(true);
+			await page.keyboard.press('Escape');
+			await form.getByRole('button', { name: 'Try again' }).click();
+		}
+		await expect(save).toBeHidden();
+		await expect.poll(() => warns(page)).toBe(false);
+		expect(bodies).toEqual(Array(failure === 'two lost replies' ? 3 : 2).fill(bodies[0]));
+		await page.reload();
+		const { draftId, outline } = JSON.parse(bodies[0]);
+		expect((await detail()).regions).toMatchObject([{ id: draftId, polygon: outline }]);
+	});
+}

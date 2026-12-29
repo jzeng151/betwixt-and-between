@@ -1267,3 +1267,18 @@ it.each(['Grass', 'unset'])('Redo replays the entire %s brush and survives a mis
 	await mapEventsStore.undo(id);
 	expect((await history(id)).e).toHaveLength(0);
 });
+
+it('a region receipt never fans out twice or resets ownership in a newer snapshot', async () => {
+	const id = await newMap(), draftId = crypto.randomUUID();
+	const input = { draftId, outline: polygon };
+	const region = await (await draw(request(id, input))).json();
+	expect(region).toMatchObject({ id: draftId, mapId: id, polygon });
+	const owner = await (await faction(mkEvent(ctx, { body: { name: `New-${id}`, color: '#0000ff' } }))).json();
+	await paint(request(id, { tPosition: 0, kind: 'transfer_region', payloadJsonb: { region_id: draftId, new_faction_id: owner.id } }));
+	await save(id, 1);
+	const before = await history(id);
+	expect(before.a.at(-1)?.stateJsonb).toMatchObject({ regions: [{ region_id: draftId, faction_id: owner.id }] });
+	expect(await (await draw(request(id, input))).json()).toEqual(region);
+	await expect(draw(request(id, { ...input, outline: [[2, 2], [2, 8], [8, 8]] }))).rejects.toMatchObject({ status: 409 });
+	expect(await history(id)).toEqual(before);
+});

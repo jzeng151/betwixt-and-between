@@ -240,14 +240,11 @@ function createWorldMapStore() {
 	}
 
 	async function createRegion(mapId: string, payload: CreateRegionPayload): Promise<MapRegion> {
-		const res = await storyFetch(`/api/maps/${mapId}/regions`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload)
-		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const created: MapRegion = await res.json();
-		regions.update((all) => [...all, created]);
+		const { locationId, polygon: outline, draftId = crypto.randomUUID() } = payload;
+		const created = await saveMapWrite<MapRegion>(mapId, `region:${mapId}:${draftId}`,
+			`/api/maps/${mapId}/regions`, { draftId, locationId, outline },
+			row => row.mapId === mapId && row.id === draftId);
+		regions.update(all => [...all.filter(r => r.mapId !== mapId || r.id !== created.id), created]);
 		return created;
 	}
 

@@ -84,7 +84,8 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
-	import { historyViews, mapPending, mapRetries, pendingMaps, Refusal } from '$lib/features/map/history-page.js';
+	import { historyViews, mapCommand, mapPending, mapRetries, pendingMaps, Refusal } from '$lib/features/map/history-page.js';
+	import { saveRegion } from './region-save.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
@@ -418,6 +419,9 @@
 	let activeMapId = $state<string | null>(null);
 	const retrySave = $derived(activeMapId ? $mapRetries.get(activeMapId) : undefined);
 	let showRegionForm = $state(false);
+	let regionSaving = $state(false);
+	let regionSaveError = $state('');
+	let regionDraftId: string | undefined;
 	let pendingPolygon: number[][] | null = $state(null);
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
 	// drives the PixiPolygonDraw overlay; `pixiDrawSeed` is the right-click
@@ -1662,6 +1666,7 @@
 	// Leaflet flow.
 
 	function handlePolygonCreated(latLngs: number[][]) {
+		regionDraftId = crypto.randomUUID();
 		pendingPolygon = latLngs;
 		showRegionForm = true;
 	}
@@ -2064,6 +2069,8 @@
 
 	function resetRegionForm() {
 		showRegionForm = false;
+		regionDraftId = undefined;
+		regionSaveError = '';
 		pendingPolygon = null;
 		regionFormLocationId = null;
 		regionFormColor = '#e8a838';
@@ -2295,82 +2302,44 @@
 	}
 
 	async function handleSaveRegion() {
-		if (!activeMapId) return;
-		if (!editingRegionId && !pendingPolygon) return;
-			// Snapshot form state before any async work — the pre-fill $effect
-			// re-fires when deletes update $intervalsStore and can clear sceneIds.
-			// Capture the map id too: an automatic cycle can flip activeMapId while
-			// a write awaits, so reading it again post-await would target/invalidate
-			// the wrong map (Codex PR #72). Authoring also pins (suspending cycling),
-			// but the captured id is the robust guarantee.
-			const saveMapId = activeMapId;
-			const saveLocationId = regionFormLocationId;
-			const saveSceneIds = new Set(regionFormSceneIds);
-			const saveColor = regionFormColor;
-			const saveEditingId = editingRegionId;
-			const saveOrigLocId = editingOriginalLocationId;
-			const savePolygon = pendingPolygon;
-
-
-		if (editingRegionId) {
-			try {
-				await worldMapStore.updateRegion(saveMapId, editingRegionId, {
-					locationId: regionFormLocationId,
-					color: regionFormColor
-				});
-				invalidateCycleCache(saveMapId);
-			} catch (err) {
-				console.error('Failed to update region:', err);
+		if (!activeMapId || regionSaving || creatingRegionLocation || (!editingRegionId && !pendingPolygon)) return;
+		// Capture the entire draft before waiting for earlier commands. Do not
+		// change the linked location's scenes until the outline is confirmed.
+		const mapId = activeMapId, regionId = editingRegionId, polygon = pendingPolygon;
+		const locationId = regionFormLocationId, original = editingOriginalLocationId;
+		const color = regionFormColor, draftId = regionDraftId;
+		const ranges = coalesceToRanges(regionFormSceneIds, scenesByAct);
+		let saved = false;
+		regionSaving = true;
+		regionSaveError = '';
+		try {
+			await mapCommand(mapId, async () => {
+				await saveRegion(mapId, regionId, polygon, locationId, color, draftId, original);
+				saved = true;
+				invalidateCycleCache(mapId);
+				if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
+				if (original && original !== locationId) await clearIntervals(original);
+				await relationships.load(); // Refresh the implied part_of edge.
+				if (locationId && ranges.length) {
+					await clearIntervals(locationId);
+					await Promise.all(ranges.map(range => intervalsStore.createInterval({ entityId: locationId, ...range })));
+				}
+			});
+			resetRegionForm();
+		} catch (err) {
+			if (saved) {
+				resetRegionForm();
+				historyError = 'Region saved. Check the linked location and its scenes before continuing.';
+			} else {
+				regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
 			}
-			// Clean up old location intervals if location changed
-			if (editingOriginalLocationId && editingOriginalLocationId !== regionFormLocationId) {
-				await Promise.all(
-					$intervalsStore
-						.filter((i) => i.entityId === editingOriginalLocationId)
-						.map((iv) => intervalsStore.deleteInterval(iv.id).catch(() => {}))
-				);
-			}
-		} else {
-			try {
-				await worldMapStore.createRegion(saveMapId, {
-					locationId: regionFormLocationId,
-					polygon: pendingPolygon!,
-					color: regionFormColor
-				});
-				invalidateCycleCache(saveMapId);
-			} catch (err) {
-				console.error('Failed to create region:', err);
-			}
+		} finally {
+			regionSaving = false;
 		}
+	}
 
-		// The server may have just upserted (or dropped) the implied part_of
-		// edge between region.locationId and this map's anchor. Refresh so the
-		// breadcrumb/drill-down hierarchy sees the new sublocation.
-		await relationships.load();
-
-		// Write intervals for the selected location
-		if (saveLocationId && saveSceneIds.size > 0) {
-			// Clear existing intervals for this location first (both create and edit)
-			await Promise.all(
-				$intervalsStore
-					.filter((i) => i.entityId === saveLocationId)
-					.map((iv) => intervalsStore.deleteInterval(iv.id))
-			);
-				const ranges = coalesceToRanges(saveSceneIds, scenesByAct);
-			await Promise.all(
-				ranges.map((range) =>
-					intervalsStore.createInterval({
-						entityId: saveLocationId,
-						startActId: range.startActId,
-						startSceneId: range.startSceneId,
-						endActId: range.endActId,
-						endSceneId: range.endSceneId
-					}).catch((err) => { console.error('Failed to create interval:', err); })
-				)
-			);
-		}
-
-		resetRegionForm();
+	function clearIntervals(locationId: string) {
+		return Promise.all($intervalsStore.filter(i => i.entityId === locationId).map(iv => intervalsStore.deleteInterval(iv.id)));
 	}
 
 	function handleCancelRegion() {
@@ -2833,7 +2802,7 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if retrySave}
+		{#if retrySave && !showRegionForm}
 			<div class="placement-error" role="alert" style:z-index={201}>
 				{#if refreshFailed}The map could not be refreshed. {/if}
 				Couldn't confirm that this was saved.
@@ -2977,6 +2946,9 @@
 		bind:newLocationName={regionNewLocationName}
 		newLocationError={regionNewLocationError}
 		newLocationBusy={regionNewLocationBusy}
+		saving={regionSaving}
+		error={retrySave?.repeated ? 'Reload to leave without confirming this save.' : regionSaveError}
+		onCheck={retrySave?.retry}
 		onSave={handleSaveRegion}
 		onCancel={handleCancelRegion}
 		onStartCreateLocation={startCreateRegionLocation}
