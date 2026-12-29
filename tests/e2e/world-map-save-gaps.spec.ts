@@ -132,3 +132,51 @@ test('placing a character recovers its stored row after a lost reply', async ({ 
 	await page.reload();
 	expect(await placements()).toMatchObject([{ id: JSON.parse(bodies[0]).id }]);
 });
+
+test('one Redo restores a whole wide stroke after reload', async ({ page, request }) => {
+	const png = await page.evaluate(() => {
+		const c = document.createElement('canvas'), ctx = c.getContext('2d')!;
+		ctx.fillStyle = 'lime';
+		ctx.fillRect(0, 0, c.width, c.height);
+		return c.toDataURL().split(',')[1];
+	});
+	await page.route('**/grass_01_tile_256_01.png', route => route.fulfill({ contentType: 'image/png', body: Buffer.from(png, 'base64') }));
+	const { button, canvas, win, rows } = await openMap(page, request, 'wide');
+	await button('Brush').click();
+	await win.getByTestId('brush-palette').locator('.size-button', { hasText: '5' }).click();
+	const box = (await canvas.boundingBox())!;
+	const x = (column: number) => box.x + box.width * (column + 0.5) / 128;
+	const y = box.y + box.height * 60.5 / 96;
+	await page.mouse.move(x(7), y);
+	await page.mouse.down();
+	await page.mouse.move(x(120), y, { steps: 113 });
+	await page.mouse.up();
+	await page.mouse.move(0, 0);
+	await expect.poll(rows).toHaveLength(3);
+	const cells = async () => (await rows()).flatMap((r: { payloadJsonb: { cells: unknown[] } }) => r.payloadJsonb.cells);
+	const painted = await cells();
+	await button('Undo').click();
+	await expect.poll(rows).toEqual([]);
+	await button('Redo').click();
+	await expect.poll(rows).not.toEqual([]);
+	await expect.poll(() => warns(page)).toBe(false);
+	await expect(button('Redo')).toBeDisabled();
+	await page.reload();
+	expect((await cells()).length).toBe(painted.length);
+	expect(await cells()).toEqual(painted);
+	await expect(canvas).toHaveCount(1);
+	await expect.poll(() => canvas.evaluate(async (source: HTMLCanvasElement) => {
+		await new Promise<number>(resolve => requestAnimationFrame(resolve));
+		const copy = document.createElement('canvas');
+		copy.width = 640;
+		copy.height = 480;
+		const ctx = copy.getContext('2d')!;
+		ctx.drawImage(source, 0, 0, 640, 480);
+		return [52, 312, 582].map(x => {
+			const [r, g, b] = ctx.getImageData(x, 302, 1, 1).data;
+			return r < 80 && g > 180 && b < 80;
+		});
+	})).toEqual([true, true, true]);
+	await button('Undo').click();
+	await expect.poll(rows).toEqual([]);
+});

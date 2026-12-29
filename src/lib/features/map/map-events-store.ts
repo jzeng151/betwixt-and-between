@@ -63,7 +63,7 @@ function createMapEventsStore() {
 
 	// Each map has its own Redo entries even when another holds the display.
 	const redoStore = writable<(MapEvent & { actOrder?: string })[]>([]);
-	const redoIds = new WeakMap<MapEvent, string>();
+	const redoIds = new WeakMap<MapEvent, { id: string; commandId?: string }>();
 	const gridVersion = new Map<string, number>();
 
 	let actOrder: string | undefined;
@@ -190,7 +190,7 @@ function createMapEventsStore() {
 			store.update(rows => rows.filter(r => !undoneIds.has(r.id)));
 			mapAnchorsStore.resyncAfterWrite(mapId);
 		}
-		// Redo still replays individual rows, oldest chunk first.
+		// Stack in reverse commit order so Redo starts at the oldest chunk.
 		undone.sort((a, b) => compareCommit(b, a));
 		const redoable = undone.filter(row => row.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId));
 		redoStore.update(stack => [...stack, ...redoable.map(row => ({ ...row, actOrder: order }))]);
@@ -198,27 +198,43 @@ function createMapEventsStore() {
 	}
 
 	function redo(mapId: string): Promise<MapEvent | null> {
-		return mapCommand(mapId, async () => {
-			const row = get(redoStore).findLast(r => r.worldMapId === mapId);
-			if (!row) return null;
-			const order = row.actOrder, gridGeneration = gridVersion.get(mapId);
-			const id = redoIds.get(row) ?? crypto.randomUUID();
-			const input = { tPosition: row.tPosition, kind: row.kind as EventKind,
-				payloadJsonb: row.payloadJsonb, sourceEventId: row.sourceEventId };
-			redoStore.update(stack => stack.filter(r => r !== row));
-			try {
-				return await createImpl(mapId, input, order, id, row.id);
-			} catch (err) {
-				if (!(err instanceof Refusal)) throw err;
-				if (![400, 404, 409, 422].includes(err.status) && actOrder === order &&
-					(row.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId))) {
-					redoIds.set(row, id);
-					redoStore.update(stack => [...stack, row]);
-				}
-				if (err.status === 401) throw new Error('Sign in again, then try Redo.');
-				throw err;
+		return mapCommand(mapId, () => redoImpl(mapId), 'redo');
+	}
+	async function redoImpl(mapId: string): Promise<MapEvent | null> {
+		const stack = get(redoStore);
+		const first = stack.findLast(row => row.worldMapId === mapId);
+		if (!first) return null;
+		const order = first.actOrder, gridGeneration = gridVersion.get(mapId);
+		const pending = stack.filter(row => row.worldMapId === mapId &&
+			(first.commandId ? row.commandId === first.commandId : row === first));
+		redoStore.set(stack.filter(row => !pending.includes(row)));
+		// An undone command cannot receive new chunks. Give its replay a fresh
+		// group, retained with the row ID across temporary refusals.
+		const commandId = first.commandId ? redoIds.get(first)?.commandId ?? crypto.randomUUID() : undefined;
+		let created: MapEvent | null = null;
+		try {
+			while (pending.length) {
+				const row = pending[pending.length - 1];
+				const id = redoIds.get(row)?.id ?? crypto.randomUUID();
+				redoIds.set(row, { id, commandId });
+				created = await createImpl(mapId, {
+					tPosition: row.tPosition, kind: row.kind as EventKind, commandId,
+					payloadJsonb: row.payloadJsonb, sourceEventId: row.sourceEventId
+				}, order, id, row.id);
+				if (created.undoneAt) break;
+				pending.pop();
 			}
-		}, 'redo');
+			return created;
+		} catch (err) {
+			if (!(err instanceof Refusal)) throw err;
+			const retry = ![400, 404, 409, 422].includes(err.status) && actOrder === order &&
+				(first.kind !== 'paint_cells' || gridGeneration === gridVersion.get(mapId));
+			if (retry) redoStore.update(rows => [...rows, ...pending]);
+			const message = err.status === 401 ? 'Sign in again, then try Redo.' : err.message;
+			if (created) throw new Error(`Only part of the stroke was restored. ${retry ? 'Retry Redo to finish.' : 'Undo removes that part.'} ${message}`);
+			if (err.status === 401) throw new Error(message);
+			throw err;
+		}
 	}
 
 	function applyPrefetched(mapId: string, rows: HistoryRows<MapEvent>): void {

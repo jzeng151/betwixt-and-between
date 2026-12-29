@@ -418,7 +418,13 @@ it('replays every chunk of a grid stroke that was saved in a snapshot', async ()
 	});
 	await mapEventsStore.undo(id);
 	expect(get(mapEventsStore)).toEqual([]);
-	for (const chunk of chunks) expect((await mapEventsStore.redo(id))?.payloadJsonb).toMatchObject(chunk.payloadJsonb);
+	await mapEventsStore.redo(id);
+	const restored = (await history(id)).e;
+	expect(restored.map(row => row.payloadJsonb)).toMatchObject(chunks.map(chunk => chunk.payloadJsonb));
+	expect(restored[0].commandId).toBeTruthy();
+	expect(restored[0].commandId).not.toBe(commandId);
+	expect(new Set(restored.map(row => row.commandId)).size).toBe(1);
+	expect(get(mapEventsStore.redoStack)).toHaveLength(0);
 	expect(shown(null).cells).toEqual(chunks.flatMap((c) => c.payloadJsonb.cells));
 	await checkReload(id);
 });
@@ -1236,4 +1242,28 @@ it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo
 	await mapEventsStore.undo(id);
 	expect(shown(1.25).cells).toEqual([]);
 	await checkReload(id);
+});
+
+it.each(['Grass', 'unset'])('Redo replays the entire %s brush and survives a missing middle receipt', async biome => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, biome, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST' || !url.endsWith('/events')) return dispatch(url, init);
+		sent.push(String(init.body));
+		const response = await dispatch(url, init);
+		if (sent.length === 2) throw new TypeError('reply lost');
+		return response;
+	});
+	await mapEventsStore.redo(id);
+	expect(sent).toHaveLength(4);
+	expect(sent[1]).toBe(sent[2]);
+	expect((await history(id)).e.map(row => row.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	await checkReload(id);
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
 });
