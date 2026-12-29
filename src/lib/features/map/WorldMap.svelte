@@ -519,20 +519,10 @@
 	let scenesByAct = $derived(getScenesByActId($entities));
 
 	// Pre-fill scene checkboxes from existing intervals when location changes
-		$effect(() => {
-			const locId = regionFormLocationId;
-			if (!locId) {
-				regionFormSceneIds = new Set();
-				return;
-			}
-			const sceneIds = new Set<string>();
-			for (const iv of $intervalsStore.filter((i) => i.entityId === locId)) {
-				for (const sid of scenesInInterval(iv)) {
-					sceneIds.add(sid);
-				}
-			}
-			regionFormSceneIds = sceneIds;
-		});
+	function linkedScenes(locationId: string | null) {
+		return new Set($intervalsStore.filter(i => i.entityId === locationId).flatMap(scenesInInterval));
+	}
+	$effect(() => { regionFormSceneIds = linkedScenes(regionFormLocationId); });
 	// ── Store loads ───────────────────────────────────────────────────────
 
 	// Codex P2 on PR #55 (commit 4ccb183): factionsStore is loaded once on
@@ -2026,15 +2016,7 @@
 		editingOriginalLocationId = region.locationId;
 		regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
-		const sceneIds = new Set<string>();
-		if (region.locationId) {
-			for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
-				for (const sid of scenesInInterval(iv)) {
-					sceneIds.add(sid);
-				}
-			}
-		}
-		regionFormSceneIds = sceneIds;
+		regionFormSceneIds = linkedScenes(region.locationId);
 		showRegionForm = true;
 	}
 
@@ -2313,38 +2295,49 @@
 		const mapId = activeMapId, regionId = editingRegionId, polygon = pendingPolygon;
 		const locationId = regionFormLocationId, original = editingOriginalLocationId;
 		const color = regionFormColor, draftId = regionDraftId;
-		const ranges = coalesceToRanges(regionFormSceneIds, scenesByAct);
-		let saved = false;
+		const existing = linkedScenes(locationId);
+		const unchanged = existing.size === regionFormSceneIds.size && [...existing].every(id => regionFormSceneIds.has(id));
+		const ranges = unchanged ? [] : coalesceToRanges(regionFormSceneIds, scenesByAct);
 		regionSaving = true;
 		regionSaveError = '';
 		try {
-			await mapCommand(mapId, async () => {
-				await saveRegion(mapId, regionId, polygon, locationId, color, draftId, original);
-				saved = true;
-				invalidateCycleCache(mapId);
-				if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
-				if (original && original !== locationId) await clearIntervals(original);
-				await relationships.load(); // Refresh the implied part_of edge.
-				if (locationId && ranges.length) {
-					await clearIntervals(locationId);
-					await Promise.all(ranges.map(range => intervalsStore.createInterval({ entityId: locationId, ...range })));
-				}
-			});
-			resetRegionForm();
+			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, locationId, color, draftId));
 		} catch (err) {
-			if (saved) {
-				resetRegionForm();
-				historyError = 'Region saved. Check the linked location and its scenes before continuing.';
-			} else {
-				regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
-			}
+			regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
+			return;
 		} finally {
 			regionSaving = false;
 		}
+		resetRegionForm();
+		invalidateCycleCache(mapId);
+		if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
+		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
+
+		// Keep scene writes ordered and guarded, but independent of painting.
+		if ((!original || original === locationId) && !ranges.length) return;
+		let writing = original;
+		try {
+			await mapCommand(`scenes:${mapId}`, async () => {
+				if (original && original !== locationId) await clearIntervals(original);
+				if (locationId && ranges.length) {
+					writing = locationId;
+					await clearIntervals(locationId);
+					await settleScenes(ranges.map(range => intervalsStore.createInterval({ entityId: locationId, ...range })));
+				}
+			});
+		} catch {
+			const name = locations.find(loc => loc.id === writing)?.name ?? writing;
+			historyError = `Region saved. Check the scenes for “${name}” and reselect any missing scenes.`;
+		}
+	}
+
+	async function settleScenes(writes: Promise<unknown>[]) {
+		const failure = (await Promise.allSettled(writes)).find(result => result.status === 'rejected');
+		if (failure) throw failure.reason;
 	}
 
 	function clearIntervals(locationId: string) {
-		return Promise.all($intervalsStore.filter(i => i.entityId === locationId).map(iv => intervalsStore.deleteInterval(iv.id)));
+		return settleScenes($intervalsStore.filter(i => i.entityId === locationId).map(iv => intervalsStore.deleteInterval(iv.id)));
 	}
 
 	function handleCancelRegion() {

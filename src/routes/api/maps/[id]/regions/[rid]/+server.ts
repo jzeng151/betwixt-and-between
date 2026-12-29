@@ -107,6 +107,9 @@ export const PATCH: RequestHandler = async (event) => {
 				? await assertOwnedRegion(tx, event.params.id, event.params.rid, storyId)
 				: initial;
 			if (!region) error(404, 'Region not found');
+			const locationChanged =
+				locationIdInPatch && (patch.locationId ?? null) !== region.locationId;
+			if (!locationChanged && !patch.polygon) return region;
 			// Slice 2 D2 PR-C (T6): write to anchor first so removeImpliedPartOf
 			// sees the post-update state.
 			await fanOutRegionGeometryUpdate(
@@ -120,8 +123,6 @@ export const PATCH: RequestHandler = async (event) => {
 				}
 			);
 
-			const locationChanged =
-				locationIdInPatch && (patch.locationId ?? null) !== region.locationId;
 			if (locationChanged) {
 				const [parentMap] = await tx
 					.select({ locationId: worldMaps.locationId })

@@ -4,14 +4,14 @@ import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
 
-async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'hero' | 'port' | 'one' = 'one') {
+async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'hero' | 'port' | 'region' | 'linked' | 'one' = 'one') {
 	await clearAll(request);
 	async function post(url: string, data: object) {
 		const response = await request.post(url, { data });
 		expect(response.ok(), await response.text()).toBe(true);
 		return response.json();
 	}
-	const locationId = setup === 'hero' || setup === 'port' ? (await post('/api/entities', { type: 'Location', name: 'Port' })).id : undefined;
+	const locationId = setup === 'hero' || setup === 'port' || setup === 'linked' ? (await post('/api/entities', { type: 'Location', name: 'Port' })).id : undefined;
 	if (setup === 'hero') await post('/api/entities', { type: 'Character', name: 'Scout' });
 	async function seed(name: string) {
 		const { id } = await post('/api/maps', { name });
@@ -29,6 +29,20 @@ async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | '
 				x: 80, y: 10, width: 600, height: 730, minimized: false, maximized: false, zIndex: 101 }
 		] }));
 	}, { userId: E2E_USER_ID, locationId });
+	if (setup === 'linked') {
+		const village = await post('/api/entities', { type: 'Location', name: 'Village' });
+		const act = await post('/api/entities', { type: 'Act', name: 'Act', position: 0 });
+		const scene = await post('/api/entities', { type: 'Scene', name: 'Arrival', parentId: act.id, position: 0 });
+		await post('/api/entities', { type: 'Scene', name: 'Middle', parentId: act.id, position: 1 });
+		await post('/api/entities', { type: 'Scene', name: 'Departure', parentId: act.id, position: 2 });
+		await post('/api/intervals', { entityId: village.id, startActId: act.id, endActId: act.id, startSceneId: scene.id, endSceneId: scene.id });
+		await post(`/api/maps/${id}/regions`, { locationId: village.id, polygon: [[80,160],[80,480],[400,480],[400,160]] });
+		await post(`/api/maps/${id}/anchors`, { tPosition: 1 });
+	}
+	if (setup === 'region') {
+		await post('/api/entities', { type: 'Location', name: 'Village' });
+		await post(`/api/maps/${id}/regions`, { color: '#004488', polygon: [[80,160],[80,480],[400,480],[400,160]] });
+	}
 	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
 	await page.goto('/app');
 	const dock = page.getByTitle('World Map', { exact: true });
@@ -249,7 +263,7 @@ test('Port’s Open map overrides a minimised choice before the next stroke', as
 	await selected.selectOption({ label: 'Bay' });
 	await expect(button('Draw region')).toBeEnabled();
 	// Bring the editor forward without minimising the map this time.
-	await open.evaluate(el => el.click());
+	await open.dispatchEvent('click');
 	await expect(selected).toHaveValue(path.split('/').pop()!);
 });
 
@@ -295,6 +309,52 @@ test('only minimised windows restore a selection, and a deleted selection falls 
 	await expect(button('Draw region')).toBeEnabled();
 });
 
+test('Save sends None after losing the reply to a stored link', async ({ page, request }) => {
+	const { button, canvas, path, detail } = await openMap(page, request, 'region');
+	const edit = async () => {
+		await canvas.click({ button: 'right' });
+		await page.getByRole('menuitem', { name: 'Edit region', exact: true }).click();
+	};
+	await edit();
+	const form = page.getByRole('dialog', { name: 'Edit Region' });
+	const link = form.getByRole('combobox');
+	await link.selectOption({ label: 'Village' });
+	await page.route(`**${path}/regions/*`, async route => {
+		expect((await route.fetch()).ok()).toBe(true);
+		await route.abort();
+	}, { times: 1 });
+	await button('Save Region').click();
+	await expect.poll(async () => (await detail()).regions[0].locationId).toBeTruthy();
+	await expect(form.getByRole('alert')).toBeVisible();
+	await link.selectOption({ label: 'None (unlinked)' });
+	await button('Save Region').click();
+	await expect(form).toBeHidden();
+	expect((await detail()).regions[0].locationId).toBeNull();
+});
+
+test('a relationships read after Save Region does not block leaving or drawing', async ({ page, request }) => {
+	const { button, canvas, path, detail } = await openMap(page, request);
+	await button('Draw region').click();
+	const box = (await canvas.boundingBox())!;
+	for (const [x, y] of [[0.3, 0.3], [0.7, 0.35], [0.5, 0.7]]) await page.mouse.click(box.x + x * box.width, box.y + y * box.height);
+	await page.keyboard.press('Enter');
+	let release!: () => void;
+	const held = new Promise<void>(resolve => release = resolve);
+	await page.route('**/api/relationships*', async route => { await held; await route.continue(); });
+	const refresh = page.waitForRequest('**/api/relationships*');
+	try {
+		await button('Save Region').click();
+		await refresh;
+		expect((await detail()).regions).toHaveLength(1);
+		expect(await warns(page)).toBe(false);
+		await expect(button('Save Region')).toHaveCount(0);
+		await button('Brush').click();
+		const paint = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+		await canvas.click();
+		expect((await paint).status()).toBe(201);
+	} finally { release(); }
+});
+
 for (const input of ['button', 'keyboard']) {
 	test(`a queued ${input} Redo leaves the partial stroke and its instructions first`, async ({ page, request }) => {
 		const { draw, button, rows, cells, win } = await wideStroke(page, request);
@@ -327,3 +387,45 @@ for (const input of ['button', 'keyboard']) {
 		await expect.poll(cells).toEqual(both);
 	});
 }
+
+test('unchanged scenes stay intact; scene writes warn without stalling paint and name their location on failure', async ({ page, request }) => {
+	const { button, canvas, path, win } = await openMap(page, request, 'linked');
+	const edit = async () => {
+		await canvas.click({ button: 'right' });
+		await page.getByRole('menuitem', { name: 'Edit region', exact: true }).click();
+		await expect(win.getByRole('checkbox', { name: /Arrival/ })).toBeChecked();
+	};
+	const related = () => Promise.all(['/api/intervals', '/api/relationships', `${path}/anchors`]
+		.map(async url => (await request.get(url)).json()));
+	const before = await related();
+	expect(before[0]).toHaveLength(1);
+	expect(before[1]).toHaveLength(1);
+	expect(before[2].rows.length).toBeGreaterThan(0);
+	await edit();
+	await button('Save Region').click();
+	await expect(button('Save Region')).toHaveCount(0);
+	await expect.poll(() => warns(page)).toBe(false);
+	expect(await related()).toEqual(before);
+	await edit();
+	await win.getByRole('checkbox', { name: 'Departure', exact: true }).check();
+	let release!: () => void, creates = 0;
+	const held = new Promise<void>(resolve => release = resolve);
+	await page.route('**/api/intervals', async route => {
+		if (route.request().method() !== 'POST') return route.continue();
+		if (++creates === 1) return route.fulfill({ status: 400, json: { message: 'Check scenes' } });
+		await held;
+		await route.continue();
+	});
+	try {
+		await button('Save Region').click();
+		await expect.poll(() => creates).toBe(2);
+		await expect(button('Save Region')).toHaveCount(0);
+		await button('Brush').click();
+		const paint = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+		await canvas.click();
+		expect((await paint).status()).toBe(201);
+		expect(await warns(page)).toBe(true);
+	} finally { release(); }
+	await expect(win.getByRole('alert')).toContainText(/Village.*scenes/);
+	await expect.poll(() => warns(page)).toBe(false);
+});

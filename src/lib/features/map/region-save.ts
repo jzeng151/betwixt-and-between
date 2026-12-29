@@ -6,13 +6,10 @@ export function saveRegion(
 	polygon: number[][] | null,
 	locationId: string | null,
 	color: string,
-	draftId: string | undefined,
-	originalLocationId: string | null
+	draftId: string | undefined
 ) {
-	// The edit form cannot reshape a region. Colors come from factions, so
-	// a link is the only field this form can PATCH, and only if changed.
-	if (regionId) return locationId === originalLocationId ? { id: regionId }
-		: worldMapStore.updateRegion(mapId, regionId, { locationId });
+	// A lost PATCH may have changed the link even when the form is back at its original value.
+	if (regionId) return worldMapStore.updateRegion(mapId, regionId, { locationId });
 	if (!polygon) throw new Error('Missing region outline');
 	return worldMapStore.createRegion(mapId, { locationId, color, polygon, draftId });
 }
