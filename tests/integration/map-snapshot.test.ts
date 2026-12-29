@@ -1282,3 +1282,88 @@ it('a region receipt never fans out twice or resets ownership in a newer snapsho
 	await expect(draw(request(id, { ...input, outline: [[2, 2], [2, 8], [8, 8]] }))).rejects.toMatchObject({ status: 409 });
 	expect(await history(id)).toEqual(before);
 });
+
+it('Undo of a rate-limited partial Redo does not strand the remaining chunks', async () => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST' && url.endsWith('/events') && ++posts === 2) return new Response(null, { status: 429 });
+		return dispatch(url, init);
+	});
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/Only part.*Retry Redo/i);
+	expect((await history(id)).e).toHaveLength(1);
+	await mapEventsStore.undo(id);
+	await mapEventsStore.redo(id);
+	const restored = (await history(id)).e;
+	expect(restored.map(r => r.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	expect(new Set(restored.map(r => r.commandId)).size).toBe(1);
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
+});
+
+it('keeps a temporarily refused chunk ahead of a second stroke and cancels the queued press', async () => {
+	const id = await newMap();
+	await open(id);
+	for (const y of [1, 2]) {
+		const commandId = crypto.randomUUID();
+		await mapEventsStore.createCommand(id, [1, 2, 3].map(x => ({ ...grid, commandId,
+			payloadJsonb: { cells: [{ ...grass, x, y }], command_complete: x === 3 } })));
+	}
+	await mapEventsStore.undo(id);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST' && url.endsWith('/events') && ++posts === 2) {
+			return Response.json({ message: 'Not yet' }, { status: 422 });
+		}
+		return dispatch(url, init);
+	});
+	const [first, queued] = await Promise.allSettled([mapEventsStore.redo(id), mapEventsStore.redo(id)]);
+	expect(first.status).toBe('rejected');
+	expect(queued.status).toBe('rejected');
+	expect(posts).toBe(2);
+	expect(get(mapEventsStore.redoStack)).toHaveLength(5);
+	await mapEventsStore.redo(id);
+	expect(shown(null).cells.map(c => c.y)).toEqual([1, 1, 1]);
+	await mapEventsStore.redo(id);
+	expect((await history(id)).e).toHaveLength(6);
+});
+
+it.each(['lost then refused', 'two stops', 'undone elsewhere'])('reconciles a partial replay: %s', async reason => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST' || !url.endsWith('/events')) return dispatch(url, init);
+		posts++;
+		if (reason === 'two stops' && (posts === 2 || posts === 4)) return new Response(null, { status: 429 });
+		if (reason === 'lost then refused' && posts === 3) return new Response(null, { status: 429 });
+		const response = await dispatch(url, init);
+		if (reason !== 'two stops' && posts === 2) {
+			if (reason === 'undone elsewhere') await undo(request(id));
+			throw new TypeError('reply lost');
+		}
+		return response;
+	});
+	if (reason === 'undone elsewhere') {
+		await expect(mapEventsStore.redo(id)).rejects.toThrow(/undone/i);
+		expect(posts).toBe(3);
+		expect((await history(id)).e).toEqual([]);
+		return;
+	}
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/Retry Redo/);
+	if (reason === 'two stops') await expect(mapEventsStore.redo(id)).rejects.toThrow(/Retry Redo/);
+	await Promise.all([mapEventsStore.undo(id), mapEventsStore.redo(id)]);
+	expect((await history(id)).e.map(r => r.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
+});

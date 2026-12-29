@@ -44,7 +44,7 @@ export function mapCommand<T>(id: string, task: () => Promise<T>, kind: Command 
 	const previous = queue.refused;
 	const result = queue.tail.then(() => {
 		// A queued Undo for a refused stroke must not fall through to its predecessor.
-		if ((kind === 'undo' || kind === 'redo') && previous !== queue.refused) throw new Error('The map changed. Check it before trying again.');
+		if ((kind === 'undo' || kind === 'redo') && previous !== queue.refused) throw new SkippedHistory('The map changed. Check it before trying again.');
 		return task();
 	});
 	function finish() {
@@ -69,6 +69,7 @@ export function mapCommand<T>(id: string, task: () => Promise<T>, kind: Command 
 	return result;
 }
 
+export class SkippedHistory extends Error {}
 export class Refusal extends Error {
 	constructor(readonly status: number, message: string) { super(message); }
 }

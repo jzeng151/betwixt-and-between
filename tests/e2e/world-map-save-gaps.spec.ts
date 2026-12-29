@@ -140,7 +140,7 @@ test('placing a character recovers its stored row after a lost reply', async ({ 
 	expect(await placements()).toMatchObject([{ id: JSON.parse(bodies[0]).id }]);
 });
 
-test('one Redo restores a whole wide stroke after reload', async ({ page, request }) => {
+async function wideStroke(page: Page, request: APIRequestContext) {
 	const png = await page.evaluate(() => {
 		const c = document.createElement('canvas'), ctx = c.getContext('2d')!;
 		ctx.fillStyle = 'lime';
@@ -153,14 +153,22 @@ test('one Redo restores a whole wide stroke after reload', async ({ page, reques
 	await win.getByTestId('brush-palette').locator('.size-button', { hasText: '5' }).click();
 	const box = (await canvas.boundingBox())!;
 	const x = (column: number) => box.x + box.width * (column + 0.5) / 128;
-	const y = box.y + box.height * 60.5 / 96;
-	await page.mouse.move(x(7), y);
-	await page.mouse.down();
-	await page.mouse.move(x(120), y, { steps: 113 });
-	await page.mouse.up();
-	await page.mouse.move(0, 0);
+	const draw = async (row: number) => {
+		const y = box.y + box.height * (row + 0.5) / 96;
+		await page.mouse.move(x(7), y);
+		await page.mouse.down();
+		await page.mouse.move(x(120), y, { steps: 113 });
+		await page.mouse.up();
+		await page.mouse.move(0, 0);
+	};
+	await draw(60);
 	await expect.poll(rows).toHaveLength(3);
 	const cells = async () => (await rows()).flatMap((r: { payloadJsonb: { cells: unknown[] } }) => r.payloadJsonb.cells);
+	return { draw, button, canvas, rows, cells, win };
+}
+
+test('one Redo restores a whole wide stroke after reload', async ({ page, request }) => {
+	const { button, canvas, rows, cells } = await wideStroke(page, request);
 	const painted = await cells();
 	await button('Undo').click();
 	await expect.poll(rows).toEqual([]);
@@ -286,3 +294,36 @@ test('only minimised windows restore a selection, and a deleted selection falls 
 	await expect(selected).toHaveValue(initial);
 	await expect(button('Draw region')).toBeEnabled();
 });
+
+for (const input of ['button', 'keyboard']) {
+	test(`a queued ${input} Redo leaves the partial stroke and its instructions first`, async ({ page, request }) => {
+		const { draw, button, rows, cells, win } = await wideStroke(page, request);
+		const first = await cells();
+		await draw(28);
+		await expect.poll(rows).toHaveLength(6);
+		const both = await cells();
+		const redo = () => input === 'button' ? button('Redo').click() : page.keyboard.press('Control+y');
+		await button('Undo').click();
+		await button('Undo').click();
+		await expect.poll(rows).toEqual([]);
+		let release!: () => void, posts = 0;
+		const held = new Promise<void>(resolve => release = resolve);
+		await page.route('**/events', async route => {
+			if (route.request().method() !== 'POST' || ++posts !== 2) return route.continue();
+			await held;
+			await route.fulfill({ status: 422, json: { message: 'Not yet' } });
+		});
+		try {
+			await redo();
+			await expect.poll(() => posts).toBe(2);
+			await redo();
+		} finally { release(); }
+		await expect.poll(() => warns(page)).toBe(false);
+		await expect(win.getByRole('alert')).toContainText('Only part of the stroke was restored. Retry Redo to finish.');
+		expect(posts).toBe(2);
+		await redo();
+		await expect.poll(cells).toEqual(first);
+		await redo();
+		await expect.poll(cells).toEqual(both);
+	});
+}

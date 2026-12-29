@@ -84,7 +84,7 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
-	import { historyViews, mapCommand, mapPending, mapRetries, pendingMaps, Refusal } from '$lib/features/map/history-page.js';
+	import { historyViews, mapCommand, mapPending, mapRetries, pendingMaps, Refusal, SkippedHistory } from '$lib/features/map/history-page.js';
 	import { saveRegion } from './region-save.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
@@ -219,7 +219,7 @@
 			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
 		} catch (err) {
-			if (activeMapId !== mapId) return;
+			if (activeMapId !== mapId || (err instanceof SkippedHistory && historyError)) return;
 			historyError = err instanceof Refusal && err.status === 404
 				? 'That edit was not found. Check the refreshed map before using Undo again.'
 				: err instanceof Refusal && err.status === 409 ? err.message : 'Undo failed. Check the map before trying again.';
@@ -234,6 +234,7 @@
 			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
 		} catch (err) {
+			if (err instanceof SkippedHistory && historyError) return;
 			if (activeMapId === mapId) historyError = `Redo failed: ${err instanceof Error ? err.message : 'Try again.'}`;
 		}
 	}
