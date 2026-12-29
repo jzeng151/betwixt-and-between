@@ -607,8 +607,7 @@
 
 	/** Hosts read and write canonical slots. Capture uses the displayed positions. */
 	export function getPosition(id: string, committed = false): NodePosition | undefined {
-		const p = committed && draggingNode?.slot === id ? draggingNode.restore : slots[id];
-		return committed && temporary.has(p) ? undefined : p;
+		return committed && draggingNode?.slot === id ? draggingNode.restore : slots[id];
 	}
 
 	export function capture(): GraphCapture {
@@ -653,7 +652,6 @@
 	}
 
 	export const openMoves = new Map<string, NodePosition>();
-	const temporary = new WeakSet<NodePosition>();
 
 	// Return a chain of occupied slots together. A live edit stays where it is.
 	export function showSaved(ids: string[], saved: ReadonlyMap<string, SavedCard>, fit?: boolean) {
@@ -669,7 +667,6 @@
 		const occupied = others.filter(id => !returning.has(id)).map(id => slots[id]);
 		if (draggingNode && !returning.has(draggingNode.slot)) occupied.push(draggingNode.restore);
 		const updates: Record<string, NodePosition> = {};
-		// A temporary landing is not a coordinate for a later save.
 		for (const id of returning) {
 			const { x, y } = saved.get(id)!;
 			const p = updates[id] = { x, y, w: NODE_W, h: NODE_H };
@@ -678,9 +675,6 @@
 			occupied.push(p);
 		}
 		reseed(updates, { fit: fit ?? ids.some(id => updates[id] && !samePlace(slots[id], updates[id])) });
-		for (const id of returning) {
-			if (!samePlace(updates[id], saved.get(id)!)) temporary.add(draggingNode?.slot === id ? draggingNode.restore : slots[id]);
-		}
 	}
 
 	export function reseed(positions: Record<string, NodePosition>, { fit = true }: { fit?: boolean } = {}) {

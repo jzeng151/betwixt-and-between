@@ -1809,7 +1809,12 @@ it.each(['refused', 'unanswered', 'unsent', 'dragging', 'missing'])('returning s
 		expect(position('Cinder')).toEqual(occupant);
 		expect(writes[0]).toEqual([{ entityId: 'Brine', pinned: 1 }]);
 		expect(position('Brine')).toEqual([320, 98]);
-		if (mode === 'dragging') await fireEvent.pointerCancel(card, pointer);
+		if (mode === 'dragging') {
+			await fireEvent.pointerCancel(card, pointer);
+			expect(position('Cinder')).toEqual([320, 40]);
+			expect(position('Brine')).toEqual([320, 98]);
+			expect(writes).toHaveLength(1);
+		}
 		if (mode === 'missing') {
 			await fireEvent.click(button('Toggle layout settings'));
 			await fireEvent.click(button('Apply layout'));
@@ -1817,11 +1822,12 @@ it.each(['refused', 'unanswered', 'unsent', 'dragging', 'missing'])('returning s
 			expect(writes.flat().filter(r => r.entityId === 'Brine')).toEqual([{ entityId: 'Brine', pinned: 1 }]);
 			expect(position('Brine')).toEqual([320, 40]);
 		}
-		if (mode === 'refused') {
-			await nudge('Cinder', 'ArrowLeft');
+		if (mode === 'unanswered' || mode === 'refused') {
+			const collision = mode === 'refused';
+			await nudge('Cinder', collision ? 'ArrowLeft' : 'ArrowDown');
 			await flushPositions();
-			expect(writes.at(-1)!.map(r => r.entityId)).toEqual(['Cinder']);
-			expect(rows.get('Brine')).toMatchObject({ x: 320, y: 40 });
+			expect(writes.at(-1)!.map(r => r.entityId).sort()).toEqual(collision ? ['Brine', 'Cinder'] : ['Cinder']);
+			expect(rows.get('Brine')).toMatchObject({ x: 320, y: collision ? 98 : 40, pinned: 1 });
 			await toggle(/Open Brine/, true);
 			expect(writes.at(-1)).toEqual([{ entityId: 'Brine', pinned: 0 }]);
 		}
@@ -1891,3 +1897,93 @@ for (const story of [false, true]) {
 		expect(rows.get('Delta')).toMatchObject(story ? { x: 420, y: 60 } : { x: 320, y: 360 });
 	});
 }
+
+it.each(['pending pin', 'no row', 'refused move'])('temporary landing: only a real collision saves the offset (%s)', async mode => {
+	putSlot('Brine', 320, 40);
+	if (mode !== 'no row') putSlot('Cinder', 580, 40);
+	const view = focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	await fireEvent.click(button('Reset view'));
+	if (mode === 'no row') {
+		await toggle(/Open Brine/);
+		expect(rows.has('Cinder')).toBe(false);
+		expect(position('Brine')).toEqual([320, 98]);
+		await nudge('Cinder', 'ArrowRight');
+		await flushPositions();
+	} else {
+		const respond = fetch, held = Promise.withResolvers<void>();
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			const result = await respond(url, init);
+			if (init?.method === 'PUT') await held.promise;
+			return result;
+		});
+		try {
+			await pressPin(button(/Open Brine/));
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			fail = mode === 'refused move';
+			await nudge('Cinder', 'ArrowRight');
+		} finally { held.resolve(); await flushPositions(); }
+	}
+	expect(writes[0]).toEqual([{ entityId: 'Brine', pinned: 1 }]);
+	expect(position('Brine')).toEqual([320, 98]);
+	expect(position('Cinder')).toEqual([352, 40]);
+	if (mode === 'refused move') {
+		expect(get(failedWrites)).toHaveLength(1);
+		expect(rows.get('Brine')).toMatchObject({ x: 320, y: 40, pinned: 1 });
+		expect(rows.get('Cinder')).toMatchObject({ x: 580, y: 40 });
+		fail = false;
+		await toggle(/Open Cinder/);
+	}
+	expect(get(failedWrites)).toEqual([]);
+	expect.soft(rows.get('Brine')).toMatchObject({ x: 320, y: 98, pinned: 1 });
+	expect(rows.get('Cinder')).toMatchObject({ x: 352, y: 40 });
+	view.unmount();
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	expect.soft(position('Brine')).toEqual([320, 98]);
+	expect.soft(position('Cinder')).toEqual([352, 40]);
+	await nudge('Brine', 'ArrowRight');
+	await flushPositions();
+	expect.soft(rows.get('Cinder')).toMatchObject({ x: 352, y: 40 });
+	expect(rows.get('Brine')).toMatchObject({ x: 352, y: 98, pinned: 1 });
+	expect(writes.at(-1)!.map(r => r.entityId)).toEqual(['Brine']);
+});
+
+it('temporary landing: make room through the next stored slot in the chain', async () => {
+	await thirdAlly();
+	putSlot('Brine', 320, 40);
+	putSlot('Delta', 320, 98);
+	focused();
+	await screen.findByRole('button', { name: /Open Delta/ });
+	await fireEvent.click(button('Reset view'));
+	await toggle(/Open Brine/);
+	expect(position('Brine')).toEqual([320, 98]);
+	expect(position('Delta')).toEqual([320, 360]);
+	await nudge('Cinder', 'ArrowRight');
+	await flushPositions();
+	expect(writes.at(-1)!.map(r => r.entityId).sort()).toEqual(['Brine', 'Cinder', 'Delta']);
+	expect(rows.get('Brine')).toMatchObject({ x: 320, y: 98, pinned: 1 });
+	expect(rows.get('Delta')).toMatchObject({ x: 320, y: 360 });
+});
+
+it('temporary landing: the whiteboard captures the picture without saving the offset', async () => {
+	const { boardImport } = await import('$lib/features/whiteboard/send-to-board.js');
+	putSlot('Brine', 320, 40);
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	await fireEvent.click(button('Reset view'));
+	await toggle(/Open Brine/);
+	// jsdom lacks the pixel sampler used to convert CSS colours to hex.
+	const colors = await import('$lib/features/whiteboard/graph-import.js');
+	const color = vi.spyOn(colors, 'colorHex').mockReturnValue('#000000');
+	try {
+		await fireEvent.click(button('Send graph to whiteboard'));
+		await fireEvent.click(screen.getByRole('menuitem', { name: /Send editable diagram to whiteboard/ }));
+		expect(get(boardImport)).toMatchObject({ kind: 'diagram', graph: { nodes: expect.arrayContaining([
+			expect.objectContaining({ id: 'Brine', x: 320, y: 98 }),
+			expect.objectContaining({ id: 'Cinder', x: 320, y: 40 })
+		]) } });
+		expect(writes).toEqual([[{ entityId: 'Brine', pinned: 1 }]]);
+		expect(rows.get('Brine')).toMatchObject({ x: 320, y: 40 });
+	} finally { color.mockRestore(); boardImport.set(null); }
+});
