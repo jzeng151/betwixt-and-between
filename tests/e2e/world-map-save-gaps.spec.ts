@@ -1,32 +1,39 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { clearAll } from './helpers/db.js';
-import { E2E_USER_HEADERS } from './pglite-config.js';
+import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
 
-async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'hero' | 'one' = 'one') {
+async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'hero' | 'port' | 'one' = 'one') {
 	await clearAll(request);
 	async function post(url: string, data: object) {
 		const response = await request.post(url, { data });
 		expect(response.ok(), await response.text()).toBe(true);
 		return response.json();
 	}
-	const locationId = setup === 'hero' ? (await post('/api/entities', { type: 'Location', name: 'Port' })).id : undefined;
-	if (locationId) await post('/api/entities', { type: 'Character', name: 'Scout' });
+	const locationId = setup === 'hero' || setup === 'port' ? (await post('/api/entities', { type: 'Location', name: 'Port' })).id : undefined;
+	if (setup === 'hero') await post('/api/entities', { type: 'Character', name: 'Scout' });
 	async function seed(name: string) {
 		const { id } = await post('/api/maps', { name });
 		expect((await request.patch(`/api/maps/${id}`, { data: {
-			baseImageUrl: 'about:blank', width: 640, height: 480, locationId,
+			baseImageUrl: 'about:blank', width: 640, height: 480, locationId: name === 'Bay' ? undefined : locationId,
 			...(setup === 'wide' ? { gridCellsX: 128, gridCellsY: 96 } : {})
 		} })).ok()).toBe(true);
 		return id as string;
 	}
 	const id = await seed('Atlas');
-	if (setup === 'pair') await seed('Bay');
+	if (setup === 'pair' || setup === 'port') await seed('Bay');
+	if (setup === 'port') await page.addInitScript(({ userId, locationId }) => {
+		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+			{ id: `entity-detail-${locationId}`, appId: 'entity-detail', entityId: locationId,
+				x: 80, y: 10, width: 600, height: 730, minimized: false, maximized: false, zIndex: 101 }
+		] }));
+	}, { userId: E2E_USER_ID, locationId });
 	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
 	await page.goto('/app');
 	const dock = page.getByTitle('World Map', { exact: true });
-	await dock.click();
+	if (setup === 'port') await page.getByRole('button', { name: 'Open map', exact: true }).click();
+	else await dock.click();
 	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
 	const button = (name: string) => win.getByRole('button', { name, exact: true });
 	await button('Maximize').click();
@@ -217,3 +224,65 @@ for (const failure of ['refused', 'lost reply', 'two lost replies']) {
 		expect((await detail()).regions).toMatchObject([{ id: draftId, polygon: outline }]);
 	});
 }
+
+test('Port’s Open map overrides a minimised choice before the next stroke', async ({ page, request }) => {
+	const { button, canvas, selected, path } = await openMap(page, request, 'port');
+	const open = page.getByRole('button', { name: 'Open map', exact: true });
+	await expect(selected).toHaveValue(path.split('/').pop()!);
+	await selected.selectOption({ label: 'Bay' });
+	await expect(button('Draw region')).toBeEnabled();
+	await button('Minimize').click();
+	await expect(canvas).toHaveCount(0);
+	await open.click();
+	await button('Brush').click();
+	const next = page.waitForResponse(r => r.url().endsWith('/events') && r.request().method() === 'POST');
+	await canvas.click();
+	expect((await next).url()).toContain(`${path}/events`);
+	await selected.selectOption({ label: 'Bay' });
+	await expect(button('Draw region')).toBeEnabled();
+	// Bring the editor forward without minimising the map this time.
+	await open.evaluate(el => el.click());
+	await expect(selected).toHaveValue(path.split('/').pop()!);
+});
+
+test('a dock selection does not override a later choice on reload', async ({ page, request }) => {
+	const { button, canvas, selected, dock } = await openMap(page, request, 'pair');
+	const initial = await selected.inputValue();
+	const other = (await selected.locator('option').evaluateAll(nodes => nodes.map(n => (n as HTMLOptionElement).value))).find(id => id !== initial)!;
+	await selected.selectOption(other);
+	await expect(button('Draw region')).toBeEnabled();
+	await button('Minimize').click();
+	await expect(canvas).toHaveCount(0);
+	await dock.click();
+	await expect(canvas).toBeVisible();
+	await selected.selectOption(initial);
+	await expect(button('Draw region')).toBeEnabled();
+	await page.reload();
+	await expect(selected).toHaveValue(initial);
+});
+
+test('only minimised windows restore a selection, and a deleted selection falls back', async ({ page, request }) => {
+	const { button, canvas, selected, dock } = await openMap(page, request, 'pair');
+	const initial = await selected.inputValue();
+	const other = await selected.locator(`option:not([value="${initial}"])`).first().getAttribute('value');
+	const minimise = async () => {
+		await expect(button('Draw region')).toBeEnabled();
+		await button('Minimize').click();
+		await expect(canvas).toHaveCount(0);
+	};
+	await minimise();
+	await dock.click();
+	await selected.selectOption(other!);
+	await minimise();
+	await page.reload();
+	await dock.click();
+	await expect(selected).toHaveValue(other!);
+	await page.reload();
+	await expect(selected).toHaveValue(initial);
+	await selected.selectOption(other!);
+	await minimise();
+	expect((await request.delete(`/api/maps/${other}`)).ok()).toBe(true);
+	await dock.click();
+	await expect(selected).toHaveValue(initial);
+	await expect(button('Draw region')).toBeEnabled();
+});

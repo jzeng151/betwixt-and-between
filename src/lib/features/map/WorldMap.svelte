@@ -100,7 +100,7 @@
 	// specific `world-map-<entityId>`), so the keyboard-shortcut handler scopes
 	// to THIS window's id, not just appId — otherwise one Ctrl+Z would undo in
 	// every open map instance.
-	let { entityId = $bindable<string | undefined>(undefined), windowId = undefined, mapTarget = undefined }: { entityId?: string; windowId?: string; mapTarget?: { id: string } } = $props();
+	let { entityId = $bindable<string | undefined>(undefined), windowId = undefined, mapTarget = undefined }: { entityId?: string; windowId?: string; mapTarget?: { id?: string } } = $props();
 
 	// Slice 4 PR-F (DS4) — the unified tool selector's active tool is the single
 	// source of truth for which authoring mode the canvas is in. brush/place/move
@@ -1891,15 +1891,18 @@
 	// would force the map back to entityId's variant every time the user
 	// switched maps via the dropdown or drilled into a sublocation.
 	let lastAppliedEntityId: string | undefined = undefined;
-	let lastMapTarget: { id: string } | undefined;
+	let lastMapTarget: typeof mapTarget;
 	$effect(() => {
-		if (initialSelectionDone || $worldMaps.length === 0) return;
+		if (initialSelectionDone || !$worldMaps.length || $worldMapsLoadStatus === 'loading') return;
 		initialSelectionDone = true;
 		lastAppliedEntityId = entityId;
-		if (mapTarget && $worldMaps.some(m => m.id === mapTarget.id)) {
-			lastMapTarget = mapTarget;
+		lastMapTarget = mapTarget;
+		const resume = windowId && get(windowStore).find(w => w.id === windowId)?.resumeMapId;
+		if (resume && windowId) windowStore.rememberMap(windowId);
+		const target = resume || mapTarget?.id;
+		if (target && $worldMaps.some(m => m.id === target)) {
 			pinView();
-			void switchMap(mapTarget.id);
+			void switchMap(target);
 			return;
 		}
 		if (entityId) {
@@ -1923,7 +1926,7 @@
 	});
 
 	$effect(() => {
-		if (!initialSelectionDone || !mapTarget || mapTarget === lastMapTarget || !$worldMaps.some(m => m.id === mapTarget.id)) return;
+		if (!mapTarget?.id || mapTarget === lastMapTarget || !initialSelectionDone || !$worldMaps.some(m => m.id === mapTarget.id)) return;
 		lastMapTarget = mapTarget;
 		pinView();
 		void switchMap(mapTarget.id);
@@ -1933,8 +1936,9 @@
 	// switching to that Location's active variant. Internal navigation must
 	// NOT trip this — see `lastAppliedEntityId` above.
 	$effect(() => {
-		if (!entityId || !initialSelectionDone || $worldMaps.length === 0) return;
-		if (entityId === lastAppliedEntityId) return;
+		if (!entityId || (mapTarget === lastMapTarget && entityId === lastAppliedEntityId)) return;
+		if (!$worldMaps.length || !initialSelectionDone) return;
+		lastMapTarget = mapTarget;
 		lastAppliedEntityId = entityId;
 		const variant = resolveActiveVariant($worldMaps, entityId, $playhead);
 		const targetRegion = variant ? undefined : $mapRegions.find((r) => r.locationId === entityId);
