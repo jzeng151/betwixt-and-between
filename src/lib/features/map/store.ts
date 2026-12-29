@@ -4,7 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
-import { mapCommand, mapRetries } from './history-page.js';
+import { mapCommand, mapRetries, saveMapWrite } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -180,14 +180,20 @@ function createWorldMapStore() {
 			artLayersJsonb?: MapArtLayer[];
 		}
 	): Promise<WorldMap> {
+		const rename = 'name' in fields && Object.keys(fields).length === 1;
+		const url = `/api/maps/${id}`;
 		const write = async () => {
-			const res = await storyFetch(`/api/maps/${id}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(fields)
-			});
-			if (!res.ok) throw new Error(await errorMessage(res));
-			const updated: WorldMap = await res.json();
+			let updated: WorldMap;
+			if (rename) {
+				updated = await saveMapWrite<WorldMap>(id, `map:${id}:name`, url, fields,
+					row => row.id === id && row.name === fields.name, 'PATCH');
+			} else {
+				const res = await storyFetch(url, {
+					method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields)
+				});
+				if (!res.ok) throw new Error(await errorMessage(res));
+				updated = await res.json();
+			}
 			commitMapMutation();
 			// codex P2: write back ONLY the fields THIS PATCH changed, taken from the
 			// authoritative response; keep every other field from the current store
@@ -208,6 +214,7 @@ function createWorldMapStore() {
 			});
 			return updated;
 		};
+		if (rename) return mapCommand(id, write);
 		return ['gridType', 'gridCellsX', 'gridCellsY', 'gridScaleValue', 'gridScaleUnit', 'width', 'height', 'baseImageUrl'].some((key) => key in fields)
 			? writeGeometry(id, write) : write();
 	}

@@ -63,3 +63,27 @@ test('the dock restores the chosen map', async ({ page, request }) => {
 	await canvas.click({ position: { x: 150, y: 200 } });
 	expect((await next).url()).toContain(`/maps/${other}/events`);
 });
+
+test('rename warns while pending and recovers a lost reply', async ({ page, request }) => {
+	const { win, button, path, selected, detail } = await openMap(page, request);
+	const gate = Promise.withResolvers<void>(), stored = Promise.withResolvers<void>();
+	await page.route(`**${path}`, async route => {
+		if (route.request().method() !== 'PATCH') return route.continue();
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		stored.resolve();
+		await gate.promise;
+		await route.abort();
+	}, { times: 1 });
+	try {
+		await button('Rename map').click();
+		const input = win.locator('.map-name-input');
+		await input.fill('Northern Bay');
+		await input.press('Enter');
+		await stored.promise;
+		expect.soft(await warns(page)).toBe(true);
+	} finally { gate.resolve(); }
+	expect((await detail()).name).toBe('Northern Bay');
+	await expect(selected.locator('option:checked')).toHaveText('Northern Bay');
+	await expect.poll(() => warns(page)).toBe(false);
+});

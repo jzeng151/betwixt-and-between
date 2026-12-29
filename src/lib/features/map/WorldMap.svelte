@@ -2392,7 +2392,13 @@
 		const original = activeMap?.name ?? '';
 		renamingMapName = null;
 		if (!trimmed || trimmed === original) return;
-		await worldMapStore.updateMap(activeMapId, { name: trimmed });
+		const id = activeMapId;
+		historyError = '';
+		try {
+			await worldMapStore.updateMap(id, { name: trimmed });
+		} catch (err) {
+			if (activeMapId === id) historyError = `Could not rename to “${trimmed}”. ${err instanceof Error ? err.message : 'Try again.'}`;
+		}
 	}
 
 	function cancelRename() {

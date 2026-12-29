@@ -81,21 +81,30 @@ export async function postHistory<T>(
 	part: 'events' | 'events/undo' | 'anchors',
 	input: { id: string; [key: string]: unknown } | { eventId: string }
 ) {
-	const body = JSON.stringify(input);
 	const key = `map:${mapId}:${part}:${'id' in input ? input.id : input.eventId}`;
+	return saveMapWrite<T>(mapId, key, `/api/maps/${mapId}/${part}`, input, data => {
+		// Older servers assign their own IDs. Reposting a valid row there duplicates it.
+		const rows = 'id' in input ? [data] : data;
+		return Array.isArray(rows) && rows.length > 0 &&
+			rows.every(row => row?.worldMapId === mapId && typeof row.id === 'string');
+	});
+}
+
+export async function saveMapWrite<T>(
+	mapId: string, key: string, url: string, input: object,
+	matches: (row: Record<string, unknown>) => boolean, method = 'POST'
+) {
+	const body = JSON.stringify(input);
 	const missingReply = () => { throw new Error("Couldn't confirm that this was saved. Try again on the map."); };
 	async function attempt() {
-		const res = await storyFetch(`/api/maps/${mapId}/${part}`, {
-			method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000)
+		const res = await storyFetch(url, {
+			method, headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000)
 		}, { required: false }).catch(missingReply);
 		if (res.status === 401) throw new Refusal(401, 'Sign in again, then try again.');
 		if (res.status === 429) throw new Refusal(429, 'Too many requests. Wait a moment and try again.');
 		// A gateway page or a server error can replace a successful commit.
 		const data = await res.json().catch(() => null);
-		// Older servers assign their own IDs. Reposting a valid row there duplicates it.
-		const rows = 'id' in input ? [data] : data;
-		if (res.ok && Array.isArray(rows) && rows.length &&
-			rows.every(row => row?.worldMapId === mapId && typeof row.id === 'string')) {
+		if (res.ok && data && matches(data)) {
 			if (data.actsChanged) [...historyViews].find(view => view.id === mapId)?.refresh();
 			return data as T;
 		}
