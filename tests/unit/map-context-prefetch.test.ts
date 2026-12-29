@@ -112,8 +112,8 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 			globalThis.fetch = vi.fn().mockResolvedValue(resp({ rows: [], next_cursor: null })) as typeof fetch;
 			const refused = scenario === 'refused redo';
 			delayed.resolve(operation === 'undo' ? resp([row]) : refused
-				? resp('grid changed', false, 409) : resp('unavailable', false, 503));
-			if (operation === 'redo') await expect(pending).rejects.toThrow(refused ? /grid changed/ : /try again/i);
+				? resp({ message: 'grid changed' }, false, 409) : resp('throttled', false, 429));
+			if (operation === 'redo') await expect(pending).rejects.toThrow(refused ? /grid changed/ : /too many/i);
 			else await pending;
 			expect(get(mapEventsStore.redoStack)).toEqual(kind === 'paint_cells' || refused ? [] : [row]);
 		}
@@ -126,7 +126,7 @@ describe('mapEventsStore prefetch / applyPrefetched', () => {
 		globalThis.fetch = vi.fn(async (url, init) => {
 			if (String(url).endsWith('/undo')) return resp([oldEvent]);
 			if (init?.method === 'POST') return resp({
-				...oldEvent, id: 'e2', checkpointCreated: true,
+				...oldEvent, id: JSON.parse(String(init.body)).id, checkpointCreated: true,
 				invalidatedAnchorIds: operation === 'first checkpoint' ? [] : ['old']
 			});
 			return resp({ rows: [anchor('replacement', 'A')], next_cursor: null });

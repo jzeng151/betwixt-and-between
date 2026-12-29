@@ -49,15 +49,424 @@ async function openHistory(page: Page, request: APIRequestContext, twoWindows: b
 	const redo = maps.getByRole('button', { name: 'Redo', exact: true });
 	const events = async () => (await (await request.get(`${path}/events`)).json()).rows;
 	const history = { maps, timeline, path, events, redo, first, secondPath };
-	if (secondPath) return history;
+	if (secondPath || times.length === 1) return history;
 	if (twoWindows) await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(maps).toHaveCount(twoWindows ? 2 : 1);
 	await expect(timeline.locator('.act-col-header')).toHaveCount(thirdAct ? 3 : 2);
 	for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	// Redo now accepts a press before the Undo reply arrives.
+	const undone = page.waitForResponse(r => r.url().endsWith(`${path}/events/undo`));
 	await maps.first().getByRole('button', { name: 'Undo', exact: true }).click();
+	expect((await undone).ok()).toBe(true);
 	await expect(redo.first()).toBeEnabled();
 	return history;
 }
+
+for (const action of ['Undo', 'Redo', 'snapshot']) {
+	test(`${action} survives a lost map reply after commit`, async ({ page, request }) => {
+		const { maps, path, events, redo } = await openHistory(page, request);
+		const before = await events();
+		const endpoint = `${path}/${action === 'Undo' ? 'events/undo' : action === 'Redo' ? 'events' : 'anchors'}`;
+		const bodies: string[] = [];
+		const statuses: number[] = [];
+		await page.route(`**${endpoint}`, async route => {
+			if (route.request().method() !== 'POST') return route.continue();
+			bodies.push(route.request().postData()!);
+			const response = await route.fetch();
+			statuses.push(response.status());
+			if (bodies.length <= (action === 'Undo' ? 2 : 1)) return route.abort('failed');
+			await route.fulfill({ response });
+		});
+		const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+		if (action === 'snapshot') {
+			const saved = await snapshot(page, maps, path);
+			expect(saved.id).toBe(JSON.parse(bodies[0]).id);
+			await expect(maps.getByText(/Snapshot saved for/)).toBeVisible();
+			const { rows } = await (await request.get(`${path}/anchors`)).json();
+			expect(rows.filter((a: { tPosition: number }) => a.tPosition >= 0)).toHaveLength(1);
+		} else {
+			const received = page.waitForResponse(r => r.url().endsWith(endpoint) && r.request().method() === 'POST');
+			if (action === 'Undo') {
+				await undo.click();
+				const problem = maps.getByRole('alert').filter({ hasText: "Couldn't confirm that this was saved." });
+				await expect(problem).toBeVisible();
+				await expect(undo).toBeDisabled();
+				await expect(redo).toBeDisabled();
+				expect(await events()).toEqual(before.slice(0, 1));
+				await problem.getByRole('button', { name: 'Try again' }).click();
+				await expect(problem).toBeHidden();
+			} else await redo.click();
+			expect((await received).ok()).toBe(true);
+			if (action === 'Redo') {
+				await expect(redo).toBeDisabled();
+				expect(await events()).toHaveLength(3);
+				await undo.click();
+			} else await redo.click();
+			await expect.poll(events).toHaveLength(2);
+			expect((await events())[0]).toEqual(before[0]);
+		}
+		expect(statuses).toEqual(action === 'Undo' ? [200, 200, 200] : [201, 201]);
+		expect(new Set(bodies).size).toBe(1);
+	});
+}
+
+for (const via of ['button', 'Ctrl+Y']) {
+	test(`Redo via ${via} waits for a slow Undo with an empty stack`, async ({ page, request }) => {
+		const { maps, path, events, redo } = await openHistory(page, request);
+		await redo.click();
+		await expect(redo).toBeDisabled();
+		await expect.poll(events).toHaveLength(3);
+		const release = Promise.withResolvers<void>();
+		await page.route(`**${path}/events/undo`, async route => {
+			const response = await route.fetch();
+			await release.promise;
+			await route.fulfill({ response });
+		});
+		try {
+			await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+			await expect.poll(events).toHaveLength(2);
+			if (via === 'button') {
+				await expect(redo).toBeEnabled();
+				await redo.click();
+			} else await page.keyboard.press('Control+y');
+		} finally { release.resolve(); }
+		await expect.poll(events).toHaveLength(3);
+		await expect(redo).toBeDisabled();
+	});
+}
+
+for (const via of ['buttons', 'keyboard']) {
+	for (const reply of ['slow', 'lost']) {
+		test(`one stripe: Undo, Redo, Undo by ${via} with a ${reply} reply`, async ({ page, request }) => {
+			const { maps, path, events, redo } = await openHistory(page, request, false, [0.5]);
+			const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+			const first = (await events())[0].id;
+			const release = Promise.withResolvers<void>();
+			const targets: string[] = [];
+			await page.route(`**${path}/events/undo`, async route => {
+				const response = await route.fetch();
+				targets.push(route.request().postDataJSON().eventId);
+				if (reply === 'lost' && targets.length === 1) return route.abort('failed');
+				await release.promise;
+				await route.fulfill({ response });
+			});
+			const press = (button: Locator, key: string) => via === 'buttons' ? button.click() : page.keyboard.press(key);
+			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			let restored: string | undefined;
+			page.on('request', r => {
+				if (r.url().endsWith(`${path}/events`) && r.method() === 'POST') restored = r.postDataJSON().id;
+			});
+			try {
+				await press(undo, 'Control+z');
+				await expect.poll(() => targets.length).toBe(reply === 'lost' ? 2 : 1);
+				await expect(redo).toBeEnabled();
+				await press(redo, 'Control+y');
+				if (via === 'buttons') await expect(undo).toBeEnabled();
+				await press(undo, 'Control+z');
+			} finally { release.resolve(); }
+			await expect.poll(() => restored).toBeTruthy();
+			expect(restored).not.toBe(first);
+			await expect.poll(() => targets).toEqual(reply === 'lost' ? [first, first, restored] : [first, restored]);
+			await expect.poll(events).toEqual([]);
+			await expect(undo).toBeDisabled();
+		});
+	}
+}
+
+async function brush(maps: Locator) {
+	await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+	await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+	return maps.locator('.pixi-stage canvas');
+}
+
+test('ordinary and slow strokes never light Redo; repeated presses keep focus', async ({ page, request }) => {
+	const { maps, path, events, redo } = await openHistory(page, request, false, [0.5]);
+	const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+	const canvas = await brush(maps);
+	await expect(redo).toBeDisabled();
+	await redo.evaluate(button => {
+		new MutationObserver(() => button.dataset.changed = 'yes').observe(button, { attributeFilter: ['disabled'] });
+	});
+	for (let i = 0; i < 5; i++) {
+		await canvas.click();
+		await expect.poll(events).toHaveLength(i + 2);
+	}
+	const release = Promise.withResolvers<void>();
+	await page.route(`**${path}/events`, async route => {
+		const response = await route.fetch();
+		await release.promise;
+		await route.fulfill({ response });
+	}, { times: 1 });
+	try {
+		await canvas.click();
+		await expect.poll(events).toHaveLength(7);
+		expect(await redo.isDisabled()).toBe(true);
+	} finally { release.resolve(); }
+	await expect(redo).toBeDisabled();
+	expect(await redo.getAttribute('data-changed')).toBeNull();
+	for (const button of [undo, undo, undo, redo, redo]) {
+		await button.click();
+		await expect(button).toBeFocused();
+	}
+	await expect.poll(events).toHaveLength(6);
+	await expect(redo).toBeFocused();
+});
+
+async function account(tab: Page) {
+	await tab.getByTitle('Settings', { exact: true }).click();
+	const settings = tab.getByRole('dialog', { name: 'Settings', exact: true });
+	await settings.getByRole('button', { name: 'Account', exact: true }).click();
+	return settings;
+}
+
+for (const exit of ['switch stories', 'sign out', 'sign out from another tab']) {
+	test(`paused map: ${exit} leaves both strokes recoverable when staying`, async ({ page, request, context }) => {
+		const { maps, path, events } = await openHistory(page, request, false, [0.5]);
+		const canvas = await brush(maps);
+		const release = Promise.withResolvers<void>();
+		const ids: string[] = [];
+		await page.route(`**${path}/events`, async route => {
+			if (route.request().method() !== 'POST') return route.continue();
+			const response = await route.fetch();
+			ids.push(route.request().postDataJSON().id);
+			await release.promise;
+			if (ids.length <= 2) return route.abort('failed');
+			await route.fulfill({ response });
+		});
+		try {
+			await canvas.click();
+			await expect.poll(() => ids.length).toBe(1);
+			await canvas.click();
+		} finally { release.resolve(); }
+		const retry = maps.getByRole('button', { name: 'Try again' });
+		await expect(retry).toBeVisible();
+		const picker = page.getByRole('dialog', { name: 'Stories', exact: true });
+		const switcher = page.getByRole('navigation', { name: 'Workspace' }).getByRole('button', { name: /Switch stories:/ });
+		const name = `Next ${Date.now()}`;
+		const open = picker.getByRole('button', { name: `Open ${name}` });
+		if (exit === 'switch stories') {
+			expect((await request.post('/api/stories', { data: { name } })).ok()).toBe(true);
+			await switcher.click();
+			await open.click();
+			await expect(picker.getByRole('alert')).toContainText('Account');
+			await picker.getByRole('button', { name: 'Close stories' }).click();
+		}
+		const settings = await account(page);
+		const acknowledge = settings.getByRole('button', { name: 'Acknowledge failed changes' });
+		await expect(acknowledge).toBeVisible();
+		expect.soft(await settings.getByRole('listitem').allTextContents()).toEqual(["Couldn't confirm that this was saved. Try again on the map."]);
+		if (exit === 'switch stories') {
+			await acknowledge.click();
+			await settings.getByRole('button', { name: 'Close', exact: true }).click();
+			await switcher.click();
+			const warning = page.waitForEvent('dialog');
+			const clicked = open.click({ noWaitAfter: true });
+			const dialog = await warning;
+			expect(dialog.type()).toBe('beforeunload');
+			await dialog.dismiss();
+			await clicked;
+			await expect(page.getByRole('dialog', { name: 'Switching stories' })).toBeHidden();
+			await expect(picker).toBeHidden();
+		} else {
+			const tab = exit === 'sign out' ? page : await context.newPage();
+			if (tab !== page) await tab.goto('/app');
+			const panel = tab === page ? settings : await account(tab);
+			let revocations = 0;
+			await tab.route('**/api/auth/sign-out', route => { revocations++; return route.abort(); });
+			const message = tab === page ? 'Try again on the map or reload before signing out.'
+				: 'Another tab could not save its changes. In that tab, try again on the map or reload before signing out.';
+			for (const acknowledged of [false, true]) {
+				if (acknowledged) await acknowledge.click();
+				await panel.getByRole('button', { name: 'Sign out', exact: true }).click();
+				await expect(panel.getByRole('alert')).toBeVisible();
+				expect.soft(await panel.getByRole('alert').innerText()).toBe(message);
+			}
+			expect(revocations).toBe(0);
+			await panel.getByRole('button', { name: 'Close', exact: true }).click();
+			if (tab !== page) await settings.getByRole('button', { name: 'Close', exact: true }).click();
+		}
+		expect(await warnsOnReload(page)).toBe(true);
+		await retry.click();
+		await expect.poll(() => warnsOnReload(page)).toBe(false);
+		expect(ids).toHaveLength(4);
+		expect(new Set(ids.slice(0, 3)).size).toBe(1);
+		expect(ids[0]).not.toBe(ids[3]);
+		const saved = await events();
+		expect(saved).toHaveLength(3);
+		expect(saved.map((row: { id: string }) => row.id)).toEqual(expect.arrayContaining([ids[0], ids[3]]));
+	});
+}
+
+test('paused map: resolving the map still leaves the failed note blocking sign-out', async ({ page, request }) => {
+	const { maps, path, events } = await openHistory(page, request, false, [0.5]);
+	const canvas = await brush(maps);
+	await page.route(`**${path}/events`, route => route.abort(), { times: 2 });
+	await canvas.click();
+	const retry = maps.getByRole('button', { name: 'Try again' });
+	await expect(retry).toBeVisible();
+	const folder = await (await request.post('/api/notes/folders', { data: { name: 'Map notes' } })).json();
+	const entry = await (await request.post('/api/notes/entries', { data: { name: 'Journey', body: '', parentId: folder.id } })).json();
+	await page.getByTitle('Notes', { exact: true }).click();
+	const notes = page.getByRole('dialog', { name: 'Notes', exact: true });
+	await notes.getByRole('button', { name: 'Map notes', exact: true }).click();
+	await notes.getByRole('button', { name: /Journey/ }).click();
+	await page.route(`**/api/notes/entries/${entry.id}`, route => route.request().method() === 'PATCH'
+		? route.fulfill({ status: 503 }) : route.continue());
+	await notes.getByPlaceholder('Start writing...').fill('Keep this draft.');
+	await expect(notes.getByRole('button', { name: 'Retry saving' })).toBeVisible();
+	await notes.getByRole('button', { name: 'Close', exact: true }).click();
+	let revocations = 0;
+	await page.route('**/api/auth/sign-out', route => { revocations++; return route.abort(); });
+	const settings = await account(page);
+	const signOut = settings.getByRole('button', { name: 'Sign out', exact: true });
+	await signOut.click();
+	await expect.soft(settings.getByRole('alert')).toHaveText('Try again on the map or reload before signing out.');
+	await settings.getByRole('button', { name: 'Close', exact: true }).click();
+	await retry.click();
+	await expect.poll(events).toHaveLength(2);
+	await account(page);
+	await signOut.click();
+	await expect(settings.getByRole('alert')).toHaveText("Couldn't save your notes. Retry saving in Notes before signing out.");
+	await expect(settings.getByRole('listitem')).toHaveText([/story change \(503\)/]);
+	expect(revocations).toBe(0);
+});
+
+function warnsOnReload(page: Page) {
+	return page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+}
+
+async function stayOnReload(page: Page) {
+	// Firefox's protocol reload bypasses beforeunload. Reload from the document.
+	const warning = page.waitForEvent('dialog');
+	const left = page.waitForEvent('framenavigated').then(() => null);
+	const reload = page.evaluate(() => window.location.reload());
+	const dialog = await Promise.race([warning, left]);
+	expect(dialog?.type()).toBe('beforeunload');
+	await dialog!.dismiss();
+	await reload;
+}
+
+test('Stay during slow paint keeps three stripes and every chunk of a wide stroke', async ({ page, request }) => {
+	await clearAll(request);
+	const map = await (await request.post('/api/maps', { data: { name: 'Grass' } })).json();
+	const path = `/api/maps/${map.id}`;
+	expect((await request.patch(path, { data: {
+		baseImageUrl: 'about:blank', width: 640, height: 480, gridCellsX: 128, gridCellsY: 96
+	} })).ok()).toBe(true);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	await page.goto('/app');
+	await page.getByTitle('World Map', { exact: true }).click();
+	const win = page.getByRole('dialog', { name: 'World Map', exact: true });
+	await win.getByRole('button', { name: 'Maximize', exact: true }).click();
+	await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+	const canvas = win.locator('.pixi-stage canvas');
+	await expect(canvas).toBeVisible();
+	await expect(win.locator('.map-loading-overlay')).toBeHidden();
+	const box = (await canvas.boundingBox())!;
+	async function stripe(row: number, from = 40, to = 52) {
+		const x = (column: number) => box.x + box.width * (column + 0.5) / 128;
+		const y = box.y + box.height * (row + 0.5) / 96;
+		await page.mouse.move(x(from), y);
+		await page.mouse.down();
+		await page.mouse.move(x(to), y, { steps: to - from });
+		await page.mouse.up();
+	}
+	const rows = async () => (await (await request.get(`${path}/events`)).json()).rows;
+	await stripe(24);
+	await expect.poll(rows).toHaveLength(1);
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
+	for (const wide of [false, true]) {
+		if (wide) await win.getByTestId('brush-palette').locator('.size-button', { hasText: '5' }).click();
+		// Hold the committed reply until the writer answers the real browser prompt.
+		const release = Promise.withResolvers<void>();
+		await page.route(`**${path}/events`, async route => {
+			const response = await route.fetch();
+			await release.promise;
+			await route.fulfill({ response });
+		}, { times: 1 });
+		try {
+			if (wide) await stripe(60, 7, 120);
+			else { await stripe(32); await stripe(40); }
+			await expect.poll(rows).toHaveLength(wide ? 4 : 2);
+			await stayOnReload(page);
+		} finally { release.resolve(); }
+		await expect.poll(() => warnsOnReload(page)).toBe(false);
+		await expect.poll(rows).toHaveLength(wide ? 6 : 3);
+	}
+	const history = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'GET');
+	await page.reload();
+	await expect(win.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+	const saved: { commandId: string; payloadJsonb: { cells: { x: number; y: number }[]; command_complete: boolean } }[] = (await (await history).json()).rows;
+	expect(new Set(saved.map(row => row.commandId)).size).toBe(4);
+	expect(saved.map(row => row.payloadJsonb.command_complete)).toEqual([true, true, true, false, false, true]);
+	expect(saved.map(row => row.payloadJsonb.cells.length)).toEqual([13, 13, 13, 256, 256, 78]);
+	const cells = saved.flatMap(row => row.payloadJsonb.cells);
+	expect(new Set(cells.map(c => `${c.x},${c.y}`)).size).toBe(cells.length);
+});
+
+test('reload warns during a manual retry and until the queued Undo finishes', async ({ page, request }) => {
+	const { maps, path, events } = await openHistory(page, request);
+	const before = await events();
+	const first = Promise.withResolvers<void>(), retry = Promise.withResolvers<void>(), undo = Promise.withResolvers<void>();
+	const bodies: string[] = [];
+	await page.route(`**${path}/events`, async route => {
+		if (route.request().method() !== 'POST') return route.continue();
+		const response = await route.fetch();
+		const attempt = bodies.push(route.request().postData()!);
+		if (attempt === 1) await first.promise;
+		if (attempt < 3) return route.abort('failed');
+		await retry.promise;
+		await route.fulfill({ response });
+	});
+	await page.route(`**${path}/events/undo`, async route => {
+		const response = await route.fetch();
+		await undo.promise;
+		await route.fulfill({ response });
+	});
+	try {
+		await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+		await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		await maps.locator('.pixi-stage canvas').click();
+		await expect.poll(() => bodies.length).toBe(1);
+		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+		expect(await warnsOnReload(page)).toBe(true);
+		first.resolve();
+		await maps.getByRole('button', { name: 'Try again' }).click();
+		await expect.poll(() => bodies.length).toBe(3);
+		expect(new Set(bodies).size).toBe(1);
+		await stayOnReload(page);
+		retry.resolve();
+		await expect.poll(events).toEqual(before);
+		expect(await warnsOnReload(page)).toBe(true);
+	} finally { first.resolve(); retry.resolve(); undo.resolve(); }
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
+});
+
+test('Undo follows a queued Redo through a gateway error and closing the last map', async ({ page, request }) => {
+	const { path, maps, events, redo } = await openHistory(page, request);
+	const before = await events();
+	const release = Promise.withResolvers<void>();
+	const bodies: string[] = [];
+	await page.route(`**${path}/events`, async route => {
+		if (route.request().method() !== 'POST') return route.continue();
+		bodies.push(route.request().postData()!);
+		const response = await route.fetch();
+		if (bodies.length > 1) return route.fulfill({ response });
+		await release.promise;
+		await route.fulfill({ status: 502, contentType: 'text/html', body: '<html>Bad Gateway</html>' });
+	});
+	try {
+		await redo.click();
+		await expect.poll(events).toHaveLength(3);
+		await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+		await maps.getByRole('button', { name: 'Close', exact: true }).click();
+		await expect(maps).toHaveCount(0);
+		expect(await warnsOnReload(page)).toBe(true);
+	} finally { release.resolve(); }
+	await expect.poll(events).toEqual(before);
+	await expect.poll(() => warnsOnReload(page)).toBe(false);
+	expect(bodies).toEqual([bodies[0], bodies[0]]);
+});
 
 for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in Atlas']) {
 	test(`closing Second restores Atlas: ${action}`, async ({ page, request }) => {
@@ -67,9 +476,12 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 		expect((await loaded).ok()).toBe(true);
 		await expect(maps).toHaveCount(2);
 		const undo = maps.first().getByRole('button', { name: 'Undo', exact: true });
-		await expect(undo).toBeDisabled();
 		const second = maps.last();
+		await expect(second.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+		await expect(second.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+		await expect(undo).toBeEnabled();
 		const close = second.getByRole('button', { name: 'Close', exact: true });
+		const handoff = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'GET');
 		async function brush(win: Locator) {
 			await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
 			await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
@@ -89,6 +501,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 				await close.click();
 			} finally { release.resolve(); }
 			expect((await saved).status()).toBe(201);
+			expect((await handoff).ok()).toBe(true);
 			expect((await (await request.get(`${secondPath}/events`)).json()).rows).toMatchObject([{ kind: 'paint_stroke' }]);
 			await expect(undo).toBeEnabled();
 			expect((await snapshot(page, maps, path)).stateJsonb.cells).toHaveLength(2);
@@ -105,6 +518,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 			await page.mouse.down();
 			await move(0.6);
 			await close.evaluate((button: HTMLButtonElement) => button.click());
+			expect((await handoff).ok()).toBe(true);
 			await expect(undo).toBeEnabled();
 			expect(posts).toEqual([]);
 			await move(0.7);
@@ -116,6 +530,7 @@ for (const action of ['Undo', 'paint', 'Try again', 'save in Second', 'draw in A
 		}
 		await close.click();
 		await expect(maps).toHaveCount(1);
+		expect((await handoff).ok()).toBe(true);
 		if (action === 'Undo') {
 			await expect(undo).toBeEnabled();
 			await undo.click();

@@ -22,7 +22,7 @@ async function pixels(canvas: Locator) {
 	});
 }
 
-for (const action of ['different maps', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init']) {
+for (const action of ['different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
 	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
 		await clearAll(request);
 		async function post(url: string, data: unknown) {
@@ -39,8 +39,13 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 			} })).ok()).toBe(true);
 			return id;
 		}
-		if (action === 'different maps') await makeMap('Second', place.id);
-		const id = await makeMap('Atlas', action === 'different maps' ? null : place.id);
+		const distinct = action === 'different maps' || action === 'Undo beside a blank map';
+		const second = action.includes('return') || distinct ? await makeMap('Second', place.id) : null;
+		const id = await makeMap('Atlas', second ? null : place.id);
+		if (action.includes('return')) {
+			await page.emulateMedia({ reducedMotion: 'reduce' });
+			await post(`/api/maps/${second}/events`, { tPosition: 0, kind: 'paint_cells', payloadJsonb: { cells: [{ x: 4, y: 4, biome: 'Grass' }] } });
+		}
 		const events = `/api/maps/${id}/events`;
 		await post(events, { tPosition: 0, kind: 'paint_stroke', payloadJsonb: {
 			path: [{ x: 0.2, y: 110 / 480 }, { x: 0.3, y: 110 / 480 }],
@@ -76,6 +81,55 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 		const picture = { old: 'grass', paint: shared ? 'sea' : 'blank',
 			...(shared ? { background: 'sea', tile: 'grass', symbol: 'icon' } : {}) };
 		await expect.poll(() => pixels(canvas)).toMatchObject(picture);
+		if (action.includes('return')) {
+			const undo = maps.getByRole('button', { name: 'Undo', exact: true });
+			const again = maps.getByRole('button', { name: 'Try again', exact: true });
+			const picker = maps.getByRole('combobox', { name: 'Active map' });
+			const queued = action === 'return with queued Undo';
+			const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+			const bodies: string[] = [];
+			const rows = async () => (await (await request.get(events)).json()).rows;
+			const before = await rows();
+			await page.route(`**${events}`, async route => {
+				if (route.request().method() !== 'POST') return route.continue();
+				bodies.push(route.request().postData()!);
+				if (bodies.length === 3) return route.continue();
+				if (queued) expect((await route.fetch()).status()).toBe(201);
+				sent.resolve();
+				await release.promise;
+				await route.abort('failed');
+			});
+			async function dab(x: number) {
+				const box = (await canvas.boundingBox())!;
+				await canvas.click({ position: { x: box.width * x / 640, y: box.height * 230 / 480 } });
+				await page.mouse.move(0, 0);
+			}
+			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+			try {
+				await dab(310);
+				await sent.promise;
+				if (queued) await undo.click();
+			} finally { release.resolve(); }
+			await expect(again).toBeVisible();
+			await picker.selectOption(second);
+			await expect(again).toBeHidden();
+			await expect(undo).toBeEnabled();
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'blank', paint: 'blank', tile: 'grass' });
+			const saved = page.waitForResponse(r => r.url().endsWith(`/${second}/events`) && r.status() === 201);
+			await dab(410);
+			await saved;
+			await expect.poll(() => pixels(canvas)).toMatchObject({ again: 'grass' });
+			await picker.selectOption(id);
+			await expect(again).toBeVisible();
+			await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', again: 'blank' });
+			await again.click();
+			await expect.poll(rows).toHaveLength(queued ? 1 : 2);
+			expect((await rows())[0]).toEqual(before[0]);
+			expect(bodies).toEqual([bodies[0], bodies[0], bodies[0]]);
+			await expect.poll(() => pixels(canvas)).toMatchObject({ ...picture, paint: queued ? 'blank' : 'grass', again: 'blank' });
+			return;
+		}
 		if (action === 'reopen' || action === 'minimize') {
 			await maps.getByRole('button', { name: action === 'reopen' ? 'Close' : 'Minimize', exact: true }).click();
 			await expect(page.locator('.pixi-stage')).toHaveCount(0);
@@ -108,21 +162,46 @@ for (const action of ['different maps', 'same map', 'close first', 'shared textu
 		} else {
 			await page.getByRole('button', { name: 'Open map', exact: true }).click();
 			await expect(canvas).toHaveCount(2);
-			if (action === 'different maps') await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+			if (action === 'Undo beside a blank map') {
+				const right = maps.first(), left = maps.last();
+				const rows = async () => (await (await request.get(events)).json()).rows;
+				const before = await rows();
+				await expect(left.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+				await paint(310, right);
+				const idle = () => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+				await expect.poll(idle).toBe(true);
+				await expect.poll(rows).toHaveLength(2);
+				const undo = right.getByRole('button', { name: 'Undo', exact: true });
+				await expect.soft(undo).toBeEnabled();
+				await page.keyboard.press('Control+z');
+				await expect.poll(rows).toEqual(before);
+				await page.keyboard.press('Control+y');
+				await expect.poll(rows).toHaveLength(2);
+				await undo.click();
+				await undo.click();
+				await expect.poll(rows).toEqual([]);
+				await expect.poll(idle).toBe(true);
+				await expect.poll(() => pixels(canvas.last())).toMatchObject({ old: 'blank', paint: 'blank' });
+				await right.getByRole('button', { name: 'Redo', exact: true }).click();
+				await expect.poll(rows).toMatchObject([{ payloadJsonb: before[0].payloadJsonb }]);
+				expect((await (await request.get(`/api/maps/${second}/events`)).json()).rows).toEqual([]);
+			}
+			if (distinct) await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
 			else await expect.poll(() => pixels(canvas.last())).toMatchObject(picture);
 			await (action === 'close first' ? maps.first() : maps.last()).getByRole('button', { name: 'Close', exact: true }).click();
 		}
-		async function paint(x: number) {
-			await expect(canvas).toHaveCount(1);
-			await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
-			await maps.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
-			await maps.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
+		async function paint(x: number, win = maps) {
+			const surface = win.locator('.pixi-stage canvas');
+			await expect(surface).toHaveCount(1);
+			await win.getByTestId('map-tool-selector').getByRole('button', { name: 'Brush', exact: true }).click();
+			await win.locator('.brush-mode-toggle button', { hasText: 'Freeform' }).click();
 			const saved = page.waitForResponse(r => r.url().endsWith(events) && r.request().method() === 'POST');
-			const box = (await canvas.boundingBox())!;
-			await canvas.click({ position: { x: box.width * x / 640, y: box.height * 230 / 480 } });
+			const box = (await surface.boundingBox())!;
+			await surface.click({ position: { x: box.width * x / 640, y: box.height * 230 / 480 } });
 			await page.mouse.move(0, 0);
 			expect((await saved).status()).toBe(201);
 		}
+		await expect(maps.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 		await paint(310);
 		await expect.poll(() => pixels(canvas)).toMatchObject({ ...picture, paint: 'grass' });
 		if (action === 'during init') {

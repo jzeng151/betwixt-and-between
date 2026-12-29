@@ -263,12 +263,12 @@ describe('grid geometry writes', () => {
 		mapEventsStore.reset();
 		const map = { id: 'A', gridType: 'square', gridCellsX: 32, gridCellsY: 24 };
 		worldMaps.set([map as never]);
-		let release!: (response: Response) => void;
+		const release = Promise.withResolvers<void>();
 		const calls: string[] = [];
-		globalThis.fetch = vi.fn(async (url) => {
+		globalThis.fetch = vi.fn(async (url, init) => {
 			calls.push(String(url));
-			if (calls.length === 1) return new Promise<Response>((resolve) => { release = resolve; });
-			return makeResponse(String(url).endsWith('/events') ? { id: 'second', worldMapId: 'A' } : map);
+			if (calls.length === 1) await release.promise;
+			return makeResponse(String(url).endsWith('/events') ? { id: JSON.parse(String(init?.body)).id, worldMapId: 'A' } : map);
 		}) as typeof fetch;
 		const input = { tPosition: 0, kind: 'paint_cells' as const, payloadJsonb: { cells: [] } };
 		const painting = mapEventsStore.createCommand('A', [input, input]);
@@ -281,7 +281,7 @@ describe('grid geometry writes', () => {
 		await expect(operation === 'settings' ? worldMapStore.uploadImage('A', file)
 			: worldMapStore.updateMap('A', { gridCellsY: 32 })).rejects.toThrow('Wait for');
 		expect(calls).toHaveLength(1);
-		release(makeResponse({ id: 'first', worldMapId: 'A' }));
+		release.resolve();
 		await Promise.all([painting, writing]);
 		expect(calls).toEqual(['/api/maps/A/events', '/api/maps/A/events', operation === 'settings' ? '/api/maps/A' : '/api/maps/A/upload-image']);
 		expect(get(mapGeometrySaving).has('A')).toBe(false);

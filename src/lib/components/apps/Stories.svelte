@@ -293,6 +293,10 @@
 			source = 'other';
 			// A fresh document clears all per-story stores and undo history. Other
 			// tabs keep their URL and cannot redirect this tab's pending writes.
+			// Stay doesn't throw from replace. Release the dialogs after the native prompt.
+			window.addEventListener('beforeunload', event => {
+				if (event.defaultPrevented) setTimeout(() => { progress.close(); picker?.close(); busy = false; });
+			}, { once: true });
 			window.location.replace(`/app?story=${encodeURIComponent(id)}`);
 		} catch (cause) {
 			switchWarning = {

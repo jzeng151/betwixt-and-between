@@ -127,29 +127,37 @@ test('Redo explains a refused edit and retries the next stroke after losing the 
 	const button = (name: string) => win.getByTestId('map-tool-selector').locator('.history-button', { hasText: name });
 	const alert = win.locator('.placement-error[role="alert"]');
 	await page.route(`**${path}/events/undo`, (route) => route.abort(), { times: 1 });
-	await button('Undo').click();
-	await expect(alert).toContainText(/undo failed/i);
-	await alert.getByRole('button').click();
 	for (let i = 0; i < 2; i++) {
 		const response = page.waitForResponse((r) => new URL(r.url()).pathname === `${path}/events/undo`);
 		await button('Undo').click();
-		expect((await response).ok()).toBe(true);
+		expect(await (await response).json()).toMatchObject([{ tPosition: i === 0 ? 3.5 : 0 }]);
+		await expect(alert).toBeHidden();
 	}
 	expect((await request.post(`${path}/anchors`, { data: { tPosition: 0 } })).status()).toBe(201);
 	await button('Redo').click();
 	await expect(alert).toContainText(/redo failed:.*snapshot.*Timeline/i);
 	await alert.getByRole('button').click();
-	await page.route(`**${path}/events`, (route) => route.abort(), { times: 1 });
-	await button('Redo').click();
-	await expect(alert).toContainText(/redo failed.*try again/i);
-	for (const [status, reason] of [[401, /sign in/i], [408, /timed out/i], [429, /too many/i]] as const) {
+	for (const [status, reason] of [[401, /sign in/i], [429, /too many/i]] as const) {
 		await page.route(`**${path}/events`, (route) => route.fulfill({ status }), { times: 1 });
 		await button('Redo').click();
 		await expect(alert).toContainText(reason);
 		await expect(alert).not.toContainText(/lost/i);
 		await expect(button('Redo')).toBeEnabled();
 	}
+	const attempts: string[] = [];
+	await page.route(`**${path}/events`, route => {
+		attempts.push(route.request().postData()!);
+		if (attempts.length === 1) return route.abort();
+		if (attempts.length === 2) return route.fulfill({ status: 408 });
+		return route.continue();
+	});
 	await button('Redo').click();
+	await expect(alert).toContainText("Couldn't confirm that this was saved.");
+	await expect(button('Redo')).toBeDisabled();
+	const confirmed = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+	await alert.getByRole('button', { name: 'Try again' }).click();
+	expect((await confirmed).status()).toBe(201);
+	expect(attempts).toEqual([attempts[0], attempts[0], attempts[0]]);
 	await expect(alert).toBeHidden();
 	await expect(button('Redo')).toBeDisabled();
 	expect((await (await request.get(`${path}/events`)).json()).rows).toMatchObject([

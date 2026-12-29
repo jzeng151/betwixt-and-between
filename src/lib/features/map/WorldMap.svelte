@@ -1,9 +1,6 @@
-<script module lang="ts">
-	const historyViews = new Set<{ id: string | null; reload(): void }>();
-</script>
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { squareGridCounts } from './grid-dims.js';
 	import {
 		worldMapStore,
@@ -87,6 +84,7 @@
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
 	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
 	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
+	import { historyViews, mapPending, mapRetries, pendingMaps, Refusal } from '$lib/features/map/history-page.js';
 	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
@@ -197,21 +195,19 @@
 	// loader effect below). Read by the `mapLoading` overlay gate.
 	let placementsLoading = $state(false);
 
-	// Slice 3 — undo/redo for map events (brush strokes, region transfers).
-	// The store + /events/undo endpoint existed but nothing in the UI called
-	// them. canUndo follows the live event log; canRedo follows the client
-	// redo stack the store maintains.
+	// A press can use the result of an earlier command still in this map's queue.
 	const mapEventsRedoStack = mapEventsStore.redoStack;
-	let canUndo = $derived($mapEventsStore.length > 0);
-	let canRedo = $derived($mapEventsRedoStack.length > 0);
+	const waiting = $derived.by(() => activeMapId ? $pendingMaps.get(activeMapId) : undefined);
+	// Read the rows first: loadedMapId alone won't track a handoff between empty maps.
+	const canUndo = $derived.by(() => $mapEventsStore.length > 0 ||
+		(projectionCtxHealthy && mapEventsStore.loadedMapId !== activeMapId) ||
+		!!waiting?.some(k => k === 'edit' || k === 'redo'));
+	const canRedo = $derived.by(() => !!waiting?.includes('undo') ||
+		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
 
 	async function handleUndo() {
-		if (!activeMapId) return;
-		// codex P2: block undo while the map is loading. On a map switch
-		// activeMapId flips before mapEventsStore.load() clears the old map's
-		// rows, so canUndo can read true from the PREVIOUS map while the overlay
-		// is up — and undo would POST /events/undo against the NEW map, deleting
-		// its latest event. mapLoading stays true until anchors/events settle.
+		if (!activeMapId || !canUndo) return;
+		// A map being switched in is not yet a second window ready to fetch its own Undo target.
 		if (mapLoading || mapTransitionActive) return;
 		// Capture before await: undo/redo are keyboard-triggerable (no pointerdown to
 		// pin), so a cycle can move on mid-request; invalidate the mutated map's staged
@@ -221,12 +217,15 @@
 			await mapEventsStore.undo(mapId);
 			if (activeMapId === mapId) historyError = '';
 			invalidateCycleCache(mapId);
-		} catch {
-			if (activeMapId === mapId) historyError = 'Undo failed. Try again.';
+		} catch (err) {
+			if (activeMapId !== mapId) return;
+			historyError = err instanceof Refusal && err.status === 404
+				? 'That edit was not found. Check the refreshed map before using Undo again.'
+				: err instanceof Refusal && err.status === 409 ? err.message : 'Undo failed. Check the map before trying again.';
 		}
 	}
 	async function handleRedo() {
-		if (!activeMapId) return;
+		if (!activeMapId || !canRedo) return;
 		if (mapLoading || mapTransitionActive) return;
 		const mapId = activeMapId;
 		try {
@@ -347,7 +346,7 @@
 	// skipped (lazy-GC, matching the projection fold's tolerance).
 	let moveKeyframes = $derived.by<Map<string, ArtifactPosition[]>>(() => {
 		const byPlacement = new Map<string, Array<{ t: number; x: number; y: number }>>();
-		for (const ev of $mapEventsStore) {
+		for (const ev of viewEvents) {
 			if (ev.kind !== 'move_entity') continue;
 			const p = ev.payloadJsonb as { placement_id?: unknown; position?: { x?: unknown; y?: unknown } };
 			const pid = p?.placement_id;
@@ -417,6 +416,7 @@
 
 	// UI state
 	let activeMapId = $state<string | null>(null);
+	const retrySave = $derived(activeMapId ? $mapRetries.get(activeMapId) : undefined);
 	let showRegionForm = $state(false);
 	let pendingPolygon: number[][] | null = $state(null);
 	// Slice 2 D4 prep (T8): Pixi polygon-draw state. `pixiDrawingActive`
@@ -571,14 +571,14 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
-		const view = { get id() { return activeMapId; }, reload: () => handoff++ };
+		const view = { get id() { return activeMapId; }, reload: () => handoff++, refresh: refreshHistory };
 		historyViews.add(view);
 		return () => {
 			historyViews.delete(view);
 			const owner = mapEventsStore.loadedMapId;
 			if (!owner || [...historyViews].some(v => v.id === owner)) return;
 			mapAnchorsStore.reset();
-			mapEventsStore.reset();
+			mapEventsStore.reset([...historyViews].map(v => v.id));
 			[...historyViews].find(v => v.id)?.reload();
 		};
 	});
@@ -719,15 +719,15 @@
 		// Only switches and explicit retries may take the stores from another map.
 		const stale = () => cancelled || (!switching && !retry && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
 		const loadHistory = async (): Promise<void> => {
-			const pending = mapEventsStore.pending;
+			const pending = mapPending(id);
 			await pending;
 			if (stale()) return;
 			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
 			if (stale()) return;
-			if (pending !== mapEventsStore.pending) return loadHistory();
+			if (pending !== mapPending(id)) return loadHistory();
 			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
 			const changed = events.actOrder !== mapEventsStore.actOrder;
-			if (changed && !switching && get(mapEventsRedoStack).length) {
+			if (changed && !switching && get(mapEventsRedoStack).some(row => row.worldMapId === id)) {
 				historyError = historyError
 					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
 					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';
@@ -828,14 +828,31 @@
 		if ($playhead !== null) idleAuthoredTimes = {};
 	});
 
+	// Another window can take the shared stores. Keep this view's last frame
+	// until it reloads, but never project it onto a different map.
+	function ownRows<T extends { worldMapId: string }>(rows: T[], previous?: T[]) {
+		const own = rows.filter(row => row.worldMapId === activeMapId);
+		return previous && previous.length === own.length && own.every((row, i) => row === previous[i]) ? previous : own;
+	}
+	let frame = $state.raw<{ id: string; anchors: MapAnchor[]; events: MapEvent[] }>();
+	$effect.pre(() => {
+		const events = $mapEventsStore, anchors = $mapAnchorsStore;
+		if (activeMapId && mapEventsStore.loadedMapId === activeMapId) {
+			const prior = untrack(() => frame);
+			frame = { id: activeMapId, events: ownRows(events, prior?.events), anchors: ownRows(anchors, prior?.anchors) };
+		}
+	});
+	const viewEvents = $derived(frame && frame.id === activeMapId ? frame.events : []);
+	const viewAnchors = $derived(frame && frame.id === activeMapId ? frame.anchors : []);
+
 	let renderedState = $derived.by<RenderedState | null>(() => {
 		if (!projectionCtx) return null;
 		const latestHistoryT = Math.max(
-			$mapAnchorsStore.reduce(
+			viewAnchors.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			),
-			$mapEventsStore.reduce(
+			viewEvents.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			)
@@ -858,7 +875,7 @@
 						centroidByLocation: causalInput.centroidByLocation
 					}
 				: causalInput;
-		return projectState(t, $mapAnchorsStore, $mapEventsStore, projectionCtx, $placementsStore, causal);
+		return projectState(t, viewAnchors, viewEvents, projectionCtx, $placementsStore, causal);
 	});
 	$effect(() => {
 		if (
@@ -965,8 +982,8 @@
 		if (!projectionCtx) return null;
 		return projectState(
 			t,
-			$mapAnchorsStore,
-			$mapEventsStore,
+			viewAnchors,
+			viewEvents,
 			projectionCtx,
 			$placementsStore,
 			causalInput
@@ -1594,7 +1611,7 @@
 	// A snapshot in that window would persist an empty regions[] for a
 	// map that actually has regions.
 	let dataLoading = $derived(
-		!projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
+		!!retrySave || !projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
 	);
 
 	// Bug 2 — the saved layer config AND the placements load on their own
@@ -1607,13 +1624,13 @@
 	// `placementsLoading` is declared with the placements loader below.
 	let mapLoading = $derived(
 		activeMapId != null &&
-			($layerPrefs.status === 'loading' ||
+			(!!retrySave || $layerPrefs.status === 'loading' ||
 				!anchorsEventsSettled ||
 				!regionsSettled ||
 				!factionsSettled ||
 				(activeMap?.locationId != null && placementsLoading))
 	);
-	let mapLoadingOverlayVisible = $derived(mapLoading && !($isPlaying && !viewPinned));
+	let mapLoadingOverlayVisible = $derived(mapLoading && !retrySave && !($isPlaying && !viewPinned));
 
 	// Codex P2 on PR #55 (commits 4ccb183 + da20221): regions and
 	// activeMapId update independently during a map switch. switchMap()
@@ -2806,7 +2823,14 @@
 		     commits both write placementError; rendering it here (not inside the
 		     Place palette) keeps move-commit rejections visible under the Move
 		     tool too (codex P2). -->
-		{#if refreshFailed || historyError || placementError || strokeError}
+		{#if retrySave}
+			<div class="placement-error" role="alert" style:z-index={201}>
+				{#if refreshFailed}The map could not be refreshed. {/if}
+				Couldn't confirm that this was saved.
+				{#if retrySave.repeated}Reload to leave without confirming this save.{/if}
+				<button type="button" onclick={() => { retrySave?.retry(); if (refreshFailed) void refreshHistory(); }}>Try again</button>
+			</div>
+		{:else if refreshFailed || historyError || placementError || strokeError}
 			<div class="placement-error" role="alert">
 				{#if refreshFailed}The map could not be refreshed.{/if}
 				{historyError} {placementError}

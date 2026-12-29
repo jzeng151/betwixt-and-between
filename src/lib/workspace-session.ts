@@ -1,6 +1,7 @@
 import { requireSavedEntryDrafts } from '$lib/util/pending-commit.js';
 import { invalidateAll } from '$app/navigation';
 import { writable } from 'svelte/store';
+import { hasUnconfirmedMaps } from '$lib/features/map/history-page.js';
 import { requireFinishedCharacter } from '$lib/features/character/draft-guard.js';
 import { notesStore } from '$lib/stores/notes.js';
 import { flushBoards } from '$lib/features/whiteboard/store.js';
@@ -47,10 +48,14 @@ async function saveWorkspace(id: string) {
 	// editing while an older write can still overwrite a new edit.
 	const writes = await Promise.allSettled([flushPositions(), notesStore.flushDrafts(), flushPendingPreferences(), flushBoards()]);
 	const pending = await Promise.allSettled([flushPendingWrites()]);
+	// Only the tab starting sign-out has a controller. Stay is unsafe after revocation.
+	if (hasUnconfirmedMaps()) throw new Error(controller
+		? 'Try again on the map or reload before signing out.'
+		: 'In that tab, try again on the map or reload before signing out.');
 	requireFinishedCharacter();
-	// Name the unfinished entry before reporting a generic write failure.
 	requireSavedEntryDrafts();
-	for (const result of [...pending, ...writes]) {
+	// Report specific recovery steps before the generic failed-write warning.
+	for (const result of [...writes, ...pending]) {
 		if (result.status === 'rejected') throw result.reason;
 		if (result.value === false) throw new Error("Couldn't save your notes. Retry saving in Notes before signing out.");
 	}

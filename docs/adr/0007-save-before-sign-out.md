@@ -2,7 +2,7 @@
 
 Sign-out revokes a browser-wide session. Component-local busy flags cannot protect writes after a window closes, and notifying other tabs after revocation is too late to save their drafts.
 
-Notes and Settings track outstanding mutations in a shared store. Failed writes block sign-out until the user acknowledges them in Account; non-idempotent requests are not automatically replayed. Notes drafts and rejected preference patches retain their existing retry behavior.
+Notes and Settings track outstanding mutations in a shared store. Failed writes block sign-out until the user acknowledges them in Account; non-idempotent requests are not automatically replayed. Notes drafts and rejected preference patches retain their existing retry behavior. Acknowledging a paused map clears the notice, not its queue (ADR 0017). Every participating tab checks for unconfirmed map changes before releasing its lock: the writer can still retry or reload then, but not after revocation.
 
 Each mounted workspace holds its own named Web Lock. Sign-out broadcasts a save request, blocks editing in each participating tab, and snapshots both held and pending participant locks. Tabs persist a successful-save acknowledgement before releasing their locks; a tab disappearing without acknowledgement cancels sign-out. A failed or unresponsive tab cancels sign-out; editing resumes only after outstanding saves settle; an exclusive coordinator lock prevents simultaneous sign-out attempts. Successful revocation broadcasts navigation to login and replaces history entries.
 
