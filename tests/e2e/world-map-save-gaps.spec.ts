@@ -87,3 +87,25 @@ test('rename warns while pending and recovers a lost reply', async ({ page, requ
 	await expect(selected.locator('option:checked')).toHaveText('Northern Bay');
 	await expect.poll(() => warns(page)).toBe(false);
 });
+
+test('a lost grid answer does not strand the next stroke', async ({ page, request }) => {
+	const { win, button, canvas, path, rows, detail } = await openMap(page, request);
+	await win.getByTitle('Grid settings', { exact: true }).click();
+	const panel = win.getByRole('dialog', { name: 'Map grid settings' });
+	await panel.getByLabel('Columns').fill('64');
+	await page.route(`**${path}`, async route => {
+		const response = await route.fetch();
+		expect(response.ok()).toBe(true);
+		await route.abort();
+	}, { times: 1 });
+	const read = page.waitForResponse(r => r.url().endsWith(path) && r.request().method() === 'GET');
+	await button('Save grid').click();
+	await expect.poll(async () => (await detail()).gridCellsX).toBe(64);
+	await expect(panel).toBeHidden();
+	expect((await (await read).json()).gridCellsX).toBe(64);
+	await button('Brush').click();
+	const saved = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
+	await canvas.click();
+	expect((await saved).status()).toBe(201);
+	await expect.poll(rows).toHaveLength(1);
+});

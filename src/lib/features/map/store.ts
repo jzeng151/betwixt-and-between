@@ -181,12 +181,15 @@ function createWorldMapStore() {
 		}
 	): Promise<WorldMap> {
 		const rename = 'name' in fields && Object.keys(fields).length === 1;
+		const grid = Object.keys(fields).some(k => k.startsWith('grid'));
+		// Canvas creation also sets grid counts, but has its own failure and retry UI.
+		const canvas = ['width', 'height', 'baseImageUrl'].some(key => key in fields);
 		const url = `/api/maps/${id}`;
 		const write = async () => {
 			let updated: WorldMap;
-			if (rename) {
-				updated = await saveMapWrite<WorldMap>(id, `map:${id}:name`, url, fields,
-					row => row.id === id && row.name === fields.name, 'PATCH');
+			if (rename || (grid && !canvas)) {
+				updated = await saveMapWrite<WorldMap>(id, `map:${id}:${rename ? 'name' : 'grid'}`, url, fields,
+					row => row.id === id && Object.keys(fields).every(k => k in row), 'PATCH');
 			} else {
 				const res = await storyFetch(url, {
 					method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields)
@@ -215,8 +218,7 @@ function createWorldMapStore() {
 			return updated;
 		};
 		if (rename) return mapCommand(id, write);
-		return ['gridType', 'gridCellsX', 'gridCellsY', 'gridScaleValue', 'gridScaleUnit', 'width', 'height', 'baseImageUrl'].some((key) => key in fields)
-			? writeGeometry(id, write) : write();
+		return grid || canvas ? writeGeometry(id, write) : write();
 	}
 
 	async function deleteMap(id: string): Promise<void> {

@@ -96,7 +96,17 @@ export async function saveMapWrite<T>(
 ) {
 	const body = JSON.stringify(input);
 	const missingReply = () => { throw new Error("Couldn't confirm that this was saved. Try again on the map."); };
-	async function attempt() {
+	async function attempt(retrying: boolean) {
+		// A lost settings reply can leave the canvas on a different grid from
+		// the server. Read under the queue barrier before repeating a PATCH.
+		if (retrying && method === 'PATCH') {
+			const read = await storyFetch(url, { signal: AbortSignal.timeout(30000) }).catch(missingReply);
+			const row = await read.json().catch(() => null);
+			if (read.ok && row && matches(row)) {
+				if (Object.entries(input).every(([k, value]) => row[k] === value)) return row as T;
+			} else if (read.status === 404 && typeof row?.message === 'string') throw new Refusal(404, row.message);
+			else return missingReply();
+		}
 		const res = await storyFetch(url, {
 			method, headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000)
 		}, { required: false }).catch(missingReply);
@@ -115,7 +125,7 @@ export async function saveMapWrite<T>(
 	}
 	for (let tries = 0; ; tries++) {
 		try {
-			return await trackWrite(attempt(), key);
+			return await trackWrite(attempt(tries > 0), key);
 		} catch (err) {
 			if (err instanceof Refusal) throw err;
 			if (!tries) continue;
