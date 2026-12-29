@@ -971,7 +971,7 @@ it.each(['ArrowUp', 'ArrowDown'])('chain picture: Delta moved %s in another Stor
 	}
 });
 
-it('chain picture: pinning after a read restores both newer alias slots without rewriting them', async () => {
+it.each(['Cinder', 'Brine'])('remember read: pinning %s restores both newer alias slots without rewriting them', async name => {
 	const respond = fetch;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url === '/api/relationships') return Response.json(['Cinder', 'Delta'].map(toId => ({ id: toId, fromId: 'Brine', toId, type: 'allied_with' })));
@@ -992,8 +992,8 @@ it('chain picture: pinning after a read restores both newer alias slots without 
 	await flushPositions();
 	expect.soft(position('Brine')).toEqual([320, 40]);
 	expect(rows.get('Cinder')).toMatchObject({ x: -220, y: 0 });
-	await toggle(/Open Cinder/);
-	expect(writes.at(-1)).toEqual([{ entityId: 'Cinder', pinned: 1 }]);
+	await toggle(new RegExp(`Open ${name}`));
+	expect(writes.at(-1)).toEqual([{ entityId: name, pinned: 1 }]);
 	expect(position('Brine')).toEqual([-220, 0]);
 	expect(position('Cinder')).toEqual([352, 200]);
 });
@@ -1701,3 +1701,193 @@ it('shares a bounded key by original entries, not window or current selection', 
 	expect(reads[4]).not.toBe(reads[0]);
 	expect(reads[4]).toBe(reads[5]);
 });
+
+async function thirdAlly(alias = false) {
+	const respond = fetch;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url === '/api/relationships') return Response.json(['Cinder', 'Delta'].map(toId => ({ id: toId, fromId: 'Brine', toId, type: 'allied_with' })));
+		if (alias && url === '/api/entity-aliases') return Response.json([{ id: 'bc', primaryEntityId: 'Brine', aliasEntityId: 'Cinder', revealedAtPosition: 0 }]);
+		return respond(url, init);
+	});
+	if (alias) playhead.scrubTo(1);
+	await Promise.all([relationships.load(), entityAliases.load()]);
+}
+
+const putSlot = (entityId: string, x: number, y: number, pinned = 0) => rows.set(entityId, { entityId, x, y, pinned });
+const nudge = (name: string, key: string) => fireEvent.keyDown(button(new RegExp(`Open ${name}`)), { key, shiftKey: true });
+
+it.each(['keyboard', 'button', 'unpin', 'retry'])('returning slot: %s after two saved drags and Reset', async action => {
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	async function drag(card: HTMLElement, clientX: number, clientY: number) {
+		card.setPointerCapture = vi.fn();
+		const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+		await fireEvent.pointerDown(card, pointer);
+		await fireEvent.pointerMove(card, { ...pointer, clientX, clientY });
+		await fireEvent.pointerUp(card, pointer);
+		await flushPositions();
+	}
+	await drag(button(/Open Cinder/), 62, 10);
+	await drag(button(/Open Brine/), 10, -22);
+	expect(rows.get('Cinder')).toMatchObject({ x: 580, y: 40 });
+	expect(rows.get('Brine')).toMatchObject({ x: 320, y: 40 });
+	if (action === 'unpin') await toggle(/Open Brine/);
+	await fireEvent.click(button('Reset view'));
+	expect(position('Cinder')).toEqual([320, 40]);
+	if (action === 'retry') {
+		fail = true;
+		await toggle(/Open Brine/);
+		expect(get(failedWrites)).toHaveLength(1);
+		fail = false;
+	}
+	writes.length = 0;
+	if (action === 'button') {
+		await fireEvent.contextMenu(button(/Open Brine/));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Pin to canvas' }));
+		await flushPositions();
+	} else await toggle(/Open Brine/, action === 'unpin');
+	expect(writes).toEqual([[{ entityId: 'Brine', pinned: Number(action !== 'unpin') }]]);
+	expect(position('Brine')).toEqual([320, 40]);
+	expect(position('Cinder')).toEqual([580, 40]);
+});
+
+it.each([false, true])('returning slot: three slots, revealed alias %s', async alias => {
+	await thirdAlly(alias);
+	putSlot('Brine', 320, 40);
+	putSlot('Cinder', 320, 360);
+	putSlot('Delta', 580, 40);
+	focused();
+	await screen.findByRole('button', { name: /Open Delta/ });
+	await fireEvent.click(button('Reset view'));
+	expect(position('Delta')).toEqual([320, 360]);
+	await toggle(/Open Brine/);
+	expect(position('Brine')).toEqual([320, alias ? 360 : 40]);
+	expect(position('Cinder')).toEqual([320, alias ? 40 : 360]);
+	expect(position('Delta')).toEqual([580, 40]);
+	expect(writes).toEqual([[{ entityId: 'Brine', pinned: 1 }]]);
+});
+
+it.each(['refused', 'unanswered', 'unsent', 'dragging', 'missing'])('returning slot: leave occupant alone (%s)', async mode => {
+	putSlot('Brine', 320, 40);
+	if (mode !== 'missing') putSlot('Cinder', 580, 40);
+	focused();
+	await screen.findByRole('button', { name: /Open Cinder/ });
+	await fireEvent.click(button('Reset view'));
+	const card = button(/Open Cinder/);
+	const respond = fetch, held = Promise.withResolvers<void>();
+	const pointer = { pointerId: 1, clientX: 10, clientY: 10 };
+	if (mode === 'unanswered' || mode === 'refused') {
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			if (init?.method) {
+				if (mode === 'unanswered') throw new TypeError('NetworkError');
+				return new Response(null, { status: 400 });
+			}
+			return respond(url, init);
+		});
+		await nudge('Cinder', 'ArrowRight');
+		await flushPositions();
+		vi.stubGlobal('fetch', respond);
+	}
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		const result = await respond(url, init);
+		if (init?.method === 'PUT') await held.promise;
+		return result;
+	});
+	try {
+		await pressPin(button(/Open Brine/));
+		await vi.waitFor(() => expect(writes).toHaveLength(1));
+		if (mode === 'unsent') await nudge('Cinder', 'ArrowRight');
+		if (mode === 'dragging') {
+			card.setPointerCapture = vi.fn();
+			await fireEvent.pointerDown(card, pointer);
+			await fireEvent.pointerMove(card, { ...pointer, clientX: 15 });
+		}
+		const occupant = position('Cinder');
+		if (mode === 'dragging') expect(occupant[0]).toBeGreaterThan(320);
+		held.resolve();
+		await vi.dynamicImportSettled();
+		expect(position('Cinder')).toEqual(occupant);
+		expect(writes[0]).toEqual([{ entityId: 'Brine', pinned: 1 }]);
+		expect(position('Brine')).toEqual([320, 98]);
+		if (mode === 'dragging') await fireEvent.pointerCancel(card, pointer);
+		if (mode === 'missing') {
+			await fireEvent.click(button('Toggle layout settings'));
+			await fireEvent.click(button('Apply layout'));
+			await flushPositions();
+			expect(writes.flat().filter(r => r.entityId === 'Brine')).toEqual([{ entityId: 'Brine', pinned: 1 }]);
+			expect(position('Brine')).toEqual([320, 40]);
+		}
+		if (mode === 'refused') {
+			await nudge('Cinder', 'ArrowLeft');
+			await flushPositions();
+			expect(writes.at(-1)!.map(r => r.entityId)).toEqual(['Cinder']);
+			expect(rows.get('Brine')).toMatchObject({ x: 320, y: 40 });
+			await toggle(/Open Brine/, true);
+			expect(writes.at(-1)).toEqual([{ entityId: 'Brine', pinned: 0 }]);
+		}
+	} finally { held.resolve(); await flushPositions(); }
+});
+
+for (const story of [false, true]) {
+	const graph = story ? 'Story' : 'Focused';
+	it(`returning slot: ${graph} stale pile repair`, async () => {
+		if (!story) await thirdAlly();
+		putSlot('Brine', -400, 0);
+		putSlot('Cinder', -400, 0);
+		putSlot('Delta', 580, 40);
+		if (story) render(StoryGraph); else focused();
+		await screen.findByRole('button', { name: /Open Delta/ });
+		await fireEvent.click(button('Reset view'));
+		const [x, y] = position('Delta');
+		putSlot('Cinder', x, y);
+		await nudge('Brine', 'ArrowRight');
+		await flushPositions();
+		expect(writes.flat().map(r => r.entityId)).toEqual(['Brine']);
+		expect(position('Cinder')).toEqual([x, y]);
+		expect(position('Delta')).toEqual([580, 40]);
+	});
+
+	it(`returning slot: ${graph} Apply answer does not cover a newer move`, async () => {
+		putSlot('Brine', 320, 40, Number(!story));
+		putSlot('Cinder', story ? -272 : 580, story ? 0 : 40);
+		if (story) render(StoryGraph); else focused();
+		await screen.findByRole('button', { name: /Open Cinder/ });
+		if (!story) await fireEvent.click(button('Reset view'));
+		const respond = fetch, held = Promise.withResolvers<void>();
+		vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+			const result = await respond(url, init);
+			if (init?.method) await held.promise;
+			return result;
+		});
+		try {
+			await fireEvent.click(button('Toggle layout settings'));
+			await fireEvent.click(button('Apply layout'));
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			await nudge('Cinder', 'ArrowRight');
+			held.resolve();
+			await vi.dynamicImportSettled();
+			expect(position('Cinder')).toEqual(story ? [-240, 0] : [352, 40]);
+			expect(rows.get('Brine')).toMatchObject(story ? { x: -240, y: 0 } : { x: 320, y: 40 });
+			expect(position('Brine')).toEqual(story ? [-240, 58] : [320, 98]);
+		} finally { held.resolve(); await flushPositions(); }
+	});
+
+	it(`remember read: ${graph} checks a subsequent collision with a newer row`, async () => {
+		if (!story) await thirdAlly();
+		const x = story ? 240 : 320, y = story ? 60 : 40;
+		putSlot('Brine', -400, 0);
+		putSlot('Cinder', story ? 92 : 352, story ? 60 : 200);
+		putSlot('Delta', 580, 40);
+		if (story) render(StoryGraph); else focused();
+		await screen.findByRole('button', { name: /Open Delta/ });
+		await fireEvent.click(button('Reset view'));
+		putSlot('Delta', x, y + 32);
+		await nudge('Brine', 'ArrowRight');
+		await flushPositions();
+		expect(writes[0].map(r => r.entityId).sort()).toEqual(['Brine', 'Cinder']);
+		await nudge('Cinder', 'ArrowDown');
+		await flushPositions();
+		expect(writes[1].map(r => r.entityId).sort()).toEqual(['Cinder', 'Delta']);
+		expect(rows.get('Delta')).toMatchObject(story ? { x: 420, y: 60 } : { x: 320, y: 360 });
+	});
+}

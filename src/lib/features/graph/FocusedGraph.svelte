@@ -382,6 +382,7 @@
     if (saved) for (const row of rows) {
       repairs.delete(row.entityId);
       confirmed.set(row.entityId, row);
+      if (!layout && fields.includes(row.entityId) && samePlace(canvas?.openMoves.get(row.entityId), row)) canvas?.openMoves.delete(row.entityId);
       const move = lastMove.get(row.entityId)?.move;
       if (move?.failed && fields.includes(row.entityId)) move.failed = false;
     }
@@ -406,6 +407,7 @@
   }
 
   function onNodePositionChange(id: string, p: NodePosition) {
+    canvas?.openMoves.set(id, p);
     const initial = firstPlaces(id);
     const move = { p, failed: false };
     lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
@@ -468,12 +470,7 @@
           // A revealed card is shown in its partner's slot. Don't replace a pending move there.
           const pair = partner !== undefined && lastMove.get(partner) === other && !repairs.has(partner) &&
             !(other?.move?.failed && warned(`${layoutKey}:${partner}`));
-          for (const slot of pair ? [id, partner] : [id]) {
-            const saved = confirmed.get(slot), shown = canvas?.getPosition(slot);
-            if (!saved || !shown) continue;
-            initialPositions[slot] = { ...shown, x: saved.x, y: saved.y };
-            canvas?.reseed({ [slot]: initialPositions[slot] }, { fit: !samePlace(saved, shown) });
-          }
+          canvas?.showSaved(pair ? [id, partner] : [id], confirmed);
         }
       } catch (err) {
         if (lastMove.get(id)?.pin === press.pin) showPin(!newPinned);
@@ -562,12 +559,9 @@
         if (!res) return;
         for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.
-        const updates: Record<string, NodePosition> = {};
-        for (const { id, x, y } of [...fixed, ...newPositions]) {
-          if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
-        }
-        initialPositions = { ...initialPositions, ...updates };
-        canvas?.reseed(updates);
+        const ids = [...fixed, ...newPositions].map(p => p.id).filter(id => lastMove.get(id) === atClick.get(id));
+        for (const id of ids) if (movingIds.has(id)) canvas?.openMoves.delete(id);
+        canvas?.showSaved(ids.filter(id => !canvas?.openMoves.has(id)), confirmed, true);
         const partners = initial.filter(({ entityId }) => movingIds.has(slot(entityId)) && !lastMove.has(entityId));
         void saveFirstPlaces(layoutKey, partners, confirmed, inserting);
       } catch (err) {

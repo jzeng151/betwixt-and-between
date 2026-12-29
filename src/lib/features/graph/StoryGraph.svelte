@@ -335,13 +335,13 @@
       }, 'canvas:', fields, !!atClick).catch(() => null);
       if (saved) for (const row of rows) {
         stored.set(row.entityId, row);
+        if (!atClick && fields.includes(row.entityId) && samePlace(canvas?.openMoves.get(row.entityId), row)) canvas?.openMoves.delete(row.entityId);
         repairs.delete(row.entityId);
       }
       if (saved && atClick) {
-        // Only this batch was confirmed. A newer drag still owns its card.
-        const updates = Object.fromEntries(batch.filter(([id]) => lastMove.get(id) === atClick.get(id)));
-        initialPositions = { ...initialPositions, ...updates };
-        canvas?.reseed(updates);
+        const ids = batch.map(([id]) => id).filter(id => lastMove.get(id) === atClick.get(id));
+        for (const id of ids) canvas?.openMoves.delete(id);
+        canvas?.showSaved(ids, stored, true);
       }
     }
   }
@@ -367,6 +367,7 @@
   });
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    canvas?.openMoves.set(id, p);
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
     if (repairs.has(id)) repairs.set(id, p);

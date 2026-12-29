@@ -76,7 +76,7 @@
 	import { colorHex, type GraphCapture } from '$lib/features/whiteboard/graph-import.js';
 	import { NODE_COLOR } from '$lib/relationship-colors.js';
 	import { NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-	import { pilesUp, shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+	import { pilesUp, samePlace, type SavedCard, shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
 	import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
 	interface Props {
@@ -166,27 +166,17 @@
 		for (const [id, partner] of trades) shown[id] = slots[partner];
 		return shown;
 	});
-	// One-shot guard: when /api/canvas-positions returns AFTER nodes have
-	// auto-placed (the common race — entity store is local-fast, the canvas
-	// fetch is network), we still need to apply server positions exactly
-	// once. A `nodePos.length === 0` guard would silently miss this.
+	// Apply the first non-empty server seed once, even if the grid appeared first.
 	let seededFromServer = $state(false);
 	let placed = false;
 
 	$effect(() => {
-		// Server seed: apply once, the first time initialPositions arrives
-		// non-empty. Server positions override auto-placed positions for
-		// nodes that have a stored entry; auto-placed nodes without a
-		// server position keep their layout.
 		if (!seededFromServer && Object.keys(initialPositions).length > 0) {
 			seededFromServer = true;
 			untrack(() => reseed(initialPositions));
 			return;
 		}
-		// Auto-place nodes that don't yet have a position. Falls back to
-		// initialPositions[id] if the server happens to know about a node
-		// that the auto-place loop is processing (rare but possible if
-		// a new entity arrives between seed and now).
+		// Later arrivals keep their saved slot, or get a free grid position.
 		const missing = nodes.flatMap((n, i) => untrack(() => slots[n.id]) ? [] : [{ n, i }]);
 		if (missing.length > 0) {
 			const current = untrack(() => slots);
@@ -617,7 +607,8 @@
 
 	/** Hosts read and write canonical slots. Capture uses the displayed positions. */
 	export function getPosition(id: string, committed = false): NodePosition | undefined {
-		return committed && draggingNode?.slot === id ? draggingNode.restore : slots[id];
+		const p = committed && draggingNode?.slot === id ? draggingNode.restore : slots[id];
+		return committed && temporary.has(p) ? undefined : p;
 	}
 
 	export function capture(): GraphCapture {
@@ -661,6 +652,37 @@
 		(viewport.querySelector<HTMLElement>(`[data-entity-id="${CSS.escape(id)}"]`) ?? viewport).focus();
 	}
 
+	export const openMoves = new Map<string, NodePosition>();
+	const temporary = new WeakSet<NodePosition>();
+
+	// Return a chain of occupied slots together. A live edit stays where it is.
+	export function showSaved(ids: string[], saved: ReadonlyMap<string, SavedCard>, fit?: boolean) {
+		const returning = new Set(ids.filter(id => saved.has(id)));
+		const others = nodes.map(n => n.id).filter(id => !returning.has(id) && slots[id]);
+		for (const id of returning) {
+			for (const key of others) {
+				const row = saved.get(key);
+				if (row && key !== draggingNode?.slot && !openMoves.has(key) && !samePlace(slots[key], row)
+					&& pilesUp(slots[key], [saved.get(id)!])) returning.add(key);
+			}
+		}
+		const occupied = others.filter(id => !returning.has(id)).map(id => slots[id]);
+		if (draggingNode && !returning.has(draggingNode.slot)) occupied.push(draggingNode.restore);
+		const updates: Record<string, NodePosition> = {};
+		// A temporary landing is not a coordinate for a later save.
+		for (const id of returning) {
+			const { x, y } = saved.get(id)!;
+			const p = updates[id] = { x, y, w: NODE_W, h: NODE_H };
+			const blockers = draggingNode && draggingNode.slot !== id ? [...occupied, slots[draggingNode.slot]] : occupied;
+			if (pilesUp(p, blockers)) shiftClearOfOccupied([p], [...blockers, ...Array.from(returning, key => saved.get(key)!)]);
+			occupied.push(p);
+		}
+		reseed(updates, { fit: fit ?? ids.some(id => updates[id] && !samePlace(slots[id], updates[id])) });
+		for (const id of returning) {
+			if (!samePlace(updates[id], saved.get(id)!)) temporary.add(draggingNode?.slot === id ? draggingNode.restore : slots[id]);
+		}
+	}
+
 	export function reseed(positions: Record<string, NodePosition>, { fit = true }: { fit?: boolean } = {}) {
 		const merged = { ...slots };
 		for (const [id, p] of Object.entries(positions)) {
@@ -679,13 +701,8 @@
 		fitView(nodePos);
 	}
 
-	/**
-	 * Clear all internal positions. The auto-place `$effect` re-runs and
-	 * fills any "missing" nodes (which is now all of them) with grid
-	 * defaults. Hosts use this for a "reset to unstructured state"
-	 * affordance — the user wants to discard the current layout and
-	 * start over from the canvas's natural fallback.
-	 */
+	/** Reset only the picture. The host supplies a new seed or leaves the
+	    slots empty for the automatic grid. Open moves still belong to the writer. */
 	export function resetPositions() {
 		needsFit = true;
 		slots = {};

@@ -37,6 +37,7 @@ export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, No
 	room?: (current: Map<string, SavedCard>) => Map<string, NodePosition>) {
 	if (!rows) return [] as [string, NodePosition][];
 	const current = new Map(rows.map(r => [r.entityId, r]));
+	const restore: string[] = [];
 	for (const id of room ? new Set([...repairs.keys(), ...current.keys()]) : repairs.keys()) {
 		const row = current.get(id), prior = stored.get(id) ?? inserting?.get(id);
 		if (row?.x === prior?.x && row?.y === prior?.y) continue;
@@ -46,8 +47,9 @@ export function checkedRepairs(rows: SavedCard[] | null, repairs: Map<string, No
 		if (row && local && !samePlace('x' in local ? local : local.move?.p, row)) current.delete(id);
 		if (!row || local) continue;
 		stored.set(id, row);
-		if (wasRepair) canvas?.reseed({ [id]: { x: row.x, y: row.y, w: NODE_W, h: NODE_H } }, { fit: false });
+		if (wasRepair) restore.push(id);
 	}
+	if (restore.length) canvas?.showSaved(restore, stored, false);
 	// A newer place can break or extend the chain. Rebuild it after adopting changes.
 	return room ? room(current) : repairs;
 }
