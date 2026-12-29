@@ -129,6 +129,19 @@ it('a rename and small fields need no question; another writer keeps their name'
 	expect(view.getByText(/changed elsewhere/)).toBeVisible();
 });
 
+it('reports newer text immediately when the undo itself meets a conflict', async () => {
+	const view = open();
+	await type(view.getByLabelText('Motivation'), 'First');
+	patch.mockImplementationOnce(async (key, body) => {
+		await PATCH(event({ fields: ['motivation'], data: { motivation: 'Other' } }, key));
+		return PATCH(event(body, key));
+	});
+	await fireEvent.click(view.getByText('Cancel'));
+	await flushPendingWrites().catch(() => {});
+	expect((await saved()).data.motivation).toBe('Other');
+	expect(view.getByRole('alert')).toHaveTextContent(/kept the newer text/i);
+});
+
 async function withNote() {
 	const note = await add('Note', 'Letter', { data: { body: 'Ink' } });
 	await link(event({ type: 'note_of', fromId: note, toId: id }));

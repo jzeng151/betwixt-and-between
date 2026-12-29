@@ -6,7 +6,7 @@ import { entityForm } from './pending-commit.js';
 const key = Symbol('entry editor');
 export const editingEntry = () => getContext<ReturnType<typeof entrySession> | undefined>(key);
 
-// Each Edit owns its receipts, even when two windows share the same drafts.
+// Each Edit owns its history, even when two windows share the same drafts.
 export function entrySession(entities: Parameters<typeof entityForm>[0], target: () => string | null | undefined,
 	editing: () => boolean, view: () => void) {
 	let revision = 0, keptName: string | undefined;
@@ -73,6 +73,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 				? `We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check ${rows.length === 1 ? 'the entry' : failures.join(', ')} before leaving.`
 				: rows.length === 1 ? "Couldn't undo your changes. Press Cancel to try again, or Done to keep them."
 				: `Couldn't undo changes to ${failures.join(', ')}. Check the other fields. Press Cancel to try again or Done to keep the remaining changes.`;
+			if (results.some(r => r.status === 'rejected' && r.reason?.current)) notice = 'We kept the newer text. ' + notice;
 			return false;
 		}
 		notice = results.flatMap(r => r.status === 'fulfilled' && r.value ? [r.value] : [])[0] ?? '';
