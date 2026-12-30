@@ -455,7 +455,8 @@
 	});
 	let regionFormLocationId = $state<string | null>(null);
 	let regionFormColor = $state('#e8a838');
-	let regionFormSceneIds = $state<Set<string>>(new Set());
+	// Only what the writer changed. Late scene replies must not undo a tick.
+	let sceneChoices = $state(new Map<string, boolean>());
 	let uploadError = $state<string | null>(null);
 	let preparingCanvas = $state(false);
 	let canvasWidth = $state<number | undefined>(1024);
@@ -518,11 +519,17 @@
 
 	let scenesByAct = $derived(getScenesByActId($entities));
 
-	// Pre-fill scene checkboxes from existing intervals when location changes
+	// Fill the scene checkboxes from the stored intervals, then apply the writer's changes.
 	function linkedScenes(locationId: string | null) {
 		return new Set($intervalsStore.filter(i => i.entityId === locationId).flatMap(scenesInInterval));
 	}
-	$effect(() => { regionFormSceneIds = linkedScenes(regionFormLocationId); });
+	function chosenScenes(locationId: string | null, choices: Map<string, boolean>) {
+		const ids = linkedScenes(locationId);
+		for (const [id, on] of choices) if (on) ids.add(id); else ids.delete(id);
+		return ids;
+	}
+	let regionFormSceneIds = $derived(chosenScenes(regionFormLocationId, sceneChoices));
+	$effect(() => { void regionFormLocationId; sceneChoices = new Map(); });
 	// ── Store loads ───────────────────────────────────────────────────────
 
 	// Codex P2 on PR #55 (commit 4ccb183): factionsStore is loaded once on
@@ -2005,10 +2012,7 @@
 	// ── Scene scope helpers ──────────────────────────────────────────────────
 
 	function toggleScene(sceneId: string) {
-		const next = new Set(regionFormSceneIds);
-		if (next.has(sceneId)) next.delete(sceneId);
-		else next.add(sceneId);
-		regionFormSceneIds = next;
+		sceneChoices = new Map(sceneChoices).set(sceneId, !regionFormSceneIds.has(sceneId));
 	}
 
 	function scenesInInterval(iv: typeof $intervalsStore[0]): string[] {
@@ -2025,7 +2029,6 @@
 		editingOriginalLocationId = region.locationId;
 		regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
-		regionFormSceneIds = linkedScenes(region.locationId);
 		showRegionForm = true;
 	}
 
@@ -2070,7 +2073,6 @@
 		pendingPolygon = null;
 		regionFormLocationId = null;
 		regionFormColor = '#e8a838';
-		regionFormSceneIds = new Set();
 		editingRegionId = null;
 		editingOriginalLocationId = null;
 		creatingRegionLocation = false;
@@ -2304,9 +2306,7 @@
 		const mapId = activeMapId, regionId = editingRegionId, polygon = pendingPolygon;
 		const locationId = regionFormLocationId, original = editingOriginalLocationId;
 		const color = regionFormColor, draftId = regionDraftId;
-		const existing = linkedScenes(locationId);
-		const unchanged = existing.size === regionFormSceneIds.size && [...existing].every(id => regionFormSceneIds.has(id));
-		const ranges = unchanged ? [] : coalesceToRanges(regionFormSceneIds, scenesByAct);
+		const choices = sceneChoices;
 		regionSaving = true;
 		regionSaveError = '';
 		try {
@@ -2323,15 +2323,24 @@
 		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
 
 		// Keep scene writes ordered and guarded, but independent of painting.
-		if ((!original || original === locationId) && !ranges.length) return;
+		if ((!original || original === locationId) && !choices.size) return;
 		let writing = original;
 		try {
-			await mapCommand(`scenes:${mapId}`, async () => {
-				if (original && original !== locationId) await clearIntervals(original);
-				if (locationId && ranges.length) {
+			await mapCommand('scenes', async () => {
+				try {
+					if (original && original !== locationId) await clearIntervals(original);
+					if (!locationId) return;
 					writing = locationId;
+					// An earlier save has settled by now. Apply the choices to what it left.
+					const stored = linkedScenes(locationId);
+					const ranges = coalesceToRanges(chosenScenes(locationId, choices), scenesByAct);
+					if (!ranges.length || ![...choices].some(([id, on]) => on !== stored.has(id))) return;
 					await clearIntervals(locationId);
 					await settleScenes(ranges.map(range => intervalsStore.createInterval({ entityId: locationId, ...range })));
+				} catch (err) {
+					// A lost reply may hide a stored range, which would refuse the next save.
+					await intervalsStore.load().catch(() => {});
+					throw err;
 				}
 			});
 		} catch {

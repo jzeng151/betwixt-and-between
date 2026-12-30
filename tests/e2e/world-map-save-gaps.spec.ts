@@ -31,6 +31,7 @@ async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | '
 	}, { userId: E2E_USER_ID, locationId });
 	if (setup === 'linked') {
 		const village = await post('/api/entities', { type: 'Location', name: 'Village' });
+		await post('/api/entities', { type: 'Location', name: 'Lake' });
 		const act = await post('/api/entities', { type: 'Act', name: 'Act', position: 0 });
 		const scene = await post('/api/entities', { type: 'Scene', name: 'Arrival', parentId: act.id, position: 0 });
 		await post('/api/entities', { type: 'Scene', name: 'Middle', parentId: act.id, position: 1 });
@@ -454,4 +455,78 @@ test('unchanged scenes stay intact; scene writes warn without stalling paint and
 	} finally { release(); }
 	await expect(win.getByRole('alert')).toContainText(/Village.*scenes/);
 	await expect.poll(() => warns(page)).toBe(false);
+});
+
+for (const reply of ['before the second save', 'after the second save', 'never']) {
+	test(`scenes from two quick region saves are all kept when the first reply arrives ${reply}`, async ({ page, request }) => {
+		const { canvas, button, win } = await openMap(page, request, 'linked');
+		const scenes = (await (await request.get('/api/entities')).json()).filter((e: { type: string }) => e.type === 'Scene');
+		const id = (name: string) => scenes.find((e: { name: string }) => e.name === name).id;
+		const spans = async () => (await (await request.get('/api/intervals')).json())
+			.map((i: { startSceneId: string; endSceneId: string }) => [i.startSceneId, i.endSceneId]);
+		const scene = (name: string) => win.locator('.scene-check', { hasText: name }).getByRole('checkbox');
+		const edit = async () => {
+			await canvas.click({ button: 'right' });
+			await page.getByRole('menuitem', { name: 'Edit region', exact: true }).click();
+		};
+		await edit();
+		await expect(scene('Arrival')).toBeChecked();
+		await scene('Middle').check();
+		let release!: () => void;
+		const held = new Promise<void>(resolve => release = resolve);
+		await page.route('**/api/intervals', async route => {
+			const response = await route.fetch();
+			await held;
+			if (reply === 'never') await route.abort(); else await route.fulfill({ response });
+		}, { times: 1 });
+		try {
+			await button('Save Region').click();
+			await expect.poll(spans).toEqual([[id('Arrival'), id('Middle')]]);
+			await edit();
+			await scene('Departure').check();
+			if (reply !== 'after the second save') {
+				release();
+				await expect(scene('Middle')).toBeChecked();
+				await expect(scene('Departure')).toBeChecked();
+			}
+			await button('Save Region').click();
+			await expect(button('Save Region')).toHaveCount(0);
+			// Closing the window must not drop the queued save.
+			if (reply === 'after the second save') await button('Close').click();
+		} finally { release(); }
+		await expect.poll(spans).toEqual([[id('Arrival'), id('Departure')]]);
+		await expect.poll(() => warns(page)).toBe(false);
+	});
+}
+
+test('a late scene reply leaves the ticks for another location alone', async ({ page, request }) => {
+	const { canvas, button, win } = await openMap(page, request, 'linked');
+	const edit = async () => {
+		await canvas.click({ button: 'right' });
+		await page.getByRole('menuitem', { name: 'Edit region', exact: true }).click();
+	};
+	const scene = (name: string) => win.locator('.scene-check', { hasText: name }).getByRole('checkbox');
+	const link = page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox');
+	await edit();
+	await scene('Middle').check();
+	let release!: () => void;
+	const held = new Promise<void>(resolve => release = resolve);
+	await page.route('**/api/intervals', async route => {
+		const response = await route.fetch();
+		await held;
+		await route.fulfill({ response });
+	}, { times: 1 });
+	try {
+		await button('Save Region').click();
+		await edit();
+		await link.selectOption({ label: 'Lake' });
+		await scene('Departure').check();
+	} finally { release(); }
+	await expect.poll(() => warns(page)).toBe(false);
+	await expect(scene('Departure')).toBeChecked();
+	await expect(scene('Arrival')).not.toBeChecked();
+	// Another location starts from its own scenes, not from these ticks.
+	await link.selectOption({ label: 'Village' });
+	await expect(scene('Middle')).toBeChecked();
+	await expect(scene('Departure')).not.toBeChecked();
 });
