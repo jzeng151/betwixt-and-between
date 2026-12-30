@@ -309,6 +309,32 @@ test('only minimised windows restore a selection, and a deleted selection falls 
 	await expect(button('Draw region')).toBeEnabled();
 });
 
+test('a slow map list never replaces the map chosen after a restore', async ({ page, request }) => {
+	const { win, button, canvas, selected, dock } = await openMap(page, request, 'pair');
+	const initial = await selected.inputValue();
+	const other = await selected.locator(`option:not([value="${initial}"])`).first().getAttribute('value');
+	await button('Minimize').click();
+	await expect(canvas).toHaveCount(0);
+	let release!: () => void;
+	const held = new Promise<void>(resolve => release = resolve);
+	await page.route('**/api/maps', async route => { await held; await route.continue(); });
+	const input = win.locator('.map-name-input');
+	try {
+		const list = page.waitForResponse('**/api/maps');
+		await dock.click();
+		await selected.selectOption(other!);
+		await button('Rename map').click();
+		await input.fill('Chosen');
+		release();
+		await (await list).finished();
+	} finally { release(); }
+	await expect(button('Draw region')).toBeEnabled();
+	await expect(selected).toHaveValue(other!);
+	const renamed = page.waitForRequest(r => r.method() === 'PATCH');
+	await input.press('Enter');
+	expect((await renamed).url()).toContain(`/api/maps/${other}`);
+});
+
 test('Save sends None after losing the reply to a stored link', async ({ page, request }) => {
 	const { button, canvas, path, detail } = await openMap(page, request, 'region');
 	const edit = async () => {

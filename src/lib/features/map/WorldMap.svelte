@@ -1883,13 +1883,22 @@
 	// switched maps via the dropdown or drilled into a sublocation.
 	let lastAppliedEntityId: string | undefined = undefined;
 	let lastMapTarget: typeof mapTarget;
+	let resumedMapId: string | undefined;
 	$effect(() => {
-		if (initialSelectionDone || !$worldMaps.length || $worldMapsLoadStatus === 'loading') return;
+		if (!$worldMaps.length) return;
+		if (initialSelectionDone) {
+			// Choose again only if the remembered map was deleted in another tab.
+			if (!resumedMapId || $worldMapsLoadStatus === 'loading') return;
+			const gone = activeMapId === resumedMapId && !$worldMaps.some(m => m.id === resumedMapId);
+			resumedMapId = undefined;
+			if (!gone) return;
+		}
 		initialSelectionDone = true;
 		lastAppliedEntityId = entityId;
 		lastMapTarget = mapTarget;
 		const resume = windowId && get(windowStore).find(w => w.id === windowId)?.resumeMapId;
 		if (resume && windowId) windowStore.rememberMap(windowId);
+		resumedMapId = resume || undefined;
 		const target = resume || mapTarget?.id;
 		if (target && $worldMaps.some(m => m.id === target)) {
 			pinView();
