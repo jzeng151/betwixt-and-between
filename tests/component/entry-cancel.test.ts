@@ -1025,6 +1025,15 @@ it.each(['title', 'note', 'note title', 'biography', 'motivation'] as const)('fl
 	expect(field === 'name' ? row.name : row.data[field]).toBe('Rose');
 });
 
+it('Account and leaving describe a lost undo reply as unconfirmed', async () => {
+	await lostUndo();
+	const account = render(Account, { user });
+	expect.soft(account.container).toHaveTextContent('Changes to review:');
+	expect.soft(account.container).not.toHaveTextContent(/failed to save/i);
+	await expect(flushPendingWrites()).rejects.toThrow(/could not be confirmed/i);
+	await expect(flushPendingWrites()).rejects.toMatchObject({ unconfirmed: true });
+});
+
 async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 	const { view, note } = await withNote();
 	const [selector, field, prior] = replayFields[kind];

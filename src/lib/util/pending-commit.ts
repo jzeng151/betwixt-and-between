@@ -474,7 +474,8 @@ export function entityForm(entities: EntityStore, id: string) {
 				else if (draft?.alt !== undefined && owns(mine, draft.alt)) field(key).keep(draft.alt, draft.base);
 			}
 			const message = refused ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
-			throw new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
+			const notice = new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
+			throw Object.assign(notice, { unconfirmed: !refused });
 		}), restoreKey);
 		return result;
 	}

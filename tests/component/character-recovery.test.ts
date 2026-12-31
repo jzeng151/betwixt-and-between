@@ -928,7 +928,7 @@ it.each(failures.flatMap(reason => ['Cancel', 'Done', 'Acknowledge'].map(action 
 		expect(get(failedWrites)).toHaveLength(1);
 		expect(account.getByText("Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 		const again = open();
-		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge failed changes'));
+		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge notices'));
 		else {
 			await fireEvent.click(again.getByText(action));
 			await again.findByText('Edit');
