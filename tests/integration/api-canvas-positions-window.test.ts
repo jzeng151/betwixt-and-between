@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
-import { entities, windowCanvasState } from '../../src/lib/server/db/schema.js';
+import { entities, stories, windowCanvasState } from '../../src/lib/server/db/schema.js';
 import { eq } from 'drizzle-orm';
 
 let currentDb: Awaited<ReturnType<typeof createTestDb>>;
@@ -89,6 +89,55 @@ describe('/api/canvas-positions/window/[windowId] PUT', () => {
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
 		entityId = await makeEntity('Ellie');
+	});
+
+	it('changes only the pin and returns the current position, including after an old full PUT', async () => {
+		const params = { windowId: 'focused' };
+		const put = (body: object) => route.PUT(mkEvent({ params, body: { entityId, ...body } }));
+		await expect(put({ pinned: 1 })).rejects.toMatchObject({ status: 404 });
+		expect(await readJson(await route.GET(mkEvent({ params })))).toEqual([]);
+		const old = { x: -270, y: 32, width: 142, height: 42, pinned: 0 };
+		expect(await readJson(await put(old))).toMatchObject(old);
+		expect(await readJson(await put({ pinned: true }))).toMatchObject({ ...old, pinned: 1 });
+		await expect(put({ x: 12, pinned: 0 })).rejects.toMatchObject({ status: 400 });
+		await Promise.all([put({ pinned: false }), put({ x: 135, y: 47 })]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toMatchObject([{ entityId, x: 135, y: 47, pinned: 0 }]);
+		expect(await readJson(await put({ ...old, pinned: 1 }))).toMatchObject({ ...old, pinned: 1 });
+	});
+
+	it('uses the initial position only if another window did not already create the row', async () => {
+		const params = { windowId: 'focused' };
+		const put = (body: object) => route.PUT(mkEvent({ params, body: { entityId, ...body } }));
+		const initial = { x: 320, y: 200, pinned: 1, initial: true };
+		expect(await readJson(await put(initial))).toMatchObject({ x: 320, y: 200, pinned: 1 });
+		await put({ x: 90, y: 40, pinned: 0 });
+		expect(await readJson(await put(initial))).toMatchObject({ x: 90, y: 40, pinned: 1 });
+	});
+
+	it('refuses a pin on another story’s card, even for the same writer and layout key', async () => {
+		const params = { windowId: 'focused' };
+		const [other] = await currentDb.insert(stories).values({ userId, name: 'Elsewhere' }).returning();
+		await route.PUT(mkEvent({ params, body: { entityId, x: 120, y: 0, pinned: 0 } }));
+		const event = mkEvent({ params, body: { entityId, pinned: 1 } });
+		event.url.searchParams.set('story', other.id);
+		await expect(route.PUT(event)).rejects.toMatchObject({ status: 400, body: { message: 'Entity not found' } });
+		expect(await readJson(await route.GET(mkEvent({ params })))).toMatchObject([{ x: 120, pinned: 0 }]);
+	});
+
+	it('keeps pins on moves and in mixed batches unless explicitly changed', async () => {
+		const params = { windowId: 'shared' };
+		const move = { entityId, x: 10, y: 20 };
+		const other = { ...move, entityId: await makeEntity('Brine') };
+		await route.PUT(mkEvent({ params, body: { ...move, pinned: 1 } }));
+		const moved = await route.PUT(mkEvent({ params, body: { ...move, x: 40 } }));
+		expect.soft(await moved.json()).toMatchObject({ pinned: 1, x: 40 });
+		await route.PUT(mkEvent({ params, body: { ...move, pinned: 1 } }));
+		await batchRoute.POST(mkEvent({ params, body: [{ ...move, x: 50 }, { ...other, pinned: 1 }] }));
+		const rows = await (await route.GET(mkEvent({ params }))).json();
+		expect(rows).toContainEqual(expect.objectContaining({ entityId, pinned: 1, x: 50 }));
+		expect(rows).toContainEqual(expect.objectContaining({ ...other, pinned: 1 }));
+		await batchRoute.POST(mkEvent({ params, body: [move, { ...other, pinned: 0 }] }));
+		expect(await (await route.GET(mkEvent({ params }))).json()).toContainEqual(expect.objectContaining({ ...other, pinned: 0 }));
 	});
 
 	it('inserts a new row when (windowId, entityId) is fresh', async () => {
@@ -363,6 +412,36 @@ describe('/api/canvas-positions/window/[windowId]/batch POST', () => {
 		currentDb = await createTestDb();
 		const _user = await seedTestUser(currentDb);
 		userId = _user.id;
+	});
+
+	it('first places insert only missing rows, never pins or cards of another story', async () => {
+		const params = { windowId: 'focused' };
+		const prior = { entityId: await makeEntity('Brine'), x: 400, y: 0, pinned: 1 };
+		const fresh = { entityId: await makeEntity('Cinder'), x: 320, y: 200 };
+		await route.PUT(mkEvent({ params, body: prior }));
+		const body = { initial: [{ ...fresh, entityId: prior.entityId }, fresh] };
+		const event = mkEvent({ params, body });
+		const [other] = await currentDb.insert(stories).values({ userId, name: 'Elsewhere' }).returning();
+		event.url.searchParams.set('story', other.id);
+		await expect(batchRoute.POST(event)).rejects.toMatchObject({ status: 400 });
+		await expect(batchRoute.POST(mkEvent({ params, body: { initial: [{ ...fresh, pinned: 1 }] } }))).rejects.toMatchObject({ status: 400 });
+		expect(await readJson(await batchRoute.POST(mkEvent({ params, body })))).toMatchObject([{ ...fresh, pinned: 0 }]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toContainEqual(expect.objectContaining(prior));
+	});
+
+	it('first places reserve current rows, even after another tab moves, and never pile up within a batch', async () => {
+		const params = { windowId: 'focused' };
+		const entityId = await makeEntity('Cinder');
+		await route.PUT(mkEvent({ params, body: { entityId, x: 900, y: 40, pinned: 1 } }));
+		const initial = [
+			{ entityId: await makeEntity('Aster'), x: 320, y: 40 },
+			{ entityId: await makeEntity('Brine'), x: 423, y: 40 },
+			{ entityId: await makeEntity('Delta'), x: 426, y: 60 }
+		];
+		await route.PUT(mkEvent({ params, body: { entityId, x: 352, y: 40 } }));
+		const added = await readJson(await batchRoute.POST(mkEvent({ params, body: { initial } })));
+		expect(added).toMatchObject([initial[1]]);
+		expect(await readJson(await route.GET(mkEvent({ params })))).toContainEqual(expect.objectContaining({ entityId, x: 352, y: 40, pinned: 1 }));
 	});
 
 	it('inserts N rows atomically (happy path)', async () => {

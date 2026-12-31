@@ -91,10 +91,11 @@ async function neighbor(request: APIRequestContext, fromId: string, name: string
 
 async function focusedLayout(page: Page) {
 	const graph = await openGraph(page);
+	const reading = page.waitForRequest(/\/api\/canvas-positions\/window\//);
 	await graph.getByRole('button', { name: 'Open Kestrel Character' }).click({ button: 'right' });
 	await page.getByText('Open Focused Graph', { exact: true }).click();
 	const focus = page.locator('.window').filter({ has: page.locator('.fg') });
-	const url = `/api/canvas-positions/window/${await focus.getAttribute('data-window-id')}`;
+	const url = new URL((await reading).url()).pathname;
 	async function apply() {
 		const saved = page.waitForResponse(`${url}/batch`);
 		await focus.getByRole('button', { name: 'Apply layout' }).click();

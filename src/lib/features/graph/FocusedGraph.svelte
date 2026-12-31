@@ -2,7 +2,7 @@
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions, saveFirstPlaces } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -22,7 +22,7 @@
   import { DEFAULT_TYPE_ORDER, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
   import type { Edge as TraversalEdge } from '$lib/features/graph/traversal.js';
   import { computeVisibleSet } from '$lib/features/graph/visible-set.js';
-  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, makeRoom, samePlace, aliasTrades, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import { radialLayout } from '$lib/features/graph/radial-layout.js';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
@@ -283,21 +283,18 @@
     return [...edges.filter((e) => e.ghostMode), ...edges.filter((e) => !e.ghostMode)];
   });
 
-  // Reference to the canvas for out-of-band position updates (reseed) +
-  // refit calls after layout-by-type mutates positions. Set via bind:this.
   let canvas: GraphCanvas | undefined = $state();
-
-  // ── Position seed (per-window first, per-entity fallback) ─────────────────
   let initialPositions = $state<Record<string, NodePosition>>({});
-  // Pinned set: ids whose pinned column is 1 in this window's
-  // window_canvas_state. Drives both the pin/unpin menu state and C5
-  // layout-by-type (pinned nodes stay put).
   let pinnedSet = $state<Set<string>>(new Set());
-  // Live mirror of current node positions. The canvas owns nodePos
-  // internally, but C5 needs to read centroid-of-pinned to compute the
-  // shift step. Mirrors via onNodePositionChange + the initial seed.
-  let currentPositions = $state<Record<string, NodePosition>>({});
-
+  const repairs = new Map<string, NodePosition>();
+  const confirmed = new Map<string, SavedCard>(), inserting = new Map<string, SavedCard>();
+  let sending = new Set<string>();
+  // Closing removes the window from the store before its last save runs.
+  let members = new Set<string>();
+  let view: { ids: ReadonlySet<string>; canvas: GraphCanvas };
+  $effect(() => { if (win) members = displayEntityIds; });
+  $effect(() => { if (win && canvas) view = { ids: renderedEntityIds, canvas }; });
+  let layoutKey = $state('');
   let readFailed = $state(false);
   let winMapLoaded = $state(false);
   let radialSeeded = $state(false);
@@ -306,58 +303,38 @@
     void worldMapStore.loadMaps().catch(() => {});
   }
 
-  onMount(() => {
-    intervalsStore.load();
-    void entityAliases.load().catch(() => {});
-    loadMaps();
-    void loadPositions();
-  });
-
-  async function readPositions() {
-    type WinRow = { entityId: string; x: number; y: number; pinned: number };
-    const rows: WinRow[] | null = await positionRequest(`/api/canvas-positions/window/${windowId}`).catch(() => null);
-    // Only a successful empty read permits a fresh layout.
-    if (!Array.isArray(rows) || rows.some(r => !r?.entityId || !Number.isFinite(r.x) || !Number.isFinite(r.y) ||
-      (r.pinned !== 0 && r.pinned !== 1))) return null;
-    return rows;
-  }
-
   async function loadPositions() {
+    const retry = readFailed;
     readFailed = false;
-    await positionsSaved(windowId);
-    const rows = await readPositions();
-    if (!rows) {
+    layoutKey = win?.layoutKey ?? windowId;
+    if (layoutKey.length > 200) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(layoutKey));
+      layoutKey = 'fg-' + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+    }
+    await positionsSaved(layoutKey);
+    const rows = await readPositions(layoutKey);
+    // We can't distinguish a pinned neighbour from a former one before this read.
+    if (!rows || (rows.length && !await relationships.whenLoaded(retry).then(() => true, () => false))) {
       readFailed = true;
       return;
     }
     if (rows.length) {
       pinnedSet = new Set(rows.filter(r => r.pinned === 1).map(r => r.entityId));
-      initialPositions = Object.fromEntries(rows.map(r => [r.entityId, { x: r.x, y: r.y, w: NODE_W, h: NODE_H }]));
-      currentPositions = { ...initialPositions };
+      for (const row of rows) confirmed.set(row.entityId, row);
+      initialPositions = restoreLayout(rows, repairs, displayEntityIds.size ? renderedEntityIds : displaySet);
       radialSeeded = true;
     }
     winMapLoaded = true;
   }
 
-  // First-open radial seed: laid out once when displayEntityIds settles.
-  // Replaces GraphCanvas's grid auto-place fallback for the FG case,
-  // which produced a cascade-row look (focal + neighbors strung along
-  // a single line at y=60). Radial reads as a graph: focal at center,
-  // neighbors on a ring around it.
+  // Seed new graphs once, with the focal cards at the centre instead of on a grid.
   $effect(() => {
-    if (radialSeeded || !winMapLoaded) return;
-    if (displayEntityIds.size === 0) return;
-    const positions = radialLayout(focalSetIds, [...displayEntityIds]);
-    initialPositions = positions;
-    currentPositions = { ...positions };
+    if (radialSeeded || !winMapLoaded || !displayEntityIds.size) return;
+    initialPositions = radialLayout(focalSetIds, [...displayEntityIds]);
     radialSeeded = true;
   });
 
-
-  // ── Position persistence (per-node debounce; per-window endpoint) ─────────
-  // Greptile P2 on PR #12: see StoryGraph for the same fix rationale. Per-node
-  // map preserves rapid-re-drag coalescing of the same node without canceling
-  // a different node's pending PUT.
+  // Debounce per card so moving another cannot cancel a pending save.
   const saveTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; commit: () => void }>();
   function flushMoves() {
     for (const { timer, commit } of saveTimers.values()) {
@@ -366,176 +343,231 @@
     }
   }
   onMount(() => {
+    intervalsStore.load();
+    void entityAliases.load().catch(() => {});
+    loadMaps();
+    void loadPositions();
     const unregister = registerMoves(flushMoves);
     return () => {
       unregister();
-      // Closing removes this window's rows. On other unmounts the window
-      // can return, so include the queued save in the sign-out barrier.
-      if (get(windowStore).some(w => w.id === windowId)) {
-        flushMoves();
-      } else {
-        for (const { timer } of saveTimers.values()) clearTimeout(timer);
-        saveTimers.clear();
-      }
+      if (layoutKey !== windowId || get(windowStore).some(w => w.id === windowId)) flushMoves();
+      else for (const { timer } of saveTimers.values()) clearTimeout(timer);
     };
   });
-  const lastMove = new Map<string, NodePosition>();
+
+  function write(body: object, fields: string[], layout = false) {
+    const batch = Array.isArray(body);
+    return positionRequest(`/api/canvas-positions/window/${layoutKey}${batch ? '/batch' : ''}`, {
+      method: batch ? 'POST' : 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }, `${layoutKey}:`, fields, layout);
+  }
+
+  async function saveCards(changes: SavedCard[], { layout = false, fields = changes.map(r => r.entityId), landing = changes[0], checked }:
+    { layout?: boolean; fields?: string[]; landing?: SavedCard; checked?: SavedCard[] } = {}) {
+    const byId = new Map(changes.map(row => [row.entityId, row]));
+    const room = (fresh?: Map<string, SavedCard>) => !landing ? repairs : makeRoom(
+      new Map([[landing.entityId, landing]]), view.ids, fresh ?? confirmed, repairs, view.canvas, fresh ? undefined : inserting);
+    const extras = !layout && (checked || room().size)
+      ? checkedRepairs(checked ?? await readPositions(layoutKey), repairs, confirmed, lastMove, view.canvas, inserting, landing ? room : undefined) : repairs;
+    for (const [entityId, p] of extras) {
+      if (byId.has(entityId) || !members.has(entityId)) continue;
+      byId.set(entityId, { entityId, x: p.x, y: p.y });
+      if (samePlace(lastMove.get(entityId)?.move?.p, p)) fields.push(entityId);
+    }
+    if (!byId.size) return true;
+    const rows = [...byId.values()].map(({ x, y, ...row }) => ({
+      ...row, x: Math.round(x), y: Math.round(y), width: NODE_W, height: NODE_H
+    }));
+    const saved = await write(layout || rows.length > 1 ? rows : rows[0], fields, layout);
+    if (saved) for (const row of rows) {
+      repairs.delete(row.entityId);
+      confirmed.set(row.entityId, row);
+      if (!layout && fields.includes(row.entityId) && samePlace(canvas?.openMoves.get(row.entityId), row)) canvas?.openMoves.delete(row.entityId);
+      const move = lastMove.get(row.entityId)?.move;
+      if (move?.failed && fields.includes(row.entityId)) move.failed = false;
+    }
+    return saved;
+  }
+
+  const lastMove = new Map<string, { move?: { p: NodePosition; failed: boolean }; pin?: symbol }>();
+
+  // Take the visible slots at the gesture, before a filter, Reset or close can change them.
+  function firstPlaces(id?: string) {
+    const cards = [];
+    for (const { id: entityId } of graphNodes) {
+      if (entityId === id || confirmed.has(entityId)) continue;
+      const p = canvas?.getPosition(entityId, true);
+      if (!p) continue;
+      const move = lastMove.get(entityId)?.move;
+      if (!move) cards.push({ entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H });
+      // Resending a partner's own move is a retry, not an automatic insert.
+      else if (id && trades.get(id) === entityId && samePlace(move.p, p)) repairs.set(entityId, p);
+    }
+    return cards;
+  }
+
   function onNodePositionChange(id: string, p: NodePosition) {
-    lastMove.set(id, p);
-    // Mirror so C5 can compute centroid(pinnedSet) without re-fetching.
-    currentPositions = { ...currentPositions, [id]: p };
-    const existing = saveTimers.get(id);
-    if (existing) clearTimeout(existing.timer);
+    canvas?.openMoves.set(id, p);
+    const initial = firstPlaces(id);
+    const move = { p, failed: false };
+    lastMove.set(id, { move, pin: lastMove.get(id)?.pin });
+    sending.delete(id);
+    if (repairs.has(id)) repairs.set(id, p);
+    initialPositions[id] = p;
+    clearTimeout(saveTimers.get(id)?.timer);
     const commit = () => {
       saveTimers.delete(id);
-      return queuePositions(windowId, () => positionRequest(`/api/canvas-positions/window/${windowId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          entityId: id,
-          x: Math.round(p.x),
-          y: Math.round(p.y),
-          width: Math.round(p.w),
-          height: Math.round(p.h),
-          // Preserve pin state when persisting a drag — dragging a pinned
-          // node updates its position but should NOT unpin it.
-          pinned: pinnedSet.has(id) ? 1 : 0
-        })
-      }, `${windowId}:${id}`));
+      return queuePositions(layoutKey, async () => {
+        move.failed = !await saveCards([{ entityId: id, x: p.x, y: p.y }]).catch(() => null);
+        if (!move.failed) void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
+      }, 'edit');
     };
     saveTimers.set(id, { timer: setTimeout(commit, 500), commit });
   }
 
-  // ── Pin / Unpin (C3 menu item; C5 reads pinnedSet) ────────────────────────
   function togglePin(id: string) {
-    const wasPinned = pinnedSet.has(id);
-    const next = new Set(pinnedSet);
-    if (wasPinned) next.delete(id);
-    else next.add(id);
-    pinnedSet = next;
-
-    // A pin also chooses a position, even for an auto-placed card with no saved row.
-    const p = canvas?.getPosition(id) ?? currentPositions[id] ?? { x: 0, y: 0, w: NODE_W, h: NODE_H };
-    lastMove.set(id, { ...p });
-    const newPinned = !wasPinned;
-
-    void queuePositions(windowId, async () => {
+    const newPinned = !pinnedSet.has(id);
+    function showPin(pinned: boolean) {
+      pinnedSet = new Set(pinnedSet);
+      if (pinned) pinnedSet.add(id);
+      else pinnedSet.delete(id);
+    }
+    showPin(newPinned);
+    flushMoves();
+    const p = canvas?.getPosition(id) ?? initialPositions[id];
+    const before = sending.has(id) ? confirmed.get(id) ?? p : undefined;
+    const partner = trades.get(id);
+    const other = partner ? lastMove.get(partner) : undefined;
+    const initial = firstPlaces(id);
+    const press = { pin: Symbol(), move: lastMove.get(id)?.move };
+    lastMove.set(id, press);
+    void queuePositions(layoutKey, async () => {
+      let first: SavedCard | undefined;
       try {
-        const res = await positionRequest(`/api/canvas-positions/window/${windowId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            entityId: id,
-            x: Math.round(p.x),
-            y: Math.round(p.y),
-            width: Math.round(p.w),
-            height: Math.round(p.h),
-            pinned: newPinned ? 1 : 0
-          })
-        }, `${windowId}:${id}`);
-        if (!res) throw new Error('Pin change timed out');
+        const rows = repairs.has(id) ? await readPositions(layoutKey) : undefined;
+        if (rows !== undefined) {
+          layoutReadError = rows ? '' : "Couldn't check card positions. Try changing the pin again.";
+          if (!rows) throw new Error(layoutReadError);
+          checkedRepairs(rows, repairs, confirmed, lastMove, canvas, inserting);
+        }
+        const warned = (key: string) => timeoutWarning(key) || get(failedWrites).some(f => f.fields?.includes(key));
+        const retry = press.move?.failed && warned(`${layoutKey}:${id}`) ? press.move.p : undefined;
+        const point = retry ?? before ?? repairs.get(id);
+        const fields = [`pin:${id}`];
+        const pin = { entityId: id, pinned: Number(newPinned) };
+        if (point) {
+          if (retry) fields.push(id);
+          if (!await saveCards([{ ...pin, x: point.x, y: point.y }], { checked: rows, fields })) throw new Error('Pin change timed out');
+        } else {
+          const row = await write(confirmed.has(id) ? pin : {
+            ...pin, initial: true, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
+          }, fields);
+          if (!row) throw new Error('Pin change timed out');
+          if (!confirmed.has(id) && samePlace(row, p)) first = row;
+          confirmed.set(id, row);
+        }
+        if (lastMove.get(id) === press) {
+          // A revealed card is shown in its partner's slot. Don't replace a pending move there.
+          const pair = partner !== undefined && lastMove.get(partner) === other && !repairs.has(partner) &&
+            !(other?.move?.failed && warned(`${layoutKey}:${partner}`));
+          canvas?.showSaved(pair ? [id, partner] : [id], confirmed);
+        }
       } catch (err) {
-        // Roll back the local pin state so the UI matches the server.
-        const rollback = new Set(pinnedSet);
-        if (newPinned) rollback.delete(id);
-        else rollback.add(id);
-        pinnedSet = rollback;
+        if (lastMove.get(id)?.pin === press.pin) showPin(!newPinned);
         console.warn('FocusedGraph: pin toggle failed, rolling back', err);
+        return;
       }
-    });
+      // A pin-only PUT cannot carry corrections for other cards.
+      if (first || repairs.size) await saveCards([], { landing: first });
+      void saveFirstPlaces(layoutKey, initial, confirmed, inserting);
+    }, 'edit');
   }
 
-  // ── C5: Layout by type ────────────────────────────────────────────────────
-  // Queue depth instead of a boolean: incremented synchronously on click
-  // (before the .then() callback fires) and decremented when the work
-  // finishes. This avoids two UX bugs the boolean had:
-  //   1. Click #2 queued behind click #1 had no indicator until click #1
-  //      finished and click #2's body started — counterintuitive when
-  //      the user sees their click "do nothing".
-  //   2. Between click #1's finally (sets false) and click #2's body
-  //      (sets true), the indicator flickered off for a microtask.
+  // Queue depth keeps the progress indicator on across consecutive Applies.
   let layoutReadError = $state('');
   let layoutQueueDepth = $state(0);
-  const isLayingOut = $derived(layoutQueueDepth > 0);
 
   async function layoutByType() {
     if (!winMapLoaded) return;
     flushMoves();
     const atClick = new Map(lastMove);
     const visibleAtClick = graphNodes;
+    const pairs = trades;
+    const initial = pairs.size ? firstPlaces() : [];
+    const slot = (id: string) => pairs.get(id) ?? id;
     const pinsAtClick = pinnedSet;
     const typeOrder = win?.typeOrder ?? DEFAULT_TYPE_ORDER;
     layoutQueueDepth++;
-    return queuePositions(windowId, async () => {
+    return queuePositions(layoutKey, async () => {
       try {
         const { layoutByType: runLayout } = await import('$lib/features/graph/type-layout.js');
-        const rows = await readPositions();
+        const rows = await readPositions(layoutKey);
         layoutReadError = rows ? '' : 'Could not save graph positions. Try moving the cards again.';
         if (!rows) return;
+        // A move already saved in another tab wins over this stale view.
+        const changed = new Set<string>();
+        const pins = new Set(pinnedSet);
+        for (const row of rows) {
+          const id = row.entityId;
+          const prior = confirmed.get(id);
+          if (row.x !== prior?.x || row.y !== prior?.y) {
+            changed.add(id);
+            repairs.delete(id);
+          }
+          if (lastMove.get(id) === atClick.get(id)) {
+            if (row.pinned) pins.add(id);
+            else pins.delete(id);
+          }
+        }
+        pinnedSet = pins;
         // A filter change doesn't change this Apply. Leaving the graph or
         // moving a card before the batch goes out takes it out of the layout.
         const candidates = visibleAtClick.filter(({ id }) =>
-          displayEntityIds.has(id) && lastMove.get(id) === atClick.get(id)
+          members.has(id) && members.has(slot(id)) && !changed.has(slot(id)) && lastMove.get(slot(id)) === atClick.get(slot(id))
         );
-        // Over-estimate per-node rendered width: name @ ~9px/char +
-        // 100px constant covers padding, gap, and the type-tag suffix.
-        const layoutNodes = candidates.map((e) => ({
-          id: e.id,
-          type: e.type,
-          width: Math.max(180, e.name.length * 9 + 100),
-          height: NODE_H
+        // Allow ~9px per character plus padding and the type tag.
+        const layoutNodes = candidates.map(({ id, type, name }) => ({
+          id, type, width: Math.max(180, name.length * 9 + 100), height: NODE_H
         }));
-        // Ignore stale positions from earlier views when centering on the pins.
-        const layoutIds = new Set(layoutNodes.map((e) => e.id));
-        const positionsForCentroid = Object.entries(currentPositions)
-          .filter(([id]) => layoutIds.has(id))
-          .map(([id, p]) => ({ id, x: p.x, y: p.y }));
+        const positionsForCentroid = candidates.flatMap(({ id }) => {
+          const p = repairs.get(slot(id)) ?? confirmed.get(slot(id)) ?? initialPositions[slot(id)];
+          return p ? [{ id, x: p.x, y: p.y }] : [];
+        });
 
         const newPositions = runLayout({
           nodes: layoutNodes,
           pinnedIds: new Set([...pinsAtClick, ...pinnedSet]),
           currentPositions: positionsForCentroid,
           typeOrder
-        });
+        }).map(p => ({ ...p, id: slot(p.id) }));
 
         // Reset changes only the canvas. Reserve both positions for pins and
         // hidden cards, but neither for former neighbors.
         const movingIds = new Set(newPositions.map(p => p.id));
-        const fixed = rows.filter(r => displayEntityIds.has(r.entityId) && !movingIds.has(r.entityId))
-          .map(({ entityId: id, x, y }) => ({ id, x, y }));
-        const occupied = displayEntities.flatMap(({ id }) => {
+        if (repairs.size) checkedRepairs(rows, repairs, confirmed, lastMove, canvas);
+        const fixed = rows.filter(r => members.has(r.entityId) && !movingIds.has(r.entityId))
+          .map(({ entityId: id, x, y }) => ({ id, ...(repairs.get(id) ?? { x, y }) }));
+        const occupied = [...members].flatMap(id => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
           return position ? [position] : [];
         });
         shiftClearOfOccupied(newPositions, [...fixed, ...occupied]);
 
-        const res = !newPositions.length || await positionRequest(`/api/canvas-positions/window/${windowId}/batch`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(
-            newPositions.map((np) => ({
-              entityId: np.id,
-              x: Math.round(np.x),
-              y: Math.round(np.y),
-              width: NODE_W,
-              height: NODE_H,
-              pinned: pinnedSet.has(np.id) ? 1 : 0
-            }))
-          )
-        }, `${windowId}:layout`, true);
+        sending = movingIds;
+        const res = await saveCards(newPositions.map(({ id, x, y }) => ({ entityId: id, x, y })), { layout: true });
         if (!res) return;
+        for (const row of rows) if (changed.has(row.entityId) && members.has(row.entityId)) confirmed.set(row.entityId, row);
         // Show only saved positions, never over a move made since Apply.
-        const updates: Record<string, NodePosition> = {};
-        for (const { id, x, y } of [...fixed, ...newPositions]) {
-          if (lastMove.get(id) === atClick.get(id)) updates[id] = { x, y, w: NODE_W, h: NODE_H };
-        }
-        currentPositions = { ...currentPositions, ...updates };
-        initialPositions = { ...initialPositions, ...updates };
-        canvas?.reseed(updates);
+        const ids = [...fixed, ...newPositions].map(p => p.id).filter(id => lastMove.get(id) === atClick.get(id));
+        for (const id of ids) if (movingIds.has(id)) canvas?.openMoves.delete(id);
+        canvas?.showSaved(ids.filter(id => !canvas?.openMoves.has(id)), confirmed, true);
+        const partners = initial.filter(({ entityId }) => movingIds.has(slot(entityId)) && !lastMove.has(entityId));
+        void saveFirstPlaces(layoutKey, partners, confirmed, inserting);
       } catch (err) {
         console.warn('FocusedGraph: layout-by-type failed', err);
       } finally {
+        sending.clear();
         layoutQueueDepth--;
       }
     });
@@ -565,59 +597,7 @@
     return $entities.find((e) => e.id === id)?.name ?? '(deleted)';
   }
 
-  // ── Alias position swap ────────────────────────────────────────────────────
-  // When an alias enters scope: snap it to the primary's current canvas
-  // position so the two entities stack at the same spot.
-  // When the alias exits scope: snap the primary to the alias's current
-  // position — so if the alias was dragged while in scope, the primary picks
-  // up at that spot rather than teleporting back to its pre-alias location.
-  let snappedAliasIds = new Set<string>();
-  $effect(() => {
-    // Capture reactive deps synchronously (registers tracking, snapshots values).
-    const t = $playhead;
-    const aliases = $entityAliases;
-    const scope = outOfScope;
-    // Defer position reads/writes to a microtask so:
-    // (a) GraphCanvas's auto-placement effect has run first — getPosition()
-    //     returns valid coords for nodes that just entered `nodes`.
-    // (b) Reading and writing nodePos (via getPosition/reseed) happens outside
-    //     the reactive tracking scope — no read-write cycle, no
-    //     effect_update_depth_exceeded error.
-    queueMicrotask(() => {
-      const updates: Record<string, NodePosition> = {};
-      const newlySnapped = new Set<string>();
-      for (const alias of aliases) {
-        const id = alias.aliasEntityId;
-        const isRevealed =
-          t !== null &&
-          !scope.has(id) &&
-          (alias.revealedAtPosition === null || t >= alias.revealedAtPosition);
-        if (isRevealed && !snappedAliasIds.has(id)) {
-          // Alias entering scope: full position swap.
-          // Alias → primary's position; primary → alias's position (becomes ghost trail).
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId) ?? currentPositions[alias.primaryEntityId] ?? initialPositions[alias.primaryEntityId];
-          const aliasPos = canvas?.getPosition(id);
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          newlySnapped.add(id);
-        } else if (!isRevealed && snappedAliasIds.has(id)) {
-          // Alias exiting scope: full position swap back.
-          // Primary → alias's current position; alias → primary's current position.
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId);
-          const aliasPos = canvas?.getPosition(id);
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          snappedAliasIds.delete(id);
-        } else if (!isRevealed) {
-          snappedAliasIds.delete(id);
-        }
-      }
-      if (Object.keys(updates).length > 0) {
-        canvas?.reseed(updates, { fit: false });
-        for (const id of newlySnapped) snappedAliasIds.add(id);
-      }
-    });
-  });
+  const trades = $derived(aliasTrades($entityAliases, $playhead, outOfScope, graphNodes));
 
   // ── Right-click context menu ───────────────────────────────────────────────
   // FG variant per Phase 1B C3: focal nodes get "Remove from focal set"
@@ -696,7 +676,7 @@
   let edgeLabelsVisible = $state(true);
   const currentTypeOrder = $derived<EntityType[]>(win?.typeOrder ?? DEFAULT_TYPE_ORDER);
   let graphMenu = $state<{ x: number; y: number } | null>(null);
-  const positionError = $derived(timeoutWarning(`${windowId}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${windowId}:`))?.message);
+  const positionError = $derived(timeoutWarning(`${layoutKey}:`) ?? $failedWrites.find(error => String(error.retryKey).startsWith(`${layoutKey}:`))?.message);
   let exportError = $state('');
   function sendGraph(kind: 'diagram' | 'snapshot') {
     if (!canvas) return;
@@ -771,17 +751,12 @@
     <button class="fg-settings-btn graph-send" aria-label="Send graph to whiteboard" title="Send graph to whiteboard" disabled={!graphNodes.length} onclick={event => { const rect = event.currentTarget.getBoundingClientRect(); graphMenu = { x: rect.left, y: rect.bottom }; }}>Whiteboard…</button>
     <button
       class="fg-settings-btn"
-      title="Reset view (discard layout, return to default)"
+      title="Reload brings back your saved layout."
       aria-label="Reset view"
       disabled={!winMapLoaded}
       onclick={() => {
-        // Clear local + canvas positions and the radial-seeded flag.
-        // The radial-seed $effect then re-runs and lays focals at
-        // the canvas center with peripherals on a ring around it —
-        // the FG's "default" unstructured state. Session-scoped:
-        // server keeps the user's last-saved positions for reload.
+        // Session only: rebuild the radial seed, not the saved positions.
         initialPositions = {};
-        currentPositions = {};
         radialSeeded = false;
         canvas?.resetPositions();
       }}
@@ -805,6 +780,7 @@
     {/if}
     <GraphCanvas
       bind:this={canvas}
+      {trades}
       nodes={winMapLoaded ? graphNodes : []}
       edges={graphEdges}
       dimmedNodes={outOfScope}
@@ -820,7 +796,7 @@
       {#snippet emptyState()}
         <div class="fg-empty">
           {#if readFailed}
-            <p role="alert">Couldn't load card positions.
+            <p role="alert">Couldn't load this graph.
               <button type="button" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
             </p>
           {:else if !winMapLoaded}
@@ -920,7 +896,7 @@
       </div>
     {/if}
 
-    {#if isLayingOut}
+    {#if layoutQueueDepth}
       <div class="fg-laying-out" aria-live="polite">Laying out…</div>
     {/if}
   </div>
@@ -997,6 +973,11 @@
     background: var(--color-surface);
   }
 
+  button[aria-label="Reset view"]:focus-visible { position: relative; }
+  button[aria-label="Reset view"]:focus-visible::after {
+    content: attr(title); position: absolute; top: 100%; right: 0; width: max-content; z-index: 2;
+    background: var(--color-surface); color: var(--color-text); padding: 4px;
+  }
   .fg-header {
     display: flex;
     align-items: center;

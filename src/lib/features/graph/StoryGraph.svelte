@@ -1,17 +1,18 @@
 <script module lang="ts">
   import type { NodePosition } from '$lib/features/graph/radial-layout.js';
 
-  // All Story Graph windows write the same export. Coalesce in move order,
-  // not the order the windows happen to flush when leaving.
+  // All Story Graph windows share one layout. Flush in move order, using
+  // the originating window's loaded positions to check any corrections.
   const pendingMoves = new Map<string, NodePosition>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushOwner: (() => void) | undefined;
 </script>
 
 <script lang="ts">
   import { boardImport, sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
   import { graphCaption } from '$lib/features/whiteboard/graph-import.js';
   import { getActs } from '$lib/story-structure.js';
-  import { registerMoves, timeoutWarning, positionRequest, queuePositions } from './position-queue.js';
+  import { registerMoves, timeoutWarning, positionRequest, queuePositions, positionsSaved, readPositions } from './position-queue.js';
   import { failedWrites } from '$lib/stores/pending-writes.js';
 
   import { onMount, tick } from 'svelte';
@@ -31,7 +32,7 @@
   import { REL_COLOR, REL_EDGE_STYLE, REL_TYPES, nodeColorFor } from '$lib/relationship-colors.js';
   import { pickDefaultRelType } from '$lib/features/graph/rel-type-picker.js';
   import { DEFAULT_TYPE_ORDER, MAX_POSITION_BATCH, NODE_W, NODE_H } from '$lib/features/graph/defaults.js';
-  import { shiftClearOfOccupied } from '$lib/features/graph/layout-clearance.js';
+  import { restoreLayout, shiftClearOfOccupied, checkedRepairs, makeRoom, samePlace, aliasTrades, rememberPartners, type SavedCard } from '$lib/features/graph/layout-clearance.js';
   import TypeOrderPanel from '$lib/components/TypeOrderPanel.svelte';
   import GraphCanvas, { type GraphEdge } from '$lib/features/graph/GraphCanvas.svelte';
   import ContextMenu from '$lib/os/ContextMenu.svelte';
@@ -98,6 +99,9 @@
 
   // Reference to the canvas so the per-node overlay UI can trigger connect drags.
   let canvas = $state<GraphCanvas>();
+  // The queued save can run after unmount has cleared the canvas binding.
+  let view: { ids: ReadonlySet<string>; canvas: GraphCanvas };
+  $effect(() => { if (canvas) view = { ids: visibleEntityIds, canvas }; });
 
   // ── Store-derived data ─────────────────────────────────────────────────────
   const displayEntities = $derived($entities.filter((e) => e.type !== 'Note'));
@@ -294,42 +298,67 @@
   // Layout and relationship writes must target actual nodes on the canvas.
   const visibleEntityIds = $derived(new Set(graphNodes.map(node => node.id)));
 
-  // Story Graph always opens on a fresh grid. Save the writer's arrangement
-  // for account export, not as the seed for the next window.
   let initialPositions = $state<Record<string, NodePosition>>({});
+  let loadState = $state<'loading' | 'failed' | 'ready'>('loading');
+  const repairs = new Map<string, NodePosition>();
+  const stored = new Map<string, SavedCard>();
+
+  async function loadPositions() {
+    loadState = 'loading';
+    await positionsSaved('story');
+    const rows = await readPositions();
+    if (!rows) {
+      loadState = 'failed';
+      return;
+    }
+    initialPositions = restoreLayout(rows, repairs, $entities.length ? visibleEntityIds : undefined);
+    for (const row of rows) stored.set(row.entityId, row);
+    loadState = 'ready';
+  }
 
   async function savePositions(entries: [string, NodePosition][], atClick?: Map<string, NodePosition>) {
+    const requested = new Set(entries.map(([id]) => id));
+    const room = (places = stored) => makeRoom(new Map(entries), view.ids, places, repairs, view.canvas);
+    if (atClick ? repairs.size : room().size) {
+      const ids = new Set($entities.map(e => e.id));
+      const extras = checkedRepairs(await readPositions(), repairs, stored, lastMove, view.canvas, undefined, atClick ? undefined : room);
+      entries = [...new Map([...extras, ...entries])].filter(([id]) => ids.has(id));
+    }
     for (let i = 0; i < entries.length; i += MAX_POSITION_BATCH) {
       const batch = entries.slice(i, i + MAX_POSITION_BATCH);
       const rows = batch.map(([entityId, p]) => ({
         entityId, x: Math.round(p.x), y: Math.round(p.y), width: NODE_W, height: NODE_H
       }));
-      // Equal-sized batches may describe different cards. Only a save of
-      // the same set can clear a previous failure in Account.
+      const fields = batch.filter(([id, p]) => requested.has(id) || samePlace(lastMove.get(id), p)).map(([id]) => id);
       const saved = await positionRequest('/api/canvas-positions', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(rows)
-      }, `canvas:${rows.map(row => row.entityId).sort().join(',')}`, !!atClick).catch(() => null);
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows)
+      }, 'canvas:', fields, !!atClick).catch(() => null);
+      if (saved) for (const row of rows) {
+        stored.set(row.entityId, row);
+        if (!atClick && fields.includes(row.entityId) && samePlace(canvas?.openMoves.get(row.entityId), row)) canvas?.openMoves.delete(row.entityId);
+        repairs.delete(row.entityId);
+      }
       if (saved && atClick) {
-        // Only this batch was confirmed. A newer drag still owns its card.
-        const updates = Object.fromEntries(batch.filter(([id]) => lastMove.get(id) === atClick.get(id)));
-        initialPositions = { ...initialPositions, ...updates };
-        canvas?.reseed(updates);
+        const ids = batch.map(([id]) => id).filter(id => lastMove.get(id) === atClick.get(id));
+        for (const id of ids) canvas?.openMoves.delete(id);
+        canvas?.showSaved(ids, stored, true);
       }
     }
   }
 
-  function flushMoves() {
+  function flushMoves(): void {
+    if (flushOwner && flushOwner !== flushMoves) return flushOwner();
+    flushOwner = undefined;
     clearTimeout(saveTimer);
     saveTimer = undefined;
     if (!pendingMoves.size) return;
     const moves = [...pendingMoves];
     pendingMoves.clear();
-    return queuePositions('story', () => savePositions(moves));
+    void queuePositions('story', () => savePositions(moves));
   }
 
   onMount(() => {
+    void loadPositions();
     const unregister = registerMoves(flushMoves);
     return () => {
       unregister();
@@ -338,8 +367,13 @@
   });
   const lastMove = new Map<string, NodePosition>();
   function onNodePositionChange(id: string, p: NodePosition) {
+    canvas?.openMoves.set(id, p);
     lastMove.set(id, p);
     initialPositions = { ...initialPositions, [id]: p };
+    if (repairs.has(id)) repairs.set(id, p);
+    if (flushOwner && flushOwner !== flushMoves) flushOwner();
+    flushOwner = flushMoves;
+    rememberPartners([id], trades, repairs, stored, canvas);
     pendingMoves.set(id, p);
     saveTimer ??= setTimeout(flushMoves, 500);
   }
@@ -357,6 +391,7 @@
     const atClick = new Map(lastMove);
     // Each Apply owns its node list and order, even while a prior layout saves.
     const requestedNodes = graphNodes;
+    const pairs = trades;
     const requestedOrder = [...typeOrder];
     layoutQueueDepth++;
     return queuePositions('story', async () => {
@@ -381,7 +416,7 @@
           pinnedIds: new Set<string>(),
           currentPositions: [],
           typeOrder: requestedOrder
-        });
+        }).map(p => ({ ...p, id: pairs.get(p.id) ?? p.id }));
         if (newPositions.length === 0) return;
 
         // Reserve live positions outside this Apply, including nodes revealed
@@ -390,10 +425,12 @@
         const occupied = displayEntities.flatMap(({ id }) => {
           if (movingIds.has(id)) return [];
           const position = canvas?.getPosition(id);
-          return position ? [position] : [];
+          const saved = stored.get(id);
+          return [...(position ? [position] : []), ...(saved ? [saved] : [])];
         });
         shiftClearOfOccupied(newPositions, occupied);
 
+        rememberPartners([...movingIds], pairs, repairs, stored, canvas);
         await savePositions(newPositions.map(({ id, x, y }) => [id, { x, y, w: NODE_W, h: NODE_H }]), atClick);
       } catch (err) {
         console.warn('[StoryGraph] layoutByType failed', err);
@@ -567,60 +604,7 @@
     }
   }
 
-  // ── Alias position swap ────────────────────────────────────────────────────
-  // When an alias enters scope: snap it to the primary's current canvas
-  // position so the two entities stack at the same spot.
-  // When the alias exits scope: snap the primary to the alias's current
-  // position — so if the alias was dragged while in scope, the primary picks
-  // up at that spot rather than teleporting back to its pre-alias location.
-  // Plain Set (not $state) so writes don't trigger reactive re-runs.
-  let snappedAliasIds = new Set<string>();
-  $effect(() => {
-    // Capture reactive deps synchronously (registers tracking, snapshots values).
-    const t = $playhead;
-    const aliases = $entityAliases;
-    const scope = outOfScope;
-    // Defer position reads/writes to a microtask so:
-    // (a) GraphCanvas's auto-placement effect has run first — getPosition()
-    //     returns valid coords for nodes that just entered `nodes`.
-    // (b) Reading and writing nodePos (via getPosition/reseed) happens outside
-    //     the reactive tracking scope — no read-write cycle, no
-    //     effect_update_depth_exceeded error.
-    queueMicrotask(() => {
-      const updates: Record<string, NodePosition> = {};
-      const newlySnapped = new Set<string>();
-      for (const alias of aliases) {
-        const id = alias.aliasEntityId;
-        const isRevealed =
-          t !== null &&
-          !scope.has(id) &&
-          (alias.revealedAtPosition === null || t >= alias.revealedAtPosition);
-        if (isRevealed && !snappedAliasIds.has(id)) {
-          // Alias entering scope: full position swap.
-          // Alias → primary's position; primary → alias's position (becomes ghost trail).
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId) ?? initialPositions[alias.primaryEntityId];
-          const aliasPos = canvas?.getPosition(id);
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          newlySnapped.add(id);
-        } else if (!isRevealed && snappedAliasIds.has(id)) {
-          // Alias exiting scope: full position swap back.
-          // Primary → alias's current position; alias → primary's current position.
-          const primaryPos = canvas?.getPosition(alias.primaryEntityId);
-          const aliasPos = canvas?.getPosition(id);
-          if (aliasPos) updates[alias.primaryEntityId] = { x: aliasPos.x, y: aliasPos.y, w: aliasPos.w, h: aliasPos.h };
-          if (primaryPos) updates[id] = { x: primaryPos.x, y: primaryPos.y, w: primaryPos.w, h: primaryPos.h };
-          snappedAliasIds.delete(id);
-        } else if (!isRevealed) {
-          snappedAliasIds.delete(id);
-        }
-      }
-      if (Object.keys(updates).length > 0) {
-        canvas?.reseed(updates, { fit: false });
-        for (const id of newlySnapped) snappedAliasIds.add(id);
-      }
-    });
-  });
+  const trades = $derived(aliasTrades($entityAliases, $playhead, outOfScope, graphNodes));
 
   // ── Right-click context menu ───────────────────────────────────────────────
   // Locked menu items per Phase 1B C3:
@@ -713,7 +697,8 @@
 {/if}
 <GraphCanvas
   bind:this={canvas}
-  nodes={graphNodes}
+  {trades}
+  nodes={loadState === 'ready' ? graphNodes : []}
   edges={graphEdges}
   dimmedNodes={outOfScope}
   {initialPositions}
@@ -727,7 +712,13 @@
   showEdgeLabels={edgeLabelsVisible}
 >
   {#snippet emptyState()}
-    {#if connectedOnly && hasEntities}
+    {#if loadState === 'failed'}
+      <div class="empty-overlay"><p role="alert">Couldn't load this graph.
+        <button style:pointer-events="auto" onpointerdown={e => e.stopPropagation()} onclick={loadPositions}>Try again</button>
+      </p></div>
+    {:else if loadState === 'loading'}
+      <div class="empty-overlay" role="status">Loading positions…</div>
+    {:else if connectedOnly && hasEntities}
       <div class="empty-overlay"><p>No visible connections. Turn off “Connected only” to see all entries.</p></div>
     {:else if !hasEntities}
       <div class="empty-overlay">
@@ -781,15 +772,11 @@
     <button
       type="button"
       class="sg-icon-btn"
-      title="Reset view (discard layout, return to default)"
+      title="Reload brings back your saved layout."
       aria-label="Reset view"
+      disabled={loadState !== 'ready'}
       onclick={() => {
-        // Clear local + canvas positions. GraphCanvas's auto-place
-        // $effect will re-fill from scratch with the grid fallback.
-        // This intentionally does NOT persist — server keeps the
-        // user's last-saved positions; reload restores them. Reset
-        // is a "show me the unstructured state in this session"
-        // affordance, not a destructive purge.
+        // Session only; keep the stored positions for the next Apply.
         initialPositions = {};
         canvas?.resetPositions();
       }}
@@ -800,6 +787,7 @@
       class:open={settingsOpen}
       title="Layout settings"
       aria-label="Toggle layout settings"
+      disabled={loadState !== 'ready'}
       aria-expanded={settingsOpen}
       onclick={() => (settingsOpen = !settingsOpen)}
     ><Settings size={16} /></button>
@@ -1105,6 +1093,10 @@
     align-items: flex-end;
     gap: 6px;
     pointer-events: auto;
+  }
+  button[aria-label="Reset view"]:focus-visible::after {
+    content: attr(title); position: absolute; top: 100%; right: 0; width: max-content;
+    background: var(--color-surface); color: var(--color-text); padding: 4px;
   }
   .sg-controls-row {
     display: flex; max-width: calc(100cqw - 24px); flex-wrap: wrap; justify-content: flex-end;

@@ -42,6 +42,7 @@ type WindowState = {
 	// whole window object so mutation through the store helpers below
 	// is safe; component-local mirrors must follow the same rule.
 	focalSet?: string[];
+	layoutKey?: string;
 	viewMode?: FocusedGraphMode;
 	typeOrder?: EntityType[];
 	// When true, the window renders with a boosted z-index that keeps it
@@ -164,6 +165,7 @@ function readSessionWindow(value: unknown): WindowState | null {
 			? clampOpenGeom(w.restoreBounds.x, w.restoreBounds.y, w.restoreBounds.width, w.restoreBounds.height)
 			: null,
 		...(w.appId === 'focused-graph' ? {
+			layoutKey: typeof w.layoutKey === 'string' && /^fg-[a-zA-Z0-9,-]+$/.test(w.layoutKey) ? w.layoutKey : undefined,
 			focalSet: Array.isArray(w.focalSet) ? [...new Set(w.focalSet.filter(validId))] : [],
 			viewMode: w.viewMode === 'shared' || w.viewMode === 'reachable' ? w.viewMode : 'their_worlds' as const,
 			typeOrder: Array.isArray(w.typeOrder) ? [...new Set(w.typeOrder.filter((t) => typeof t === 'string' && Object.hasOwn(ENTITY_APP, t)))] : undefined
@@ -184,6 +186,7 @@ function createWindowStore() {
 				const ids = new Set<string>();
 				for (const value of saved.windows) {
 					const win = readSessionWindow(value);
+					if (win?.layoutKey && restored.some(w => w.layoutKey === win.layoutKey)) win.layoutKey = undefined;
 					if (win && !ids.has(win.id)) { ids.add(win.id); restored.push(win); }
 				}
 			}
@@ -206,9 +209,7 @@ function createWindowStore() {
 	}
 
 	function open(appId: AppId, entityId: string | null = null): string {
-		// story-graph and focused-graph windows are always independent —
-		// each open call creates a new instance. Other apps dedupe by id
-		// (single timeline / wiki / entity-detail per entity).
+		// Keyed graphs are matched by opening set in openFocusedGraph.
 		const isMultiInstance = appId === 'story-graph' || appId === 'focused-graph';
 		const windowId = isMultiInstance
 			? `${appId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -312,18 +313,19 @@ function createWindowStore() {
 		return windowId;
 	}
 
-	/**
-	 * Open a fresh FocusedGraph window seeded with a focal set. Returns the
-	 * new window id so callers can pass it to <FocusedGraph windowId={...} />.
-	 * Each call creates an independent window; multiple FocusedGraph
-	 * instances are by design (Phase 1B C1).
-	 */
-	function openFocusedGraph(
-		focalSet: string[],
-		viewMode: FocusedGraphMode = 'their_worlds'
-	): string {
-		const windowId = open('focused-graph', null);
-		patchWindow(windowId, { focalSet: [...focalSet], viewMode });
+	// The opening set owns the window even after edits to its focal set.
+	function openFocusedGraph(focalSet: string[], viewMode: FocusedGraphMode = 'their_worlds'): string {
+		const opening = new Set(focalSet);
+		const layoutKey = `fg-${[...opening].sort().join(',')}`;
+		const existing = get({ subscribe }).find(w => w.layoutKey === layoutKey);
+		if (existing) {
+			const current = existing.focalSet ?? [];
+			if (current.length !== opening.size || !current.every(id => opening.has(id))) setFocalSet(existing.id, [...opening]);
+			focus(existing.id);
+			return existing.id;
+		}
+		const windowId = open('focused-graph');
+		patchWindow(windowId, { focalSet: [...opening], viewMode, layoutKey });
 		return windowId;
 	}
 
@@ -359,15 +361,10 @@ function createWindowStore() {
 	}
 
 	function close(id: string) {
-		// Fire-and-forget cleanup for focused-graph windows: drop the per-
-		// window canvas rows so they don't orphan in window_canvas_state.
-		// Lane A's DELETE endpoint accepts the windowId and removes ALL
-		// rows for it. Tab close / page reload won't go through this path
-		// — user expects state preserved on those — so cleanup only fires
-		// on explicit close (X button or Ctrl-W).
 		const w = get({ subscribe }).find((x) => x.id === id);
 		if (w?.draftSaving) return;
-		if (w?.appId === 'focused-graph' && typeof fetch !== 'undefined') {
+		// Only legacy windows own their rows. New layouts outlive the window.
+		if (w?.appId === 'focused-graph' && !w.layoutKey && typeof fetch !== 'undefined') {
 			void queuePositions(id, () => positionRequest(`/api/canvas-positions/window/${id}`, { method: 'DELETE' }));
 		}
 		update((all) => all.filter((w) => w.id !== id));
@@ -382,7 +379,7 @@ function createWindowStore() {
 	}
 
 	function minimize(id: string) {
-		patchWindow(id, { minimized: true, parkedEditor: false });
+		patchWindow(id, { minimized: true, parkedEditor: get({ subscribe }).some(w => w.id === id && !!w.layoutKey) });
 	}
 
 	function showHome() {
