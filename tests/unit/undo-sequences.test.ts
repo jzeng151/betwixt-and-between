@@ -18,7 +18,8 @@ type Kind = keyof typeof originals;
 type Exits = Record<string, number>;
 async function play(events: string[], exits: Exits, kind: Kind) {
 	const [start, mode, action, whoCancels] = events;
-	const original = originals[kind], key = kind === 'title' || kind === 'noteTitle' ? '' : kind === 'note' || kind === 'biography' ? 'body' : 'motivation';
+	const original = mode === 'continue' ? 'Rosee' : originals[kind];
+	const key = kind === 'title' || kind === 'noteTitle' ? '' : kind === 'note' || kind === 'biography' ? 'body' : 'motivation';
 	const id = 'cass';
 	let stored: string = original, sibling = 'Guild', outside = false, overwritten = false;
 	const row = () => ({ id, name: key ? 'Cass' : stored, type: kind === 'note' || kind === 'noteTitle' ? 'Note' : 'Character',
@@ -69,7 +70,7 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 	try {
 		await entities.load();
 		let form = mount(), second: ReturnType<typeof mount> | undefined;
-		if (['queue', 'transfer', 'edited', 'same'].includes(mode)) {
+		if (['queue', 'transfer', 'edited', 'same', 'continue'].includes(mode)) {
 			const other = mount(), first = form.value(key);
 			const write = (text: string) => {
 				form.edit(key, text);
@@ -79,7 +80,56 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 				if (stored !== want || overwritten) throw new Error(`${label}: wanted ${JSON.stringify(want)}, got ${JSON.stringify(stored)}`);
 			};
 			try {
-				if (mode === 'same') {
+				if (mode === 'continue') {
+					// Both reply orders have the same oracle. An unconfirmed save followed
+					// by a matching Retry is ours; a refused save rescued elsewhere isn't.
+					const prior = action === 'prior' || action === 'outside';
+					if (prior) { write('Ro'); await drain(); check('prior', 'Ro'); }
+					const retry = start === 'retry' || start === 'rescued';
+					if (retry) {
+						answer = start === 'retry' ? 'lost' : '422';
+						write('Rose'); await drain(); await entities.load();
+						if (!form.field(key).failed) throw new Error('missing Retry');
+					}
+					const matched = start === 'match' || start === 'rescued';
+					const peer = entityForm(tab, id);
+					async function outsideSave(text: string) {
+						await tab.load(); peer.edit(key, text); await peer.save(); check('outside', text);
+					}
+					if (matched) await outsideSave('Rose');
+					if (kind === 'group') form.edit('affiliation', 'Town');
+					answer = start;
+					pause = true;
+					if (retry) form.save(true); else write('Rose');
+					await sent.promise;
+					if (whoCancels === 'answer-first') { reply.resolve(); await drain(); }
+					const author = form;
+					if (action === 'handover') form = other;
+					if (action === 'release') { form.mounted = false; form = mount(); }
+					if (form.value(key) !== 'Rose') throw new Error('wrong text before continuing');
+					if (kind === 'group') form.edit('affiliation', 'Coast');
+					const next = action === 'split' ? 'Rosie' : 'Rose Smith';
+					if (action === 'split') form.edit(key, 'Rosi');
+					else if (action === 'typing') form.edit(key, next);
+					else write(next);
+					if (action === 'two') write('Third');
+					if (action === 'again') { write('Rose'); write('Third'); }
+					if (action === 'reopen') { form.mounted = false; form = mount(); }
+					reply.resolve(); await drain();
+					if (action === 'split') {
+						if (form.value(key) !== 'Rosi') throw new Error('lost typing across reply');
+						write(next); await drain();
+					}
+					if (action === 'typing') { await form.save(); await drain(); }
+					const last = action === 'two' || action === 'again' ? 'Third' : next;
+					check('continued', last);
+					if (kind === 'group' && sibling !== 'Coast') throw new Error('missing sibling');
+					if (action === 'handover') { await author.cancel(); check('handover', last); }
+					if (action === 'outside') await outsideSave('Ro');
+					await form.cancel();
+					check('continued Cancel', action === 'outside' ? 'Ro' : matched ? 'Rose' : first);
+					if (kind === 'group' && (!grouped || sibling !== 'Guild')) throw new Error('wrong grouped undo');
+				} else if (mode === 'same') {
 					await tab.load();
 					const shared = action === 'takeover';
 					const peer = shared ? other : entityForm(tab, id);
@@ -395,6 +445,15 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		if (error) failures.push(`${kind} ${path.join(' ')}: ${error}`);
 	}
 	for (const kind of ['motivation', 'biography', 'note', 'title', 'noteTitle', 'group'] as const) {
+		for (const order of ['answer-first', 'typing-first']) {
+			for (const reply of ['match', '422', 'lost', 'ok', 'retry', 'rescued']) {
+				for (const action of ['typing', 'split', 'one', 'two', 'prior', 'again']) await check([reply, 'continue', action, order], kind);
+			}
+			if (kind === 'group') continue;
+			for (const action of ['outside', 'handover', 'release']) await check(['match', 'continue', action, order], kind);
+			// Only entries adopt a save already in flight. Opening a note doesn't claim it.
+			if (kind !== 'note' && kind !== 'noteTitle') await check(['match', 'continue', 'reopen', order], kind);
+		}
 		for (const exit of ['author', 'peer']) {
 			for (const timing of ['before', 'during', 'after']) await check([timing, 'same', 'correct', exit], kind);
 			if (kind === 'group') continue;
