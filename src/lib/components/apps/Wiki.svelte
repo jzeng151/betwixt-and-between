@@ -239,6 +239,7 @@
 					{owner.name} – {draftLabel(owner.field)}
 					<textarea readonly {value}></textarea>
 				</label>
+				{#if editor.unconfirmed}<p>Couldn't confirm the save. Discard draft removes only your local copy.</p>{/if}
 				{#if !missing}
 					<button type="button" onclick={() => editor.save(true)}>Save my draft</button>
 				{/if}

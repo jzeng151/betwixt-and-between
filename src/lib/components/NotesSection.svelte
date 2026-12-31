@@ -112,7 +112,7 @@
 				{#if !isOpen && body.conflict}
 					<p role="alert">{entryName(note)}: body changed elsewhere. {readOnly ? 'Choose Edit to compare.' : 'Open the note to compare.'}</p>
 				{:else if !isOpen && body.failed}
-					<p role="alert">{entryName(note)}: body was not saved. {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
+					<p role="alert">{entryName(note)}: {body.unconfirmed ? "Couldn't confirm the body was saved." : 'body was not saved.'} {readOnly ? 'Choose Edit to retry.' : 'Open the note to retry.'}</p>
 				{/if}
 				<details class="note" data-entity-id={draft ? undefined : note.id} open={isOpen}>
 					<summary

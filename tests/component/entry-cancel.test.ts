@@ -9,6 +9,8 @@ import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { notesStore } from '$lib/stores/notes.js';
+import Account from '$lib/components/apps/AccountSettings.svelte';
+vi.mock('$lib/auth-client.js', () => ({ authClient: {} }));
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
 
@@ -548,9 +550,9 @@ it('names a blank attached note on failure, collapsed, open and in the undo noti
 	await reload();
 	offline();
 	await type(view.getByPlaceholderText('Write the note…'), 'Only copy');
-	expect(view.getByRole('alert')).toHaveTextContent('Untitled note: body was not saved.');
+	expect(view.getByRole('alert')).toHaveTextContent("Untitled note: Couldn't confirm the body was saved.");
 	await fireEvent.click(view.container.querySelector('.note-summary')!);
-	expect(view.getByText('Untitled note: body was not saved. Open the note to retry.')).toBeVisible();
+	expect(view.getByText("Untitled note: Couldn't confirm the body was saved. Open the note to retry.")).toBeVisible();
 	await fireEvent.click(view.getByText('Done'));
 	await waitFor(() => expect(view.container.querySelector('details.note')).toHaveAttribute('open'));
 	disconnected = true;
@@ -625,7 +627,7 @@ it.each(['offline', 'conflict'])('Done names a collapsed note with an unsaved bo
 	await fireEvent.click(view.getByText('Done'));
 	await waitFor(() => expect(view.container.querySelector('details.note')).toHaveAttribute('open'));
 	expect(view.getByText('Done')).toBeVisible();
-	expect(view.getByText(reason === 'offline' ? /Letter.*not saved/i : /Letter.*changed elsewhere/i)).toBeVisible();
+	expect(view.getByText(reason === 'offline' ? /Letter.*couldn't confirm the body was saved/i : /Letter.*changed elsewhere/i)).toBeVisible();
 	expect((await saved(note)).data.body).toBe(reason === 'offline' ? 'Ink' : 'Outside');
 });
 
@@ -838,7 +840,7 @@ it('Done waits for a refused note title and opens the right note for Retry', asy
 	offline();
 	await fireEvent.click(view.getByText('Done'));
 	await flushPendingWrites().catch(() => {});
-	expect(await view.findByText(/Letter.*title.*not saved/i)).toBeVisible();
+	expect(await view.findByText(/Letter.*couldn't confirm the title was saved/i)).toBeVisible();
 	expect(view.getByText('Done')).toBeVisible();
 	expect(view.container.querySelector('details.note')).toHaveAttribute('open');
 	expect(await saved(note)).toMatchObject({ name: 'Letter' });
@@ -882,7 +884,7 @@ for (const kind of ['biography', 'note', 'title', 'motivation'] as const) {
 		const read = async () => { const row = await saved(target); return field === 'name' ? row.name : row.data[field] ?? ''; };
 		const correct = async () => {
 			if (kind === 'note' && timing === 'rescue after 422') {
-				patch.mockImplementationOnce((key, body) => renameNote(event(body, key)));
+				patch.mockImplementationOnce(async (key, body) => renameNote(event(body, key)));
 				await notesStore.updateEntry(note, { body: 'Rose', expectedBody: prior });
 			} else {
 				const body = field === 'name' ? { name: 'Rose' } : { data: { [field]: 'Rose' }, fields: [field] };
@@ -925,6 +927,36 @@ it('keeps the draft after a committed rename with an incomplete reply', async ()
 	await fireEvent.click(view.getByText('Cancel'));
 	await view.findByText('Edit');
 	expect(await saved()).toMatchObject({ name: 'Cass' });
+});
+
+it.each(['title', 'note', 'note title', 'biography', 'motivation'] as const)('flags an unconfirmed save of %s through local discard', async kind => {
+	const { view, note } = await withNote();
+	const [selector, field] = kind === 'note title' ? ['.note-title input', 'name'] : replayFields[kind];
+	if (kind === 'note title') await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
+	const target = kind.startsWith('note') ? note : id;
+	patch.mockImplementationOnce(async (key, body) => {
+		const result = await PATCH(event(body, key));
+		if (!result.ok) return result;
+		if (kind === 'title') return new Response('{');
+		if (kind === 'motivation') return new Response(null, { status: 504 });
+		throw new TypeError('Lost save reply');
+	});
+	await type(view.container.querySelector<HTMLElement>(selector)!, 'Rose');
+	const uncertain = /couldn't confirm|could not be confirmed/i;
+	expect.soft(view.getByRole('alert')).toHaveTextContent(uncertain);
+	const account = render(Account, { user });
+	expect.soft(account.container).toHaveTextContent(uncertain);
+	expect.soft(account.container).not.toHaveTextContent(/not saved|failed to save|is unsaved/i);
+	await expect(flushPendingWrites()).rejects.toThrow(uncertain);
+	expect.soft(() => requireSavedEntryDrafts()).toThrow(uncertain);
+	const recovery = render(Wiki, { windowId: 'wiki', entityId: id }).getByRole('region', { name: 'Unsaved Wiki drafts' });
+	expect.soft(recovery).toHaveTextContent(uncertain);
+	expect(recovery).toHaveTextContent('only your local copy');
+	await fireEvent.click(within(recovery).getByText('Discard draft'));
+	await reload();
+	expect(requireSavedEntryDrafts).not.toThrow();
+	const row = await saved(target);
+	expect(field === 'name' ? row.name : row.data[field]).toBe('Rose');
 });
 
 async function lostUndo(kind: keyof typeof replayFields = 'biography') {

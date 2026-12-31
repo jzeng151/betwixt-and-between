@@ -104,7 +104,8 @@
 			{/if}
 		{/each}
 		{#if failed}
-			<p class="save-error" role="alert">Couldn't save these character details. Your edits are still here.
+			<p class="save-error" role="alert">{keys.some(key => form.field(key).unconfirmed)
+				? "Couldn't confirm these character details were saved." : "Couldn't save these character details."} Your edits are still here.
 				<button type="button" onclick={() => form.save(true, keys)}>Retry</button>
 			</p>
 		{/if}

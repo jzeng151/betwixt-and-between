@@ -45,7 +45,7 @@ it.each([true, false])('keeps typing in Motivation while Affiliation settles (su
 	await fireEvent.input(motivation, { target: { value: 'Find her brother' } });
 	respond(success);
 	if (success) await waitFor(() => expect(get(entities)[0].data.role).toBe('Ally'));
-	else await ui.findByText(/couldn't save/i);
+	else await ui.findByText(/couldn't confirm these character details were saved/i);
 	expect(motivation).toHaveFocus();
 	expect(motivation).toHaveValue('Find her brother');
 	expect(affiliation).toHaveValue('Rebels');
@@ -63,7 +63,7 @@ it('keeps rejected Motivation text for retry', async () => {
 	motivation.blur();
 	await waitFor(() => expect(patches).toHaveLength(1));
 	respond(false);
-	await ui.findByText(/couldn't save/i);
+	await ui.findByText(/couldn't confirm these character details were saved/i);
 	expect(motivation).toHaveValue('Win back the throne');
 	await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
 	await waitFor(() => expect(patches[1].motivation).toBe('Win back the throne'));

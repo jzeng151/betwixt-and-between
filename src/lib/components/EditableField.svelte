@@ -391,7 +391,8 @@
 		</div>
 	{:else if editor.failed}
 		<p class="field-error" role="alert">
-			{entity?.type === 'Note' ? `${entryName(entity)}: body was not saved.` : "Couldn't save this change."}
+			{entity?.type === 'Note' ? `${entryName(entity)}: ${editor.unconfirmed ? "Couldn't confirm the body was saved." : 'body was not saved.'}`
+				: editor.unconfirmed ? "Couldn't confirm this save." : "Couldn't save this change."}
 			{#if readOnly}
 				Choose Edit to retry.
 			{:else}

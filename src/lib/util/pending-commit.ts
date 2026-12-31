@@ -42,7 +42,7 @@ interface Draft {
 	state:
 		| { kind: 'typing' | 'kept'; held?: string }
 		| { kind: 'saving'; claim: Claim; sender: Draft['owner']; sent: string; done: Promise<void> }
-		| { kind: 'failed'; sender: Draft['owner']; sent: string }
+		| { kind: 'failed'; unconfirmed: boolean; sender: Draft['owner']; sent: string }
 		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
@@ -95,16 +95,19 @@ export function draftLabel(field?: string) {
 	return field === 'notes' ? 'Timeline snippet' : field ?? 'title';
 }
 
-function draftNotice(owner: Draft['owner']) {
-	return `${owner.name} – ${draftLabel(owner.field)} is unsaved. Open Wiki → All entries to save or discard the draft.`;
+function draftNotice(owner: Draft['owner'], unconfirmed = false) {
+	return `${owner.name} – ${draftLabel(owner.field)} ${unconfirmed ? 'save could not be confirmed' : 'is unsaved'}. Open Wiki → All entries to save or discard the draft.`;
 }
 
 // Acknowledging a notice doesn't discard a draft. Check after queued writes settle.
 export function requireSavedEntryDrafts() {
-	const notices = unsaved().map(({ owner }) => ({ retryKey: owner.retryKey, message: draftNotice(owner) }));
+	const notices = unsaved().map(({ owner, state }) => {
+		const unconfirmed = state.kind === 'failed' && state.unconfirmed;
+		return { retryKey: owner.retryKey, unconfirmed, message: draftNotice(owner, unconfirmed) };
+	});
 	if (!notices.length) return;
 	failedWrites.update(all => [...all.filter(f => !notices.some(n => n.retryKey === f.retryKey)), ...notices]);
-	throw new Error(`${notices[0].message} Review unsaved changes in Account.`);
+	throw new Error(`${notices[0].message} Review these changes in Account.`);
 }
 
 // All entries is a separate editor. Its decisions must not enter another window’s undo list.
@@ -226,7 +229,8 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 					setDraft(key, { ...current, state: { kind: 'conflict', sender: attempt.sender, saved: choosing ? base : text } });
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
 				}
-				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sender: attempt.sender, sent: value } });
+				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sender: attempt.sender, sent: value, unconfirmed: !!unknown } });
+				if (unknown) throw Object.assign(new Error(draftNotice(owner, true)), { unconfirmed: true });
 				throw new Error(error instanceof Error ? `${error.message} ${draftNotice(owner)}` : draftNotice(owner));
 			}
 			if (current.value === value) dropDraft(key);
@@ -296,6 +300,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 		restored,
 		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
+		get unconfirmed() { const state = this.draft?.state; return state?.kind === 'failed' && state.unconfirmed; },
 		emptyName: false,
 		edit(value: string) {
 			const draft = drafts.get(key);

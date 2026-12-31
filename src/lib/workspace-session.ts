@@ -124,7 +124,7 @@ export function startWorkspaceSession() {
 				channel.postMessage({ type: 'failed', id: data.id, message: error instanceof Error ? error.message : 'Could not save changes' });
 			}
 		} else if (data.type === 'failed' && data.id === attempt) {
-			controller?.abort(new Error(`Another tab could not save its changes. ${data.message}`));
+			controller?.abort(new Error(`Another tab could not save or confirm its changes. ${data.message}`));
 		} else if (data.type === 'cancel') {
 			resume(data.id);
 		} else if (data.type === 'logout') {

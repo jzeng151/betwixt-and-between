@@ -16,7 +16,8 @@
 		<button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
 	{/if}
 {:else if title?.failed}
-	<p role="alert">{note ? `${note}: title was not saved.` : "Couldn't save the title."}
+	<p role="alert">{note ? `${note}: ${title.unconfirmed ? "Couldn't confirm the title was saved." : 'title was not saved.'}`
+		: title.unconfirmed ? "Couldn't confirm the title was saved." : "Couldn't save the title."}
 		{#if readOnly}Choose Edit to retry.
 		{:else}<button type="button" onclick={() => title?.save(true)}>Retry</button>{/if}
 	</p>
