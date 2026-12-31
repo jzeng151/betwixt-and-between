@@ -288,6 +288,6 @@ export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, crea
 export async function flushPendingWrites(): Promise<void> {
 	while (pending.size) await Promise.allSettled(pending);
 	const failures = get(failedWrites);
-	if (failures.some(f => f.unconfirmed)) throw new Error('Some saves could not be confirmed. Review them in Account before leaving this workspace.');
+	if (failures.some(f => f.unconfirmed)) throw Object.assign(new Error('Some saves could not be confirmed. Review them in Account before leaving this workspace.'), { unconfirmed: true });
 	if (failures.length) throw new Error('Some changes failed to save. Review them in Account before leaving this workspace.');
 }

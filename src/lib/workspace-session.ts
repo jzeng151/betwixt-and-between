@@ -121,10 +121,12 @@ export function startWorkspaceSession() {
 			try { await saving; }
 			catch (error) {
 				if (!active || attempt !== data.id) return;
-				channel.postMessage({ type: 'failed', id: data.id, message: error instanceof Error ? error.message : 'Could not save changes' });
+				const unconfirmed = error instanceof Error && 'unconfirmed' in error && error.unconfirmed === true;
+				channel.postMessage({ type: 'failed', id: data.id, unconfirmed, message: error instanceof Error ? error.message : 'Could not save changes' });
 			}
 		} else if (data.type === 'failed' && data.id === attempt) {
-			controller?.abort(new Error(`Another tab could not save or confirm its changes. ${data.message}`));
+			const action = data.unconfirmed ? 'confirm its changes were saved' : 'save its changes';
+			controller?.abort(new Error(`Another tab could not ${action}. ${data.message}`));
 		} else if (data.type === 'cancel') {
 			resume(data.id);
 		} else if (data.type === 'logout') {

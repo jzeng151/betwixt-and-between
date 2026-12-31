@@ -107,7 +107,7 @@ export function requireSavedEntryDrafts() {
 	});
 	if (!notices.length) return;
 	failedWrites.update(all => [...all.filter(f => !notices.some(n => n.retryKey === f.retryKey)), ...notices]);
-	throw new Error(`${notices[0].message} Review these changes in Account.`);
+	throw Object.assign(new Error(`${notices[0].message} Review these changes in Account.`), { unconfirmed: notices.some(n => n.unconfirmed) });
 }
 
 // All entries is a separate editor. Its decisions must not enter another window’s undo list.
@@ -230,8 +230,9 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
 				}
 				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sender: attempt.sender, sent: value, unconfirmed: !!unknown } });
-				if (unknown) throw Object.assign(new Error(draftNotice(owner, true)), { unconfirmed: true });
-				throw new Error(error instanceof Error ? `${error.message} ${draftNotice(owner)}` : draftNotice(owner));
+				// Keep plain retry errors, not a parser diagnostic or a misleading HTTP failure.
+				const reason = error instanceof Error && (!unknown || (!error.status && error.name === 'Error')) ? `${error.message} ` : '';
+				throw Object.assign(new Error(reason + draftNotice(owner, !!unknown)), { unconfirmed: !!unknown });
 			}
 			if (current.value === value) dropDraft(key);
 			else setDraft(key, { ...current, base: sent, alt: undefined, state: { kind: 'typing' } });

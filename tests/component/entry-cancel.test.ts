@@ -948,7 +948,9 @@ it.each(['title', 'note', 'note title', 'biography', 'motivation'] as const)('fl
 	expect.soft(account.container).toHaveTextContent(uncertain);
 	expect.soft(account.container).not.toHaveTextContent(/not saved|failed to save|is unsaved/i);
 	await expect(flushPendingWrites()).rejects.toThrow(uncertain);
+	await expect(flushPendingWrites()).rejects.toMatchObject({ unconfirmed: true });
 	expect.soft(() => requireSavedEntryDrafts()).toThrow(uncertain);
+	expect(requireSavedEntryDrafts).toThrow(expect.objectContaining({ unconfirmed: true }));
 	const recovery = render(Wiki, { windowId: 'wiki', entityId: id }).getByRole('region', { name: 'Unsaved Wiki drafts' });
 	expect.soft(recovery).toHaveTextContent(uncertain);
 	expect(recovery).toHaveTextContent('only your local copy');
