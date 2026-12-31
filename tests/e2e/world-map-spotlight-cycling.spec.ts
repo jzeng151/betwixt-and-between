@@ -21,7 +21,7 @@
  */
 
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
-import { E2E_USER_HEADERS } from './pglite-config.js';
+import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
@@ -208,6 +208,40 @@ async function seedAshHostWar(
 		eventCount
 	};
 }
+
+test('two windows cycling to the same nested destination share its history read', async ({ page, request }) => {
+	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
+	await page.setViewportSize({ width: 2080, height: 1340 });
+	await page.addInitScript(({ userId, north, loc }) => {
+		localStorage.setItem('tutorial-dismissed', 'true');
+		const atlas = { id: 'world-map', appId: 'world-map', mapTarget: { id: north }, entityId: null,
+			x: 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 };
+		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+			atlas, { ...atlas, id: `world-map-${loc}`, entityId: loc, x: 1110, zIndex: 101 },
+			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
+				minimized: false, maximized: false, zIndex: 102 }
+		] }));
+	}, { userId: E2E_USER_ID, north: mapNorthId, loc: greyLocationId });
+	await page.goto('/app');
+	const maps = page.locator('.map-switcher');
+	const both = (id: string) => expect.poll(() => maps.evaluateAll(nodes => nodes.map(n => (n as HTMLSelectElement).value)),
+		{ timeout: 15000 }).toEqual([id, id]);
+	await both(mapNorthId);
+	await expect(page.locator('.map-loading-overlay')).toHaveCount(0);
+	const reads: string[] = [];
+	page.on('request', r => {
+		if (r.method() === 'GET' && r.url().includes(`/maps/${mapGreyId}/`)) reads.push(r.url().split('/').pop()!);
+	});
+	await page.locator('.scrub-toggle').click();
+	const rows = page.locator('.window[aria-label="Timeline"] .rows');
+	await rows.click({ position: { x: 20, y: 25 } });
+	const player = page.locator('.window[aria-label="Story Player"]');
+	await player.locator('.speed-select').selectOption('2');
+	await player.locator('.play-btn').click();
+	await both(mapGreyId);
+	await both(mapNorthId);
+	expect(reads.sort()).toEqual(['anchors', 'events']);
+});
 
 test('reduced-motion switches hold the old map and block input until destination art is ready', async ({
 	page,

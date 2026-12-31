@@ -233,7 +233,7 @@ it('keeps only the current map after visiting many maps in one window', async ()
 	vi.stubGlobal('fetch', async (url: string) => {
 		if (url === '/api/maps') return Response.json(ids.map(id => ({ id, name: id, locationId: id, width: 640, height: 480 })));
 		if (!url.startsWith('/api/maps/') && !url.startsWith('/api/factions')) return Response.json([]);
-				return Response.json({ rows: [], regions: [] });
+		return Response.json({ rows: [], regions: [] });
 	});
 	await worldMapStore.loadMaps();
 	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: ids[0] } } });

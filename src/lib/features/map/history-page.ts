@@ -21,6 +21,10 @@ const idle = Promise.resolve();
 // Reads can proceed when a save pauses. Retain this promise until the next
 // start so a retry that overtook a read can still be detected.
 export const mapPending = (id: string) => queues.get(id)?.readable ?? idle;
+// Only after the last session read has been invalidated and the queue drained.
+export function forgetMapQueue(id: string) {
+	if (!get(pendingMaps).has(id)) queues.delete(id);
+}
 // The leave guard waits for the whole queue, including gaps between chunks.
 // While waiting for a human, failedWrites blocks leaving instead.
 const active = new Map<string, () => void>();

@@ -17,10 +17,8 @@ import type {
 } from '$lib/types/map-placement.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 
-type Filters = { locationId?: string; placeableId?: string; mapId?: string };
-const staged = new WeakMap<MapPlacement[], { filters?: Filters; changes: ReadonlySet<string> }>();
-
 function createPlacementsStore() {
+	type Filters = { locationId?: string; placeableId?: string; mapId?: string };
 	const enqueue = rowWriteQueue();
 	const pending = pendingRowEdits<MapPlacement>();
 	let context: Filters | undefined;
@@ -114,6 +112,7 @@ function createPlacementsStore() {
 		if (!res.ok) throw new Error('Failed to load placements');
 		return (await res.json()) as MapPlacement[];
 	}
+	const staged = new WeakMap<MapPlacement[], { filters?: Filters; changes: ReadonlySet<string> }>();
 	function prefetch(filters?: Filters): Promise<MapPlacement[]> {
 		return placements.observe(async (changes) => {
 			const rows = await fetchRows(filters);
@@ -148,12 +147,11 @@ function createPlacementsStore() {
 
 // Variants of a Location share markers, but not their move keyframes.
 const locations = new Map<string, { store: ReturnType<typeof createPlacementsStore>; ready: Promise<void>; users: number }>();
-export function acquirePlacements(id: string, rows?: MapPlacement[]) {
+export function acquirePlacements(id: string) {
 	let entry = locations.get(id);
 	if (!entry) {
 		const store = createPlacementsStore();
-		if (rows) store.applyPrefetched(rows);
-		const ready = rows ? Promise.resolve() : store.load({ locationId: id });
+		const ready = store.load({ locationId: id });
 		locations.set(id, entry = { store, ready, users: 0 });
 	}
 	entry.users++;
