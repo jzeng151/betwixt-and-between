@@ -314,11 +314,13 @@ it('keeps in-flight edits on return and drops Redo when the acts have changed aw
 	back.locate('town');
 	acquireMap(id).release();
 	const during = [...reads];
+	const picture = [back.regions, get(back.layers).status, get(back.placements).map(row => row.id)];
 	committed = true;
 	gate.resolve();
 	await Promise.all([toggle, remove, removeScout]);
 	await new Promise(resolve => setImmediate(resolve));
 	expect(during).toEqual([1, 1, 1]);
+	expect(picture).toEqual(['loaded', 'loaded', ['scout']]);
 	expect(reads).toEqual([2, 2, 2]);
 	expect(get(back.placements)).toEqual([]);
 	await back.history(order, () => true);

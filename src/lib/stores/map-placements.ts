@@ -149,7 +149,7 @@ function createPlacementsStore() {
 // Variants of a Location share markers, but not their move keyframes.
 function locationStore() {
 	const rows = createPlacementsStore();
-	const part = mapPart(locationId => rows.prefetch({ locationId }), (_, data) => rows.applyPrefetched(data));
+	const part = mapPart(locationId => rows.prefetch({ locationId }), (_, data) => rows.applyPrefetched(data), rows.reset);
 	const store = { ...rows, create: part.write(rows.create), update: part.write(rows.update), delete: part.write(rows.delete) };
 	return { store, part, users: 0 };
 }
@@ -164,7 +164,6 @@ export function acquirePlacements(id: string) {
 	return { id, store, load, status: part.status, release() {
 		if (--entry.users) return;
 		part.reset();
-		store.reset();
 	} };
 }
 

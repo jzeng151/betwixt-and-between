@@ -1,12 +1,18 @@
 import { fromStore, get, writable } from 'svelte/store';
 
 // A join asks for one fresh list. Overlapping joins share it. A write
-// invalidates an older read and the last writer serves any waiting join.
-export function mapPart<T>(fetchRows: (id: string) => Promise<T>, install: (id: string, rows: T) => void) {
+// invalidates an older read. The last join or release decides whether
+// to refresh or discard the rows once all writes have settled.
+export function mapPart<T>(
+	fetchRows: (id: string) => Promise<T>,
+	install: (id: string, rows: T) => void,
+	clear?: () => void
+) {
 	const state = writable<'idle' | 'loading' | 'loaded' | 'error'>('idle');
 	let reading: Promise<T> | undefined;
-	let wanted: string | undefined;
+	let wanted: (() => void | Promise<void>) | undefined;
 	let writes = 0;
+	const flush = () => { if (!writes) return wanted?.(); };
 
 	function apply(id: string, rows: T) {
 		install(id, rows);
@@ -14,11 +20,13 @@ export function mapPart<T>(fetchRows: (id: string) => Promise<T>, install: (id: 
 		state.set('loaded');
 	}
 
-	async function load(id: string) {
+	function load(id: string) {
 		if (reading) return;
-		wanted = id;
+		wanted = () => read(id);
+		return flush();
+	}
+	async function read(id: string) {
 		if (get(state) !== 'loaded') state.set('loading');
-		if (writes) return;
 		const request = reading = fetchRows(id);
 		try {
 			const rows = await request;
@@ -35,15 +43,16 @@ export function mapPart<T>(fetchRows: (id: string) => Promise<T>, install: (id: 
 			reading = undefined;
 			writes++;
 			try { return await save(...args); }
-			finally {
-				writes--;
-				if (!writes && wanted) void load(wanted);
-			}
+			finally { writes--; void flush(); }
 		};
 	}
 	function reset() {
-		reading = wanted = undefined;
-		state.set('idle');
+		wanted = () => {
+			reading = wanted = undefined;
+			clear?.();
+			state.set('idle');
+		};
+		void flush();
 	}
 	return { load, apply, write, reset, subscribe: state.subscribe, status: fromStore(state) };
 }

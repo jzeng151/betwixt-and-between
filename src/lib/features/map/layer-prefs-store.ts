@@ -41,13 +41,10 @@ export function createLayerPrefsStore() {
 	const part = mapPart(prefetch, (mapId, prefs) => {
 		loadToken++;
 		state.set({ mapId, prefs });
-	});
-
-	function reset(): void {
+	}, () => {
 		loadToken++;
-		part.reset();
 		state.set({ mapId: null, prefs: new Map() });
-	}
+	});
 
 	/** Read the visibility for a layer on the currently-loaded map.
 	 * Missing keys default to true (per the schema's column default).
@@ -109,7 +106,7 @@ export function createLayerPrefsStore() {
 	}
 
 	const { subscribe } = derived([state, part], ([data, status]) => ({ ...data, status }));
-	return { subscribe, load: part.load, prefetch, applyPrefetched: part.apply, reset, isVisible, toggle: part.write(toggle) };
+	return { subscribe, load: part.load, prefetch, applyPrefetched: part.apply, reset: part.reset, isVisible, toggle: part.write(toggle) };
 }
 
 export const layerPrefs = createLayerPrefsStore();
