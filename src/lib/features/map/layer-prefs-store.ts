@@ -106,7 +106,7 @@ export function createLayerPrefsStore() {
 	}
 
 	const { subscribe } = derived([state, part], ([data, status]) => ({ ...data, status }));
-	return { subscribe, load: part.load, prefetch, applyPrefetched: part.apply, reset: part.reset, isVisible, toggle: part.write(toggle) };
+	return { subscribe, status: part.status, load: part.load, prefetch, applyPrefetched: part.apply, reset: part.reset, isVisible, toggle: part.write(toggle) };
 }
 
 export const layerPrefs = createLayerPrefsStore();

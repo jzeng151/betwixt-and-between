@@ -26,7 +26,7 @@ export function mapPart<T>(
 		return flush();
 	}
 	async function read(id: string) {
-		if (get(state) !== 'loaded') state.set('loading');
+		if (get(state) === 'idle') state.set('loading');
 		const request = reading = fetchRows(id);
 		try {
 			const rows = await request;

@@ -1,5 +1,5 @@
 import { getContext, untrack } from 'svelte';
-import { fromStore, get } from 'svelte/store';
+import { get } from 'svelte/store';
 import { createMapAnchorsStore, mapAnchorsStore } from './map-anchors-store.js';
 import { createMapEventsStore, mapEventsStore } from './map-events-store.js';
 import { createLayerPrefsStore, layerPrefs } from './layer-prefs-store.js';
@@ -22,16 +22,17 @@ export class MapSession {
 	private markers = $state.raw<ReturnType<typeof acquirePlacements>>();
 	get placements() { return this.markers?.store ?? mapPlacements; }
 	get placementsLoading() { return this.markers?.status.current === 'loading'; }
-	private prefs = fromStore(this.layers);
+	private get parts() { return [this.geometry.part, this.layers, this.markers]; }
 	private current = $state(false);
 	get readyToShow() {
-		return this.current && this.prefs.current.status === 'loaded' && this.regions === 'loaded' &&
-			(!this.markers || this.markers.status.current === 'loaded');
+		return this.current && this.parts.every(part => !part || part.status.current === 'loaded');
 	}
 	get regions() { return this.geometry.part.status.current; }
 	settled = $state(false);
 	healthy = $state(false);
-	refreshFailed = $state(false);
+	private historyFailed = $state(false);
+	failHistory() { this.order = undefined; this.historyFailed = true; }
+	get refreshFailed() { return this.historyFailed || this.parts.some(part => part?.status.current === 'error'); }
 	authoredTime = $state<number>();
 	private order?: string;
 	private generation = 0;
@@ -39,11 +40,12 @@ export class MapSession {
 
 	constructor(readonly id: string | null = null) {}
 
-	refresh() {
+	refresh(scope: 'all' | 'failed' = 'all') {
 		if (!this.id) return;
-		void this.markers?.load();
-		void this.layers.load(this.id);
-		void this.geometry.part.load(this.id);
+		for (const part of this.parts) {
+			// Placements already bind their Location ID when acquired.
+			if (part && (scope === 'all' || part.status.current === 'error')) void part.load(this.id);
+		}
 	}
 
 	locate(id: string | null) {
@@ -75,13 +77,13 @@ export class MapSession {
 				this.anchors.applyPrefetched(id, anchors);
 				this.events.applyPrefetched(id, events);
 				this.current = this.healthy = true;
-				this.refreshFailed = false;
+				this.historyFailed = false;
 				return cleared;
 			}
 		} catch (err) {
 			if (generation !== this.generation) return;
 			console.error('Failed to load anchors/events:', err);
-			this.refreshFailed = true;
+			this.failHistory();
 		} finally {
 			if (generation === this.generation) this.settled = true;
 		}
@@ -91,7 +93,7 @@ export class MapSession {
 		if (!this.id || --this.users) return;
 		this.order = undefined;
 		this.generation++;
-		this.current = this.healthy = this.settled = this.refreshFailed = false;
+		this.current = this.healthy = this.settled = this.historyFailed = false;
 		this.anchors.reset();
 		this.locate(null);
 		this.unload();

@@ -209,6 +209,37 @@ async function seedAshHostWar(
 	};
 }
 
+test('a failed playback look-ahead reads each part just once across ticks', async ({ page, request }) => {
+	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	await page.goto('/app');
+	const win = await openWorldMap(page);
+	const picker = win.locator('.map-switcher');
+	await picker.selectOption(mapNorthId);
+	await expect(win.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+	const details = `/api/maps/${mapGreyId}`;
+	const paths = [details, `${details}/anchors`, `${details}/events`,
+		`/api/world-map-layer-prefs?worldMapId=${mapGreyId}`, `/api/map-placements?locationId=${greyLocationId}`];
+	const reads: string[] = [];
+	await page.route(url => paths.includes(url.pathname + url.search), async route => {
+		const url = new URL(route.request().url());
+		reads.push(url.pathname + url.search);
+		await route.fulfill({ status: 503, json: {} });
+	});
+	await page.click('button[title="Timeline"]');
+	const timeline = page.locator('.window[aria-label="Timeline"]');
+	await timeline.locator('.scrub-toggle').click();
+	await timeline.locator('.rows').click({ position: { x: 20, y: 25 } });
+	const player = page.locator('.window[aria-label="Story Player"]');
+	await player.locator('.speed-select').selectOption('2');
+	await player.locator('.play-btn').click();
+	await expect.poll(async () => Number(await timeline.locator('.playhead').getAttribute('aria-valuenow')),
+		{ timeout: 20000 }).toBeGreaterThan(1.8);
+	expect(reads.sort()).toEqual(paths.sort());
+	await expect(picker).toHaveValue(mapNorthId);
+	await expect(win.getByText('The map could not be refreshed.')).toHaveCount(0);
+});
+
 test('two windows cycling to the same nested destination share its history read', async ({ page, request }) => {
 	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
 	await page.setViewportSize({ width: 2080, height: 1340 });

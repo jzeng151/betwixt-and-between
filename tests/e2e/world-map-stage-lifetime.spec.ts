@@ -22,10 +22,11 @@ async function pixels(canvas: Locator) {
 	});
 }
 
+const retry = ['retry events', 'retry anchors', 'retry markers', 'retry layers', 'retry regions'];
 const reopen = ['markers', 'regions', 'layers'].flatMap(part => [`join ${part}`, `reselect ${part}`]);
 const refresh = ['regions', 'layers', 'markers'].flatMap(part => [`refresh join ${part}`, `refresh switch ${part}`]);
 const away = [...refresh, 'refresh picture', 'Undo then switch', 'snapshot then close', 'keep Redo', 'keep paint time', 'slow marker deletion'];
-for (const action of [...reopen, ...away, 'restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
+for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
 	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
 		await clearAll(request);
 		async function post(url: string, data: unknown) {
@@ -50,12 +51,19 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 		const home = markers ? await post('/api/entities', { type: 'Location', name: 'Village' }) : null;
 		const id = await makeMap('Atlas', home?.id ?? (second ? null : place.id));
 		const recovery = reopen.includes(action), leaving = away.includes(action);
-		const spare = recovery || leaving || action === 'delete shared map' ? await makeMap('Spare', null) : null;
+		const spare = recovery || leaving || action.endsWith('events') || action.endsWith('anchors') || action === 'delete shared map' ? await makeMap('Spare', null) : null;
 		const placements = `/api/map-placements?locationId=${place.id}`;
 		if (action.endsWith('markers') || action === 'refresh picture' || action === 'slow marker deletion') {
 			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
 			await post('/api/map-placements', { placeableId: hero.id, locationId: place.id, mapId: id, x: 200 / 640, y: 350 / 480 });
 		}
+		if (action === 'retry regions') {
+			const village = await post('/api/entities', { type: 'Location', name: 'Village' });
+			await post(`/api/maps/${id}/regions`, { locationId: village.id, polygon: [[80,160],[80,480],[400,480],[400,160]] });
+		}
+		if (action === 'retry layers') expect((await request.patch('/api/world-map-layer-prefs', {
+			data: { worldMapId: id, layerKey: 'grid', visible: 0 }
+		})).ok()).toBe(true);
 		if (refresh.includes(action) && action.endsWith('regions')) {
 			const village = await post('/api/entities', { type: 'Location', name: 'Village' });
 			const act = await post('/api/entities', { type: 'Act', name: 'Journey', position: 0 });
@@ -65,7 +73,7 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 			}
 		}
 		if (action === 'keep paint time') await post('/api/entities', { type: 'Act', name: 'Journey', position: 0 });
-		if (recovery || leaving) await page.emulateMedia({ reducedMotion: 'reduce' });
+		if (recovery || leaving || retry.includes(action)) await page.emulateMedia({ reducedMotion: 'reduce' });
 		if (action === 'same map') await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
 		if (home) {
 			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
@@ -145,6 +153,72 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 		}
 		if (recovery || leaving) await expect(canvas).toBeVisible({ timeout: 15_000 });
 		await expect.poll(() => pixels(canvas)).toMatchObject(picture);
+		if (retry.includes(action)) {
+			const warning = maps.getByRole('alert').filter({ hasText: 'The map could not be refreshed.' });
+			if (spare) {
+				await page.getByRole('button', { name: 'Open map', exact: true }).click();
+				await expect(canvas).toHaveCount(2);
+				const pickers = maps.getByLabel('Active map');
+				for (const picker of await pickers.all()) await picker.selectOption(spare);
+				const path = action === 'retry events' ? events : anchors;
+				await page.route(`**${path}`, async route => {
+					await route.fulfill({ status: 503, json: {} });
+					calls++;
+				});
+				await pickers.first().selectOption(id);
+				await expect(warning).toHaveCount(1);
+				await pickers.last().selectOption(id);
+				await expect.poll(() => calls).toBe(2);
+				await expect(warning).toHaveCount(2);
+				await pickers.first().selectOption(spare);
+				await expect(warning).toHaveCount(1);
+				await page.unroute(`**${path}`);
+				reads.length = 0;
+				await pickers.first().selectOption(id);
+				for (const view of await canvas.all()) await expect.poll(() => pixels(view)).toMatchObject(picture);
+				await expect(warning).toHaveCount(0);
+				expect(reads.sort()).toEqual([expect.stringContaining(anchors), expect.stringContaining(events)]);
+				return;
+			}
+			await maps.getByRole('button', { name: 'Close', exact: true }).click();
+			await expect(canvas).toHaveCount(0);
+			const details = `/api/maps/${id}`, layers = `/api/world-map-layer-prefs?worldMapId=${id}`;
+			const path = action === 'retry markers' ? placements : action === 'retry layers' ? layers : details;
+			const parts = [placements, details, layers];
+			const requests: string[] = [];
+			reads.length = 0;
+			await page.route(url => parts.includes(url.pathname + url.search), async route => {
+				const { pathname, search } = new URL(route.request().url());
+				requests.push(pathname + search);
+				if (pathname + search !== path || ++calls > 1) return route.continue();
+				expect((await route.fetch()).ok()).toBe(true);
+				await route.abort('failed');
+			});
+			await page.getByTitle('World Map', { exact: true }).click();
+			await expect(warning).toBeVisible();
+			await expect.poll(() => pixels(canvas)).toMatchObject(picture);
+			expect(calls).toBe(1);
+			await warning.getByRole('button', { name: 'Try again' }).click();
+			await expect.poll(() => reads.length).toBe(4);
+			await expect(warning).toHaveCount(0);
+			if (path === placements) {
+				await expect.poll(() => pixels(canvas)).toMatchObject({ scout: 'icon' });
+				expect(await (await request.get(placements)).json()).toHaveLength(1);
+			} else if (path === details) {
+				await expect(maps.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+				const box = (await canvas.boundingBox())!;
+				await canvas.click({ button: 'right', position: { x: box.width / 2, y: box.height / 2 } });
+				await expect(page.getByText('Delete region', { exact: true })).toBeVisible();
+				expect((await (await request.get(details)).json()).regions).toHaveLength(1);
+			} else {
+				const grid = maps.locator('.layer-row', { hasText: 'Grid' }).locator('input');
+				await expect(grid).toBeEnabled();
+				await expect(grid).not.toBeChecked();
+				expect(await (await request.get(layers)).json()).toHaveLength(1);
+			}
+			expect(requests.sort()).toEqual([...parts, path].sort());
+			return;
+		}
 		if (recovery || leaving) {
 			const atlas = maps.first(), picker = atlas.getByLabel('Active map');
 			const button = (name: string) => atlas.getByRole('button', { name, exact: true });
@@ -172,6 +246,7 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 						await route.fulfill({ status: 503, json: {} });
 					});
 					async function stillUsable() {
+						await expect(maps.getByText('The map could not be refreshed.')).toHaveCount(0);
 						await expect(atlas.locator('.map-loading-overlay')).toHaveCount(0);
 						await expect(button('Draw region')).toBeEnabled();
 						await expect(art(atlas)).toBeEnabled();
@@ -244,6 +319,7 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 				await expect(canvas).toHaveCount(2);
 				await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 				if (attempts === 2) {
+					await expect(maps.getByText('The map could not be refreshed.')).toHaveCount(2);
 					await choose(spare);
 					await picker.selectOption(id);
 				}
@@ -252,6 +328,7 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 				else if (action.endsWith('regions')) await expect(win.getByRole('button', { name: 'Draw region' })).toBeEnabled();
 				else await expect(win.locator('.layer-row', { hasText: 'Grid' }).locator('input')).toBeEnabled();
 				expect(calls).toBeGreaterThan(attempts);
+				await expect(maps.getByText('The map could not be refreshed.')).toHaveCount(0);
 				return;
 			}
 			if (action === 'keep Redo' || action === 'keep paint time') {

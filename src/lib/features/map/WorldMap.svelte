@@ -637,10 +637,11 @@
 		if (strokeError.includes('The acts changed since')) strokeError = '';
 		if (placementError.includes('The acts changed since')) placementError = '';
 		const target = session;
+		target.refresh('failed');
 		try {
 			await entities.refreshAfterMutation();
 			if (target === session) loadHistory(target, actOrder, true);
-		} catch { target.refreshFailed = true; }
+		} catch { target.failHistory(); }
 	}
 
 	// A newer history can arrive before the Timeline's own read. Keep the
@@ -1032,9 +1033,12 @@
 		const location = $worldMaps.find(m => m.id === id)?.locationId ?? null;
 		return untrack(() => {
 			let map = staged.get(id);
-			if (!map) staged.set(id, map = acquireMap(id));
+			if (!map) {
+				map = acquireMap(id);
+				staged.set(id, map);
+				loadHistory(map, order);
+			}
 			map.locate(location);
-			loadHistory(map, order);
 			return map;
 		});
 	}
@@ -1686,7 +1690,10 @@
 	function switchMap(id: string | null, prepared?: MapSession) {
 		untrack(() => {
 			if (disposed) return;
-			if (id === session.id) return session.refresh();
+			if (id === session.id) {
+				session.refresh();
+				return loadHistory(session, actOrder);
+			}
 			const previous = session;
 			session = prepared ?? (id ? acquireMap(id) : new MapSession());
 			previous.release();
