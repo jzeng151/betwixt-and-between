@@ -8,7 +8,7 @@
 		worldMapsLoadStatus,
 		mapGeometrySaving
 	} from '$lib/features/map/store.js';
-	import { acquireMap, liveMap, mapForRegion, MapSession } from './map-session.svelte.js';
+	import { acquireMap, clearAuthoredTimes, forgetClosedMaps, holdMap, liveMap, mapForRegion, MapSession } from './map-session.svelte.js';
 	import { entities } from '$lib/stores/entities.js';
 	import { isInScope } from '$lib/os/scope-store.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
@@ -578,6 +578,7 @@
 			disposed = true;
 			releaseStaged();
 			session.release();
+			forgetClosedMaps();
 		};
 	});
 
@@ -732,10 +733,11 @@
 
 	function revealAuthoredTime(mapId: string, t: number): void {
 		const map = liveMap(mapId);
-		if (map && $playhead === null) map.authoredTime = t;
+		if (map && historyViews.size && $playhead === null) map.authoredTime = t;
 	}
+	const onTimeline = $derived($playhead !== null);
 	$effect(() => {
-		if ($playhead !== null) session.authoredTime = undefined;
+		if (onTimeline) clearAuthoredTimes();
 	});
 
 	let renderedState = $derived.by<RenderedState | null>(() => {
@@ -1645,7 +1647,7 @@
 		const mapId = activeMapId, geometry = session.geometry;
 		const region = $mapRegions.find((r) => r.id === regionId);
 		try {
-			await geometry.deleteRegion(mapId, regionId);
+			await holdMap(mapId, geometry.deleteRegion(mapId, regionId));
 		} catch (err) {
 			console.error('Failed to delete region:', err);
 			historyError = 'Could not confirm region deletion. Reload to check the region before trying again.';
@@ -1689,10 +1691,11 @@
 	let disposed = false;
 	function switchMap(id: string | null) {
 		untrack(() => {
-			if (disposed || id === session.id) return;
+			if (disposed) return;
+			if (id === session.id) return session.loadMissing();
 			const previous = session;
 			session = id ? staged.get(id) ?? acquireMap(id) : new MapSession();
-			if (id) staged.delete(id); // transfer the look-ahead's reference to this view
+			if (id && staged.delete(id)) session.loadMissing(); // A manual choice may take over a failed look-ahead.
 			previous.release();
 			historyError = '';
 			moveKbSelection = null;

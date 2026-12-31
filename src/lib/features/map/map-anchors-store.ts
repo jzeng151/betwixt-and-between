@@ -24,18 +24,9 @@ export type AnchorInput = {
 
 export function createMapAnchorsStore() {
 	const store = writable<MapAnchor[]>([]);
-	// Tracks the most recent load() target so out-of-order responses from
-	// stale map switches don't clobber the current map's data. Codex P1 on
-	// PR #55: a slow load(A) resolving after the user switched to map B
-	// would otherwise overwrite B's freshly-loaded rows with A's stale
-	// content. Each load() records its target; on response, we no-op the
-	// store.set() if the target changed during the await.
+	// The owner gates writes and resyncs. A token also orders successive
+	// reads for that same map, including a switch away and back.
 	let lastLoadedMapId: string | null = null;
-	// codex P2: monotonic load token. lastLoadedMapId only distinguishes
-	// DIFFERENT maps; two same-map loads (resyncAfterWrite fires one per
-	// authored-anchor write) could resolve out of order and let an older load
-	// overwrite the store with a stale anchor set. Each load captures a token
-	// and only commits if it is still the latest.
 	let loadToken = 0;
 
 	let actOrder: string | undefined;
@@ -75,6 +66,7 @@ export function createMapAnchorsStore() {
 	// snapshot until the next reload, so swallow rather than fail the mutation.
 	// Event POSTs also use this when a new automatic checkpoint was created.
 	function resyncAfterWrite(mapId: string): void {
+		if (lastLoadedMapId !== mapId) return;
 		void load(mapId, true).catch((err) => {
 			console.error('anchor resync after write failed; projection may be stale until reload', err);
 		});

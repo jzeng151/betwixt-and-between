@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import WorldMap from '$lib/features/map/WorldMap.svelte';
 import RegionLayer from '$lib/features/map/PixiRegionLayer.svelte';
 import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
-import { liveMap } from '$lib/features/map/map-session.svelte.js';
+import { acquireMap, forgetClosedMaps, holdMap, liveMap } from '$lib/features/map/map-session.svelte.js';
 import { worldMapStore } from '$lib/features/map/store.js';
 import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
@@ -106,6 +106,7 @@ async function openMap(picture: RenderedState) {
 
 afterEach(() => {
 	cleanup();
+	forgetClosedMaps();
 	for (const win of get(windowStore)) windowStore.close(win.id);
 	failedWrites.set([]);
 	playhead.dismiss();
@@ -226,20 +227,112 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 
 const historyOf = (id: string) => liveMap(id)!.events;
 
-it('keeps only the current map after visiting many maps in one window', async () => {
-	const ids = Array.from({ length: 24 }, (_, i) => `map-${i}`);
+it('joins only missing reads, shares retries across variants and ignores answers after release', async () => {
+	const paths = ['/api/maps/atlas', '/api/world-map-layer-prefs?worldMapId=atlas', '/api/map-placements?locationId=town'];
+	const calls = [0, 0, 0], late = Promise.withResolvers<void>();
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	vi.stubGlobal('fetch', async (url: string) => {
+		const part = paths.indexOf(url);
+		if (part === -1) return Response.json(url.includes('layer-prefs') ? [] : { regions: [] });
+		const attempt = ++calls[part];
+		if (attempt === 1) return new Response(null, { status: 503 });
+		if (attempt === 2) await late.promise;
+		const row = { id: String(attempt), visible: 1, layerKey: String(attempt) };
+		return Response.json(part ? [row] : { regions: [row] });
+	});
+	const join = (id = 'atlas') => {
+		const map = acquireMap(id);
+		map.locate('town');
+		return map;
+	};
+	const first = join();
+	await vi.waitFor(() => expect(first.regions).toBe('failed'));
+	const other = join(), third = join(), variant = join('spare');
+	expect(calls).toEqual([2, 2, 2]);
+	for (const map of [first, other, third, variant]) map.release();
+	const back = join(), sibling = join('spare');
+	try {
+		await vi.waitFor(() => expect(back.regions).toBe('loaded'));
+		late.resolve();
+		await new Promise(resolve => setImmediate(resolve));
+		join().release();
+		expect(calls).toEqual([3, 3, 3]);
+		expect(get(back.geometry.regions)).toMatchObject([{ id: '3' }]);
+		expect([...get(back.layers).prefs.keys()]).toEqual(['3']);
+		for (const map of [back, sibling]) expect(get(map.placements)).toMatchObject([{ id: '3' }]);
+	} finally {
+		late.resolve();
+		back.release();
+		sibling.release();
+	}
+});
+
+it('keeps in-flight edits on return and drops Redo when the acts have changed away from the map', async () => {
+	const gate = Promise.withResolvers<void>();
+	let order = 'act';
+	const id = 'map-a', data = maps[id];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (url.endsWith('/undo')) return Response.json([data.events.at(-1)]);
+		if (init?.method === 'DELETE' || init?.method === 'PATCH') {
+			await gate.promise;
+			return new Response(null, { status: 204 });
+		}
+		if (url.includes('layer-prefs')) return Response.json([]);
+		if (url.endsWith(id)) return Response.json(data);
+		return Response.json({ actOrder: order, rows: url.endsWith('/anchors') ? data.anchors : data.events });
+	});
+	const first = acquireMap(id);
+	await first.history(order, () => true);
+	await first.events.undo(id);
+	first.authoredTime = 0;
+	const toggle = holdMap(id, first.layers.toggle(id, 'grid'));
+	const remove = holdMap(id, first.geometry.deleteRegion(id, region.id));
+	first.release();
+	const back = acquireMap(id);
+	gate.resolve();
+	await Promise.all([toggle, remove]);
+	await back.history(order, () => true);
+	expect(get(back.geometry.regions)).toEqual([]);
+	expect(back.layers.isVisible('grid')).toBe(false);
+	expect(get(back.events.redoStack)).toHaveLength(1);
+	expect(back.authoredTime).toBe(0);
+	back.release();
+	order = 'earlier,act';
+	const changed = acquireMap(id);
+	await changed.history(order, () => true);
+	expect(get(changed.events.redoStack)).toEqual([]);
+	expect(changed.authoredTime).toBeUndefined();
+	changed.release();
+});
+
+it('keeps only the current rows after visiting 26 maps in one window', async () => {
+	const ids = Array.from({ length: 26 }, (_, i) => `map-${i}`);
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 	vi.stubGlobal('fetch', async (url: string) => {
 		if (url === '/api/maps') return Response.json(ids.map(id => ({ id, name: id, locationId: id, width: 640, height: 480 })));
-		if (!url.startsWith('/api/maps/') && !url.startsWith('/api/factions')) return Response.json([]);
-		return Response.json({ rows: [], regions: [] });
+		if (url.startsWith('/api/factions')) return Response.json({ rows: [] });
+		if (url.startsWith('/api/map-placements')) return Response.json([{ id: 'marker' }]);
+		if (!url.startsWith('/api/maps/')) return Response.json([]);
+		const [, , , id, part] = url.split('/');
+		return Response.json(part ? { rows: [{ ...(part === 'anchors' ? baseline : events[0]), worldMapId: id }] } : { regions: [{ ...region, mapId: id }] });
 	});
 	await worldMapStore.loadMaps();
 	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: ids[0] } } });
+	let markers: ReturnType<typeof acquireMap>['placements'] | undefined;
 	for (const id of ids) {
 		await view.rerender({ mapTarget: { id } });
-		expect(ids.filter(liveMap)).toEqual([id]);
+		expect(ids.filter(key => liveMap(key)?.users)).toEqual([id]);
+		await vi.waitFor(() => expect(liveMap(id)?.readyToShow).toBe(true));
+		if (markers) expect(get(markers)).toEqual([]);
+		markers = liveMap(id)!.placements;
+		expect(get(markers)).toHaveLength(1);
+		for (const key of ids) {
+			const map = liveMap(key);
+			if (!map || key === id) continue;
+			expect([get(map.events), get(map.anchors), get(map.geometry.regions)]).toEqual([[], [], []]);
+			expect(get(map.layers).status).toBe('idle');
+		}
 	}
 	view.unmount();
 	expect(ids.filter(liveMap)).toEqual([]);
@@ -311,7 +404,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 			expect(started).toHaveBeenCalledTimes(1);
 			expect(atlas.actOrder).toBe(actOrder);
 			expect(get(atlas)).toEqual(maps['map-a'].events);
-		} else if (action !== 'second edit') expect(liveMap('map-a')).toBeUndefined();
+		} else if (action !== 'second edit') expect(get(atlas)).toEqual([]);
 		expect(current.actOrder).toBe(action === 'close' ? 'act' : actOrder);
 	} finally {
 		vi.useRealTimers();
@@ -323,7 +416,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during save', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt', 'same rows', 'repeated 500'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt', 'same rows', 'repeated 500'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	const posts: string[] = [];
@@ -345,7 +438,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'during load', 'last w
 				if (!command) return Response.json({ ...data.events.at(-1), id: JSON.parse(String(init.body)).id });
 			} else if (posts.length) return Response.json({ rows: data.events.slice(0, -1) });
 		}
-		if (command === 'undo' && action === 'during save') {
+		if (command === 'undo' && action.endsWith('during save')) {
 			posts.push(url);
 			await delayed.promise;
 		}
@@ -361,6 +454,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'during load', 'last w
 		if (command === 'undo') return Response.json([data.events.at(-1)]);
 		if (part === 'events') {
 			reads.push(map);
+			if (action === 'rejoin during save' && posts.length) return Response.json({ rows: data.events.slice(0, -1) });
 			if (action.startsWith('unconfirmed') && posts.length === 3) return Response.json({ rows: data.events.slice(0, -1) });
 			if (fail) return new Response(null, { status: 503 });
 			if (action === 'during load' && map === 'map-b') await delayed.promise;
@@ -441,13 +535,32 @@ it.each(['retry', 'other map', 'same map', 'during save', 'during load', 'last w
 			expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1));
 			return;
 		}
+		if (action === 'rejoin during save') {
+			const saving = historyOf('map-a').undo('map-a');
+			await vi.waitFor(() => expect(posts).toHaveLength(1));
+			atlas.close();
+			const again = open('map-a', windowStore.open('world-map'));
+			await tick();
+			expect(reads).toEqual(['map-a']);
+			delayed.resolve();
+			await saving;
+			await waitFor(() => expect(again.view.getByRole('button', { name: 'Draw region' })).toBeEnabled());
+			expect(reads).toEqual(['map-a', 'map-a']);
+			expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1));
+			expect(get(historyOf('map-a').redoStack)).toHaveLength(1);
+			return;
+		}
 		if (action === 'last window') {
+			await historyOf('map-a').undo('map-a');
+			liveMap('map-a')!.authoredTime = 0;
 			atlas.close();
 			await tick();
 			expect(liveMap('map-a')).toBeUndefined();
 			open('map-a', windowStore.open('world-map'));
 			await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
 			expect(reads).toEqual(['map-a', 'map-a']);
+			expect(get(historyOf('map-a').redoStack)).toEqual([]);
+			expect(liveMap('map-a')!.authoredTime).toBeUndefined();
 			return;
 		}
 		if (action === 'retry') {

@@ -22,7 +22,9 @@ async function pixels(canvas: Locator) {
 	});
 }
 
-for (const action of ['restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
+const reopen = ['markers', 'regions', 'layers'].flatMap(part => [`join ${part}`, `reselect ${part}`]);
+const away = ['Undo then switch', 'snapshot then close', 'keep Redo', 'keep paint time', 'slow marker deletion'];
+for (const action of [...reopen, ...away, 'restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
 	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
 		await clearAll(request);
 		async function post(url: string, data: unknown) {
@@ -46,7 +48,15 @@ for (const action of ['restore both', 'two placements', 'same scene', 'delete sh
 		const second = action.includes('return') || distinct ? await makeMap('Second', place.id) : null;
 		const home = markers ? await post('/api/entities', { type: 'Location', name: 'Village' }) : null;
 		const id = await makeMap('Atlas', home?.id ?? (second ? null : place.id));
-		if (action === 'delete shared map') await makeMap('Spare', null);
+		const recovery = reopen.includes(action), leaving = away.includes(action);
+		const spare = recovery || leaving || action === 'delete shared map' ? await makeMap('Spare', null) : null;
+		const placements = `/api/map-placements?locationId=${place.id}`;
+		if (action.endsWith('markers') || action === 'slow marker deletion') {
+			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
+			await post('/api/map-placements', { placeableId: hero.id, locationId: place.id, mapId: id, x: 200 / 640, y: 350 / 480 });
+		}
+		if (action === 'keep paint time') await post('/api/entities', { type: 'Act', name: 'Journey', position: 0 });
+		if (recovery || leaving) await page.emulateMedia({ reducedMotion: 'reduce' });
 		if (action === 'same map') await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
 		if (home) {
 			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
@@ -86,7 +96,16 @@ for (const action of ['restore both', 'two placements', 'same scene', 'delete sh
 			}, color);
 			await page.route(`**/${name}.png`, route => route.fulfill({ contentType: 'image/png', body: Buffer.from(png, 'base64') }));
 		}
-		const target = action === 'delete shared map' ? { id } : undefined;
+		const target = spare ? { id } : undefined;
+		const anchors = `/api/maps/${id}/anchors`;
+		if (action === 'keep paint time') await post(anchors, { tPosition: 1 });
+		const attempts = action.startsWith('join') ? 1 : 2;
+		let calls = 0;
+		if (recovery) {
+			const path = action.endsWith('markers') ? placements : action.endsWith('regions') ? `/api/maps/${id}` : `/api/world-map-layer-prefs?worldMapId=${id}`;
+			await page.route(url => url.pathname + url.search === path, route =>
+				++calls <= attempts ? route.fulfill({ status: 503, json: {} }) : route.continue());
+		}
 		const reads: string[] = [];
 		page.on('request', r => {
 			if (r.method() === 'GET' && (r.url().endsWith(events) || r.url().endsWith(`/maps/${id}/anchors`))) reads.push(r.url());
@@ -115,7 +134,84 @@ for (const action of ['restore both', 'two placements', 'same scene', 'delete sh
 			await expect.poll(() => pixels(canvas.first())).toMatchObject({ old: 'blank' });
 			return;
 		}
+		if (recovery || leaving) await expect(canvas).toBeVisible({ timeout: 15_000 });
 		await expect.poll(() => pixels(canvas)).toMatchObject(picture);
+		if (recovery || leaving) {
+			const atlas = maps.first(), picker = atlas.getByLabel('Active map');
+			const button = (name: string) => atlas.getByRole('button', { name, exact: true });
+			const rows = async () => (await (await request.get(events)).json()).rows;
+			const idle = () => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+			async function choose(map: string) {
+				await picker.selectOption(map);
+				await expect(button('Draw region')).toBeEnabled();
+			}
+			await expect(button('Undo')).toBeEnabled();
+			if (recovery) {
+				expect(calls).toBe(1);
+				await page.getByRole('button', { name: 'Open map', exact: true }).click();
+				await expect(canvas).toHaveCount(2);
+				await expect(maps.last().getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+				if (attempts === 2) {
+					await choose(spare);
+					await picker.selectOption(id);
+				}
+				const win = attempts === 1 ? maps.last() : atlas;
+				if (action.endsWith('markers')) await expect.poll(() => pixels(win.locator('.pixi-stage canvas'))).toMatchObject({ scout: 'icon' });
+				else if (action.endsWith('regions')) await expect(win.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+				else await expect(win.locator('.layer-row', { hasText: 'Grid' }).locator('input')).toBeEnabled();
+				expect(calls).toBeGreaterThan(attempts);
+				return;
+			}
+			if (action === 'keep Redo' || action === 'keep paint time') {
+				const redo = action === 'keep Redo';
+				if (redo) await button('Undo').click();
+				else await paint(310);
+				await expect.poll(idle).toBe(true);
+				await expect.poll(rows).toHaveLength(redo ? 0 : 2);
+				await expect.poll(() => pixels(canvas)).toMatchObject(redo ? { old: 'blank' } : { paint: 'grass' });
+				await choose(spare);
+				await choose(id);
+				if (redo) {
+					await expect(button('Redo')).toBeEnabled();
+					await button('Redo').click();
+				}
+				await expect.poll(rows).toMatchObject(redo ? [{ tPosition: 0 }] : [{ tPosition: 0 }, { tPosition: 0 }]);
+				await expect.poll(() => pixels(canvas)).toMatchObject(redo ? { old: 'grass' } : { paint: 'grass' });
+				return;
+			}
+			const remove = action === 'slow marker deletion', snapshot = action === 'snapshot then close';
+			const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+			await page.route(remove ? '**/map-placements/*' : snapshot ? `**${anchors}` : `**${events}/undo`, async route => {
+				if (route.request().method() === 'GET') return route.continue();
+				sent.resolve();
+				await release.promise;
+				await route.continue();
+			});
+			try {
+				if (remove || snapshot) {
+					if (remove) await expect.poll(() => pixels(canvas)).toMatchObject({ scout: 'icon' });
+					const box = (await canvas.boundingBox())!;
+					await canvas.click({ button: 'right', position: { x: box.width * (remove ? 200 / 640 : 0.5), y: box.height * (remove ? 350 / 480 : 0.5) } });
+					await page.getByText(remove ? 'Delete placement' : 'Snapshot world state here', { exact: true }).click();
+				} else await button('Undo').click();
+				await sent.promise;
+				if (snapshot) {
+					await button('Close').click();
+					await expect(canvas).toHaveCount(0);
+				} else await choose(spare);
+				if (remove) await choose(id);
+			} finally { release.resolve(); }
+			if (remove) {
+				await expect.poll(async () => (await request.get(placements)).json()).toEqual([]);
+				await expect.poll(() => pixels(canvas)).toMatchObject({ scout: 'blank' });
+			} else {
+				await expect.poll(idle).toBe(true);
+				if (snapshot) expect((await (await request.get(anchors)).json()).rows).toHaveLength(2);
+				else expect(await rows()).toEqual([]);
+				expect(reads).toHaveLength(2);
+			}
+			return;
+		}
 		if (action.includes('return')) {
 			const undo = maps.getByRole('button', { name: 'Undo', exact: true });
 			const again = maps.getByRole('button', { name: 'Try again', exact: true });

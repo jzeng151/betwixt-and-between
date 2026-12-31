@@ -9,7 +9,7 @@ import { pendingRowEdits, sharedList, rowWriteQueue } from '$lib/stores/pending-
  * Location subtree, or one map) should pass filters to load() so the wire
  * payload stays small at scene-change time.
  */
-import { get } from 'svelte/store';
+import { fromStore, get, writable } from 'svelte/store';
 import type {
 	MapPlacement,
 	CreatePlacementPayload,
@@ -146,19 +146,26 @@ function createPlacementsStore() {
 }
 
 // Variants of a Location share markers, but not their move keyframes.
-const locations = new Map<string, { store: ReturnType<typeof createPlacementsStore>; ready: Promise<void>; users: number }>();
+const statusStore = () => writable<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
+const locations = new Map<string, { store: ReturnType<typeof createPlacementsStore>; state: ReturnType<typeof statusStore>; users: number }>();
 export function acquirePlacements(id: string) {
 	let entry = locations.get(id);
-	if (!entry) {
-		const store = createPlacementsStore();
-		const ready = store.load({ locationId: id });
-		locations.set(id, entry = { store, ready, users: 0 });
-	}
+	if (!entry) locations.set(id, entry = { store: createPlacementsStore(), state: statusStore(), users: 0 });
 	entry.users++;
-	return { id, store: entry.store, ready: entry.ready, release() {
+	const { store, state } = entry;
+	function load() {
+		if (get(state) === 'loaded' || get(state) === 'loading') return;
+		state.set('loading');
+		void store.load({ locationId: id }).then(() => state.set('loaded'), err => {
+			state.set('failed');
+			console.error('Failed to load placements:', err);
+		});
+	}
+	load();
+	return { id, store, load, status: fromStore(state), release() {
 		if (--entry.users) return;
-		entry.store.reset();
-		locations.delete(id);
+		store.reset();
+		entry.state = statusStore(); // Late replies still belong to the old read.
 	} };
 }
 

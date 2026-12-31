@@ -4,7 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
-import { liveMap } from './map-session.svelte.js';
+import { forgetMap, liveMap } from './map-session.svelte.js';
 import { historyViews, mapCommand, mapRetries, saveMapWrite } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -173,6 +173,7 @@ function createWorldMapStore() {
 		commitMapMutation();
 		maps.update((all) => all.filter((m) => m.id !== id));
 		for (const view of historyViews) if (view.id === id) view.deleted();
+		forgetMap(id);
 	}
 
 	async function duplicateMap(mapId: string): Promise<WorldMap> {
