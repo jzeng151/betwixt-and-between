@@ -1,4 +1,4 @@
-import { historyRows, type HistoryRows } from './history-page.js';
+import { historyRows, mapCommand, postHistory, type HistoryRows } from './history-page.js';
 import { storyFetch } from '$lib/story-fetch.js';
 // map_anchors store. Scoped per world_map — load(mapId) replaces the
 // current list. Mutations write-through and update locally.
@@ -79,21 +79,18 @@ function createMapAnchorsStore() {
 		});
 	}
 
-	async function create(mapId: string, input: AnchorInput): Promise<MapAnchor> {
+	function create(mapId: string, input: AnchorInput): Promise<MapAnchor> {
 		const order = input.actOrder ?? actOrder;
-		const res = await storyFetch(`/api/maps/${mapId}/anchors`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ ...input, actOrder: order })
+		const change = { ...input, id: crypto.randomUUID(), actOrder: order };
+		return mapCommand(mapId, async () => {
+			const created = await postHistory<MapAnchor>(mapId, 'anchors', change);
+			if (lastLoadedMapId !== mapId || order !== actOrder) return created;
+			store.update((rows) =>
+				[...rows.filter(r => r.id !== created.id), created].sort((a, b) => a.tPosition - b.tPosition || a.id.localeCompare(b.id))
+			);
+			resyncAfterWrite(mapId);
+			return created;
 		});
-		if (!res.ok) throw new Error(`Failed to create anchor: ${await errorMessage(res)}`);
-		const created = (await res.json()) as MapAnchor;
-		if (lastLoadedMapId !== mapId || order !== actOrder) return created;
-		store.update((rows) =>
-			[...rows, created].sort((a, b) => a.tPosition - b.tPosition || a.id.localeCompare(b.id))
-		);
-		resyncAfterWrite(mapId);
-		return created;
 	}
 
 	async function update(
