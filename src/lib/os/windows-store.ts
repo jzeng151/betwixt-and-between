@@ -23,7 +23,8 @@ type WindowState = {
 	id: string;
 	appId: AppId;
 	entityId: string | null;
-	mapTarget?: { id: string };
+	mapTarget?: { id?: string };
+	resumeMapId?: string;
 	characterDraft?: boolean;
 	draftSaving?: boolean;
 	parkedEditor?: boolean;
@@ -158,6 +159,7 @@ function readSessionWindow(value: unknown): WindowState | null {
 		alwaysOnTop: w.alwaysOnTop === true,
 		geomAdjusted: true,
 		...(w.appId === 'world-map' && validId(w.mapTarget?.id) ? { mapTarget: { id: w.mapTarget.id } } : {}),
+		...(w.appId === 'world-map' && w.minimized && validId(w.resumeMapId) ? { resumeMapId: w.resumeMapId } : {}),
 		restoreBounds: w.restoreBounds &&
 			[w.restoreBounds.x, w.restoreBounds.y, w.restoreBounds.width, w.restoreBounds.height]
 				.every((n) => typeof n === 'number' && Number.isFinite(n)) &&
@@ -217,6 +219,8 @@ function createWindowStore() {
 
 		const existing = get({ subscribe }).find((w) => w.id === windowId);
 		if (existing) {
+			// Dock uses focus, not open. A fresh target also reopens the same Location in a visible window.
+			if (appId === 'world-map') patchWindow(windowId, { resumeMapId: undefined, mapTarget: entityId ? {} : existing.mapTarget });
 			focus(windowId);
 			return windowId;
 		}
@@ -509,6 +513,7 @@ function createWindowStore() {
 		setDraftSaving: (id: string, draftSaving: boolean) => patchWindow(id, { draftSaving }),
 		openFocusedGraph,
 		openMap,
+		rememberMap: (windowId: string, resumeMapId?: string) => patchWindow(windowId, { resumeMapId }),
 		setFocalSet,
 		setViewMode,
 		setTypeOrder,

@@ -22,6 +22,9 @@
 		newLocationName = $bindable(),
 		newLocationError,
 		newLocationBusy,
+		phase,
+		error = '',
+		onCheck,
 		onSave,
 		onCancel,
 		onStartCreateLocation,
@@ -40,6 +43,9 @@
 		newLocationName: string;
 		newLocationError: string;
 		newLocationBusy: boolean;
+		onCheck?: () => void;
+		phase?: 'outline' | 'scenes';
+		error?: string;
 		onSave: () => void;
 		onCancel: () => void;
 		onStartCreateLocation: () => void;
@@ -48,6 +54,7 @@
 		onToggleScene: (sceneId: string) => void;
 	} = $props();
 
+	const saving = $derived(!!phase);
 	const titleId = $props.id();
 </script>
 
@@ -57,11 +64,15 @@
 	aria-modal="true"
 	aria-labelledby={titleId}
 	tabindex="-1"
-	use:focusTrap={{ onEscape: () => !newLocationBusy && onCancel() }}
+	use:focusTrap={{ onEscape: () => phase !== 'outline' && !newLocationBusy && onCancel() }}
 >
 	<div class="modal-content">
 		<h3 id={titleId}>{isEditing ? 'Edit Region' : 'New Region'}</h3>
 
+		{#if onCheck}
+			<p role="alert">Couldn't confirm that this was saved. {error}</p>
+			<button class="btn-primary" onclick={onCheck}>Try again</button>
+		{:else}
 		<label>
 			Linked Location
 			{#if creatingLocation}
@@ -89,11 +100,11 @@
 					<button type="button" onclick={onCancelCreateLocation} disabled={newLocationBusy}>Cancel</button>
 				</div>
 				{#if newLocationError}
-					<span class="region-new-loc-error">{newLocationError}</span>
+					<span class="region-new-loc-error" role="alert">{newLocationError}</span>
 				{/if}
 			{:else}
 				<div class="region-loc-row">
-					<select bind:value={locationId}>
+					<select disabled={saving} bind:value={locationId}>
 						<option value={null}>None (unlinked)</option>
 						{#each regionFormLocations as loc}
 							<option value={loc.id}>{loc.name}</option>
@@ -102,6 +113,7 @@
 					<button
 						type="button"
 						class="btn-icon"
+						disabled={saving}
 						onclick={onStartCreateLocation}
 						title="Create a new Location and link this region to it"
 						aria-label="New location"
@@ -116,6 +128,7 @@
 				{#each PALETTE as c}
 					<button
 						class="color-swatch"
+						disabled={saving}
 						class:active={color === c}
 						aria-label="Color {c}"
 						style="background: {c}"
@@ -138,6 +151,7 @@
 									<label class="scene-check">
 										<input
 											type="checkbox"
+											disabled={saving}
 											checked={sceneIds.has(scene.id)}
 											onchange={() => onToggleScene(scene.id)}
 										/>
@@ -154,9 +168,12 @@
 			</label>
 		{/if}
 
+		{#if error}<p role="alert">{error}</p>{/if}
+		{/if}
+		{#if phase === 'scenes'}<p role="status">Saving scenes… Cancel closes this form without stopping the save.</p>{/if}
 		<div class="modal-actions">
-			<button class="btn-secondary" onclick={onCancel}>Cancel</button>
-			<button class="btn-primary" onclick={onSave}>Save Region</button>
+			<button class="btn-secondary" onclick={onCancel} disabled={phase === 'outline' || newLocationBusy}>Cancel</button>
+			{#if !onCheck}<button class="btn-primary" onclick={onSave} disabled={saving || creatingLocation}>Save Region</button>{/if}
 		</div>
 	</div>
 </div>

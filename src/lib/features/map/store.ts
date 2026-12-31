@@ -4,7 +4,7 @@ import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } fr
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
-import { mapCommand, mapRetries } from './history-page.js';
+import { mapCommand, mapRetries, saveMapWrite } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -180,14 +180,23 @@ function createWorldMapStore() {
 			artLayersJsonb?: MapArtLayer[];
 		}
 	): Promise<WorldMap> {
+		const rename = 'name' in fields && Object.keys(fields).length === 1;
+		const grid = Object.keys(fields).some(k => k.startsWith('grid'));
+		// Canvas creation also sets grid counts, but has its own failure and retry UI.
+		const canvas = ['width', 'height', 'baseImageUrl'].some(key => key in fields);
+		const url = `/api/maps/${id}`;
 		const write = async () => {
-			const res = await storyFetch(`/api/maps/${id}`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(fields)
-			});
-			if (!res.ok) throw new Error(await errorMessage(res));
-			const updated: WorldMap = await res.json();
+			let updated: WorldMap;
+			if (rename || (grid && !canvas)) {
+				updated = await saveMapWrite<WorldMap>(id, `map:${id}:${rename ? 'name' : 'grid'}`, url, fields,
+					row => row.id === id && Object.keys(fields).every(k => k in row), 'PATCH');
+			} else {
+				const res = await storyFetch(url, {
+					method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields)
+				});
+				if (!res.ok) throw new Error(await errorMessage(res));
+				updated = await res.json();
+			}
 			commitMapMutation();
 			// codex P2: write back ONLY the fields THIS PATCH changed, taken from the
 			// authoritative response; keep every other field from the current store
@@ -208,8 +217,8 @@ function createWorldMapStore() {
 			});
 			return updated;
 		};
-		return ['gridType', 'gridCellsX', 'gridCellsY', 'gridScaleValue', 'gridScaleUnit', 'width', 'height', 'baseImageUrl'].some((key) => key in fields)
-			? writeGeometry(id, write) : write();
+		if (rename) return mapCommand(id, write);
+		return grid || canvas ? writeGeometry(id, write) : write();
 	}
 
 	async function deleteMap(id: string): Promise<void> {
@@ -231,14 +240,11 @@ function createWorldMapStore() {
 	}
 
 	async function createRegion(mapId: string, payload: CreateRegionPayload): Promise<MapRegion> {
-		const res = await storyFetch(`/api/maps/${mapId}/regions`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload)
-		});
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const created: MapRegion = await res.json();
-		regions.update((all) => [...all, created]);
+		const { locationId, polygon: outline, draftId = crypto.randomUUID() } = payload;
+		const created = await saveMapWrite<MapRegion>(mapId, `region:${mapId}:${draftId}`,
+			`/api/maps/${mapId}/regions`, { draftId, locationId, outline },
+			row => row.mapId === mapId && row.id === draftId);
+		regions.update(all => [...all.filter(r => r.mapId !== mapId || r.id !== created.id), created]);
 		return created;
 	}
 

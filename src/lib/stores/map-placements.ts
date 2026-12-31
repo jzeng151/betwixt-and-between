@@ -1,3 +1,4 @@
+import { mapCommand, saveMapWrite } from '$lib/features/map/history-page.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { pendingRowEdits, sharedList, rowWriteQueue } from '$lib/stores/pending-writes.js';
 /**
@@ -41,13 +42,20 @@ function createPlacementsStore() {
 		const target = context;
 		const finish = placements.begin();
 		return placements.observe(async (removed) => {
-			const res = await storyFetch('/api/map-placements', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-			if (!res.ok) throw new Error(await errorMessage(res));
-			const created: MapPlacement = await res.json();
+			const { mapId, x, y, ...fields } = payload;
+			const url = '/api/map-placements';
+			let created: MapPlacement;
+			if (mapId) {
+				const id = crypto.randomUUID();
+				created = await mapCommand(mapId, () => saveMapWrite<MapPlacement>(mapId, `placement:${id}`, url,
+					{ ...fields, id, mapId, position: { x, y } }, row => row.id === id && row.mapId === mapId));
+			} else {
+				const res = await storyFetch(url, {
+					method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+				});
+				if (!res.ok) throw new Error(await errorMessage(res));
+				created = await res.json();
+			}
 			if (target === context && !removed.has(created.id) && !removed.has(`entity:${created.placeableId}`)) {
 				placements.protect(created.id);
 				placements.update((all) => all.some((p) => p.id === created.id) ? all : [created, ...all]);

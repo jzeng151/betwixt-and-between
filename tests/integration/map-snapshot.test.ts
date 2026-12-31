@@ -418,7 +418,13 @@ it('replays every chunk of a grid stroke that was saved in a snapshot', async ()
 	});
 	await mapEventsStore.undo(id);
 	expect(get(mapEventsStore)).toEqual([]);
-	for (const chunk of chunks) expect((await mapEventsStore.redo(id))?.payloadJsonb).toMatchObject(chunk.payloadJsonb);
+	await mapEventsStore.redo(id);
+	const restored = (await history(id)).e;
+	expect(restored.map(row => row.payloadJsonb)).toMatchObject(chunks.map(chunk => chunk.payloadJsonb));
+	expect(restored[0].commandId).toBeTruthy();
+	expect(restored[0].commandId).not.toBe(commandId);
+	expect(new Set(restored.map(row => row.commandId)).size).toBe(1);
+	expect(get(mapEventsStore.redoStack)).toHaveLength(0);
 	expect(shown(null).cells).toEqual(chunks.flatMap((c) => c.payloadJsonb.cells));
 	await checkReload(id);
 });
@@ -1236,4 +1242,128 @@ it('keeps only the first chunk in B when A is cut during a 300-cell stroke; Undo
 	await mapEventsStore.undo(id);
 	expect(shown(1.25).cells).toEqual([]);
 	await checkReload(id);
+});
+
+it.each(['Grass', 'unset'])('Redo replays the entire %s brush and survives a missing middle receipt', async biome => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, biome, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	const sent: string[] = [];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST' || !url.endsWith('/events')) return dispatch(url, init);
+		sent.push(String(init.body));
+		const response = await dispatch(url, init);
+		if (sent.length === 2) throw new TypeError('reply lost');
+		return response;
+	});
+	await mapEventsStore.redo(id);
+	expect(sent).toHaveLength(4);
+	expect(sent[1]).toBe(sent[2]);
+	expect((await history(id)).e.map(row => row.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	await checkReload(id);
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
+});
+
+it('a region receipt never fans out twice or resets ownership in a newer snapshot', async () => {
+	const id = await newMap(), draftId = crypto.randomUUID();
+	const input = { draftId, outline: polygon };
+	const region = await (await draw(request(id, input))).json();
+	expect(region).toMatchObject({ id: draftId, mapId: id, polygon });
+	const owner = await (await faction(mkEvent(ctx, { body: { name: `New-${id}`, color: '#0000ff' } }))).json();
+	await paint(request(id, { tPosition: 0, kind: 'transfer_region', payloadJsonb: { region_id: draftId, new_faction_id: owner.id } }));
+	await save(id, 1);
+	const before = await history(id);
+	expect(before.a.at(-1)?.stateJsonb).toMatchObject({ regions: [{ region_id: draftId, faction_id: owner.id }] });
+	expect(await (await draw(request(id, input))).json()).toEqual(region);
+	await expect(draw(request(id, { ...input, outline: [[2, 2], [2, 8], [8, 8]] }))).rejects.toMatchObject({ status: 409 });
+	expect(await history(id)).toEqual(before);
+});
+
+it('Undo of a rate-limited partial Redo does not strand the remaining chunks', async () => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST' && url.endsWith('/events') && ++posts === 2) return new Response(null, { status: 429 });
+		return dispatch(url, init);
+	});
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/Only part.*Retry Redo/i);
+	expect((await history(id)).e).toHaveLength(1);
+	await mapEventsStore.undo(id);
+	await mapEventsStore.redo(id);
+	const restored = (await history(id)).e;
+	expect(restored.map(r => r.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	expect(new Set(restored.map(r => r.commandId)).size).toBe(1);
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
+});
+
+it('keeps a temporarily refused chunk ahead of a second stroke and cancels the queued press', async () => {
+	const id = await newMap();
+	await open(id);
+	for (const y of [1, 2]) {
+		const commandId = crypto.randomUUID();
+		await mapEventsStore.createCommand(id, [1, 2, 3].map(x => ({ ...grid, commandId,
+			payloadJsonb: { cells: [{ ...grass, x, y }], command_complete: x === 3 } })));
+	}
+	await mapEventsStore.undo(id);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'POST' && url.endsWith('/events') && ++posts === 2) {
+			return Response.json({ message: 'Not yet' }, { status: 422 });
+		}
+		return dispatch(url, init);
+	});
+	const [first, queued] = await Promise.allSettled([mapEventsStore.redo(id), mapEventsStore.redo(id)]);
+	expect(first.status).toBe('rejected');
+	expect(queued.status).toBe('rejected');
+	expect(posts).toBe(2);
+	expect(get(mapEventsStore.redoStack)).toHaveLength(5);
+	await mapEventsStore.redo(id);
+	expect(shown(null).cells.map(c => c.y)).toEqual([1, 1, 1]);
+	await mapEventsStore.redo(id);
+	expect((await history(id)).e).toHaveLength(6);
+});
+
+it.each(['lost then refused', 'two stops', 'undone elsewhere'])('reconciles a partial replay: %s', async reason => {
+	const id = await newMap(), commandId = crypto.randomUUID();
+	await open(id);
+	const chunks = [1, 2, 3].map(x => ({ ...grid, commandId,
+		payloadJsonb: { cells: [{ ...grass, x }], command_complete: x === 3 } }));
+	await mapEventsStore.createCommand(id, chunks);
+	await mapEventsStore.undo(id);
+	let posts = 0;
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method !== 'POST' || !url.endsWith('/events')) return dispatch(url, init);
+		posts++;
+		if (reason === 'two stops' && (posts === 2 || posts === 4)) return new Response(null, { status: 429 });
+		if (reason === 'lost then refused' && posts === 3) return new Response(null, { status: 429 });
+		const response = await dispatch(url, init);
+		if (reason !== 'two stops' && posts === 2) {
+			if (reason === 'undone elsewhere') await undo(request(id));
+			throw new TypeError('reply lost');
+		}
+		return response;
+	});
+	if (reason === 'undone elsewhere') {
+		await expect(mapEventsStore.redo(id)).rejects.toThrow(/undone/i);
+		expect(posts).toBe(3);
+		expect((await history(id)).e).toEqual([]);
+		return;
+	}
+	await expect(mapEventsStore.redo(id)).rejects.toThrow(/Retry Redo/);
+	if (reason === 'two stops') await expect(mapEventsStore.redo(id)).rejects.toThrow(/Retry Redo/);
+	await Promise.all([mapEventsStore.undo(id), mapEventsStore.redo(id)]);
+	expect((await history(id)).e.map(r => r.payloadJsonb)).toMatchObject(chunks.map(c => c.payloadJsonb));
+	await mapEventsStore.undo(id);
+	expect((await history(id)).e).toHaveLength(0);
 });

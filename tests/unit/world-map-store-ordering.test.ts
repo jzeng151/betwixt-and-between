@@ -301,3 +301,19 @@ describe('grid geometry writes', () => {
 		expect(get(mapEventsStore.redoStack)).toEqual([]);
 	});
 });
+
+it('checks an unknown grid before repeating a dropped request and lets the next stroke wait', async () => {
+	const methods: string[] = [];
+	const before = { id: 'A', gridCellsX: 32 };
+	worldMaps.set([before as never]);
+	globalThis.fetch = vi.fn(async (_url, init) => {
+		methods.push(init?.method ?? 'GET');
+		if (methods.length === 1) throw new TypeError('offline');
+		expect(get(mapGeometrySaving).has('A')).toBe(true);
+		return makeResponse(init?.method === 'PATCH' ? { ...before, gridCellsX: 64 } : before);
+	}) as typeof fetch;
+	await worldMapStore.updateMap('A', { gridCellsX: 64 });
+	expect(methods).toEqual(['PATCH', 'GET', 'PATCH']);
+	expect(get(worldMaps)[0].gridCellsX).toBe(64);
+	expect(get(mapGeometrySaving).has('A')).toBe(false);
+});

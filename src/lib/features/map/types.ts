@@ -48,6 +48,7 @@ export type MapRegion = {
 };
 
 export type CreateRegionPayload = {
+	draftId?: string;
 	locationId: string | null;
 	polygon: number[][];
 	color?: string;
