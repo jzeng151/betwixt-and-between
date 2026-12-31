@@ -33,8 +33,10 @@
 	import { easeToward } from './ease.js';
 	import { hexToRgb, rgbToTint, easeRgb, type Rgb } from './color-ease.js';
 	import { factions as factionsStore, type Faction } from './factions-store.js';
-	import { mapEventsStore } from './map-events-store.js';
-	import { mapAnchorsStore } from './map-anchors-store.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const mapEventsStore = $derived(currentMap().events);
+	const mapAnchorsStore = $derived(currentMap().anchors);
 	import { layerVisibility } from './layer-prefs-store.js';
 	import ContextMenu from '$lib/os/ContextMenu.svelte';
 	import { getActs, getScenesByActId, getSpotlightLabel } from '$lib/story-structure.js';

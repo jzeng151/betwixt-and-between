@@ -1,3 +1,4 @@
+import { getContext } from 'svelte';
 import { storyFetch } from '$lib/story-fetch.js';
 // Slice 3 E2 — layer visibility client store.
 //
@@ -33,7 +34,7 @@ type MapState = {
 	status: LoadStatus;
 };
 
-function createLayerPrefsStore() {
+export function createLayerPrefsStore() {
 	const state = writable<MapState>({ mapId: null, prefs: new Map(), status: 'idle' });
 	let loadToken = 0;
 
@@ -166,7 +167,8 @@ export const layerPrefs = createLayerPrefsStore();
  *  Returns true if the layer is visible (including the default-missing
  *  case). */
 export function layerVisibility(layerKey: LayerKey): Readable<boolean> {
-	return derived(layerPrefs, ($state) => {
+	const prefs = getContext<Readable<MapState>>(layerPrefs) ?? layerPrefs;
+	return derived(prefs, ($state) => {
 		// While the saved prefs are still loading, report NOT visible so the
 		// canvas stays blank instead of flashing every layer on and then
 		// snapping to the saved config a moment later. 'loaded'/'error'/'idle'

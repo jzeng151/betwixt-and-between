@@ -1,18 +1,14 @@
 <script lang="ts">
 	import { getActs, getScenesByActId } from '$lib/story-structure.js';
-	import { onMount, untrack } from 'svelte';
+	import { onMount, setContext, untrack } from 'svelte';
 	import { squareGridCounts } from './grid-dims.js';
 	import {
 		worldMapStore,
 		worldMaps,
 		worldMapsLoadStatus,
-		mapGeometrySaving,
-		mapRegions,
-		type LoadRegionsResult
+		mapGeometrySaving
 	} from '$lib/features/map/store.js';
-	import type { MapRegion } from '$lib/features/map/types.js';
-	import type { MapAnchor } from '$lib/features/map/map-anchors-store.js';
-	import type { MapEvent } from '$lib/features/map/map-events-store.js';
+	import { acquireMap, liveMap, mapForRegion, MapSession, type CycleBundle } from './map-session.svelte.js';
 	import type { MapPlacement } from '$lib/types/map-placement.js';
 	import { entities } from '$lib/stores/entities.js';
 	import { isInScope } from '$lib/os/scope-store.js';
@@ -24,7 +20,7 @@
 		secondsPerScene
 	} from '$lib/features/timeline/playhead-store.js';
 	import { jumpToCause } from '$lib/features/timeline/jump-to-cause.js';
-	import { get } from 'svelte/store';
+	import { get, toStore } from 'svelte/store';
 
 	import { windowStore } from '$lib/os/windows-store.js';
 	import { buildHierarchyIndex, walkAncestors } from '$lib/location-hierarchy.js';
@@ -82,18 +78,25 @@
 	} from '$lib/features/map/projection.js';
 	import { computeCanvasMode, type MapTool } from '$lib/features/map/canvas-mode.js';
 	import { factions as factionsStore } from '$lib/features/map/factions-store.js';
-	import { mapAnchorsStore } from '$lib/features/map/map-anchors-store.js';
-	import { mapEventsStore } from '$lib/features/map/map-events-store.js';
-	import { historyViews, mapCommand, mapPending, mapRetries, pendingMaps, Refusal, SkippedHistory } from '$lib/features/map/history-page.js';
+	import { historyViews, mapCommand, mapRetries, pendingMaps, Refusal, SkippedHistory } from '$lib/features/map/history-page.js';
 	import { saveRegion } from './region-save.js';
-	import { layerPrefs } from '$lib/features/map/layer-prefs-store.js';
+	import { layerPrefs as layerContext } from '$lib/features/map/layer-prefs-store.js';
 	import DeleteConfirmDialog, { type DeleteImpact } from '$lib/components/DeleteConfirmDialog.svelte';
 	import PlaceablePalette from '$lib/components/PlaceablePalette.svelte';
 	import BrushPalette from '$lib/components/BrushPalette.svelte';
 	import FreeformBrushPalette from '$lib/components/FreeformBrushPalette.svelte';
 	import { ASSET_DRAG_MIME } from '$lib/components/asset-drag.js';
 	import PixiBrushLayer from '$lib/features/map/PixiBrushLayer.svelte';
-	import { mapPlacements as placementsStore } from '$lib/stores/map-placements.js';
+
+	let session = $state.raw(new MapSession());
+	const activeMapId = $derived(session.id);
+	const mapEventsStore = $derived(session.events);
+	const mapAnchorsStore = $derived(session.anchors);
+	const mapRegions = $derived(session.geometry.regions);
+	const placementsStore = $derived(session.placements);
+	const layerPrefs = $derived(session.layers);
+	setContext(MapSession, () => session);
+	setContext(layerContext, toStore(() => $layerPrefs));
 
 	// windowId is this WorldMap instance's window id (from WindowManager). Two
 	// world-map windows can coexist (the default `world-map` plus a location-
@@ -192,23 +195,17 @@
 	let historyError = $state('');
 	// F17 — freeform brush commit failures (the layer has no UI of its own).
 	let strokeError = $state('');
-	// In-flight flag for the per-map placements fetch (see the placements
-	// loader effect below). Read by the `mapLoading` overlay gate.
-	let placementsLoading = $state(false);
 
 	// A press can use the result of an earlier command still in this map's queue.
-	const mapEventsRedoStack = mapEventsStore.redoStack;
+	const mapEventsRedoStack = $derived(mapEventsStore.redoStack);
 	const waiting = $derived.by(() => activeMapId ? $pendingMaps.get(activeMapId) : undefined);
-	// Read the rows first: loadedMapId alone won't track a handoff between empty maps.
 	const canUndo = $derived.by(() => $mapEventsStore.length > 0 ||
-		(projectionCtxHealthy && mapEventsStore.loadedMapId !== activeMapId) ||
 		!!waiting?.some(k => k === 'edit' || k === 'redo'));
 	const canRedo = $derived.by(() => !!waiting?.includes('undo') ||
 		$mapEventsRedoStack.some(row => row.worldMapId === activeMapId));
 
 	async function handleUndo() {
 		if (!activeMapId || !canUndo) return;
-		// A map being switched in is not yet a second window ready to fetch its own Undo target.
 		if (mapLoading || mapTransitionActive) return;
 		// Capture before await: undo/redo are keyboard-triggerable (no pointerdown to
 		// pin), so a cycle can move on mid-request; invalidate the mutated map's staged
@@ -348,7 +345,7 @@
 	// skipped (lazy-GC, matching the projection fold's tolerance).
 	let moveKeyframes = $derived.by<Map<string, ArtifactPosition[]>>(() => {
 		const byPlacement = new Map<string, Array<{ t: number; x: number; y: number }>>();
-		for (const ev of viewEvents) {
+		for (const ev of $mapEventsStore) {
 			if (ev.kind !== 'move_entity') continue;
 			const p = ev.payloadJsonb as { placement_id?: unknown; position?: { x?: unknown; y?: unknown } };
 			const pid = p?.placement_id;
@@ -417,7 +414,6 @@
 	let mapTransitionActive = $state(false);
 
 	// UI state
-	let activeMapId = $state<string | null>(null);
 	const retrySave = $derived(activeMapId ? $mapRetries.get(activeMapId) : undefined);
 	let showRegionForm = $state(false);
 	let regionSaving = $state<'outline' | 'scenes'>();
@@ -548,8 +544,6 @@
 	// (to keep writes gated): these flip true once the load SETTLES so the
 	// overlay can't get stuck on a failed load. See `mapLoading`.
 	let factionsSettled = $state(false);
-	let anchorsEventsSettled = $state(false);
-	let regionsSettled = $state(false);
 	function retryMapList() {
 		void worldMapStore.loadMaps().catch((err) => console.error('Failed to load maps:', err));
 	}
@@ -576,7 +570,10 @@
 			.finally(() => {
 				factionsSettled = true;
 			});
-		const view = { get id() { return activeMapId; }, reload: () => handoff++, refresh: refreshHistory };
+		const view = {
+			get id() { return activeMapId; }, refresh: refreshHistory,
+			deleted: () => switchMap($worldMaps[0]?.id ?? null)
+		};
 		historyViews.add(view);
 		return () => {
 			// Minimize unmounts the stage. Restore the selection, not the first map in the list.
@@ -584,11 +581,8 @@
 				windowStore.rememberMap(windowId, activeMapId);
 			}
 			historyViews.delete(view);
-			const owner = mapEventsStore.loadedMapId;
-			if (!owner || [...historyViews].some(v => v.id === owner)) return;
-			mapAnchorsStore.reset();
-			mapEventsStore.reset([...historyViews].map(v => v.id));
-			[...historyViews].find(v => v.id)?.reload();
+			disposed = true;
+			session.release();
 		};
 	});
 
@@ -638,37 +632,19 @@
 		}
 		return { allowedFactions, allowedRegions };
 	});
-	// Codex P1 on PR #55 (commit f3948e1): projectionCtxLoading clearing
-	// in .finally() left ownership writes unblocked after a failed load.
-	// Replaced with projectionCtxHealthy (default false, true only on
-	// Promise.all success). The dataLoading derived treats !healthy as
-	// "still loading or known-broken" so snapshot/changeOwner stay gated
-	// until the user reloads the page or switches to a working map.
-	let projectionCtxHealthy = $state(false);
-	// Codex P1 on PR #55 (commit 4856a07): tracking mapRegionsLoading
-	// as a true/false-then-clear-in-finally signal silently passed
-	// failure as completion. Switched to the same Healthy-only pattern
-	// projectionCtxHealthy uses: default false, true only on successful
-	// load. On failure stays false, dataLoading stays live, ownership
-	// writes stay blocked. Tracked by switchMap / handleCreateMap /
-	// confirmDelete around each loadMapRegions call.
-	let mapRegionsHealthy = $state(false);
-
 	// Only changes to the ordered act IDs can move map history.
 	const actOrder = $derived(acts.map((act) => act.id).join(','));
 	let previousActOrder: string | undefined;
-	let previousMapId: string | null = null;
-	let refreshFailed = $state(false);
-	let handoff = $state(0);
-	let retryHistory = $state(0), lastRetry = 0;
+	const refreshFailed = $derived(session.refreshFailed);
 	async function refreshHistory() {
 		if (historyError.includes('The acts changed since')) historyError = '';
 		if (strokeError.includes('The acts changed since')) strokeError = '';
 		if (placementError.includes('The acts changed since')) placementError = '';
+		const target = session;
 		try {
 			await entities.refreshAfterMutation();
-			retryHistory++;
-		} catch { refreshFailed = true; }
+			if (target === session) loadHistory(target, actOrder, true);
+		} catch { target.refreshFailed = true; }
 	}
 
 	// A newer history can arrive before the Timeline's own read. Keep the
@@ -682,90 +658,25 @@
 			return act && act.position === acts[i].position && act.createdAt === acts[i].createdAt;
 		});
 	}
-	$effect(() => {
-		void handoff;
-		const retry = lastRetry !== retryHistory;
-		lastRetry = retryHistory;
-		const id = activeMapId;
-		const switching = previousMapId !== id;
-		const order = actOrder;
-		const actsChanged = previousActOrder !== undefined && previousActOrder !== order;
-		if (switching) {
-			historyError = '';
-			refreshFailed = false;
-		}
-		previousActOrder = order;
-		previousMapId = id;
-		if (actsChanged) {
-			cycleDataCache.clear();
-			cyclePrefetching.clear();
-			cycleFailed.clear();
-			cycleGeneration++;
-			cyclePreloadedMapId = null;
-		}
-		if (!id) {
-			if (!switching) return; // A new window hasn't chosen a map yet.
-			mapAnchorsStore.reset();
-			mapEventsStore.reset();
-			layerPrefs.reset();
-			projectionCtxHealthy = false;
-			anchorsEventsSettled = false;
-			return;
-		}
-		// Skip only this commitCycle load; a later switch or retry must read again.
-		if (id === cyclePreloadedMapId) {
-			cyclePreloadedMapId = null;
-			return;
-		}
-		let cancelled = false;
-		if (switching) {
-			projectionCtxHealthy = false;
-			anchorsEventsSettled = false;
-			void layerPrefs.load(id).catch(err => console.error('Failed to load layer prefs:', err));
-		}
-		// Stage both halves without holding the command queue. If a write
-		// overlapped the read, fetch again rather than undoing its result.
-		// Only switches and explicit retries may take the stores from another map.
-		const stale = () => cancelled || (!switching && !retry && mapEventsStore.loadedMapId && mapEventsStore.loadedMapId !== id);
-		const loadHistory = async (): Promise<void> => {
-			const pending = mapPending(id);
-			await pending;
-			if (stale()) return;
-			const [anchors, events] = await Promise.all([mapAnchorsStore.prefetch(id), mapEventsStore.prefetch(id)]);
-			if (stale()) return;
-			if (pending !== mapPending(id)) return loadHistory();
-			if (anchors.actOrder !== events.actOrder || !matchesTimeline(events.actOrder)) throw new Error('Acts changed during load');
-			const changed = events.actOrder !== mapEventsStore.actOrder;
-			if (changed && !switching && get(mapEventsRedoStack).some(row => row.worldMapId === id)) {
+	function loadHistory(target: MapSession, order: string, retry = false) {
+		void target.history(order, matchesTimeline, retry).then(cleared => {
+			if (cleared && target === session) {
 				historyError = historyError
 					? `${historyError} The remaining Redo entries were cleared because the acts changed.`
 					: 'Redo cleared because the acts changed. Make the edit again at the new story time.';
 			}
-			if (changed || actsChanged) idleAuthoredTimes = {};
-			mapAnchorsStore.applyPrefetched(id, anchors);
-			mapEventsStore.applyPrefetched(id, events);
-			projectionCtxHealthy = true;
-			refreshFailed = false;
-		};
-		void loadHistory()
-			.catch((err) => {
-				if (stale()) return;
-				console.error('Failed to load anchors/events:', err);
-				refreshFailed = true;
-				if (switching) {
-					mapAnchorsStore.reset();
-					mapEventsStore.reset();
-				}
-			})
-			.finally(() => {
-				// Bounded settle for the overlay — true on success OR failure so
-				// the overlay never sticks. Guarded by cancelled so a stale load
-				// can't clear the overlay for a newer map.
-				if (!cancelled) anchorsEventsSettled = true;
-			});
-		return () => {
-			cancelled = true;
-		};
+		});
+	}
+	$effect(() => {
+		const order = actOrder;
+		if (previousActOrder !== undefined && previousActOrder !== order) {
+			cycleDataCache.clear();
+			cyclePrefetching.clear();
+			cycleFailed.clear();
+			cycleGeneration++;
+		}
+		previousActOrder = order;
+		loadHistory(session, order);
 	});
 
 	// Slice 5 PR-C (D2/D5, ADR 0006) — causal-edge projection input. caused_by
@@ -829,46 +740,29 @@
 		$entities.filter((e) => e.type === 'Event').map((e) => ({ id: e.id, name: e.name }))
 	);
 
-	let idleAuthoredTimes = $state<Record<string, number>>({});
 	function revealAuthoredTime(mapId: string, t: number): void {
-		if ($playhead === null) idleAuthoredTimes[mapId] = t;
+		const map = liveMap(mapId);
+		if (map && $playhead === null) map.authoredTime = t;
 	}
 	$effect(() => {
-		if ($playhead !== null) idleAuthoredTimes = {};
+		if ($playhead !== null) session.authoredTime = undefined;
 	});
-
-	// Another window can take the shared stores. Keep this view's last frame
-	// until it reloads, but never project it onto a different map.
-	function ownRows<T extends { worldMapId: string }>(rows: T[], previous?: T[]) {
-		const own = rows.filter(row => row.worldMapId === activeMapId);
-		return previous && previous.length === own.length && own.every((row, i) => row === previous[i]) ? previous : own;
-	}
-	let frame = $state.raw<{ id: string; anchors: MapAnchor[]; events: MapEvent[] }>();
-	$effect.pre(() => {
-		const events = $mapEventsStore, anchors = $mapAnchorsStore;
-		if (activeMapId && mapEventsStore.loadedMapId === activeMapId) {
-			const prior = untrack(() => frame);
-			frame = { id: activeMapId, events: ownRows(events, prior?.events), anchors: ownRows(anchors, prior?.anchors) };
-		}
-	});
-	const viewEvents = $derived(frame && frame.id === activeMapId ? frame.events : []);
-	const viewAnchors = $derived(frame && frame.id === activeMapId ? frame.anchors : []);
 
 	let renderedState = $derived.by<RenderedState | null>(() => {
 		if (!projectionCtx) return null;
 		const latestHistoryT = Math.max(
-			viewAnchors.reduce(
+			$mapAnchorsStore.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			),
-			viewEvents.reduce(
+			$mapEventsStore.reduce(
 				(max, row) => (typeof row.tPosition === 'number' ? Math.max(max, row.tPosition) : max),
 				Number.NEGATIVE_INFINITY
 			)
 		);
 		const t =
 			$playhead ??
-			(activeMapId ? idleAuthoredTimes[activeMapId] : undefined) ??
+			session.authoredTime ??
 			latestHistoryT;
 		// Suppress causal edges while the playhead is idle (null). Maps carry a
 		// baseline anchor at t_position = -Infinity, so the fold WOULD otherwise run
@@ -884,7 +778,7 @@
 						centroidByLocation: causalInput.centroidByLocation
 					}
 				: causalInput;
-		return projectState(t, viewAnchors, viewEvents, projectionCtx, $placementsStore, causal);
+		return projectState(t, $mapAnchorsStore, $mapEventsStore, projectionCtx, $placementsStore, causal);
 	});
 	$effect(() => {
 		if (
@@ -991,8 +885,8 @@
 		if (!projectionCtx) return null;
 		return projectState(
 			t,
-			viewAnchors,
-			viewEvents,
+			$mapAnchorsStore,
+			$mapEventsStore,
 			projectionCtx,
 			$placementsStore,
 			causalInput
@@ -1156,23 +1050,8 @@
 	// terrain, causal edges, or layer visibility (Codex PR #72 #505; product decision
 	// 2026-06-06 "Option 1: staged prefetch"). `locationId` is the target's anchor
 	// Location — needed to prefetch its placements (which load keyed on locationId).
-	type CycleBundle = {
-		regions: MapRegion[];
-		anchors: MapAnchor[];
-		events: MapEvent[];
-		placements: MapPlacement[];
-		layerPrefs: Map<string, boolean>;
-		locationId: string | null;
-	};
 	const cycleDataCache = new Map<string, CycleBundle>();
 	const cyclePrefetching = new Set<string>();
-	// One-shot signal: after commitCycle applies a target's buffered context and flips
-	// activeMapId, the activeMapId load effect would re-fetch anchors/events AND re-run
-	// layerPrefs.load (which flashes an empty 'loading' state). This tells that effect
-	// to skip the redundant load for the just-committed map exactly once (Codex PR #72
-	// #505). Placements/anchors/events load() set-at-end, so a redundant reload there
-	// causes no flash — only this effect (via layerPrefs) needs the guard.
-	let cyclePreloadedMapId: string | null = null;
 	// Maps whose prefetch returned not-found or threw this generation. The cycling
 	// effect re-runs every playback boundary while the same target stays active, so
 	// without this a 404/error target would be re-requested forever — recurring
@@ -1359,45 +1238,15 @@
 		}
 	}
 
-	// Commit a staged map switch: apply the WHOLE buffered context (regions, anchors,
-	// events, placements, layer-prefs) atomically, mark every map-scoped readiness
-	// gate healthy, then flip activeMapId. Because all stores are populated for the
-	// target BEFORE the flip, the render never combines new-map regions with old-map
-	// markers/terrain/edges/layers — staged-prefetch closes the #505 flash. The
-	// activeMapId load effect is told (cyclePreloadedMapId) to skip its redundant
-	// reload (which would re-flash layer-prefs). Advancing the hysteresis cursor HERE
-	// anchors it on the map actually shown (Codex PR #72).
-	//
-	// NOTE: the placements load effect keys on activeMap.locationId (a SEPARATE effect
-	// we don't gate), so it re-fetches the just-applied placements once after the flip.
-	// That refetch is harmless — `load()` sets-at-end, so the prefetched placements
-	// stay visible (no flash) and the overlay is suppressed during cycling — it's only
-	// a small wasted round-trip. We still prefetch+apply placements so the NEW map's
-	// markers are correct the instant it shows rather than flashing the old map's.
+	// Join a live destination rather than replacing its edits with a staged snapshot.
 	function commitCycle(mapId: string, loc: string, bundle: CycleBundle): void {
-		// `decideCycleAction` only returns 'commit' for a DIFFERENT map, so this never
-		// fires for the active map. Guard it anyway: the one-shot cyclePreloadedMapId is
-		// consumed by the activeMapId load effect, which only re-runs if activeMapId
-		// actually changes — committing the already-active map would set the flag with
-		// nothing to consume it, wrongly skipping a later genuine reload of this map.
 		if (mapId === activeMapId) return;
-		worldMapStore.applyPrefetchedRegions(mapId, bundle.regions);
-		mapAnchorsStore.applyPrefetched(mapId, bundle.anchors);
-		mapEventsStore.applyPrefetched(mapId, bundle.events);
-		placementsStore.applyPrefetched(bundle.placements);
-		layerPrefs.applyPrefetched(mapId, bundle.layerPrefs);
-		mapRegionsHealthy = true;
-		regionsSettled = true;
-		projectionCtxHealthy = true;
-		anchorsEventsSettled = true;
-		placementsLoading = false;
-		cyclePreloadedMapId = mapId; // load effect skips the redundant reload once
 		cyclePrevTargetLoc = loc;
 		// ADR 0007 Fix B: hand the controller the pre-boundary playhead before the
 		// flip below triggers the switch frame, so the ripple baseline projects the
 		// new map at a T where boundary-lit edges were still unlit.
 		playback.noteCycleCommit(cycleSettledT);
-		activeMapId = mapId;
+		switchMap(mapId, bundle);
 	}
 
 	// Bound from PixiRegionLayer: true while its region context-menu or cause modal is
@@ -1620,7 +1469,7 @@
 	// A snapshot in that window would persist an empty regions[] for a
 	// map that actually has regions.
 	let dataLoading = $derived(
-		!!retrySave || !projectionCtxHealthy || !factionsLoaded || !mapRegionsHealthy
+		!!retrySave || !session.healthy || !factionsLoaded || session.regions !== 'loaded'
 	);
 
 	// Bug 2 — the saved layer config AND the placements load on their own
@@ -1634,10 +1483,10 @@
 	let mapLoading = $derived(
 		activeMapId != null &&
 			(!!retrySave || $layerPrefs.status === 'loading' ||
-				!anchorsEventsSettled ||
-				!regionsSettled ||
+				!session.settled ||
+				session.regions === 'loading' ||
 				!factionsSettled ||
-				(activeMap?.locationId != null && placementsLoading))
+				(activeMap?.locationId != null && session.placementsLoading))
 	);
 	let mapLoadingOverlayVisible = $derived(mapLoading && !retrySave && !($isPlaying && !viewPinned));
 
@@ -1837,39 +1686,10 @@
 		}
 	}
 
-	// ── Load placements ───────────────────────────────────────────────────
-	//
-	// Load placements scoped to the active map's anchor Location. Per M3, the
-	// projection is keyed on location_id so a variant swap doesn't drop the
-	// placements. Loads on map change; per-tick rendering filters in-memory
-	// via PlacementLayer (no DB roundtrip on tick).
-	// Bug 2 (placeables) — placements load on their own fetch, separate from
-	// the layer-prefs round-trip, so the on-canvas markers popped in a beat
-	// after the map appeared. `placementsLoading` (declared up top, near the
-	// other UI state) tracks the in-flight load so the loading overlay can stay
-	// up until they land. Bounded: cleared in .finally() and on the
-	// no-location branch, so it never sticks.
-	$effect(() => {
-		const locId = activeMap?.locationId;
-		if (!locId) {
-			// No anchor Location → no placements to show. Clear the store locally
-			// rather than issuing a request the server would reject as invalid
-			// UUID syntax (locationId column is uuid, no sentinel works).
-			placementsStore.reset();
-			placementsLoading = false;
-			return;
-		}
-		placementsLoading = true;
-		let cancelled = false;
-		void placementsStore
-			.load({ locationId: locId })
-			.catch((err) => console.error('Failed to load placements:', err))
-			.finally(() => {
-				if (!cancelled) placementsLoading = false;
-			});
-		return () => {
-			cancelled = true;
-		};
+	// Placements follow the anchor Location, including a relink without switching maps.
+	$effect.pre(() => {
+		const map = session, location = activeMap?.locationId ?? null;
+		untrack(() => map.locate(location));
 	});
 
 	// ── Auto-select map ────────────────────────────────────────────────────
@@ -1925,10 +1745,10 @@
 				switchMap(variant.id);
 				return;
 			}
-			const targetRegion = $mapRegions.find((r) => r.locationId === entityId);
+			const targetRegion = mapForRegion(entityId);
 			if (targetRegion) {
 				pinView();
-				switchMap(targetRegion.mapId);
+				switchMap(targetRegion);
 				return;
 			}
 		}
@@ -1951,7 +1771,7 @@
 		lastMapTarget = mapTarget;
 		lastAppliedEntityId = entityId;
 		const variant = resolveActiveVariant($worldMaps, entityId, $playhead);
-		const targetRegion = variant ? undefined : $mapRegions.find((r) => r.locationId === entityId);
+		const targetRegion = variant ? undefined : mapForRegion(entityId);
 		// An external deep-link is explicit navigation intent and must take precedence
 		// over PR2 cycling. Pin as soon as we recognize a valid target — even when its
 		// map is ALREADY active — so the driver can't switch away from the requested
@@ -1961,8 +1781,8 @@
 			switchMap(variant.id);
 			return;
 		}
-		if (targetRegion && targetRegion.mapId !== activeMapId) {
-			switchMap(targetRegion.mapId);
+		if (targetRegion && targetRegion !== activeMapId) {
+			switchMap(targetRegion);
 		}
 	});
 
@@ -2049,17 +1869,12 @@
 
 	async function handleDeleteRegion(regionId: string) {
 		if (!activeMapId) return;
-		// Deleting a region is manual interaction: pin so PR2 cycling can't switch
-		// maps across the awaited DELETE + post-delete interval cleanup. The cleanup's
-		// `otherRegions` check reads the singleton `$mapRegions`, so a mid-flight cycle
-		// would let the switched map's rows make `otherRegions` look empty and wrongly
-		// delete the location's scene intervals. Pinning keeps the store on this map;
-		// the captured `mapId` additionally guards the DELETE + cache call (Codex PR #72).
+		// Pin across DELETE and check the captured map even if the window switches.
 		pinView();
-		const mapId = activeMapId;
+		const mapId = activeMapId, geometry = session.geometry;
 		const region = $mapRegions.find((r) => r.id === regionId);
 		try {
-			await worldMapStore.deleteRegion(mapId, regionId);
+			await geometry.deleteRegion(mapId, regionId);
 			invalidateCycleCache(mapId);
 		} catch (err) {
 			console.error('Failed to delete region:', err);
@@ -2067,7 +1882,7 @@
 			return;
 		}
 		if (region?.locationId) {
-			const otherRegions = $mapRegions.filter(
+			const otherRegions = get(geometry.regions).filter(
 				(r) => r.locationId === region.locationId && r.id !== regionId
 			);
 			if (otherRegions.length === 0) {
@@ -2101,30 +1916,16 @@
 
 	// ── Actions ────────────────────────────────────────────────────────────
 
-	// Apply a loadMapRegions result to the readiness gate. Only a `loaded` result
-	// for the still-active map marks healthy; `not-found` settles the overlay but
-	// stays unhealthy; a `superseded` result is a no-op so an A→B→A stale load
-	// can't flip the gate (and permit writes) against an old snapshot before the
-	// authoritative load lands (Codex PR #72). Also guards activeMapId so a load
-	// for a map we've since switched away from never touches the gate.
-	function applyRegionLoad(result: LoadRegionsResult, mapId: string): void {
-		if (activeMapId !== mapId || result.status === 'superseded') return;
-		mapRegionsHealthy = result.status === 'loaded';
-		regionsSettled = true;
-	}
-
-	async function switchMap(mapId: string) {
-		activeMapId = mapId;
-		mapRegionsHealthy = false;
-		regionsSettled = false;
-		try {
-			applyRegionLoad(await worldMapStore.loadMapRegions(mapId), mapId);
-		} catch (err) {
-			console.error('Failed to load regions for map:', mapId, err);
-			// Stay unhealthy — dataLoading remains true, blocking writes — but
-			// mark settled so the loading overlay doesn't stick on error.
-			if (activeMapId === mapId) regionsSettled = true;
-		}
+	let disposed = false;
+	function switchMap(id: string | null, bundle?: CycleBundle) {
+		untrack(() => {
+			if (disposed || id === session.id) return;
+			const previous = session;
+			session = id ? acquireMap(id, bundle, actOrder) : new MapSession();
+			previous.release();
+			historyError = '';
+			moveKbSelection = null;
+		});
 	}
 
 	async function changeLinkedLocation(value: string) {
@@ -2225,15 +2026,7 @@
 		// the new map before they can touch it (Codex PR #72).
 		pinView();
 		const map = await worldMapStore.createMap('New Map');
-		activeMapId = map.id;
-		mapRegionsHealthy = false;
-		regionsSettled = false;
-		try {
-			applyRegionLoad(await worldMapStore.loadMapRegions(map.id), map.id);
-		} catch (err) {
-			console.error('Failed to load regions for new map:', err);
-			if (activeMapId === map.id) regionsSettled = true;
-		}
+		switchMap(map.id);
 	}
 
 	function openDeleteConfirm() {
@@ -2256,25 +2049,7 @@
 			deleting = false;
 			return;
 		}
-		// Delete succeeded — the dialog is done. Switching maps and
-		// loading the next map's regions are post-delete UX; failures
-		// there are not delete failures and must not resurrect the dialog.
 		deleteConfirm = null;
-		const nextId = $worldMaps.find((m) => m.id !== oldId)?.id ?? null;
-		activeMapId = nextId;
-		mapRegionsHealthy = false;
-		regionsSettled = false;
-		if (nextId) {
-			try {
-				applyRegionLoad(await worldMapStore.loadMapRegions(nextId), nextId);
-			} catch (err) {
-				console.error('Failed to load regions for switched map:', err);
-				if (activeMapId === nextId) regionsSettled = true;
-			}
-		} else {
-			// No map left to show — nothing to wait for.
-			regionsSettled = true;
-		}
 		deleting = false;
 	}
 
@@ -2320,19 +2095,19 @@
 		// Snapshot the draft before waiting; interval deletes also reset the form’s ticks.
 		const mapId = activeMapId, regionId = editingRegionId, polygon = pendingPolygon;
 		const saveLocationId = regionFormLocationId;
-		const color = regionFormColor, draftId = regionDraftId;
+		const color = regionFormColor, draftId = regionDraftId, target = session;
 		const saveSceneIds = new Set(regionFormSceneIds);
 		regionSaving = 'outline';
 		regionSaveError = '';
 		try {
-			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, saveLocationId, color, draftId));
+			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, saveLocationId, color, draftId, target.geometry));
 		} catch (err) {
 			regionSaving = undefined;
 			regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
 			return;
 		}
 		invalidateCycleCache(mapId);
-		if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
+		if (liveMap(mapId) === target) target.anchors.resyncAfterWrite(mapId);
 		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
 		regionSaving = 'scenes';
 		try {

@@ -6,7 +6,7 @@ import { errorMessage } from '$lib/util/api-error-message.js';
 // Keep whole gestures, snapshots and geometry changes in order, even while
 // the writer is deciding whether to retry. Other maps can still be opened.
 const queues = new Map<string, { tail: Promise<void>; readable: Promise<void>; refused: number }>();
-export const historyViews = new Set<{ id: string | null; reload(): void; refresh(): void }>();
+export const historyViews = new Set<{ id: string | null; refresh(): void; deleted(): void }>();
 export const mapRetries = writable(new Map<string, { retry(): void; repeated: boolean }>());
 type Command = 'edit' | 'undo' | 'redo' | 'other';
 export const pendingMaps = writable(new Map<string, Command[]>());

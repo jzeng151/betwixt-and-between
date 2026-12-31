@@ -29,7 +29,9 @@
 	import { getContext, onDestroy, onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { PIXI_STAGE_CONTEXT, type PixiStageContext } from './pixi-context.js';
-	import { mapEventsStore } from './map-events-store.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const mapEventsStore = $derived(currentMap().events);
 	import { playhead } from '$lib/features/timeline/playhead-store.js';
 	import { cellAtPoint } from './grid-snap.js';
 	import { hexSizeForCanvas, hexAxialToPixel, hexVertices } from './hex-grid.js';

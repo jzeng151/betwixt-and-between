@@ -42,7 +42,9 @@
 		stampsForKey,
 		type TerrainManifest
 	} from './terrain-tilesets.js';
-	import { layerPrefs } from './layer-prefs-store.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const layerPrefs = $derived(currentMap().layers);
 	import { artLayerPrefKey } from './layers.js';
 	import { pointsAlongPath } from './stroke-geometry.js';
 	import type { MapArtLayer, StoredStroke } from './projection.js';

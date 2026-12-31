@@ -3,7 +3,7 @@ import { storyFetch } from '$lib/story-fetch.js';
 // map_anchors store. Scoped per world_map — load(mapId) replaces the
 // current list. Mutations write-through and update locally.
 
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import type { AnchorState } from './projection.js';
 
@@ -22,7 +22,7 @@ export type AnchorInput = {
 	stateJsonb?: AnchorState;
 };
 
-function createMapAnchorsStore() {
+export function createMapAnchorsStore() {
 	const store = writable<MapAnchor[]>([]);
 	// Tracks the most recent load() target so out-of-order responses from
 	// stale map switches don't clobber the current map's data. Codex P1 on
@@ -53,7 +53,8 @@ function createMapAnchorsStore() {
 		actOrder = rows.actOrder;
 		lastLoadedMapId = mapId;
 		++loadToken;
-		store.set(rows.slice());
+		const prior = get(store);
+		if (prior.length !== rows.length || rows.some((row, i) => prior[i] !== row)) store.set(rows.slice());
 	}
 
 	// Codex P1 on PR #55 (commit be1f09c): mutation responses must also

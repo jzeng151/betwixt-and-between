@@ -15,7 +15,9 @@
 	import { getContext, onDestroy, onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import { PIXI_STAGE_CONTEXT, MAP_LAYER_Z, type PixiStageContext } from './pixi-context.js';
-	import { mapEventsStore } from './map-events-store.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const mapEventsStore = $derived(currentMap().events);
 	import { playhead } from '$lib/features/timeline/playhead-store.js';
 	import { STROKE_MAX_POINTS, type StrokeMode, type StrokeStampParams } from './projection.js';
 	import { downsample } from './stroke-geometry.js';

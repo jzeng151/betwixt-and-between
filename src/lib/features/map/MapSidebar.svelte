@@ -16,7 +16,9 @@
 	import { focusTrap } from '$lib/actions/focus-trap.js';
 	import { factions as factionsStore, type Faction } from './factions-store.js';
 	import { MAP_PALETTE, DEFAULT_FACTION_COLOR } from './color-palette.js';
-	import { layerPrefs } from './layer-prefs-store.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const layerPrefs = $derived(currentMap().layers);
 	import { LAYER_KEYS, LAYER_LABELS, artLayerPrefKey, type LayerKey } from './layers.js';
 	import { worldMapStore } from './store.js';
 	import {

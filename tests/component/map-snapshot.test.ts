@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import WorldMap from '$lib/features/map/WorldMap.svelte';
 import RegionLayer from '$lib/features/map/PixiRegionLayer.svelte';
 import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
+import { liveMap } from '$lib/features/map/map-session.svelte.js';
 import { worldMapStore } from '$lib/features/map/store.js';
 import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
@@ -223,6 +224,28 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 	expect(log).toHaveBeenCalledWith(expect.any(String), error);
 });
 
+const historyOf = (id: string) => liveMap(id)!.events;
+
+it('keeps only the current map after visiting many maps in one window', async () => {
+	const ids = Array.from({ length: 24 }, (_, i) => `map-${i}`);
+	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.stubGlobal('fetch', async (url: string) => {
+		if (url === '/api/maps') return Response.json(ids.map(id => ({ id, name: id, locationId: id, width: 640, height: 480 })));
+		if (!url.startsWith('/api/maps/') && !url.startsWith('/api/factions')) return Response.json([]);
+				return Response.json({ rows: [], regions: [] });
+	});
+	await worldMapStore.loadMaps();
+	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: ids[0] } } });
+	for (const id of ids) {
+		await view.rerender({ mapTarget: { id } });
+		expect(ids.filter(liveMap)).toEqual([id]);
+	}
+	view.unmount();
+	expect(ids.filter(liveMap)).toEqual([]);
+	worldMapStore.maps.set([]);
+});
+
 it.each(['second edit', 'switch', 'close', 'another window already open', 'another window opened during refresh'])('drops a late history read after %s without waiting for another save', async (action) => {
 	const pending = Promise.withResolvers<void>();
 	const delayed = Promise.withResolvers<void>();
@@ -244,14 +267,15 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 		return Response.json(part ? { actOrder: order, rows: part === 'anchors' ? data.anchors : data.events } : data);
 	});
 	const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id: 'map-a' } } });
-	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
+	const atlas = historyOf('map-a');
 	const openSecond = () => render(WorldMap, { props: {
 		windowId: windowStore.open('world-map', 'town'), mapTarget: { id: 'map-b' }
 	} });
 	const alreadyOpen = action === 'another window already open';
 	if (alreadyOpen) {
 		openSecond();
-		await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+		await vi.waitFor(() => expect(get(historyOf('map-b'))).toEqual(maps['map-b'].events));
 	}
 	const saving = trackWrite(pending.promise);
 	try {
@@ -261,28 +285,34 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 		timeline.change(actOrder.split(','));
 		if (!alreadyOpen) {
 			await vi.waitFor(() => expect(started).toHaveBeenCalled());
-			expect(mapEventsStore.actOrder).toBe('act');
+			expect(atlas.actOrder).toBe('act');
 		}
 		expect(view.container.querySelector('.map-loading-overlay')).toBeNull();
 		if (action.startsWith('another window')) {
 			if (!alreadyOpen) openSecond();
-			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
-			expect(get(mapEventsStore)).toEqual(maps['map-b'].events);
+			await vi.waitFor(() => expect(historyOf('map-b').actOrder).toBe(actOrder));
+			expect(get(historyOf('map-b'))).toEqual(maps['map-b'].events);
 		} else if (action === 'second edit') {
 			actOrder = 'act,first';
 			timeline.change(actOrder.split(','));
-			await vi.waitFor(() => expect(mapEventsStore.actOrder).toBe(actOrder));
+			await vi.waitFor(() => expect(atlas.actOrder).toBe(actOrder));
 		} else if (action === 'switch') {
 			await view.rerender({ mapTarget: { id: 'map-b' } });
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			await vi.waitFor(() => expect(get(historyOf('map-b'))).toEqual(maps['map-b'].events));
 		} else view.unmount();
-		const current = get(mapEventsStore);
+		const other = liveMap('map-b');
+		const current = other?.events ?? atlas;
+		const before = get(current);
 		delayed.resolve();
 		await new Promise(resolve => setImmediate(resolve));
-		expect(get(mapEventsStore)).toBe(current);
-		if (action.startsWith('another window')) expect(get(mapAnchorsStore)).toEqual(maps['map-b'].anchors);
-		if (alreadyOpen) expect(started).not.toHaveBeenCalled();
-		expect(mapEventsStore.actOrder).toBe(action === 'close' ? 'act' : actOrder);
+		expect(get(current)).toBe(before);
+		if (other) expect(get(other.anchors)).toEqual(maps['map-b'].anchors);
+		if (action.startsWith('another window')) {
+			expect(started).toHaveBeenCalledTimes(1);
+			expect(atlas.actOrder).toBe(actOrder);
+			expect(get(atlas)).toEqual(maps['map-a'].events);
+		} else if (action !== 'second edit') expect(liveMap('map-a')).toBeUndefined();
+		expect(current.actOrder).toBe(action === 'close' ? 'act' : actOrder);
 	} finally {
 		vi.useRealTimers();
 		pending.resolve();
@@ -293,7 +323,7 @@ it.each(['second edit', 'switch', 'close', 'another window already open', 'anoth
 	}
 });
 
-it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt', 'same rows', 'repeated 500'])('shared map history on close: %s', async action => {
+it.each(['retry', 'other map', 'same map', 'during save', 'during load', 'last window', 'slow return', 'unconfirmed', 'unconfirmed read fails', 'owner after Undo', 'retimed receipt', 'same rows', 'repeated 500'])('shared map history on close: %s', async action => {
 	const delayed = Promise.withResolvers<void>();
 	const reads: string[] = [];
 	const posts: string[] = [];
@@ -314,6 +344,10 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 				posts.push(command || 'redo');
 				if (!command) return Response.json({ ...data.events.at(-1), id: JSON.parse(String(init.body)).id });
 			} else if (posts.length) return Response.json({ rows: data.events.slice(0, -1) });
+		}
+		if (command === 'undo' && action === 'during save') {
+			posts.push(url);
+			await delayed.promise;
 		}
 		if (command === 'undo' && action === 'repeated 500') {
 			posts.push(String(init?.body));
@@ -339,23 +373,23 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 		return { view, close() { view.unmount(); windowStore.close(windowId); } };
 	}
 	const atlas = open('map-a', 'world-map');
-	await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+	await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
 	try {
 		if (action === 'same rows') {
 			const project = vi.spyOn(projection, 'projectState');
-			const rows = get(mapEventsStore);
-			mapEventsStore.applyPrefetched('map-a', rows.slice());
-			mapAnchorsStore.applyPrefetched('map-a', get(mapAnchorsStore).slice());
+			const rows = get(historyOf('map-a'));
+			historyOf('map-a').applyPrefetched('map-a', rows.slice());
+			liveMap('map-a')!.anchors.applyPrefetched('map-a', get(liveMap('map-a')!.anchors).slice());
 			await tick();
 			expect.soft(project).not.toHaveBeenCalled();
-			mapEventsStore.applyPrefetched('map-a', rows.slice(1));
+			historyOf('map-a').applyPrefetched('map-a', rows.slice(1));
 			await tick();
 			expect(project).toHaveBeenCalled();
 			return;
 		}
 		if (action === 'repeated 500') {
 			const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
-			const saving = mapEventsStore.undo('map-a');
+			const saving = historyOf('map-a').undo('map-a');
 			await vi.waitFor(() => expect(posts).toHaveLength(1));
 			expect.soft(reload()).toBe(false);
 			expect.soft(atlas.view.getByRole('button', { name: 'Redo' })).toBeEnabled();
@@ -373,18 +407,19 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 			return;
 		}
 		if (action === 'retimed receipt') {
-			await mapEventsStore.create('map-a', { kind: 'paint_stroke', tPosition: 1.25, payloadJsonb: fillStroke() });
+			await historyOf('map-a').create('map-a', { kind: 'paint_stroke', tPosition: 1.25, payloadJsonb: fillStroke() });
 			await vi.waitFor(() => expect(reads).toEqual(['map-a', 'map-a']));
 			expect(atlas.view.container.textContent).not.toContain('not saved');
 			return;
 		}
 		if (action.startsWith('unconfirmed')) {
-			const saving = mapEventsStore.undo('map-a');
+			const saving = historyOf('map-a').undo('map-a');
 			await atlas.view.findByRole('button', { name: 'Try again' });
 			atlas.close();
 			await tick();
+			expect(liveMap('map-a')).toBeDefined(); // paused save outlives its last window
 			const other = open('map-b', windowStore.open('world-map'));
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			await vi.waitFor(() => expect(get(historyOf('map-b'))).toEqual(maps['map-b'].events));
 			expect(other.view.queryByRole('button', { name: 'Try again' })).toBeNull();
 			other.close();
 			await tick();
@@ -393,24 +428,25 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 			if (fail) {
 				await vi.waitFor(() => expect(again.view.container.textContent).toContain('The map could not be refreshed.'));
 				fail = false;
-			} else await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			} else await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
 			const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
 			expect.soft(reload()).toBe(false);
 			await fireEvent.click(await again.view.findByRole('button', { name: 'Try again' }));
 			await saving;
 			expect(reload()).toBe(true);
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1)));
+			await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1)));
 			expect(posts).toEqual([posts[0], posts[0], posts[0]]);
-			expect(reads).toEqual(action.endsWith('fails') ? ['map-a', 'map-b', 'map-a', 'map-a'] : ['map-a', 'map-b', 'map-a']);
+			await vi.waitFor(() => expect(reads).toEqual(action.endsWith('fails') ? ['map-a', 'map-b', 'map-a', 'map-a'] : ['map-a', 'map-b', 'map-a']));
+			await waitFor(() => expect(again.view.container.textContent).not.toContain('The map could not be refreshed.'));
+			expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1));
 			return;
 		}
 		if (action === 'last window') {
 			atlas.close();
 			await tick();
-			expect(mapEventsStore.loadedMapId).toBeNull();
-			expect(get(mapAnchorsStore)).toEqual([]);
+			expect(liveMap('map-a')).toBeUndefined();
 			open('map-a', windowStore.open('world-map'));
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
+			await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
 			expect(reads).toEqual(['map-a', 'map-a']);
 			return;
 		}
@@ -420,58 +456,74 @@ it.each(['retry', 'other map', 'same map', 'during load', 'last window', 'slow r
 			await atlas.view.findByRole('button', { name: 'Try again' });
 			fail = false;
 		}
-		if (action === 'during load') await mapEventsStore.undo('map-a');
-		const id = action === 'same map' ? 'map-a' : 'map-b';
-		const previous = get(mapEventsStore);
+		if (action === 'during load') await historyOf('map-a').undo('map-a');
+		const id = action === 'same map' || action === 'during save' ? 'map-a' : 'map-b';
+		const previous = get(historyOf('map-a'));
 		const second = open(id, windowStore.open('world-map', 'town'));
-		await vi.waitFor(() => expect(reads.slice(-2)).toEqual(['map-a', id]));
+		if (id === 'map-b') await vi.waitFor(() => expect(reads.slice(-2)).toEqual(['map-a', id]));
+		else await waitFor(() => expect(within(second.view.container).getByRole('button', { name: 'Undo' })).toBeEnabled());
 		if (action === 'during load') {
 			second.close();
 			delayed.resolve();
 			await new Promise(resolve => setImmediate(resolve));
-			expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1));
-			expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+			expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1));
+			expect(get(historyOf('map-a').redoStack)).toHaveLength(1);
 			return;
 		}
-		await vi.waitFor(() => expect(get(mapEventsStore)).not.toBe(previous));
-		expect(get(mapEventsStore)).toEqual(maps[id].events);
+		await vi.waitFor(() => expect(get(historyOf(id))).toEqual(maps[id].events));
+		expect(get(historyOf('map-a'))).toBe(previous);
 		if (action === 'owner after Undo') {
 			const button = (name: string) => within(atlas.view.container).getByRole('button', { name });
 			await fireEvent.click(button('Undo'));
 			await waitFor(() => expect(button('Redo')).toBeEnabled());
 			expect(within(second.view.container).getByRole('button', { name: 'Redo' })).toBeDisabled();
 			second.close();
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events.slice(0, -1)));
+			await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events.slice(0, -1)));
 			expect(button('Redo')).toBeEnabled();
 			await fireEvent.click(button('Redo'));
-			await mapEventsStore.pending;
+			await historyOf('map-a').pending;
 			expect(posts).toEqual(['undo', 'redo']);
 			return;
 		}
 		if (action === 'retry') {
 			await fireEvent.click(atlas.view.getByRole('button', { name: 'Try again' }));
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-a'].events));
-			expect(get(mapAnchorsStore)).toEqual(maps['map-a'].anchors);
+			await vi.waitFor(() => expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events));
+			expect(get(liveMap('map-a')!.anchors)).toEqual(maps['map-a'].anchors);
 			expect(reads.at(-1)).toBe('map-a');
 			return;
 		}
 		if (action === 'slow return') {
 			second.close();
+			expect(reads).toEqual(['map-a', 'map-b']);
+			atlas.close();
+			open('map-a', windowStore.open('world-map'));
 			await vi.waitFor(() => expect(reads.at(-1)).toBe('map-a'));
 			open('map-b', windowStore.open('world-map', 'town'));
-			await vi.waitFor(() => expect(get(mapEventsStore)).toEqual(maps['map-b'].events));
+			await vi.waitFor(() => expect(get(historyOf('map-b'))).toEqual(maps['map-b'].events));
 			delayed.resolve();
 			await new Promise(resolve => setImmediate(resolve));
-			expect(mapEventsStore.loadedMapId).toBe('map-b');
+			expect(historyOf('map-b').loadedMapId).toBe('map-b');
+			expect(get(historyOf('map-a'))).toEqual(maps['map-a'].events);
 			return;
 		}
-		await mapEventsStore.undo(id);
-		const before = get(mapEventsStore);
+		if (action === 'during save') {
+			const saving = historyOf(id).undo(id);
+			await vi.waitFor(() => expect(posts).toHaveLength(1));
+			atlas.close();
+			delayed.resolve();
+			await saving;
+			expect(reads).toEqual([id]);
+			expect(get(historyOf(id))).toEqual(maps[id].events.slice(0, -1));
+			expect(get(historyOf(id).redoStack)).toHaveLength(1);
+			return;
+		}
+		await historyOf(id).undo(id);
+		const before = get(historyOf(id));
 		atlas.close();
 		await new Promise(resolve => setImmediate(resolve));
-		expect(reads).toEqual(['map-a', id]);
-		expect(get(mapEventsStore)).toBe(before);
-		expect(get(mapEventsStore.redoStack)).toHaveLength(1);
+		expect(reads).toEqual(id === 'map-a' ? [id] : ['map-a', id]);
+		expect(get(historyOf(id))).toBe(before);
+		expect(get(historyOf(id).redoStack)).toHaveLength(1);
 	} finally {
 		delayed.resolve();
 		cleanup();
@@ -522,19 +574,19 @@ it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['differ
 		expect(second.undo).toBeDisabled();
 		windowStore.focus('world-map');
 		if (mode === 'different') {
-			expect.soft(atlas.undo).toBeEnabled();
+			expect.soft(atlas.undo).toBeDisabled();
 			await fireEvent.click(atlas.undo);
-			await mapEventsStore.pending;
+			await historyOf(right.id).pending;
 			expect(targets).toEqual([]);
 			expect(document.querySelector('[role="alert"]')).toBeNull();
 		} else expect(atlas.undo).toBeDisabled();
-		const paint = () => mapEventsStore.create(right.id, { kind: 'paint_stroke', tPosition: 0, payloadJsonb: fillStroke() });
+		const paint = () => historyOf(right.id).create(right.id, { kind: 'paint_stroke', tPosition: 0, payloadJsonb: fillStroke() });
 		const first = await paint(), last = await paint();
 		await tick();
 		expect.soft(atlas.undo).toBeEnabled();
 		atlas.undo.click();
 		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }));
-		await mapEventsStore.pending;
+		await historyOf(right.id).pending;
 		expect(targets).toEqual([last.id, first.id]);
 		expect(second.undo).toBeDisabled();
 		expect(atlas.redo).toBeEnabled();
@@ -554,8 +606,8 @@ it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['differ
 			await waitFor(() => expect(atlas.redo).toBeEnabled());
 			await fireEvent.click(atlas.redo);
 		}
-		await mapEventsStore.pending;
-		expect(get(mapEventsStore)).toMatchObject([{ worldMapId: right.id }]);
+		await historyOf(right.id).pending;
+		expect(get(historyOf(right.id))).toMatchObject([{ worldMapId: right.id }]);
 	} finally {
 		cleanup();
 		timeline.change([]);
@@ -601,7 +653,7 @@ it.each([true, false])('unlinking during a paused movement leaves Undo usable (s
 		const view = render(WorldMap, { props: { windowId: 'world-map', mapTarget: { id } } });
 		const button = () => view.getByRole('button', { name: 'Undo' });
 		await waitFor(() => expect(button()).toBeEnabled());
-		const move = mapEventsStore.create(id, { kind: 'move_entity', tPosition: 0,
+		const move = historyOf(id).create(id, { kind: 'move_entity', tPosition: 0,
 			payloadJsonb: { placement_id: placement, position: { x: 0.3, y: 0.6 }, tween: 'ease_in_out' } });
 		const retry = await view.findByRole('button', { name: 'Try again' });
 		const menu = view.getByRole('combobox', { name: 'Linked location' });
@@ -709,7 +761,7 @@ it('closing a window cannot stall another map’s paint behind a geometry GET', 
 	async function open(id: MapId, windowId: string) {
 		const view = render(WorldMap, { props: { windowId, mapTarget: { id } } });
 		await waitFor(() => expect(view.container.querySelector('.map-loading-overlay')).toBeNull());
-		await waitFor(() => expect(get(mapEventsStore)).toEqual(maps[id].events));
+		await waitFor(() => expect(get(historyOf(id))).toEqual(maps[id].events));
 		return { id, windowId, view };
 	}
 	await open('map-a', 'world-map');
