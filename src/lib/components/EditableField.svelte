@@ -117,6 +117,11 @@
 	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);
 
+	// The form remembers prose after the input unmounts. Don't tie kind to save-on-removal.
+	$effect(() => {
+		if (!locked && kind === 'textarea') editor.prose = true;
+	});
+
 	// Firefox can remove a focused input without firing blur (e.g. Ctrl+W).
 	$effect(() => {
 		if (locked) return;

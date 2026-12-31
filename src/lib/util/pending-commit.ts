@@ -272,6 +272,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 	const failed = (d?: Draft) => d?.state.kind === 'failed' && d.value === d.state.sent;
 
 	return {
+		prose: field === 'body',
 		get draft() { return drafts.get(key); },
 		get stored() { return textOf(row()); },
 		keep(text: string, alt: string) {
@@ -400,9 +401,9 @@ export function entityForm(entities: EntityStore, id: string) {
 	const restoreKey = `entity:${id}:restore`;
 	let changed = false;
 	// A shared note belongs to its writer until this editor types or retries.
-	function discardable(f?: ReturnType<typeof entityField>) {
-		const d = f?.draft;
-		if (!d || f?.owned) return d;
+	function discardable(f: ReturnType<typeof entityField>) {
+		const d = f.draft;
+		if (!d || f.owned) return d;
 		return row()?.type !== 'Note' && (d.owner.released ?? inherited.has(d.edit)) ? d : undefined;
 	}
 	async function restore(recover: Map<string, Draft>) {
@@ -479,11 +480,13 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 	const undoable = (key: string, edit: History) => stored(key) !== edit.origin && owns(edit.mine, stored(key));
 	function needsQuestion() {
-		if (!row()) return false;
-		const edit = history.get('body');
-		const body = discardable(fields.get('body'));
-		return (body && (body.alt !== undefined || body.state.kind !== 'typing' || body.value !== body.base)) ||
-			(edit && undoable('body', edit));
+		return !!row() && [...fields].some(([key, editor]) => {
+			if (!editor.prose) return false;
+			const draft = discardable(editor);
+			const edit = history.get(key);
+			return (draft && (draft.alt !== undefined || draft.state.kind !== 'typing' || draft.value !== draft.base)) ||
+				(edit && undoable(key, edit));
+		});
 	}
 	function done() {
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));

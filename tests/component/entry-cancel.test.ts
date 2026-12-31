@@ -95,13 +95,17 @@ async function undo(view: ReturnType<typeof open>) {
 	await view.findByText('Edit');
 }
 
+async function openEntry(kind: string, data = {}) {
+	const extra = kind === 'Scene' ? { parentId: await add('Act', 'Parent', { position: 0 }), position: 0 }
+		: kind === 'Act' ? { position: 0 } : {};
+	id = await add(kind, 'Old', { ...extra, data });
+	await reload();
+	return open();
+}
+
 it.each(['Character', 'Act', 'Scene', 'Location', 'Event', 'Note', 'Item', 'Artifact'])(
 	'Cancel asks before restoring saved %s prose, title and subtype text', async kind => {
-		const extra = kind === 'Scene' ? { parentId: await add('Act', 'Parent', { position: 0 }), position: 0 }
-			: kind === 'Act' ? { position: 0 } : {};
-		id = await add(kind, 'Old', { ...extra, data: { body: 'Original' } });
-		await reload();
-		const view = open();
+		const view = await openEntry(kind, { body: 'Original' });
 		await type(view.container.querySelector('.entity-detail-title input')!, 'New');
 		const subtype = view.container.querySelector<HTMLElement>('[data-field="description"] textarea, [data-field="synopsis"] textarea');
 		if (['Act', 'Scene', 'Location', 'Event'].includes(kind)) await type(subtype!, 'Changed');
@@ -114,6 +118,66 @@ it.each(['Character', 'Act', 'Scene', 'Location', 'Event', 'Note', 'Item', 'Arti
 		expect((await saved()).data).not.toHaveProperty('synopsis');
 		expect((await saved()).data).not.toHaveProperty('description');
 	});
+
+for (const kind of ['Act', 'Scene', 'Location', 'Event']) {
+	it.each(['unsent', 'refused', 'stored'])(`Cancel asks about ${kind} prose alone: %s`, async state => {
+		const field = kind === 'Act' || kind === 'Location' ? 'synopsis' : 'description';
+		const view = await openEntry(kind, { [field]: 'Original' });
+		const input = view.container.querySelector<HTMLTextAreaElement>(`[data-field="${field}"] textarea`)!;
+		const writing = 'A ship leaves the bay. '.repeat(24).slice(0, 522);
+		if (state === 'unsent') {
+			input.focus();
+			await fireEvent.input(input, { target: { value: writing } });
+		} else {
+			if (state === 'refused') patch.mockResolvedValueOnce(new Response(null, { status: 422 }));
+			await type(input, writing);
+		}
+		expect(input).toHaveValue(writing);
+		expect((await saved()).data[field]).toBe(state === 'stored' ? writing : 'Original');
+		await undo(view);
+		await flushPendingWrites();
+		expect(patch).toHaveBeenCalledTimes(state === 'unsent' ? 0 : state === 'refused' ? 1 : 2);
+		expect((await saved()).data[field]).toBe('Original');
+	});
+
+	it(`Cancel undoes ${kind} colour alone without asking`, async () => {
+		const view = await openEntry(kind);
+		const swatch = view.container.querySelector<HTMLElement>('[data-field="color"] [data-swatch-value]')!;
+		await fireEvent.click(swatch);
+		await flushPendingWrites();
+		expect((await saved()).data.color).toBe(swatch.dataset.swatchValue);
+		await fireEvent.click(view.getByText('Cancel'));
+		expect(view.queryByRole('alertdialog')).toBeNull();
+		await view.findByText('Edit');
+		expect((await saved()).data).not.toHaveProperty('color');
+	});
+}
+
+it.each(['mood', 'outcome'])('Cancel undoes Event %s alone without asking', async field => {
+	const view = await openEntry('Event');
+	if (field === 'mood') await type(view.container.querySelector('[data-field="mood"] input')!, 'Tense');
+	else await fireEvent.change(view.container.querySelector('[data-field="outcome"] select')!, { target: { value: 'yes' } });
+	await flushPendingWrites();
+	expect((await saved()).data[field]).toBe(field === 'mood' ? 'Tense' : 'yes');
+	await fireEvent.click(view.getByText('Cancel'));
+	expect(view.queryByRole('alertdialog')).toBeNull();
+	await view.findByText('Edit');
+	expect((await saved()).data).not.toHaveProperty(field);
+});
+
+it('warns about identical text saved elsewhere after an unconfirmed save', async () => {
+	const { view, note } = await withNote();
+	patch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+	await type(view.getByPlaceholderText('Write the note…'), 'Autumn rains');
+	await entities.refreshAfterMutation();
+	expect((await saved(note)).data.body).toBe('Ink');
+	expect((await renameNote(event({ body: 'Autumn rains', expectedBody: 'Ink' }, note))).ok).toBe(true);
+	await fireEvent.click(view.getByText('Cancel'));
+	const question = view.getByRole('alertdialog');
+	expect(question).toHaveAccessibleDescription(/descriptions.*couldn't confirm.*identical text saved elsewhere/i);
+	await fireEvent.click(within(question).getByText('Keep editing'));
+	expect((await saved(note)).data.body).toBe('Autumn rains');
+});
 
 it('a rename and small fields need no question; another writer keeps their name', async () => {
 	const view = open();

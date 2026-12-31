@@ -121,7 +121,7 @@ test('Keep editing is the safe keyboard choice before undoing saved prose', asyn
 	await cancel.click();
 	const question = page.getByRole('alertdialog', { name: /Watermill/ });
 	await expect(question).toHaveAccessibleName('Undo changes to Watermill?');
-	await expect(question).toHaveAccessibleDescription('This includes writing in the body or an attached note, even if it was already saved. Newer changes from elsewhere stay.');
+	await expect(question).toHaveAccessibleDescription("This includes writing in descriptions, synopses, the body and attached notes, even if already saved. If we couldn't confirm a save here, undo may also remove identical text saved elsewhere.");
 	await expect(question.getByText('Keep editing')).toBeFocused();
 	await page.keyboard.press('Escape');
 	await expect(question).not.toBeVisible();
