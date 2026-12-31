@@ -22,7 +22,7 @@
 		newLocationName = $bindable(),
 		newLocationError,
 		newLocationBusy,
-		saving = false,
+		phase,
 		error = '',
 		onCheck,
 		onSave,
@@ -44,7 +44,7 @@
 		newLocationError: string;
 		newLocationBusy: boolean;
 		onCheck?: () => void;
-		saving?: boolean;
+		phase?: 'outline' | 'scenes';
 		error?: string;
 		onSave: () => void;
 		onCancel: () => void;
@@ -54,6 +54,7 @@
 		onToggleScene: (sceneId: string) => void;
 	} = $props();
 
+	const saving = $derived(!!phase);
 	const titleId = $props.id();
 </script>
 
@@ -63,7 +64,7 @@
 	aria-modal="true"
 	aria-labelledby={titleId}
 	tabindex="-1"
-	use:focusTrap={{ onEscape: () => !saving && !newLocationBusy && onCancel() }}
+	use:focusTrap={{ onEscape: () => phase !== 'outline' && !newLocationBusy && onCancel() }}
 >
 	<div class="modal-content">
 		<h3 id={titleId}>{isEditing ? 'Edit Region' : 'New Region'}</h3>
@@ -169,8 +170,9 @@
 
 		{#if error}<p role="alert">{error}</p>{/if}
 		{/if}
+		{#if phase === 'scenes'}<p role="status">Saving scenes… Cancel closes this form without stopping the save.</p>{/if}
 		<div class="modal-actions">
-			<button class="btn-secondary" onclick={onCancel} disabled={saving || newLocationBusy}>Cancel</button>
+			<button class="btn-secondary" onclick={onCancel} disabled={phase === 'outline' || newLocationBusy}>Cancel</button>
 			{#if !onCheck}<button class="btn-primary" onclick={onSave} disabled={saving || creatingLocation}>Save Region</button>{/if}
 		</div>
 	</div>

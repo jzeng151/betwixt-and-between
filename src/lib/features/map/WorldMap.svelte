@@ -420,7 +420,7 @@
 	let activeMapId = $state<string | null>(null);
 	const retrySave = $derived(activeMapId ? $mapRetries.get(activeMapId) : undefined);
 	let showRegionForm = $state(false);
-	let regionSaving = $state(false);
+	let regionSaving = $state<'outline' | 'scenes'>();
 	let regionSaveError = $state('');
 	let regionDraftId: string | undefined;
 	let pendingPolygon: number[][] | null = $state(null);
@@ -2034,40 +2034,26 @@
 
 	async function handleDeleteRegion(regionId: string) {
 		if (!activeMapId) return;
-		// Deleting a region is manual interaction: pin so PR2 cycling can't switch
-		// maps across the awaited DELETE + post-delete interval cleanup. The cleanup's
-		// `otherRegions` check reads the singleton `$mapRegions`, so a mid-flight cycle
-		// would let the switched map's rows make `otherRegions` look empty and wrongly
-		// delete the location's scene intervals. Pinning keeps the store on this map;
-		// the captured `mapId` additionally guards the DELETE + cache call (Codex PR #72).
 		pinView();
 		const mapId = activeMapId;
-		const region = $mapRegions.find((r) => r.id === regionId);
+		const locationId = scopedRegions.find(r => r.id === regionId)?.locationId;
 		try {
-			await worldMapStore.deleteRegion(mapId, regionId);
+			await mapCommand(mapId, () => worldMapStore.deleteRegion(mapId, regionId));
 			invalidateCycleCache(mapId);
 		} catch (err) {
 			console.error('Failed to delete region:', err);
+			historyError = 'Could not confirm region deletion. Reload to check the region before trying again.';
+			return;
 		}
-		if (region?.locationId) {
-			const otherRegions = $mapRegions.filter(
-				(r) => r.locationId === region.locationId && r.id !== regionId
-			);
-			if (otherRegions.length === 0) {
-				for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
-					try { await intervalsStore.deleteInterval(iv.id); } catch {}
-				}
-			}
-		}
-		// The server may have dropped an implied part_of edge — refresh the
-		// store so breadcrumb + drill-down stop pretending the sublocation
-		// is still part of this map's anchor.
-		await relationships.load();
+		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
 		if (editingRegionId === regionId) resetRegionForm();
+		if (locationId) await changeScenes(locationId, { deletedFrom: mapId });
 	}
 
 	function resetRegionForm() {
 		showRegionForm = false;
+		regionSaving = undefined;
+		sceneChoices = new Map();
 		regionDraftId = undefined;
 		regionSaveError = '';
 		pendingPolygon = null;
@@ -2307,27 +2293,42 @@
 		const locationId = regionFormLocationId, original = editingOriginalLocationId;
 		const color = regionFormColor, draftId = regionDraftId;
 		const choices = sceneChoices;
-		regionSaving = true;
+		regionSaving = 'outline';
 		regionSaveError = '';
 		try {
 			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, locationId, color, draftId));
 		} catch (err) {
+			regionSaving = undefined;
 			regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
 			return;
-		} finally {
-			regionSaving = false;
 		}
-		resetRegionForm();
 		invalidateCycleCache(mapId);
 		if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
 		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
+		if ((original && original !== locationId) || choices.size) {
+			regionSaving = 'scenes';
+			await changeScenes(original, { locationId, choices });
+		}
+		// Cancel can leave a different form open when the reply arrives.
+		if (choices === sceneChoices) resetRegionForm();
+	}
 
-		// Keep scene writes ordered and guarded, but independent of painting.
-		if ((!original || original === locationId) && !choices.size) return;
-		let writing = original;
+	async function changeScenes(original: string | null, change: { deletedFrom: string } | {
+		locationId: string | null; choices: Map<string, boolean>;
+	}) {
+		let writing = original ?? ('locationId' in change ? change.locationId : null);
 		try {
 			await mapCommand('scenes', async () => {
+				// Never delete on an uncertain snapshot, even if the previous recovery read failed.
+				await intervalsStore.load();
 				try {
+					if ('deletedFrom' in change) {
+						// A replacement may have arrived, or the shared regions may now be another map's.
+						const map = await worldMapStore.prefetchMapRegions(change.deletedFrom);
+						if (map && original && !map.regions.some(r => r.locationId === original)) await clearIntervals(original);
+						return;
+					}
+					const { locationId, choices } = change;
 					if (original && original !== locationId) await clearIntervals(original);
 					if (!locationId) return;
 					writing = locationId;
@@ -2345,7 +2346,9 @@
 			});
 		} catch {
 			const name = locations.find(loc => loc.id === writing)?.name ?? writing;
-			historyError = `Region saved. Check the scenes for “${name}” and reselect any missing scenes.`;
+			historyError = 'deletedFrom' in change
+				? `Region deleted. Check the scenes for “${name}” in Timeline; cleanup could not be confirmed.`
+				: `Region saved. Check the scenes for “${name}” and reselect any missing scenes.`;
 		}
 	}
 
@@ -2356,10 +2359,6 @@
 
 	function clearIntervals(locationId: string) {
 		return settleScenes($intervalsStore.filter(i => i.entityId === locationId).map(iv => intervalsStore.deleteInterval(iv.id)));
-	}
-
-	function handleCancelRegion() {
-		resetRegionForm();
 	}
 
 	function startRename() {
@@ -2962,11 +2961,11 @@
 		bind:newLocationName={regionNewLocationName}
 		newLocationError={regionNewLocationError}
 		newLocationBusy={regionNewLocationBusy}
-		saving={regionSaving}
+		phase={regionSaving}
 		error={retrySave?.repeated ? 'Reload to leave without confirming this save.' : regionSaveError}
 		onCheck={retrySave?.retry}
 		onSave={handleSaveRegion}
-		onCancel={handleCancelRegion}
+		onCancel={resetRegionForm}
 		onStartCreateLocation={startCreateRegionLocation}
 		onCancelCreateLocation={cancelCreateRegionLocation}
 		onCommitCreateLocation={commitCreateRegionLocation}
