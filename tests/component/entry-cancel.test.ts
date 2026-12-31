@@ -13,6 +13,7 @@ import Account from '$lib/components/apps/AccountSettings.svelte';
 vi.mock('$lib/auth-client.js', () => ({ authClient: {} }));
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
+import { confirmUndo } from './confirm-undo.js';
 
 vi.mock('$lib/os/preferences-sync.js', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/os/preferences-sync.js')>(), flushPendingPreferences: async () => {}
@@ -42,8 +43,6 @@ beforeEach(async () => {
 	id = (await (await POST(event({ type: 'Character', name: 'Cass', data: { affiliation: 'Guild', motivation: 'Home' } }))).json()).id;
 	patch.mockReset();
 	disconnected = false;
-	HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-	HTMLDialogElement.prototype.close = function () { this.open = false; };
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (disconnected) throw new TypeError('Offline');
 		const key = url.split('/').at(-1)!;
@@ -153,6 +152,34 @@ for (const kind of ['Act', 'Scene', 'Location', 'Event']) {
 	});
 }
 
+it.each(['unsent', 'refused', 'stored'])('Cancel asks about Motivation alone: %s', async state => {
+	const view = await openEntry('Character', { motivation: 'Original' });
+	const input = view.getByLabelText('Motivation');
+	const writing = 'Find her brother. Then forgive him, whatever the crown says.';
+	input.focus();
+	await fireEvent.input(input, { target: { value: writing } });
+	if (state !== 'unsent') {
+		if (state === 'refused') patch.mockResolvedValueOnce(new Response(null, { status: 422 }));
+		await fireEvent.blur(input);
+		await flushPendingWrites().catch(() => {});
+	}
+	expect((await saved()).data.motivation).toBe(state === 'stored' ? writing : 'Original');
+	await undo(view);
+	await flushPendingWrites();
+	expect(patch).toHaveBeenCalledTimes(state === 'unsent' ? 0 : state === 'refused' ? 1 : 2);
+	expect((await saved()).data.motivation).toBe('Original');
+});
+
+it('Cancel undoes the one-line Timeline snippet without asking', async () => {
+	const view = await openEntry('Character');
+	await type(view.getByLabelText('Timeline snippet'), 'Heir');
+	expect((await saved()).data.notes).toBe('Heir');
+	await fireEvent.click(view.getByText('Cancel'));
+	expect(view.queryByRole('alertdialog')).toBeNull();
+	await view.findByText('Edit');
+	expect((await saved()).data).not.toHaveProperty('notes');
+});
+
 it.each(['mood', 'outcome'])('Cancel undoes Event %s alone without asking', async field => {
 	const view = await openEntry('Event');
 	if (field === 'mood') await type(view.container.querySelector('[data-field="mood"] input')!, 'Tense');
@@ -211,7 +238,7 @@ it.each(['single', 'group', 'note', 'note group'])('explains what a second Cance
 		return PATCH(event(body, key));
 	});
 	await fireEvent.click(view.getByText('Cancel'));
-	if (attached) await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+	await confirmUndo();
 	await flushPendingWrites().catch(() => {});
 	patch.mockReset();
 	expect((await saved(note)).data[field]).toBe('Other');
@@ -1042,7 +1069,7 @@ async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 	await type(input, 'Full chapter');
 	patch.mockImplementationOnce(async (key, body) => { await PATCH(event(body, key)); throw new TypeError('Lost undo reply'); });
 	await fireEvent.click(view.getByText('Cancel'));
-	if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+	if (field !== 'name') await confirmUndo();
 	await view.findByText(/couldn't confirm whether your changes were undone/);
 	await flushPendingWrites().catch(() => {});
 	const read = (row: ReturnType<typeof entities.confirmed>) => field === 'name' ? row?.name : row?.data[field] ?? '';
@@ -1138,6 +1165,7 @@ it('keeps typing begun during the undo after its reply is lost', async () => {
 		throw new TypeError('Lost undo reply');
 	});
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await view.findByText(/couldn't confirm whether your changes were undone/);
 	await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('Home'));
 	expect(field).toHaveValue('Lat');
@@ -1180,7 +1208,7 @@ async function duringRecovery(kind: keyof typeof replayFields, answer: 'First' |
 	});
 	try {
 		await fireEvent.click(view.getByText('Cancel'));
-		if (field === 'body') await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
+		if (field !== 'name') await confirmUndo();
 		await view.findByRole('alert');
 		await started.promise;
 		const recovery = entities.load().catch(() => {});
@@ -1245,7 +1273,10 @@ for (const answer of ['First', 'prior', 'offline'] as const) {
 			await typeIn(value);
 			expect(input).toHaveValue(value);
 			if (action === 'close') view.unmount();
-			else if (action === 'Cancel') await fireEvent.click(view.getByText('Cancel'));
+			else if (action === 'Cancel') {
+				await fireEvent.click(view.getByText('Cancel'));
+				await confirmUndo();
+			}
 			else if (action.includes('blur')) input.blur();
 			else await fireEvent.click(view.getByText('Done'));
 			if (action === 'Cancel') await read();
@@ -1338,6 +1369,7 @@ it('a refused undo does not authorise overwriting the original if it reappears',
 	await type(field, 'First');
 	patch.mockResolvedValueOnce(new Response('Refused', { status: 400 }));
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await expect(flushPendingWrites()).rejects.toThrow();
 	expect(view.getByRole('alert')).not.toHaveTextContent(/confirm whether/i);
 	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Home' } }));

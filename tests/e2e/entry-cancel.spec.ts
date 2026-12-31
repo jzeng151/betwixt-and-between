@@ -29,6 +29,51 @@ for (const action of ['Done editing', 'Cancel']) {
 	});
 }
 
+for (const trigger of ['Cancel', 'Motivation', 'Affiliation', 'Timeline snippet']) {
+	test(`${trigger === 'Cancel' ? 'Cancel' : `Escape in ${trigger}`} protects unsent character text`, async ({ page, request }) => {
+		const { id } = await (await request.post('/api/entities', { data: {
+			type: 'Character', name: 'Cass', data: { motivation: 'Home' }
+		} })).json();
+		await page.goto('/app');
+		await page.getByRole('button', { name: /Cass Character/ }).click();
+		const win = page.getByRole('dialog', { name: 'Cass', exact: true });
+		const edit = win.getByRole('button', { name: 'Edit', exact: true });
+		await edit.click();
+		const patches: unknown[] = [];
+		page.on('request', r => {
+			if (r.method() === 'PATCH' && r.url().endsWith(`/api/entities/${id}`)) patches.push(r.postDataJSON().data);
+		});
+		const motivation = win.getByLabel('Motivation');
+		const field = trigger === 'Affiliation' ? win.getByPlaceholder('Affiliation')
+			: trigger === 'Timeline snippet' ? win.getByLabel(trigger) : motivation;
+		// A small field alone doesn't ask. Save Motivation first, then leave the small field unsent.
+		if (field !== motivation) {
+			await motivation.fill('Changed');
+			const saved = page.waitForResponse(r => r.url().endsWith(`/api/entities/${id}`) && r.request().method() === 'PATCH' && r.ok());
+			await field.focus();
+			await saved;
+		}
+		await field.fill('Unsent');
+		const ask = () => trigger === 'Cancel' ? win.getByText('Cancel', { exact: true }).click() : page.keyboard.press('Escape');
+		const question = win.getByRole('alertdialog');
+		const keep = question.getByText('Keep editing');
+		await ask();
+		await expect(keep).toBeFocused();
+		await expect(question).toHaveAccessibleDescription(/Motivation/);
+		expect(patches).toEqual(field === motivation ? [] : [{ motivation: 'Changed' }]);
+		await keep.click();
+		await expect(field).toBeFocused();
+		await expect(field).toHaveValue('Unsent');
+		await ask();
+		await expect(keep).toBeFocused();
+		expect(patches).toHaveLength(field === motivation ? 0 : 1);
+		await question.getByText('Undo changes', { exact: true }).click();
+		await expect(edit).toBeVisible();
+		expect(patches).toEqual(field === motivation ? [] : [{ motivation: 'Changed' }, { motivation: 'Home' }]);
+		expect((await (await request.get(`/api/entities/${id}`)).json()).data).toEqual({ motivation: 'Home' });
+	});
+}
+
 test('Cancel borrows focus without saving; Escape and Keep editing return it until Tab or Done', async ({ page, request }) => {
 	const { id } = await (await request.post('/api/entities', { data: { type: 'Character', name: 'Cass' } })).json();
 	const stored = async () => (await (await request.get(`/api/entities/${id}`)).json()).data.body;
@@ -121,7 +166,7 @@ test('Keep editing is the safe keyboard choice before undoing saved prose', asyn
 	await cancel.click();
 	const question = page.getByRole('alertdialog', { name: /Watermill/ });
 	await expect(question).toHaveAccessibleName('Undo changes to Watermill?');
-	await expect(question).toHaveAccessibleDescription("This includes writing in descriptions, synopses, the body and attached notes, even if already saved. If we couldn't confirm a save here, undo may also remove identical text saved elsewhere.");
+	await expect(question).toHaveAccessibleDescription("This includes writing in descriptions, synopses, Motivation, the body and attached notes, even if already saved. If we couldn't confirm a save here, undo may also remove identical text saved elsewhere.");
 	await expect(question.getByText('Keep editing')).toBeFocused();
 	await page.keyboard.press('Escape');
 	await expect(question).not.toBeVisible();

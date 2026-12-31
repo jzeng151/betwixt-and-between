@@ -30,6 +30,7 @@
 	$effect(() => {
 		if (!editing) return;
 		for (const key of keys) form.field(key);
+		form.field('motivation').prose = true;
 		saveError = '';
 		iconPickerOpen = false;
 	});
