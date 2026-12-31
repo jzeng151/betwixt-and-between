@@ -6,6 +6,9 @@ import { _resetPendingCommitRegistry, conflictingDrafts, entityForm, recoverable
 
 // Real forms, edit histories, read protection and write queue. Only HTTP is simulated:
 // commit before releasing the response, and snapshot a read before delivering it.
+// A separate tab has its own row queue and never sees this document’s drafts.
+vi.resetModules();
+const { entities: tab } = await import('$lib/stores/entities.js');
 const A = 'First', B = 'Home', C = 'Outside';
 const input = { type: 'Later', A, B, clear: '', append: 'First!' };
 const remounts = ['minimise', 'close', 'done-edit'];
@@ -35,19 +38,21 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 		if (lost && events[0] === 'refuse') { lost = false; refused = true; return new Response(null, { status: 400 }); }
 		const outcome = answer;
 		answer = '';
-		if (pause && (outcome === '400' || outcome === '500')) { sent.resolve(); await reply.promise; }
-		if (outcome === '400' || outcome === '500' || outcome === '503') return new Response(null, { status: Number(outcome) });
+		if (outcome === 'during' || (pause && ['400', '422', '500'].includes(outcome))) { sent.resolve(); await reply.promise; }
+		if (['400', '422', '429', '500', '503'].includes(outcome)) return new Response(null, { status: Number(outcome) });
 		if (outcome === '409') stored = C;
 		const next = key ? data[key] ?? '' : name.trim();
 		const other = expected.data?.affiliation;
 		const matches = [next, key ? expected.data[key] : expected.name].flat().includes(stored) &&
 			(other === undefined || [other, data.affiliation].flat().includes(sibling));
+		const unchanged = stored === next ? [key] : [];
+		if (other !== undefined && data.affiliation === sibling) unchanged.push('affiliation');
 		if (matches) {
 			overwritten ||= stored === C && next !== C && !decided;
 			stored = next;
 			if (other !== undefined) { sibling = data.affiliation; grouped ||= key in expected.data; }
 		} else refused = true;
-		const response = Response.json(row(), { status: matches ? 200 : 409 });
+		const response = Response.json(matches && outcome !== 'legacy' ? { ...row(), unchanged } : row(), { status: matches ? 200 : 409 });
 		if (pause) { sent.resolve(); await reply.promise; }
 		if (outcome === '504') return new Response(null, { status: 504 });
 		if (outcome === 'broken') return new Response('{');
@@ -64,17 +69,63 @@ async function play(events: string[], exits: Exits, kind: Kind) {
 	try {
 		await entities.load();
 		let form = mount(), second: ReturnType<typeof mount> | undefined;
-		if (mode === 'queue' || mode === 'transfer' || mode === 'edited') {
+		if (['queue', 'transfer', 'edited', 'same'].includes(mode)) {
 			const other = mount(), first = form.value(key);
 			const write = (text: string) => {
 				form.edit(key, text);
-				if (kind === 'motivation') form.save(); else form.field(key).save();
+				if (kind === 'motivation' || kind === 'group') form.save(); else form.field(key).save();
 			};
 			const check = (label: string, want: string) => {
 				if (stored !== want || overwritten) throw new Error(`${label}: wanted ${JSON.stringify(want)}, got ${JSON.stringify(stored)}`);
 			};
 			try {
-				if (mode === 'queue') {
+				if (mode === 'same') {
+					await tab.load();
+					const shared = action === 'takeover';
+					const peer = shared ? other : entityForm(tab, id);
+					const correct = async () => {
+						peer.edit(key, A);
+						await peer.save();
+						check('peer stored', A);
+					};
+					if (start === 'before') await correct();
+					answer = start;
+					pause = shared || action === 'queued';
+					if (kind === 'group') form.edit('affiliation', 'Town');
+					write(A);
+					if (pause || start === 'during') await sent.promise;
+					if (start === 'during') await correct();
+					if (pause) {
+						// Queue the same text again before the first reply. A data group
+						// includes the pending field; titles are trimmed on submission.
+						const editor = shared ? peer : form;
+						editor.edit(key, key ? A : ` ${A} `);
+						if (key) editor.edit('affiliation', 'Coast');
+						editor.save();
+					}
+					reply.resolve();
+					await drain();
+					if (action === 'rescue') {
+						check('refused', start === '409' ? C : first);
+						if (start === '409') { decided = true; await tab.load(); }
+						await correct();
+					} else if (start === 'after') await correct();
+					else if (action === 'retry') {
+						await entities.load();
+						await form.save(true);
+					} else if (action === 'repeat') {
+						write('Second'); await drain(); check('middle', 'Second');
+						write(A); await drain();
+					}
+					check('same text', A);
+					const author = whoCancels === 'author';
+					const peerStored = start === 'before' || start === 'during' || action === 'rescue';
+					const own = shared ? false : author !== peerStored;
+					await (author ? form : peer).cancel();
+					check('identical Cancel', own ? start === '409' ? C : first : A);
+					if (kind === 'group' && (!grouped || sibling !== (author ? 'Guild' : 'Town'))) throw new Error('wrong sibling');
+					if (!author && action === 'rescue') form.field(key).cancel();
+				} else if (mode === 'queue') {
 					answer = start;
 					pause = true;
 					write(!key && action === 'padded' ? '  First  ' : A);
@@ -342,6 +393,17 @@ it('stores the last edit or shows a draft or warning across delayed saves and ha
 		count++;
 		const error = await play(path, exits, kind);
 		if (error) failures.push(`${kind} ${path.join(' ')}: ${error}`);
+	}
+	for (const kind of ['motivation', 'biography', 'note', 'title', 'noteTitle', 'group'] as const) {
+		for (const exit of ['author', 'peer']) {
+			for (const timing of ['before', 'during', 'after']) await check([timing, 'same', 'correct', exit], kind);
+			if (kind === 'group') continue;
+			for (const refusal of ['400', '409', '422', '429']) await check([refusal, 'same', 'rescue', exit], kind);
+			for (const lost of ['lost', '504', 'broken']) await check([lost, 'same', 'retry', exit], kind);
+			for (const answer of ['ok', '422']) await check([answer, 'same', 'queued', exit], kind);
+			for (const action of ['repeat', 'takeover']) await check(['ok', 'same', action, exit], kind);
+			await check(['legacy', 'same', 'single', exit], kind);
+		}
 	}
 	for (const kind of ['motivation', 'biography', 'note', 'title', 'noteTitle'] as const) {
 		for (const first of ['503', '504', 'lost', '409']) for (const exit of ['author', 'other']) {

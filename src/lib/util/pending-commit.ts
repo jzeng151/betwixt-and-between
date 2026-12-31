@@ -41,7 +41,7 @@ interface Draft {
 	alt?: string; // Only for the server comparison, never an undo target.
 	state:
 		| { kind: 'typing' | 'kept'; held?: string }
-		| { kind: 'saving'; sender: Draft['owner']; sent: string; done: Promise<void> }
+		| { kind: 'saving'; claim: Claim; sender: Draft['owner']; sent: string; done: Promise<void> }
 		| { kind: 'failed'; sender: Draft['owner']; sent: string }
 		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
@@ -136,9 +136,12 @@ function confirmedRow(entities: EntityStore, id: string) {
 	return () => local.current.find(e => e.id === id);
 }
 
-type SubmitField = (key: string, value: string, base: Promise<ExpectedText>) => Promise<void>;
+type SaveResult = void | { unchanged?: string[] };
+type SubmitField = (key: string, value: string, base: Promise<ExpectedText>) => Promise<SaveResult>;
 
-type History = { origin: string; absent: boolean; mine: Set<string> };
+// Each attempt counts until proved ineffective. A takeover detaches the whole counter.
+type Claim = { count: number };
+type History = { origin: string; absent: boolean; mine: Map<string, Claim> };
 
 export function entityField(entities: EntityStore, id: string, field?: string,
 	history?: Map<string, History>, restoring?: () => Promise<unknown> | undefined) {
@@ -148,8 +151,8 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 	const storedText = (value: string) => field === undefined ? value.trim() : value;
 	function begin(shown: string) {
 		const origin = storedText(shown), last = history?.get(label);
-		if (last && (last.origin === origin || last.mine.has(origin))) return;
-		history?.set(label, { origin, absent: !!field && row()?.data[field] === undefined, mine: new Set() });
+		if (last && (last.origin === origin || last.mine.get(origin)?.count)) return;
+		history?.set(label, { origin, absent: !!field && row()?.data[field] === undefined, mine: new Map() });
 	}
 	function textOf(entry?: Entity) {
 		const value = field === undefined ? entry?.name : entry?.data[field];
@@ -183,6 +186,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 		const comparison = ({ base, alt }: Draft): ExpectedText => alt === undefined || (state.kind === 'failed' && sent === alt) ? base : sent === base ? alt : [base, alt];
 		const expected = pending ? pending.done.then(() => comparison(drafts.get(key) ?? draft)) : Promise.resolve(comparison(draft));
 		const entry = row(), saved = textOf(entry);
+		let claim = { count: 0 };
 		async function write() {
 			if (!entry) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
 			// Typing changes the draft owner, not who submitted the text being taken over.
@@ -192,21 +196,24 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 				throw Object.assign(new Error(conflictMessage), { current: entry });
 			if (author !== owner || !history?.has(label)) begin(saved);
 			const edit = history?.get(label);
-			if (history && edit) history.set(label, { ...edit, mine: edit.mine.add(sent) });
-			if (field === undefined) await entities.updateEntity(id, { name: sent }, retryKey, undefined, expected.then(name => ({ name })));
-			else if (submit) await submit(field, sent, expected);
-			else await entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
+			claim = edit?.mine.get(sent) ?? claim;
+			claim.count++;
+			if (history && edit) history.set(label, { ...edit, mine: edit.mine.set(sent, claim) });
+			if (field === undefined) return entities.updateEntity(id, { name: sent }, retryKey, undefined, expected.then(name => ({ name })));
+			if (submit) return submit(field, sent, expected);
+			return entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
 				expected.then(text => ({ data: { [field]: text } })));
 		}
-		const done = Promise.all([expected, write()]).then(() => finish(true), error => finish(false, error));
-		const attempt = { kind: 'saving' as const, sender: owner, sent: value, done };
+		const done = Promise.all([expected, write()]).then(([, row]) => finish(true, undefined, row?.unchanged), error => finish(false, error));
+		const attempt = { kind: 'saving' as const, claim, sender: owner, sent: value, done };
 		setDraft(key, { ...draft, owner, state: attempt });
 		return trackWrite(done, owner.retryKey);
 
-		function finish(ok: boolean, error?: { current?: Entity; status?: number }) {
+		function finish(ok: boolean, error?: { current?: Entity; status?: number }, unchanged?: string[]) {
+			const unknown = entry && !ok && !error?.current && (!error?.status || error.status === 408 || error.status >= 500);
+			if (claim.count && (ok ? unchanged?.includes(label) : !unknown)) claim.count--;
 			const current = drafts.get(key);
 			if (!current) return;
-			const unknown = entry && !ok && !error?.current && (!error?.status || error.status >= 500);
 			if (current.state !== attempt) {
 				if (ok) setDraft(key, { ...current, base: sent, alt: undefined });
 				else if (unknown) setDraft(key, { ...current, alt: current.alt ?? sent });
@@ -274,7 +281,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 				if (draft.state.kind === 'saving' && draft.state.sender.released) {
 					const previous = draft.state.sender.history?.get(label);
 					if (previous && draft.alt !== undefined) history?.set(label, previous);
-					else { begin(draft.base); history?.get(label)?.mine.add(storedText(draft.state.sent)); }
+					else { begin(draft.base); history?.get(label)?.mine.set(storedText(draft.state.sent), draft.state.claim); }
 					draft.state.sender = owner;
 				}
 				owner.name = draft.owner.name;
@@ -359,7 +366,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		// Include this window’s still-unconfirmed fields in the same PATCH.
 		const values: Record<string, string> = {};
 		const bases: Record<string, Promise<ExpectedText>> = {};
-		const request = Promise.withResolvers<void>();
+		const request = Promise.withResolvers<SaveResult>();
 		const saves = active.map(f => f.submit((key, value, base) => {
 			bases[key] = base;
 			values[key] = value;
@@ -369,7 +376,7 @@ export function entityForm(entities: EntityStore, id: string) {
 		if (keys.length) {
 			const expected = Promise.all(keys.map(async k => [k, await bases[k]])).then(pairs => ({ data: Object.fromEntries(pairs) }));
 			const result = entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, expected);
-			void Promise.resolve(result).then(() => request.resolve(), request.reject);
+			void Promise.resolve(result).then(request.resolve, request.reject);
 		}
 		return Promise.allSettled(saves);
 	}
@@ -416,7 +423,7 @@ export function entityForm(entities: EntityStore, id: string) {
 			if (history.get(key) !== edit || field(key).owned) { undo.delete(key); continue; }
 			const text = stored(key), { origin, absent, mine } = edit;
 			if (text === origin) continue;
-			if (!mine.has(text)) { changed = true; continue; }
+			if (!mine.get(text)?.count) { changed = true; continue; }
 			if (!key) { name = origin; continue; }
 			if (absent && !origin) delete data[key]; else data[key] = origin;
 			expected[key] = text;
@@ -446,15 +453,15 @@ export function entityForm(entities: EntityStore, id: string) {
 			const refused = error?.current || (error?.status >= 400 && error.status < 500);
 			if (!refused) for (const [key, { mine, origin }] of history) {
 				const text = stored(key), draft = recover.get(`${storeKey(entities)}:${fieldKey(id, key || undefined)}`);
-				if (mine.has(text)) field(key).keep(text, origin);
-				else if (draft?.alt !== undefined && mine.has(draft.alt)) field(key).keep(draft.alt, draft.base);
+				if (mine.get(text)?.count) field(key).keep(text, origin);
+				else if (draft?.alt !== undefined && mine.get(draft.alt)?.count) field(key).keep(draft.alt, draft.base);
 			}
 			const message = error?.status || error?.current ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
 			throw new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
 		}), restoreKey);
 		return result;
 	}
-	const undoable = (key: string, edit: History) => stored(key) !== edit.origin && edit.mine.has(stored(key));
+	const undoable = (key: string, edit: History) => stored(key) !== edit.origin && !!edit.mine.get(stored(key))?.count;
 	function needsQuestion() {
 		if (!row()) return false;
 		const edit = history.get('body');

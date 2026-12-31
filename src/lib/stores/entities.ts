@@ -281,7 +281,7 @@ function createEntityStore() {
 		retryKey?: string,
 		dataKeys?: readonly string[],
 		expected?: Expected | Promise<Expected>
-	): Promise<Entity> {
+	): Promise<Entity & { unchanged?: string[] }> {
 		const finish = list.begin(id);
 		const optimistic: Partial<Entity> = {
 			...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -306,7 +306,10 @@ function createEntityStore() {
 				conflict = !!expected && res.status === 409;
 				if (res.status === 404) waitForRefresh = true;
 				if (!res.ok && !conflict) throw Object.assign(new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text()), { status: res.status });
-				return (await res.json()) as Entity;
+				const row = await res.json();
+				if (expected && (row?.id !== id || typeof row.name !== 'string' || !row.data || typeof row.data !== 'object' ||
+					(row.unchanged !== undefined && !Array.isArray(row.unchanged)))) throw new Error('Incomplete save reply.');
+				return row as Entity;
 			});
 			// Text editors track the whole save per field, not just receipt of headers.
 			return controller ? bounded(request, controller) : request;

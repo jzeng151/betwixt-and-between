@@ -39,6 +39,7 @@ export const GET: RequestHandler = async (event) => {
 
 /**
  * Patch an entity. Accepts `name`, `data`, `parentId`, `position` and optional `expected` (text comparison) or `fields` (data keys to update).
+ * Compared PATCH replies also list `unchanged` fields (empty key for the title), not part of the stored row.
  * For Acts/Scenes, position changes cascade siblings server-side
  * (locked D18/Issue 12A) and recompute intervals. parentId changes for
  * Scenes trigger a cross-act move via the moveSceneToAct primitive
@@ -70,6 +71,7 @@ export const PATCH: RequestHandler = async (event) => {
 		!!value && typeof value === 'object' && !Array.isArray(value);
 	const text = (value: unknown) => typeof value === 'string' && !value.includes('\0');
 	const checks: ReturnType<typeof sql>[] = [];
+	const compared: string[] = [];
 	let merged: ReturnType<typeof sql> | undefined;
 	const { expected, fields } = body;
 	if (fields !== undefined) {
@@ -103,6 +105,7 @@ export const PATCH: RequestHandler = async (event) => {
 				const value = Object.hasOwn(data, key) ? data[key] : null;
 				if (value !== null && !text(value)) error(400, 'Only text fields can be compared.');
 				if (Object.hasOwn(data, key)) changes[key] = value;
+				compared.push(key);
 				allowed[key] = [...options(prior ?? ''), value ?? ''];
 			}
 			const prior = sql`${JSON.stringify(allowed)}::jsonb`;
@@ -123,7 +126,9 @@ export const PATCH: RequestHandler = async (event) => {
 		// Only a compared edit can put back a blank title from Notes.
 		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId),
 			blankTitle ? and(eq(entities.type, 'Note'), not(isFolder)) : undefined);
-		const [entity] = await tx.select().from(entities).where(where);
+		// Keep the before-image valid through UPDATE, including a concurrent identical correction.
+		const selection = tx.select().from(entities).where(where);
+		const [entity] = await (expected ? selection.for('no key update') : selection);
 		if (!entity && blankTitle) error(400, 'name must be a non-empty string');
 		if (!entity) error(404, 'Entity not found');
 
@@ -176,7 +181,11 @@ export const PATCH: RequestHandler = async (event) => {
 		if (merged) validate(row.data);
 		if (snapshot) await recomputeAllIntervals(tx, storyId, snapshot);
 		else if (reorder && entity.parentId) await recomputeIntervalsForAct(tx, entity.parentId, storyId);
-		return row;
+		if (!expected) return row;
+		const value = (v: unknown) => typeof v === 'string' ? v : '';
+		const unchanged = compared.filter(key => value(entity.data[key]) === value(row.data[key]));
+		if (name !== undefined && entity.name === row.name) unchanged.push('');
+		return { ...row, unchanged };
 	}).catch((err) => {
 		if ((err as { status?: number }).status) throw err;
 		if (isUniqueViolation(err)) {

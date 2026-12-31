@@ -8,6 +8,7 @@ import { GET as edges, POST as link } from '../../src/routes/api/relationships/+
 import { entities } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
+import { notesStore } from '$lib/stores/notes.js';
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
 
@@ -872,6 +873,59 @@ const replayFields = {
 	title: ['.entity-detail-title input', 'name', 'Cass'],
 	motivation: ['[placeholder="What drives this character?"]', 'motivation', 'Home']
 } as const;
+
+for (const kind of ['biography', 'note', 'title', 'motivation'] as const) {
+	it.each(['other tab first', 'rescue after 422'])(`Cancel preserves another writer’s ${kind}: %s`, async timing => {
+		const { view, note } = await withNote();
+		const [selector, field, prior] = replayFields[kind];
+		const target = kind === 'note' ? note : id;
+		const read = async () => { const row = await saved(target); return field === 'name' ? row.name : row.data[field] ?? ''; };
+		const correct = async () => {
+			if (kind === 'note' && timing === 'rescue after 422') {
+				patch.mockImplementationOnce((key, body) => renameNote(event(body, key)));
+				await notesStore.updateEntry(note, { body: 'Rose', expectedBody: prior });
+			} else {
+				const body = field === 'name' ? { name: 'Rose' } : { data: { [field]: 'Rose' }, fields: [field] };
+				expect((await PATCH(event(body, target))).status).toBe(200);
+			}
+			expect(await read()).toBe('Rose');
+		};
+		if (timing === 'other tab first') await correct();
+		else patch.mockResolvedValueOnce(new Response(null, { status: 422 }));
+		const input = view.container.querySelector<HTMLElement>(selector)!;
+		expect(input).toHaveValue(prior);
+		await type(input, 'Rose');
+		expect(patch).toHaveBeenCalledTimes(1);
+		if (timing === 'rescue after 422') {
+			expect(view.getByRole('alert')).toHaveTextContent(/not saved|couldn't save/i);
+			expect(await read()).toBe(prior);
+			await entities.load();
+			await correct();
+		}
+		await fireEvent.click(view.getByText('Cancel'));
+		if (view.queryByRole('alertdialog')) await fireEvent.click(view.getByText('Undo changes'));
+		await view.findByText('Edit');
+		await flushPendingWrites();
+		expect(await read()).toBe('Rose');
+	});
+}
+
+it('keeps the draft after a committed rename with an incomplete reply', async () => {
+	const view = open();
+	patch.mockImplementationOnce(async (key, body) => {
+		await PATCH(event(body, key));
+		return Response.json({ id: key });
+	});
+	await type(view.container.querySelector('.entity-detail-title input')!, 'Rose');
+	expect(await saved()).toMatchObject({ name: 'Rose' });
+	expect(requireSavedEntryDrafts).toThrow();
+	await reload();
+	await fireEvent.click(view.getByText('Retry'));
+	await flushPendingWrites();
+	await fireEvent.click(view.getByText('Cancel'));
+	await view.findByText('Edit');
+	expect(await saved()).toMatchObject({ name: 'Cass' });
+});
 
 async function lostUndo(kind: keyof typeof replayFields = 'biography') {
 	const { view, note } = await withNote();
