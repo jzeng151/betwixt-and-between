@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import {
 	preferences,
@@ -64,6 +64,50 @@ describe('preferences load path', () => {
 		const loaded = loadFromStorage(storage) as unknown as Record<string, unknown>;
 		expect(loaded.schemaVersion).toBe(PREFERENCES_CODE_MAX_VERSION);
 		expect(loaded._customField).toBe('overridden');
+	});
+
+	it.each(['{"schemaVersion":', '42'])('keeps the first unreadable copy of %s before saving', (raw) => {
+		const storage = makeStubStorage();
+		const key = __testing__.STORAGE_KEY;
+		storage.setItem(key, raw);
+		__setStorageForTesting(storage);
+		__reloadFromStorageForTesting();
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(storage.getItem(`${key}:unreadable`)).toBe(raw);
+		expect(JSON.parse(storage.getItem(key)!).editor.linkPreviewEnabled).toBe(false);
+		storage.setItem(key, '{');
+		setPreference('editor', { linkPreviewEnabled: true });
+		expect(storage.getItem(`${key}:unreadable`)).toBe(raw);
+	});
+
+	it('leaves the original alone if it cannot read or back it up', () => {
+		const key = __testing__.STORAGE_KEY;
+		for (const throwOnGet of [true, false]) {
+			const storage = makeStubStorage({ throwOnGet });
+			storage.setItem(key, '{');
+			storage.setItem = (k, value) => {
+				if (k !== key) throw new Error('full');
+				storage._data.set(k, value);
+			};
+			__setStorageForTesting(storage);
+			__reloadFromStorageForTesting();
+			setPreference('editor', { linkPreviewEnabled: false });
+			expect(storage._data.get(key)).toBe('{');
+		}
+	});
+
+	it('boots when accessing window.localStorage itself is forbidden', async () => {
+		vi.resetModules();
+		vi.stubGlobal('window', {
+			location: { href: 'https://example.test/app' },
+			get localStorage() { throw new Error('storage disabled'); }
+		});
+		try {
+			const store = await import('../../src/lib/os/preferences-store.js');
+			expect(get(store.preferences)).toEqual(PREFERENCES_DEFAULTS);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it('recovers with defaults when JSON is malformed', () => {
@@ -133,11 +177,6 @@ describe('preferences load path', () => {
 
 	it('falls back to defaults when a migration THROWS — does not brick the app', () => {
 		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target === 0) {
-			// No migrations to run — this test is moot at code-max version 0. Skip.
-			expect(true).toBe(true);
-			return;
-		}
 		const original = { ...MIGRATIONS };
 		try {
 			MIGRATIONS[target] = () => {
@@ -157,10 +196,6 @@ describe('preferences load path', () => {
 
 	it('falls back to defaults when a migration returns a NON-OBJECT', () => {
 		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target === 0) {
-			expect(true).toBe(true);
-			return;
-		}
 		const original = { ...MIGRATIONS };
 		try {
 			MIGRATIONS[target] = () => 'not an object' as unknown;
@@ -176,13 +211,7 @@ describe('preferences load path', () => {
 		}
 	});
 
-	it('reports stored version (not code-max) when migration chain has a gap', () => {
-		const target = PREFERENCES_CODE_MAX_VERSION;
-		if (target < 2) {
-			// Cannot exercise a missing-link gap when there's only one step (or zero).
-			expect(true).toBe(true);
-			return;
-		}
+	it('reports the last completed step when migration chain has a gap', () => {
 		const original = { ...MIGRATIONS };
 		try {
 			// Pretend stored is at version 0; register migration for step 1 but not for step 2.
@@ -191,9 +220,7 @@ describe('preferences load path', () => {
 			const storage = makeStubStorage();
 			storage._data.set(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: 0 }));
 			const loaded = loadFromStorage(storage);
-			// Stored version should be 0 (where it actually was) since the chain is broken.
-			// We do NOT claim code-max — that would lie about reaching it.
-			expect(loaded.schemaVersion).toBe(0);
+			expect(loaded.schemaVersion).toBe(1);
 		} finally {
 			delete MIGRATIONS[1];
 			delete MIGRATIONS[2];
@@ -218,14 +245,18 @@ describe('preferences save + reactive store', () => {
 	it('does NOT write defaults to storage at module-load / reload (preserve concurrent-tab + downgrade-protected data)', () => {
 		const storage = makeStubStorage();
 		// Pre-seed storage with valuable data the user wrote from another tab / older build.
-		storage._data.set(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: 0, valuable: 'data' }));
+		const original = JSON.stringify({ schemaVersion: 0, valuable: 'data' });
+		storage._data.set(__testing__.STORAGE_KEY, original);
+		const writes: string[] = [];
+		storage.setItem = (key, value) => { writes.push(key); storage._data.set(key, value); };
 		__setStorageForTesting(storage);
 		__reloadFromStorageForTesting();
 		// After reload, the in-memory store has migrated/defaulted shape — but storage
 		// must NOT have been overwritten by the auto-subscribe on load.
-		const raw = storage._data.get(__testing__.STORAGE_KEY) as string;
-		const stillThere = JSON.parse(raw);
-		expect(stillThere.valuable).toBe('data');
+		expect(writes).toEqual([]);
+		expect(storage.getItem(__testing__.STORAGE_KEY)).toBe(original);
+		setPreference('editor', { linkPreviewEnabled: false });
+		expect(writes).toEqual([__testing__.STORAGE_KEY]);
 	});
 
 	it('does NOT write to storage while versionError is set (preserves the user data the version check exists to protect)', () => {
@@ -344,6 +375,19 @@ describe('preferences deepMerge primitive', () => {
 });
 
 describe('PREFERENCES_DEFAULTS immutability', () => {
+	it('never shares nested defaults between fresh, partially saved or fallback settings', () => {
+		const partial = makeStubStorage();
+		partial.setItem(__testing__.STORAGE_KEY, JSON.stringify({ schemaVersion: PREFERENCES_CODE_MAX_VERSION }));
+		for (const prefs of [get(preferences), loadFromStorage(null), loadFromStorage(partial)]) {
+			expect(prefs.appearance).not.toBe(PREFERENCES_DEFAULTS.appearance);
+			expect(prefs.editor).not.toBe(PREFERENCES_DEFAULTS.editor);
+			expect(prefs.graph).not.toBe(PREFERENCES_DEFAULTS.graph);
+			expect(prefs.windows.defaults).not.toBe(PREFERENCES_DEFAULTS.windows.defaults);
+			prefs.editor.linkPreviewEnabled = false;
+			expect(loadFromStorage(null).editor.linkPreviewEnabled).toBe(true);
+		}
+	});
+
 	it('is frozen — direct mutation throws in strict mode (silently no-ops in sloppy)', () => {
 		// Reading is always safe.
 		expect(PREFERENCES_DEFAULTS.schemaVersion).toBe(PREFERENCES_CODE_MAX_VERSION);

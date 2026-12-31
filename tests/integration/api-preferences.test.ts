@@ -39,6 +39,47 @@ describe('/api/preferences', () => {
 		userId = (await seedTestUser(db)).id;
 	});
 
+	it('releases both leave checks after discarding an edit to a deleted profile', async () => {
+		const { get } = await import('svelte/store');
+		const { isHttpError } = await import('@sveltejs/kit');
+		const sync = await import('../../src/lib/os/preferences-sync.js');
+		const { preferences } = await import('../../src/lib/os/preferences-store.js');
+		const { failedWrites, flushPendingWrites } = await import('../../src/lib/stores/pending-writes.js');
+		const profiles = await import('../../src/routes/api/preferences/profiles/+server.js');
+		const profile = await import('../../src/routes/api/preferences/profiles/[id]/+server.js');
+		const original = await readJson(await route.GET(mkEvent()));
+		await route.PATCH(mkEvent({ version: 1, set: { appearance: { accentColor: '#123456' } } }));
+		sync.__setFetchForTesting(async (url, init) => {
+			if (String(url).endsWith('/profiles')) return profiles.GET(mkEvent());
+			if (init?.method !== 'PATCH') return route.GET(mkEvent());
+			try {
+				return await route.PATCH(mkEvent(JSON.parse(String(init.body))));
+			} catch (error) {
+				if (!isHttpError(error)) throw error;
+				return Response.json(error.body, { status: error.status });
+			}
+		});
+		sync.__setDebounceForTesting(100_000);
+		await sync.hydratePreferences();
+		sync.applyPreferencePatch({ set: { appearance: { accentColor: '#abcdef' } } });
+		const other = await readJson(await profiles.POST(mkEvent({ name: 'Other' })));
+		await expect(sync.flushPendingPreferences()).rejects.toThrow(/switched profiles/);
+		await profile.DELETE({ ...mkEvent(), params: { id: original.profileId } });
+		failedWrites.set([]); // Acknowledging is not permission to discard.
+		await expect(sync.flushPendingPreferences()).rejects.toThrow(/deleted/i);
+		expect(get(preferences).appearance.accentColor).toBe('#abcdef');
+		await expect(flushPendingWrites()).rejects.toThrow(/failed to save/);
+		await sync.discardProfileChange();
+		expect(get(sync.profileConflict)).toBeNull();
+		expect(get(sync.preferencesProfileId)).toBe(other.profileId);
+		expect(get(preferences).appearance.accentColor).toBe('#123456');
+		await sync.flushPendingPreferences();
+		await flushPendingWrites();
+		expect(await readJson(await route.GET(mkEvent()))).toMatchObject({
+			profileId: other.profileId, version: other.version, data: { appearance: { accentColor: '#123456' } }
+		});
+	});
+
 	it('GET lazily creates Default and returns {data:{}, version:1, initialized:false, userId, profileId}', async () => {
 		const body = (await readJson(await route.GET(mkEvent()))) as Record<string, unknown>;
 		// initialized:false → a fresh row the client never wrote; signals the
