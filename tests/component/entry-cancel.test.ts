@@ -851,15 +851,15 @@ it('Done waits for a refused note title and opens the right note for Retry', asy
 	await view.findByText('Edit');
 });
 
-it('Cancel names the note whose undo failed and does not replay a restored biography on Done', async () => {
+it.each([408, 503])('Cancel names the note whose undo is uncertain (%s) and does not replay a restored biography on Done', async status => {
 	const { view, note } = await withNote();
 	await type(view.container.querySelector('.entity-detail-body textarea')!, 'New life');
 	await type(view.getByPlaceholderText('Write the note…'), 'New ink');
-	patch.mockImplementation(async (key, body) => key === note ? new Response('', { status: 503 }) : PATCH(event(body, key)));
+	patch.mockImplementation(async (key, body) => key === note ? new Response('', { status }) : PATCH(event(body, key)));
 	await fireEvent.click(view.getByText('Cancel'));
 	await fireEvent.click(within(view.getByRole('alertdialog')).getByText('Undo changes'));
 	await flushPendingWrites().catch(() => {});
-	expect(view.getByRole('alert')).toHaveTextContent(/Letter/);
+	expect(view.getByRole('alert')).toHaveTextContent(unknownUndo('Letter'));
 	expect((await saved()).data).not.toHaveProperty('body');
 	patch.mockReset();
 	await fireEvent.click(view.getByText('Done'));

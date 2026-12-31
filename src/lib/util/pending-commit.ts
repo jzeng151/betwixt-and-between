@@ -139,6 +139,8 @@ function confirmedRow(entities: EntityStore, id: string) {
 	return () => local.current.find(e => e.id === id);
 }
 
+export const unconfirmedSave = (error?: { current?: Entity; status?: number }) =>
+	!error?.current && (!error?.status || error.status === 408 || error.status >= 500);
 type SaveResult = void | { unchanged?: string[] };
 type SubmitField = (key: string, value: string, base: Promise<ExpectedText>) => Promise<SaveResult>;
 
@@ -213,7 +215,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 		return trackWrite(done, owner.retryKey);
 
 		function finish(ok: boolean, error?: { current?: Entity; status?: number }, unchanged?: string[]) {
-			const unknown = entry && !ok && !error?.current && (!error?.status || error.status === 408 || error.status >= 500);
+			const unknown = entry && !ok && unconfirmedSave(error);
 			const edit = claim.pending?.get(label), index = edit?.mine.indexOf(claim) ?? -1;
 			claim.pending = undefined;
 			if (edit && index >= 0 && (ok ? unchanged?.includes(label) : !unknown)) {
@@ -464,13 +466,13 @@ export function entityForm(entities: EntityStore, id: string) {
 		const settled = () => { restoring = undefined; };
 		void result.then(settled, settled);
 		void trackWrite(result.catch(error => {
-			const refused = error?.current || (error?.status >= 400 && error.status < 500);
+			const refused = !unconfirmedSave(error);
 			if (!refused) for (const [key, { mine, origin }] of history) {
 				const text = stored(key), draft = recover.get(`${storeKey(entities)}:${fieldKey(id, key || undefined)}`);
 				if (owns(mine, text)) field(key).keep(text, origin);
 				else if (draft?.alt !== undefined && owns(mine, draft.alt)) field(key).keep(draft.alt, draft.base);
 			}
-			const message = error?.status || error?.current ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
+			const message = refused ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
 			throw new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
 		}), restoreKey);
 		return result;

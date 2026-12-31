@@ -1,7 +1,7 @@
 import { getContext, setContext, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { trackWrite } from '$lib/stores/pending-writes.js';
-import { entityForm } from './pending-commit.js';
+import { entityForm, unconfirmedSave } from './pending-commit.js';
 
 const key = Symbol('entry editor');
 export const editingEntry = () => getContext<ReturnType<typeof entrySession> | undefined>(key);
@@ -67,7 +67,7 @@ export function entrySession(entities: Parameters<typeof entityForm>[0], target:
 		const results = await Promise.allSettled(rows.map(form => form.cancel()));
 		if (edit.closed || current !== edit) return false;
 		const failures = results.flatMap((r, i) => r.status === 'rejected' ? [rows[i].name()] : []);
-		const unconfirmed = results.some(r => r.status === 'rejected' && !r.reason?.current && !r.reason?.status);
+		const unconfirmed = results.some(r => r.status === 'rejected' && unconfirmedSave(r.reason));
 		if (failures.length) {
 			notice = unconfirmed
 				? `We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check ${rows.length === 1 ? 'the entry' : failures.join(', ')} before leaving.`

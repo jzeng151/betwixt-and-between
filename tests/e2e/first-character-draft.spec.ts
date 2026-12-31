@@ -111,7 +111,7 @@ test('Done after a failed Cancel keeps later text and lets the writer switch sto
 	await saved;
 	await page.route(`**/api/entities/${row.id}`, r => r.fulfill({ status: 503 }), { times: 1 });
 	await win.getByRole('button', { name: 'Cancel', exact: true }).click();
-	await expect(win.getByRole('alert')).toHaveText("Couldn't undo your changes. Press Cancel to try again, or Done to keep them.");
+	await expect(win.getByRole('alert')).toHaveText("We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check the entry before leaving.");
 	await win.getByLabel('Timeline snippet').fill('Mine');
 	await win.getByRole('button', { name: 'Done editing' }).click();
 	await expect(edit).toBeVisible();

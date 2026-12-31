@@ -755,7 +755,7 @@ it.each(['close', 'minimize'].flatMap(action => ['success', '503 then Cancel', '
 				await expect(answer()).rejects.toThrow(/Account/);
 				await entities.refreshAfterMutation();
 				const account = render(AccountSettings, { user });
-				expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+				expect(account.getByText("Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 				const later = open();
 				await fireEvent.click(later.getByText(outcome === '503 then Cancel' ? 'Cancel' : 'Done'));
 				await later.findByText('Edit');
@@ -882,7 +882,7 @@ async function failedCancel(reason: string) {
 	failUndo(reason).release();
 	await fireEvent.click(view.getByText('Cancel'));
 	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
-	expect.soft(await view.findByRole('alert')).toHaveTextContent(reason === '503' ? undoWarning : unknownUndo);
+	expect.soft(await view.findByRole('alert')).toHaveTextContent(unknownUndo);
 	expect((await saved()).data.motivation).toBe(reason === 'lost after storing' ? 'Home' : 'First');
 	return view;
 }
@@ -926,8 +926,7 @@ it.each(failures.flatMap(reason => ['Cancel', 'Done', 'Acknowledge'].map(action 
 		} finally { gate.release(); }
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
 		expect(get(failedWrites)).toHaveLength(1);
-		expect(account.getByText(reason === '503' ? "Couldn't undo your changes to Cass. Open the character to check."
-			: "Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
+		expect(account.getByText("Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 		const again = open();
 		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge failed changes'));
 		else {
@@ -949,7 +948,7 @@ it('two windows failing to undo Cass leave just one notice, separate from Dave',
 		await flushPendingWrites().catch(() => {}); // Earlier failed undos are still in Account.
 		failUndo('503').release();
 		await fireEvent.click(view.getByText('Cancel'));
-		await view.findByText(undoWarning);
+		await view.findByText(unknownUndo);
 		view.unmount();
 	}
 	expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('Cass'), expect.stringContaining('Dave')]);
