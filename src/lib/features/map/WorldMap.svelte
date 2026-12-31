@@ -455,8 +455,7 @@
 	});
 	let regionFormLocationId = $state<string | null>(null);
 	let regionFormColor = $state('#e8a838');
-	// Only what the writer changed. Late scene replies must not undo a tick.
-	let sceneChoices = $state(new Map<string, boolean>());
+	let regionFormSceneIds = $state<Set<string>>(new Set());
 	let uploadError = $state<string | null>(null);
 	let preparingCanvas = $state(false);
 	let canvasWidth = $state<number | undefined>(1024);
@@ -519,17 +518,21 @@
 
 	let scenesByAct = $derived(getScenesByActId($entities));
 
-	// Fill the scene checkboxes from the stored intervals, then apply the writer's changes.
-	function linkedScenes(locationId: string | null) {
-		return new Set($intervalsStore.filter(i => i.entityId === locationId).flatMap(scenesInInterval));
-	}
-	function chosenScenes(locationId: string | null, choices: Map<string, boolean>) {
-		const ids = linkedScenes(locationId);
-		for (const [id, on] of choices) if (on) ids.add(id); else ids.delete(id);
-		return ids;
-	}
-	let regionFormSceneIds = $derived(chosenScenes(regionFormLocationId, sceneChoices));
-	$effect(() => { void regionFormLocationId; sceneChoices = new Map(); });
+	// Pre-fill scene checkboxes from existing intervals when location changes
+		$effect(() => {
+			const locId = regionFormLocationId;
+			if (!locId) {
+				regionFormSceneIds = new Set();
+				return;
+			}
+			const sceneIds = new Set<string>();
+			for (const iv of $intervalsStore.filter((i) => i.entityId === locId)) {
+				for (const sid of scenesInInterval(iv)) {
+					sceneIds.add(sid);
+				}
+			}
+			regionFormSceneIds = sceneIds;
+		});
 	// ── Store loads ───────────────────────────────────────────────────────
 
 	// Codex P2 on PR #55 (commit 4ccb183): factionsStore is loaded once on
@@ -2012,7 +2015,10 @@
 	// ── Scene scope helpers ──────────────────────────────────────────────────
 
 	function toggleScene(sceneId: string) {
-		sceneChoices = new Map(sceneChoices).set(sceneId, !regionFormSceneIds.has(sceneId));
+		const next = new Set(regionFormSceneIds);
+		if (next.has(sceneId)) next.delete(sceneId);
+		else next.add(sceneId);
+		regionFormSceneIds = next;
 	}
 
 	function scenesInInterval(iv: typeof $intervalsStore[0]): string[] {
@@ -2029,36 +2035,60 @@
 		editingOriginalLocationId = region.locationId;
 		regionFormLocationId = region.locationId;
 		regionFormColor = region.color ?? '#e8a838';
+		const sceneIds = new Set<string>();
+		if (region.locationId) {
+			for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
+				for (const sid of scenesInInterval(iv)) {
+					sceneIds.add(sid);
+				}
+			}
+		}
+		regionFormSceneIds = sceneIds;
 		showRegionForm = true;
 	}
 
 	async function handleDeleteRegion(regionId: string) {
 		if (!activeMapId) return;
+		// Deleting a region is manual interaction: pin so PR2 cycling can't switch
+		// maps across the awaited DELETE + post-delete interval cleanup. The cleanup's
+		// `otherRegions` check reads the singleton `$mapRegions`, so a mid-flight cycle
+		// would let the switched map's rows make `otherRegions` look empty and wrongly
+		// delete the location's scene intervals. Pinning keeps the store on this map;
+		// the captured `mapId` additionally guards the DELETE + cache call (Codex PR #72).
 		pinView();
 		const mapId = activeMapId;
-		const locationId = scopedRegions.find(r => r.id === regionId)?.locationId;
+		const region = $mapRegions.find((r) => r.id === regionId);
 		try {
-			await mapCommand(mapId, () => worldMapStore.deleteRegion(mapId, regionId));
+			await worldMapStore.deleteRegion(mapId, regionId);
 			invalidateCycleCache(mapId);
 		} catch (err) {
 			console.error('Failed to delete region:', err);
 			historyError = 'Could not confirm region deletion. Reload to check the region before trying again.';
 			return;
 		}
+		if (region?.locationId) {
+			const otherRegions = $mapRegions.filter(
+				(r) => r.locationId === region.locationId && r.id !== regionId
+			);
+			if (otherRegions.length === 0) {
+				for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
+					try { await intervalsStore.deleteInterval(iv.id); } catch {}
+				}
+			}
+		}
 		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
 		if (editingRegionId === regionId) resetRegionForm();
-		if (locationId) await changeScenes(locationId, { deletedFrom: mapId });
 	}
 
 	function resetRegionForm() {
 		showRegionForm = false;
 		regionSaving = undefined;
-		sceneChoices = new Map();
 		regionDraftId = undefined;
 		regionSaveError = '';
 		pendingPolygon = null;
 		regionFormLocationId = null;
 		regionFormColor = '#e8a838';
+		regionFormSceneIds = new Set();
 		editingRegionId = null;
 		editingOriginalLocationId = null;
 		creatingRegionLocation = false;
@@ -2287,16 +2317,15 @@
 
 	async function handleSaveRegion() {
 		if (!activeMapId || regionSaving || creatingRegionLocation || (!editingRegionId && !pendingPolygon)) return;
-		// Capture the entire draft before waiting for earlier commands. Do not
-		// change the linked location's scenes until the outline is confirmed.
+		// Snapshot the draft before waiting; interval deletes also reset the form’s ticks.
 		const mapId = activeMapId, regionId = editingRegionId, polygon = pendingPolygon;
-		const locationId = regionFormLocationId, original = editingOriginalLocationId;
+		const saveLocationId = regionFormLocationId;
 		const color = regionFormColor, draftId = regionDraftId;
-		const choices = sceneChoices;
+		const saveSceneIds = new Set(regionFormSceneIds);
 		regionSaving = 'outline';
 		regionSaveError = '';
 		try {
-			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, locationId, color, draftId));
+			await mapCommand(mapId, () => saveRegion(mapId, regionId, polygon, saveLocationId, color, draftId));
 		} catch (err) {
 			regionSaving = undefined;
 			regionSaveError = `${err instanceof Error ? err.message : 'Region not confirmed.'} Check the form and try Save Region again.`;
@@ -2305,60 +2334,30 @@
 		invalidateCycleCache(mapId);
 		if (mapEventsStore.loadedMapId === mapId) mapAnchorsStore.resyncAfterWrite(mapId);
 		void relationships.load().catch(err => console.warn('Could not refresh region links', err));
-		if ((original && original !== locationId) || choices.size) {
-			regionSaving = 'scenes';
-			await changeScenes(original, { locationId, choices });
-		}
-		// Cancel can leave a different form open when the reply arrives.
-		if (choices === sceneChoices) resetRegionForm();
-	}
-
-	async function changeScenes(original: string | null, change: { deletedFrom: string } | {
-		locationId: string | null; choices: Map<string, boolean>;
-	}) {
-		let writing = original ?? ('locationId' in change ? change.locationId : null);
+		regionSaving = 'scenes';
 		try {
-			await mapCommand('scenes', async () => {
-				// Never delete on an uncertain snapshot, even if the previous recovery read failed.
-				await intervalsStore.load();
-				try {
-					if ('deletedFrom' in change) {
-						// A replacement may have arrived, or the shared regions may now be another map's.
-						const map = await worldMapStore.prefetchMapRegions(change.deletedFrom);
-						if (map && original && !map.regions.some(r => r.locationId === original)) await clearIntervals(original);
-						return;
-					}
-					const { locationId, choices } = change;
-					if (original && original !== locationId) await clearIntervals(original);
-					if (!locationId) return;
-					writing = locationId;
-					// An earlier save has settled by now. Apply the choices to what it left.
-					const stored = linkedScenes(locationId);
-					const ranges = coalesceToRanges(chosenScenes(locationId, choices), scenesByAct);
-					if (!ranges.length || ![...choices].some(([id, on]) => on !== stored.has(id))) return;
-					await clearIntervals(locationId);
-					await settleScenes(ranges.map(range => intervalsStore.createInterval({ entityId: locationId, ...range })));
-				} catch (err) {
-					// A lost reply may hide a stored range, which would refuse the next save.
-					await intervalsStore.load().catch(() => {});
-					throw err;
-				}
-			});
+			// Clean up old location intervals if location changed
+			if (editingOriginalLocationId && editingOriginalLocationId !== regionFormLocationId) {
+				await Promise.all(
+					$intervalsStore
+						.filter((i) => i.entityId === editingOriginalLocationId)
+						.map((iv) => intervalsStore.deleteInterval(iv.id).catch(() => {}))
+				);
+			}
+			if (saveLocationId && saveSceneIds.size > 0) {
+				await Promise.all(
+					$intervalsStore
+						.filter((i) => i.entityId === saveLocationId)
+						.map((iv) => intervalsStore.deleteInterval(iv.id))
+				);
+				const ranges = coalesceToRanges(saveSceneIds, scenesByAct);
+				await Promise.all(ranges.map((range) => intervalsStore.createInterval({ entityId: saveLocationId, ...range })
+					.catch((err) => { console.error('Failed to create interval:', err); })));
+			}
 		} catch {
-			const name = locations.find(loc => loc.id === writing)?.name ?? writing;
-			historyError = 'deletedFrom' in change
-				? `Region deleted. Check the scenes for “${name}” in Timeline; cleanup could not be confirmed.`
-				: `Region saved. Check the scenes for “${name}” and reselect any missing scenes.`;
+			historyError = 'Region saved; check its scenes in the Timeline.';
 		}
-	}
-
-	async function settleScenes(writes: Promise<unknown>[]) {
-		const failure = (await Promise.allSettled(writes)).find(result => result.status === 'rejected');
-		if (failure) throw failure.reason;
-	}
-
-	function clearIntervals(locationId: string) {
-		return settleScenes($intervalsStore.filter(i => i.entityId === locationId).map(iv => intervalsStore.deleteInterval(iv.id)));
+		if (regionSaving === 'scenes') resetRegionForm();
 	}
 
 	function startRename() {

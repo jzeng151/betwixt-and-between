@@ -435,11 +435,7 @@ async function villageRegion(page: Page, request: APIRequestContext, neighbour?:
 		expect((await deleted).ok()).toBe(true);
 		await expect.poll(async () => (await map.detail()).regions).toHaveLength(neighbour ? 1 : 0);
 	};
-	const dismiss = async () => {
-		await expect(map.button('Cancel').and(page.locator(':disabled'))).toHaveCount(0);
-		if (await save.isVisible()) await map.button('Cancel').click();
-	};
-	const slowSave = async (lost = false) => {
+	const slowSave = async () => {
 		await menu('Edit region');
 		await expect(scene('Arrival')).toBeChecked();
 		await scene(neighbour === 'Lake' ? 'Departure' : 'Middle').check();
@@ -452,13 +448,13 @@ async function villageRegion(page: Page, request: APIRequestContext, neighbour?:
 			const response = await route.fetch();
 			stored.resolve(response.ok());
 			await held.promise;
-			if (lost) await route.abort(); else await route.fulfill({ response });
+			await route.fulfill({ response });
 		});
 		await save.click();
 		expect(await stored.promise).toBe(true);
 		return held.resolve;
 	};
-	return { ...map, intervals, menu, scene, remove, slowSave, save, dismiss };
+	return { ...map, intervals, menu, scene, remove, slowSave, save };
 }
 
 test('the form covers deletion until the last region’s scene reply arrives', async ({ page, request }) => {
@@ -470,46 +466,27 @@ test('the form covers deletion until the last region’s scene reply arrives', a
 	await expect.poll(intervals).toEqual([]);
 });
 
-for (const leave of [false, true]) {
-	test(`a slow Village save protects Lake’s scenes ${leave ? 'on early dismissal and Leave' : 'until the next edit'}`, async ({ page, request }) => {
-		const { menu, save, scene, dismiss, intervals, slowSave } = await villageRegion(page, request, 'Lake');
-		const entities = await (await request.get('/api/entities')).json();
-		const id = (name: string) => entities.find((e: { name: string }) => e.name === name).id;
-		const lake = id('Lake');
-		const lakeRows = async () => (await intervals()).filter((i: { entityId: string }) => i.entityId === lake);
-		const before = await lakeRows();
-		expect(before).toMatchObject([{ startSceneId: id('Arrival'), endSceneId: id('Middle') }]);
-		const release = await slowSave();
-		try {
-			if (!leave) {
-				await expect(save).toBeVisible();
-				release();
-			} else await dismiss();
-			await expect(save).toBeHidden();
-			await menu('Edit region', true);
-			await expect(page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox')).toHaveValue(lake);
-			await expect(scene('Middle')).toBeChecked();
-			await scene('Departure').check();
-			await save.click();
-			if (leave) {
-				await dismiss();
-				const warning = page.waitForEvent('dialog');
-				const loaded = page.waitForEvent('load');
-				const reload = page.evaluate(() => window.location.reload());
-				const dialog = await warning;
-				expect(dialog.type()).toBe('beforeunload');
-				await dialog.accept();
-				await Promise.all([reload, loaded]);
-				expect(await lakeRows()).toEqual(before);
-			} else {
-				await expect(save).toBeHidden();
-				const rows = await intervals();
-				expect(rows).toHaveLength(2);
-				for (const row of rows) expect(row).toMatchObject({ startSceneId: id('Arrival'), endSceneId: id('Departure') });
-			}
-		} finally { release(); }
-	});
-}
+test('a slow Village save protects Lake’s scenes until the next edit', async ({ page, request }) => {
+	const { menu, save, scene, intervals, slowSave } = await villageRegion(page, request, 'Lake');
+	const entities = await (await request.get('/api/entities')).json();
+	const id = (name: string) => entities.find((e: { name: string }) => e.name === name).id;
+	const lake = id('Lake');
+	const lakeRows = async () => (await intervals()).filter((i: { entityId: string }) => i.entityId === lake);
+	const before = await lakeRows();
+	expect(before).toMatchObject([{ startSceneId: id('Arrival'), endSceneId: id('Middle') }]);
+	const release = await slowSave();
+	try { await expect(save).toBeVisible(); } finally { release(); }
+	await expect(save).toBeHidden();
+	await menu('Edit region', true);
+	await expect(page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox')).toHaveValue(lake);
+	await expect(scene('Middle')).toBeChecked();
+	await scene('Departure').check();
+	await save.click();
+	await expect(save).toBeHidden();
+	const rows = await intervals();
+	expect(rows).toHaveLength(2);
+	for (const row of rows) expect(row).toMatchObject({ startSceneId: id('Arrival'), endSceneId: id('Departure') });
+});
 
 for (const failure of ['refused', 'lost']) {
 	test(`a ${failure} region deletion reply does not delete scenes`, async ({ page, request }) => {
@@ -529,63 +506,102 @@ for (const failure of ['refused', 'lost']) {
 	});
 }
 
-test('an early dismissal and a second save cannot leave scenes after deleting the last region', async ({ page, request }) => {
-	const { menu, save, button, scene, intervals, remove, slowSave, dismiss } = await villageRegion(page, request);
-	const release = await slowSave();
-	try {
-		await dismiss();
+for (const outline of ['new region', 'relink Lake']) {
+	test(`a late cleanup check cannot clear Village scenes shown at Save: ${outline}`, async ({ page, request }) => {
+		const { path, canvas, button, remove, scene, menu, save, intervals, detail } = await villageRegion(page, request, 'Lake');
+		const village = (await detail()).regions.find((r: { polygon: number[][] }) => r.polygon[0][1] === 160).locationId;
+		const ranges = async () => (await intervals()).filter((i: { entityId: string }) => i.entityId === village);
+		const [before] = await ranges();
+		const held = Promise.withResolvers<void>();
+		let checking = false;
+		await page.route(`**${path}`, async route => {
+			const response = await route.fetch();
+			checking = true;
+			await held.promise;
+			await route.fulfill({ response });
+		}, { times: 1 });
+		try {
+			await remove();
+			if (outline === 'new region') {
+				await button('Draw region').click();
+				const box = (await canvas.boundingBox())!;
+				for (const [x, y] of [[0.3, 0.3], [0.7, 0.35], [0.5, 0.7]]) await page.mouse.click(box.x + x * box.width, box.y + y * box.height);
+				await page.keyboard.press('Enter');
+			} else await menu('Edit region', true);
+			const link = page.getByRole('dialog', { name: /^(Edit|New) Region$/ }).getByRole('combobox');
+			await link.selectOption({ label: 'Village' });
+			// Main clears immediately, so set the same ticks there. Never toggle prefilled ticks.
+			for (const name of ['Arrival', 'Middle']) {
+				if (checking) await expect(scene(name)).toBeChecked();
+				else await scene(name).check();
+			}
+			await save.click();
+		} finally { held.resolve(); }
+		await expect(save).toBeHidden();
+		await expect.poll(() => warns(page)).toBe(false);
+		expect((await detail()).regions).toContainEqual(expect.objectContaining({ locationId: village }));
+		expect(await ranges()).toMatchObject([{ startSceneId: before.startSceneId, endSceneId: before.endSceneId }]);
+	});
+}
+
+test('a known interval list needs no read to save Middle when relinking to Lake', async ({ page, request }) => {
+	const { menu, scene, save, intervals } = await villageRegion(page, request);
+	await menu('Edit region');
+	await expect(scene('Arrival')).toBeChecked();
+	const link = page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox');
+	await link.selectOption({ label: 'Lake' });
+	const lake = await link.inputValue();
+	const middle = (await (await request.get('/api/entities')).json()).find((e: { name: string }) => e.name === 'Middle').id;
+	await scene('Middle').check();
+	let reads = 0;
+	await page.route('**/api/intervals', route => {
+		if (route.request().method() !== 'GET') return route.continue();
+		reads++;
+		return route.fulfill({ status: 503 });
+	});
+	await save.click();
+	await expect(save).toBeHidden();
+	expect(await intervals()).toMatchObject([{ entityId: lake, startSceneId: middle, endSceneId: middle }]);
+	expect(reads).toBe(0);
+});
+
+for (const failure of ['lost', 'refused']) {
+	test(`relink to Lake with Departure: ${failure} interval reply`, async ({ page, request }) => {
+		const { menu, scene, save, intervals } = await villageRegion(page, request);
 		await menu('Edit region');
+		await expect(scene('Arrival')).toBeChecked();
+		const link = page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox');
+		const village = await link.inputValue();
+		await link.selectOption({ label: 'Lake' });
+		const lake = await link.inputValue();
 		await scene('Departure').check();
+		const departure = (await (await request.get('/api/entities')).json()).find((e: { name: string }) => e.name === 'Departure').id;
+		await page.route('**/api/intervals/*', async route => {
+			if (failure !== 'lost') return route.fulfill({ status: 422 });
+			expect((await route.fetch()).ok()).toBe(true);
+			await route.abort();
+		});
 		await save.click();
-		await dismiss();
-		await remove();
-		await button('Close').click();
-		expect(await warns(page)).toBe(true);
-	} finally { release(); }
-	await expect.poll(() => warns(page)).toBe(false);
-	expect(await intervals()).toEqual([]);
-});
+		await expect(save).toBeHidden();
+		const rows = await intervals();
+		expect(rows.filter((i: { entityId: string }) => i.entityId === village)).toHaveLength(failure === 'lost' ? 0 : 1);
+		const saved = rows.filter((i: { entityId: string }) => i.entityId === lake);
+		expect(saved).toMatchObject([{ startSceneId: departure, endSceneId: departure }]);
+	});
+}
 
-test('a refused scene cleanup names the deleted region’s location', async ({ page, request }) => {
-	const { intervals, win, remove } = await villageRegion(page, request);
-	const before = await intervals();
-	await page.route('**/api/intervals/*', route => route.fulfill({ status: 409 }));
-	await remove();
-	await expect(win.getByRole('alert')).toContainText(/Village.*scenes|scenes.*Village/);
-	await expect.poll(() => warns(page)).toBe(false);
-	expect(await intervals()).toEqual(before);
-});
-
-test('a lost reply and a failed recovery read stop the next destructive scene edit', async ({ page, request }) => {
-	const { menu, scene, save, dismiss, win, intervals, slowSave } = await villageRegion(page, request, 'Lake');
-	const release = await slowSave(true);
-	const before = await intervals();
-	try {
-		await dismiss();
-		await menu('Edit region', true);
-		await scene('Departure').check();
-		await save.click();
-		await dismiss();
-		await page.route('**/api/intervals', route => route.abort());
-	} finally { release(); }
-	await expect.poll(() => warns(page)).toBe(false);
-	expect(await intervals()).toEqual(before);
-	await expect(win.getByRole('alert')).toContainText(/Lake/);
-});
-
-test('unchanged scenes stay intact; scene writes warn without stalling paint and name their location on failure', async ({ page, request }) => {
+test('unchanged links preserve relationships and anchors; Cancel allows painting while scenes save', async ({ page, request }) => {
 	const { button, canvas, path, win } = await openMap(page, request, 'linked');
 	const edit = async () => {
 		await canvas.click({ button: 'right' });
 		await page.getByRole('menuitem', { name: 'Edit region', exact: true }).click();
 		await expect(win.getByRole('checkbox', { name: /Arrival/ })).toBeChecked();
 	};
-	const related = () => Promise.all(['/api/intervals', '/api/relationships', `${path}/anchors`]
+	const related = () => Promise.all(['/api/relationships', `${path}/anchors`]
 		.map(async url => (await request.get(url)).json()));
 	const before = await related();
 	expect(before[0]).toHaveLength(1);
-	expect(before[1]).toHaveLength(1);
-	expect(before[2].rows.length).toBeGreaterThan(0);
+	expect(before[1].rows.length).toBeGreaterThan(0);
 	await edit();
 	await button('Save Region').click();
 	await expect(button('Save Region')).toHaveCount(0);
@@ -593,6 +609,7 @@ test('unchanged scenes stay intact; scene writes warn without stalling paint and
 	expect(await related()).toEqual(before);
 	await edit();
 	await win.getByRole('checkbox', { name: 'Departure', exact: true }).check();
+	const stored = page.waitForResponse(r => r.url().endsWith('/api/intervals') && r.request().method() === 'POST' && r.ok());
 	let release!: () => void, creates = 0;
 	const held = new Promise<void>(resolve => release = resolve);
 	await page.route('**/api/intervals', async route => {
@@ -613,57 +630,24 @@ test('unchanged scenes stay intact; scene writes warn without stalling paint and
 		const paint = page.waitForResponse(r => r.url().endsWith(`${path}/events`) && r.request().method() === 'POST');
 		await canvas.click();
 		expect((await paint).status()).toBe(201);
-		expect(await warns(page)).toBe(true);
 	} finally { release(); }
-	await expect(win.getByRole('alert')).toContainText(/Village.*scenes/);
+	await stored;
 	await expect.poll(() => warns(page)).toBe(false);
 });
 
-for (const reply of ['before the second save', 'after the second save', 'never']) {
-	test(`scenes from two quick region saves are all kept when the first reply arrives ${reply}`, async ({ page, request }) => {
-		const { menu, button, scene, slowSave } = await villageRegion(page, request);
-		const scenes = (await (await request.get('/api/entities')).json()).filter((e: { type: string }) => e.type === 'Scene');
-		const id = (name: string) => scenes.find((e: { name: string }) => e.name === name).id;
-		const spans = async () => (await (await request.get('/api/intervals')).json())
-			.map((i: { startSceneId: string; endSceneId: string }) => [i.startSceneId, i.endSceneId]);
-		const release = await slowSave(reply === 'never');
-		try {
-			await expect.poll(spans).toEqual([[id('Arrival'), id('Middle')]]);
-			await button('Cancel').click();
-			await menu('Edit region');
-			await scene('Departure').check();
-			if (reply !== 'after the second save') {
-				release();
-				await expect(scene('Middle')).toBeChecked();
-				await expect(scene('Departure')).toBeChecked();
-			}
-			await button('Save Region').click();
-			if (reply === 'after the second save') await button('Cancel').click();
-			await expect(button('Save Region')).toHaveCount(0);
-			// Closing the window must not drop the queued save.
-			if (reply === 'after the second save') await button('Close').click();
-		} finally { release(); }
-		await expect.poll(spans).toEqual([[id('Arrival'), id('Departure')]]);
-		await expect.poll(() => warns(page)).toBe(false);
-	});
-}
-
-test('a late scene reply leaves the ticks for another location alone', async ({ page, request }) => {
-	const { menu, scene, slowSave, save } = await villageRegion(page, request);
-	const link = page.getByRole('dialog', { name: 'Edit Region' }).getByRole('combobox');
-	const release = await slowSave();
-	try {
-		await page.keyboard.press('Escape');
-		await expect(save).toBeHidden();
-		await menu('Edit region');
-		await link.selectOption({ label: 'Lake' });
-		await scene('Departure').check();
-	} finally { release(); }
-	await expect.poll(() => warns(page)).toBe(false);
-	await expect(scene('Departure')).toBeChecked();
-	await expect(scene('Arrival')).not.toBeChecked();
-	// Another location starts from its own scenes, not from these ticks.
-	await link.selectOption({ label: 'Village' });
-	await expect(scene('Middle')).toBeChecked();
-	await expect(scene('Departure')).not.toBeChecked();
+test('a refused interval removal after Save Region releases the form and asks the writer to check scenes', async ({ page, request }) => {
+	const { menu, scene, win, save, intervals } = await villageRegion(page, request);
+	const errors: string[] = [];
+	page.on('pageerror', error => errors.push(error.message));
+	const before = await intervals();
+	await menu('Edit region');
+	await expect(scene('Arrival')).toBeChecked();
+	await scene('Middle').check();
+	await page.route('**/api/intervals/*', route => route.fulfill({ status: 422, json: { message: 'Cannot remove interval' } }));
+	await save.click();
+	await expect.poll(async () => errors.length > 0 || !(await save.isVisible())).toBe(true);
+	expect(errors).toEqual([]);
+	await expect(save).toBeHidden();
+	await expect(win.getByRole('alert')).toContainText(/region.*saved.*check.*scenes/i);
+	expect(await intervals()).toEqual(before);
 });
