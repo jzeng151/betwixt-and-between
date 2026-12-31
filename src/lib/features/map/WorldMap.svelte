@@ -1079,7 +1079,8 @@
 		// flip below triggers the switch frame, so the ripple baseline projects the
 		// new map at a T where boundary-lit edges were still unlit.
 		playback.noteCycleCommit(cycleSettledT);
-		switchMap(mapId);
+		switchMap(mapId, staged.get(mapId));
+		staged.delete(mapId);
 	}
 
 	// Bound from PixiRegionLayer: true while its region context-menu or cause modal is
@@ -1544,18 +1545,11 @@
 		lastMapTarget = mapTarget;
 		lastAppliedEntityId = entityId;
 		const variant = resolveActiveVariant($worldMaps, entityId, $playhead);
-		const targetRegion = variant ? undefined : mapForRegion(entityId);
-		// An external deep-link is explicit navigation intent and must take precedence
-		// over PR2 cycling. Pin as soon as we recognize a valid target — even when its
-		// map is ALREADY active — so the driver can't switch away from the requested
-		// map on the next playhead tick (Codex PR #72). Only a switch is conditional.
-		if (variant || targetRegion) pinView();
-		if (variant && variant.id !== activeMapId) {
-			switchMap(variant.id);
-			return;
-		}
-		if (targetRegion && targetRegion !== activeMapId) {
-			switchMap(targetRegion);
+		const target = variant?.id ?? mapForRegion(entityId);
+		// A deep link pins and refreshes even when this map is already active.
+		if (target) {
+			pinView();
+			switchMap(target);
 		}
 	});
 
@@ -1689,13 +1683,12 @@
 	// ── Actions ────────────────────────────────────────────────────────────
 
 	let disposed = false;
-	function switchMap(id: string | null) {
+	function switchMap(id: string | null, prepared?: MapSession) {
 		untrack(() => {
 			if (disposed) return;
-			if (id === session.id) return session.loadMissing();
+			if (id === session.id) return session.refresh();
 			const previous = session;
-			session = id ? staged.get(id) ?? acquireMap(id) : new MapSession();
-			if (id && staged.delete(id)) session.loadMissing(); // A manual choice may take over a failed look-ahead.
+			session = prepared ?? (id ? acquireMap(id) : new MapSession());
 			previous.release();
 			historyError = '';
 			moveKbSelection = null;

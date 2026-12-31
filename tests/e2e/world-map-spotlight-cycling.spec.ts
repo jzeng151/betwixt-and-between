@@ -228,9 +228,13 @@ test('two windows cycling to the same nested destination share its history read'
 		{ timeout: 15000 }).toEqual([id, id]);
 	await both(mapNorthId);
 	await expect(page.locator('.map-loading-overlay')).toHaveCount(0);
-	const reads: string[] = [];
+	const reads: string[] = [], parts: string[] = [];
 	page.on('request', r => {
-		if (r.method() === 'GET' && r.url().includes(`/maps/${mapGreyId}/`)) reads.push(r.url().split('/').pop()!);
+		if (r.method() !== 'GET') return;
+		if (r.url().includes(`/maps/${mapGreyId}/`)) reads.push(r.url().split('/').pop()!);
+		if (r.url().endsWith(`/maps/${mapGreyId}`)) parts.push('regions');
+		if (r.url().endsWith(`/world-map-layer-prefs?worldMapId=${mapGreyId}`)) parts.push('layers');
+		if (r.url().endsWith(`/map-placements?locationId=${greyLocationId}`)) parts.push('placements');
 	});
 	await page.locator('.scrub-toggle').click();
 	const rows = page.locator('.window[aria-label="Timeline"] .rows');
@@ -240,6 +244,12 @@ test('two windows cycling to the same nested destination share its history read'
 	await player.locator('.play-btn').click();
 	await both(mapGreyId);
 	await both(mapNorthId);
+	for (const part of ['layers', 'placements', 'regions']) {
+		// A window may join after the other read completed, but ticks and transfer aren't joins.
+		const count = parts.filter(name => name === part).length;
+		expect(count).toBeGreaterThan(0);
+		expect(count).toBeLessThanOrEqual(2);
+	}
 	expect(reads.sort()).toEqual(['anchors', 'events']);
 });
 

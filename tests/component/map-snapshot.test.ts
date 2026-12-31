@@ -227,7 +227,7 @@ it('keeps unexpected snapshot failure details in the console', async () => {
 
 const historyOf = (id: string) => liveMap(id)!.events;
 
-it('joins only missing reads, shares retries across variants and ignores answers after release', async () => {
+it('refreshes on join, shares in-flight reads across variants and ignores replies after release', async () => {
 	const paths = ['/api/maps/atlas', '/api/world-map-layer-prefs?worldMapId=atlas', '/api/map-placements?locationId=town'];
 	const calls = [0, 0, 0], late = Promise.withResolvers<void>();
 	vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -246,20 +246,28 @@ it('joins only missing reads, shares retries across variants and ignores answers
 		return map;
 	};
 	const first = join();
-	await vi.waitFor(() => expect(first.regions).toBe('failed'));
+	const drain = () => new Promise(resolve => setImmediate(resolve));
+	await drain(); // Wait for all three independent failures, not just the regions.
+	expect(first.regions).toBe('error');
 	const other = join(), third = join(), variant = join('spare');
 	expect(calls).toEqual([2, 2, 2]);
 	for (const map of [first, other, third, variant]) map.release();
 	const back = join(), sibling = join('spare');
 	try {
-		await vi.waitFor(() => expect(back.regions).toBe('loaded'));
+		await drain();
+		expect(back.regions).toBe('loaded');
 		late.resolve();
-		await new Promise(resolve => setImmediate(resolve));
-		join().release();
+		await drain();
 		expect(calls).toEqual([3, 3, 3]);
 		expect(get(back.geometry.regions)).toMatchObject([{ id: '3' }]);
 		expect([...get(back.layers).prefs.keys()]).toEqual(['3']);
 		for (const map of [back, sibling]) expect(get(map.placements)).toMatchObject([{ id: '3' }]);
+		join().release();
+		await drain();
+		expect(calls).toEqual([4, 4, 4]);
+		expect(get(back.geometry.regions)).toMatchObject([{ id: '4' }]);
+		expect([...get(back.layers).prefs.keys()]).toEqual(['4']);
+		for (const map of [back, sibling]) expect(get(map.placements)).toMatchObject([{ id: '4' }]);
 	} finally {
 		late.resolve();
 		back.release();
@@ -271,26 +279,48 @@ it('keeps in-flight edits on return and drops Redo when the acts have changed aw
 	const gate = Promise.withResolvers<void>();
 	let order = 'act';
 	const id = 'map-a', data = maps[id];
+	const reads = [0, 0, 0];
+	let committed = false;
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		if (url.endsWith('/undo')) return Response.json([data.events.at(-1)]);
 		if (init?.method === 'DELETE' || init?.method === 'PATCH') {
 			await gate.promise;
 			return new Response(null, { status: 204 });
 		}
-		if (url.includes('layer-prefs')) return Response.json([]);
-		if (url.endsWith(id)) return Response.json(data);
+		if (url.includes('layer-prefs')) {
+			reads[1]++;
+			return Response.json(committed ? [{ layerKey: 'grid', visible: 0 }] : []);
+		}
+		if (url.includes('map-placements')) {
+			reads[2]++;
+			return Response.json(committed ? [] : [{ id: 'scout' }]);
+		}
+		if (url.endsWith(id)) {
+			reads[0]++;
+			return Response.json({ regions: committed ? [] : data.regions });
+		}
 		return Response.json({ actOrder: order, rows: url.endsWith('/anchors') ? data.anchors : data.events });
 	});
 	const first = acquireMap(id);
+	first.locate('town');
 	await first.history(order, () => true);
 	await first.events.undo(id);
 	first.authoredTime = 0;
 	const toggle = holdMap(id, first.layers.toggle(id, 'grid'));
 	const remove = holdMap(id, first.geometry.deleteRegion(id, region.id));
+	const removeScout = first.placements.delete('scout');
 	first.release();
 	const back = acquireMap(id);
+	back.locate('town');
+	acquireMap(id).release();
+	const during = [...reads];
+	committed = true;
 	gate.resolve();
-	await Promise.all([toggle, remove]);
+	await Promise.all([toggle, remove, removeScout]);
+	await new Promise(resolve => setImmediate(resolve));
+	expect(during).toEqual([1, 1, 1]);
+	expect(reads).toEqual([2, 2, 2]);
+	expect(get(back.placements)).toEqual([]);
 	await back.history(order, () => true);
 	expect(get(back.geometry.regions)).toEqual([]);
 	expect(back.layers.isVisible('grid')).toBe(false);
@@ -303,6 +333,39 @@ it('keeps in-flight edits on return and drops Redo when the acts have changed aw
 	expect(get(changed.events.redoStack)).toEqual([]);
 	expect(changed.authoredTime).toBeUndefined();
 	changed.release();
+});
+
+it('a slow refresh cannot undo edits made while the map stays usable', async () => {
+	const stale = Promise.withResolvers<void>();
+	const calls = [0, 0, 0];
+	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+		if (init?.method === 'DELETE' || init?.method === 'PATCH') return new Response(null, { status: 204 });
+		const part = url.includes('layer-prefs') ? 1 : url.includes('map-placements') ? 2 : 0;
+		const attempt = ++calls[part];
+		if (attempt === 2) await stale.promise;
+		if (part === 1) return Response.json(attempt < 3 ? [] : [{ layerKey: 'grid', visible: 0 }]);
+		if (part === 2) return Response.json(attempt < 3 ? [{ id: 'scout' }] : []);
+		return Response.json({ regions: attempt < 3 ? [region] : [] });
+	});
+	const map = acquireMap(region.mapId);
+	map.locate('town');
+	try {
+		await new Promise(resolve => setImmediate(resolve));
+		acquireMap(region.mapId).release();
+		expect(calls).toEqual([2, 2, 2]);
+		await Promise.all([map.layers.toggle(region.mapId, 'grid'), map.placements.delete('scout'),
+			map.geometry.deleteRegion(region.mapId, region.id)]);
+		await new Promise(resolve => setImmediate(resolve));
+		stale.resolve();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(calls).toEqual([3, 3, 3]);
+		expect(get(map.geometry.regions)).toEqual([]);
+		expect(get(map.placements)).toEqual([]);
+		expect(map.layers.isVisible('grid')).toBe(false);
+	} finally {
+		stale.resolve();
+		map.release();
+	}
 });
 
 it('keeps only the current rows after visiting 26 maps in one window', async () => {

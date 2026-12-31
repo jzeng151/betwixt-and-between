@@ -28,7 +28,7 @@ export class MapSession {
 		return this.current && this.prefs.current.status === 'loaded' && this.regions === 'loaded' &&
 			(!this.markers || this.markers.status.current === 'loaded');
 	}
-	regions = $state<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
+	get regions() { return this.geometry.part.status.current; }
 	settled = $state(false);
 	healthy = $state(false);
 	refreshFailed = $state(false);
@@ -39,18 +39,11 @@ export class MapSession {
 
 	constructor(readonly id: string | null = null) {}
 
-	loadMissing() {
-		const { id, geometry } = this;
-		if (!id) return;
-		this.markers?.load();
-		if (['idle', 'error'].includes(get(this.layers).status)) {
-			void this.layers.load(id).catch(err => console.error('Failed to load layer prefs:', err));
-		}
-		if (this.regions === 'loading' || this.regions === 'loaded') return;
-		this.regions = 'loading';
-		void geometry.loadMapRegions(id).then(result => {
-			if (geometry === this.geometry) this.regions = result.status === 'loaded' ? 'loaded' : 'failed';
-		}, () => { if (geometry === this.geometry) this.regions = 'failed'; });
+	refresh() {
+		if (!this.id) return;
+		void this.markers?.load();
+		void this.layers.load(this.id);
+		void this.geometry.part.load(this.id);
 	}
 
 	locate(id: string | null) {
@@ -109,16 +102,13 @@ export class MapSession {
 	writes = 0;
 	unload() {
 		if (!this.id || this.users) return;
-		const busy = this.writes || get(pendingMaps).has(this.id);
-		if (!busy || get(this.layers).status === 'loading') this.layers.reset();
-		if (!busy || this.regions === 'loading') {
-			this.geometry = createRegionStore();
-			this.regions = 'idle';
-		}
-		if (busy) {
+		this.layers.reset();
+		this.geometry.part.reset();
+		if (this.writes || get(pendingMaps).has(this.id)) {
 			draining.add(this);
 			return;
 		}
+		this.geometry = createRegionStore();
 		draining.delete(this);
 		this.events.reset([this.id]);
 		forgetMapQueue(this.id);
@@ -137,7 +127,7 @@ export function acquireMap(id: string) {
 	if (!map) live.set(id, map = new MapSession(id));
 	draining.delete(map);
 	map.users++;
-	map.loadMissing();
+	map.refresh();
 	return map;
 }
 

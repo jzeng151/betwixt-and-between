@@ -23,7 +23,8 @@ async function pixels(canvas: Locator) {
 }
 
 const reopen = ['markers', 'regions', 'layers'].flatMap(part => [`join ${part}`, `reselect ${part}`]);
-const away = ['Undo then switch', 'snapshot then close', 'keep Redo', 'keep paint time', 'slow marker deletion'];
+const refresh = ['regions', 'layers', 'markers'].flatMap(part => [`refresh join ${part}`, `refresh switch ${part}`]);
+const away = [...refresh, 'refresh picture', 'Undo then switch', 'snapshot then close', 'keep Redo', 'keep paint time', 'slow marker deletion'];
 for (const action of [...reopen, ...away, 'restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
 	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
 		await clearAll(request);
@@ -51,9 +52,17 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 		const recovery = reopen.includes(action), leaving = away.includes(action);
 		const spare = recovery || leaving || action === 'delete shared map' ? await makeMap('Spare', null) : null;
 		const placements = `/api/map-placements?locationId=${place.id}`;
-		if (action.endsWith('markers') || action === 'slow marker deletion') {
+		if (action.endsWith('markers') || action === 'refresh picture' || action === 'slow marker deletion') {
 			const hero = await post('/api/entities', { type: 'Character', name: 'Scout', data: { style: { icon: '/scout.png' } } });
 			await post('/api/map-placements', { placeableId: hero.id, locationId: place.id, mapId: id, x: 200 / 640, y: 350 / 480 });
+		}
+		if (refresh.includes(action) && action.endsWith('regions')) {
+			const village = await post('/api/entities', { type: 'Location', name: 'Village' });
+			const act = await post('/api/entities', { type: 'Act', name: 'Journey', position: 0 });
+			await post('/api/intervals', { entityId: village.id, startActId: act.id, endActId: act.id });
+			for (const [left, right] of [[160, 480], [490, 635]]) {
+				await post(`/api/maps/${id}/regions`, { locationId: village.id, polygon: [[80,left],[80,right],[400,right],[400,left]] });
+			}
 		}
 		if (action === 'keep paint time') await post('/api/entities', { type: 'Act', name: 'Journey', position: 0 });
 		if (recovery || leaving) await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -146,6 +155,89 @@ for (const action of [...reopen, ...away, 'restore both', 'two placements', 'sam
 				await expect(button('Draw region')).toBeEnabled();
 			}
 			await expect(button('Undo')).toBeEnabled();
+			if (action.startsWith('refresh')) {
+				const art = (win: Locator) => win.locator('.layer-row', { hasText: 'Freeform art' }).locator('input');
+				const open = () => page.getByRole('button', { name: 'Open map', exact: true }).click();
+				const details = `/api/maps/${id}`, layers = `/api/world-map-layer-prefs?worldMapId=${id}`;
+				const first = canvas.first();
+				await expect(art(atlas)).toBeEnabled();
+				if (action === 'refresh picture') {
+					const held = Promise.withResolvers<void>();
+					const seen: string[] = [];
+					const replies = new Set<string>();
+					page.on('response', res => { if (res.status() === 503 && seen.includes(res.url())) replies.add(res.url()); });
+					await page.route(url => [details, layers, placements].includes(url.pathname + url.search), async route => {
+						seen.push(route.request().url());
+						await held.promise;
+						await route.fulfill({ status: 503, json: {} });
+					});
+					async function stillUsable() {
+						await expect(atlas.locator('.map-loading-overlay')).toHaveCount(0);
+						await expect(button('Draw region')).toBeEnabled();
+						await expect(art(atlas)).toBeEnabled();
+						await expect.poll(() => pixels(first)).toMatchObject({ old: 'grass', scout: 'icon' });
+					}
+					await stillUsable();
+					try {
+						await open();
+						await expect.poll(() => new Set(seen).size).toBe(3);
+						await stillUsable();
+					} finally { held.resolve(); }
+					await expect.poll(() => replies.size).toBe(3);
+					await stillUsable();
+					return;
+				}
+				const regions = action.endsWith('regions'), layer = action.endsWith('layers');
+				const switching = action.includes('switch');
+				async function remove(target: Locator, other = false) {
+					const box = (await target.boundingBox())!;
+					await target.click({ button: 'right', position: {
+						x: box.width * (regions ? other ? 0.87 : 0.5 : 200 / 640), y: box.height * (regions ? 0.5 : 350 / 480)
+					} });
+					await page.getByText(regions ? 'Delete region' : 'Delete placement', { exact: true }).click();
+				}
+				if (switching && !regions) {
+					await open(); // Keep Atlas in use across the switch.
+					await expect(canvas).toHaveCount(2);
+					await expect(maps.last().getByRole('button', { name: 'Draw region' })).toBeEnabled();
+				}
+				if (!layer && !regions) await expect.poll(() => pixels(first)).toMatchObject({ scout: 'icon' });
+				const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+				const url = regions ? `**${details}/regions/*` : layer ? '**/api/world-map-layer-prefs' : '**/map-placements/*';
+				await page.route(url, async route => {
+					if (!regions) expect((await route.fetch()).ok()).toBe(true);
+					sent.resolve();
+					await release.promise;
+					await route.abort('failed');
+				}, { times: 1 });
+				const failed = page.waitForEvent('requestfailed', req => req.method() === (layer ? 'PATCH' : 'DELETE'));
+				try {
+					if (layer) await art(atlas).click();
+					else await remove(first);
+					await sent.promise;
+					if (switching && regions) { await choose(spare); await picker.selectOption(id); }
+				} finally { release.resolve(); }
+				await failed;
+				if (!switching) await open();
+				else if (!regions) { await choose(spare); await choose(id); }
+				if (!switching || !regions) await expect(canvas).toHaveCount(2);
+				await page.waitForLoadState('networkidle');
+				if (regions) {
+					const cleaned = page.waitForResponse(r => r.url().includes('/api/relationships') && r.request().method() === 'GET');
+					await remove(canvas.last(), true);
+					await cleaned;
+					expect((await (await request.get(details)).json()).regions).toHaveLength(1);
+					expect(await (await request.get('/api/intervals')).json()).toHaveLength(1);
+				} else {
+					if (layer) expect(await (await request.get(layers)).json()).toMatchObject([{ layerKey: 'art', visible: 0 }]);
+					else expect(await (await request.get(placements)).json()).toEqual([]);
+					for (const win of [atlas, maps.last()]) {
+						if (layer) await expect(art(win)).not.toBeChecked();
+						await expect.poll(() => pixels(win.locator('.pixi-stage canvas'))).toMatchObject(layer ? { old: 'blank' } : { scout: 'blank' });
+					}
+				}
+				return;
+			}
 			if (recovery) {
 				expect(calls).toBe(1);
 				await page.getByRole('button', { name: 'Open map', exact: true }).click();

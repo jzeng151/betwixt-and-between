@@ -1,3 +1,4 @@
+import { mapPart } from './map-part.js';
 import { storyFetch } from '$lib/story-fetch.js';
 import { get, writable } from 'svelte/store';
 import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } from './types.js';
@@ -217,34 +218,16 @@ function createWorldMapStore() {
 // Each active map has its own region list and generation, including during A→B→A.
 export function createRegionStore() {
 	const regions = writable<MapRegion[]>([]);
-	// Codex P1 on PR #55 (commit e32c973): rapid map switches A→B→C
-	// could let B's loadMapRegions response arrive AFTER C's started and
-	// clobber the regions store with B's data. Mirror the pattern from
-	// map-anchors-store / map-events-store: drop out-of-order writes. The
-	// caller's activeMapId === mapId guard alone isn't enough because this
-	// function writes to the shared regions store unconditionally.
-	//
-	// Slice 8 PR2 review (Codex): a map-id-only guard has an A→B→A ABA hole —
-	// after load(A-old) → applyPrefetched(B) → applyPrefetched(A), the stale
-	// load(A-old) response would match "A" again and clobber the newer commit.
-	// Use a monotonic generation token instead (same pattern as the relationships
-	// store): every commit — load OR cached apply — bumps it, so any older
-	// in-flight load is dropped regardless of which map it was for.
+	// A newer load or staged commit supersedes the old reply, even across A→B→A.
 	let loadSeq = 0;
 
 	async function loadMapRegions(mapId: string): Promise<LoadRegionsResult> {
 		const seq = ++loadSeq;
-		const res = await storyFetch(`/api/maps/${mapId}`);
-		if (seq !== loadSeq) return { status: 'superseded' }; // a newer load/commit superseded this
-		if (!res.ok) {
-			if (res.status === 404) return { status: 'not-found' };
-			throw new Error('Failed to load map');
-		}
-		const data = await res.json();
-		if (seq !== loadSeq) return { status: 'superseded' }; // re-check after JSON parse
-		const { regions: loadedRegions, ...map } = data;
-		regions.set(loadedRegions as MapRegion[]);
-		return { status: 'loaded', map: map as WorldMap };
+		const data = await prefetchMapRegions(mapId);
+		if (seq !== loadSeq) return { status: 'superseded' };
+		if (!data) return { status: 'not-found' };
+		applyPrefetchedRegions(mapId, data.regions);
+		return { status: 'loaded', map: data.map };
 	}
 
 	// Cinematic Spotlight (Slice 8) PR2 — between-map cycling, switch-only-when-
@@ -300,15 +283,18 @@ export function createRegionStore() {
 	}
 
 	async function deleteRegion(mapId: string, regionId: string): Promise<void> {
-		regions.update((all) => all.filter((r) => r.id !== regionId));
 		const res = await storyFetch(`/api/maps/${mapId}/regions/${regionId}`, { method: 'DELETE' });
-		if (!res.ok) {
-			await loadMapRegions(mapId);
-			throw new Error('Failed to delete region');
-		}
+		if (!res.ok) throw new Error('Failed to delete region');
+		// Until confirmed, this outline may still protect its location's intervals.
+		regions.update((all) => all.filter((r) => r.id !== regionId));
 	}
 
-	return { regions, loadMapRegions, prefetchMapRegions, applyPrefetchedRegions, createRegion, updateRegion, deleteRegion };
+	const part = mapPart(prefetchMapRegions, (id, data) => {
+		if (!data) throw new Error('Map not found');
+		applyPrefetchedRegions(id, data.regions);
+	});
+	return { regions, part, loadMapRegions, prefetchMapRegions, applyPrefetchedRegions,
+		createRegion: part.write(createRegion), updateRegion: part.write(updateRegion), deleteRegion: part.write(deleteRegion) };
 }
 
 export const worldMapStore = createWorldMapStore();

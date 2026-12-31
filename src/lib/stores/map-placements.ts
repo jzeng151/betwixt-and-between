@@ -9,7 +9,8 @@ import { pendingRowEdits, sharedList, rowWriteQueue } from '$lib/stores/pending-
  * Location subtree, or one map) should pass filters to load() so the wire
  * payload stays small at scene-change time.
  */
-import { fromStore, get, writable } from 'svelte/store';
+import { get } from 'svelte/store';
+import { mapPart } from '$lib/features/map/map-part.js';
 import type {
 	MapPlacement,
 	CreatePlacementPayload,
@@ -146,26 +147,24 @@ function createPlacementsStore() {
 }
 
 // Variants of a Location share markers, but not their move keyframes.
-const statusStore = () => writable<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
-const locations = new Map<string, { store: ReturnType<typeof createPlacementsStore>; state: ReturnType<typeof statusStore>; users: number }>();
+function locationStore() {
+	const rows = createPlacementsStore();
+	const part = mapPart(locationId => rows.prefetch({ locationId }), (_, data) => rows.applyPrefetched(data));
+	const store = { ...rows, create: part.write(rows.create), update: part.write(rows.update), delete: part.write(rows.delete) };
+	return { store, part, users: 0 };
+}
+const locations = new Map<string, ReturnType<typeof locationStore>>();
 export function acquirePlacements(id: string) {
 	let entry = locations.get(id);
-	if (!entry) locations.set(id, entry = { store: createPlacementsStore(), state: statusStore(), users: 0 });
+	if (!entry) locations.set(id, entry = locationStore());
 	entry.users++;
-	const { store, state } = entry;
-	function load() {
-		if (get(state) === 'loaded' || get(state) === 'loading') return;
-		state.set('loading');
-		void store.load({ locationId: id }).then(() => state.set('loaded'), err => {
-			state.set('failed');
-			console.error('Failed to load placements:', err);
-		});
-	}
-	load();
-	return { id, store, load, status: fromStore(state), release() {
+	const { store, part } = entry;
+	const load = () => part.load(id);
+	void load();
+	return { id, store, load, status: part.status, release() {
 		if (--entry.users) return;
+		part.reset();
 		store.reset();
-		entry.state = statusStore(); // Late replies still belong to the old read.
 	} };
 }
 

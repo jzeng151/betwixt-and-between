@@ -1,3 +1,4 @@
+import { mapPart } from './map-part.js';
 import { getContext } from 'svelte';
 import { storyFetch } from '$lib/story-fetch.js';
 // Slice 3 E2 — layer visibility client store.
@@ -35,28 +36,17 @@ type MapState = {
 };
 
 export function createLayerPrefsStore() {
-	const state = writable<MapState>({ mapId: null, prefs: new Map(), status: 'idle' });
+	const state = writable<Omit<MapState, 'status'>>({ mapId: null, prefs: new Map() });
 	let loadToken = 0;
+	const part = mapPart(prefetch, (mapId, prefs) => {
+		loadToken++;
+		state.set({ mapId, prefs });
+	});
 
 	function reset(): void {
-		loadToken += 1;
-		state.set({ mapId: null, prefs: new Map(), status: 'idle' });
-	}
-
-	async function load(mapId: string): Promise<void> {
-		const token = ++loadToken;
-		// Flip to 'loading' synchronously (before the await) so the canvas
-		// hides layers for the whole round-trip instead of painting the
-		// default-visible state first.
-		state.set({ mapId: null, prefs: new Map(), status: 'loading' });
-		try {
-			const prefs = await prefetch(mapId);
-			if (token === loadToken) applyPrefetched(mapId, prefs);
-		} catch (err) {
-			// Show defaults on a manual open. Cycling waits for confirmed settings.
-			if (token === loadToken) state.set({ mapId: null, prefs: new Map(), status: 'error' });
-			throw err;
-		}
+		loadToken++;
+		part.reset();
+		state.set({ mapId: null, prefs: new Map() });
 	}
 
 	/** Read the visibility for a layer on the currently-loaded map.
@@ -117,13 +107,9 @@ export function createLayerPrefsStore() {
 		for (const row of rows) prefs.set(row.layerKey, row.visible === 1);
 		return prefs;
 	}
-	function applyPrefetched(mapId: string, prefs: Map<string, boolean>): void {
-		loadToken += 1;
-		state.set({ mapId, prefs, status: 'loaded' });
-	}
 
-	const subscribe: Readable<MapState>['subscribe'] = state.subscribe;
-	return { subscribe, load, prefetch, applyPrefetched, toggle, reset, isVisible };
+	const { subscribe } = derived([state, part], ([data, status]) => ({ ...data, status }));
+	return { subscribe, load: part.load, prefetch, applyPrefetched: part.apply, reset, isVisible, toggle: part.write(toggle) };
 }
 
 export const layerPrefs = createLayerPrefsStore();

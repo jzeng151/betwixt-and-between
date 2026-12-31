@@ -8,7 +8,9 @@ Join the destination before releasing the source. Concurrent views share one his
 
 A switch releases rows, not the map’s Redo entries or last painted time. The last view invalidates reads; writes, including paused saves, keep the rows they still need until they settle. A Location keeps its placement store so a late deletion and a returning window use the same write tracking. Close the last World Map window to discard idle sessions. Minimising remembers only the selection. Confirmed deletion retires the map in every view. Story switch and sign-out load a new page.
 
-Opening or reselecting a map loads missing or failed regions, layers and markers. Joining another variant retries missing markers for the same Location. Healthy and in-flight reads are shared, so a retry updates all views. A playback look-ahead joins once, not on each tick.
+Opening or reselecting a map refreshes regions, layer preferences and the Location’s markers for every view. A lost write reply or a change in another tab can make even a previously successful read stale. Overlapping joins share each read. Keep the last good picture and tools available through a refresh, including a failed one. The next join tries again.
+
+Each part waits only for its own writes. A write that overtakes a read invalidates its reply. The last writer starts one replacement read if a view is still waiting. A region stays in the list until deletion is confirmed: another region may rely on it to protect their Location’s intervals. Playback joins once at look-ahead, not on each tick or on transfer.
 
 Playback holds a reference to the destination session, not a copy of its rows. Keep the current picture until the destination is ready. Transfer the reference on a switch and release unused look-aheads on pause, pin, act order change or close.
 
