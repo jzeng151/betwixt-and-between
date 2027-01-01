@@ -2259,6 +2259,7 @@
 					moveKeyframes={moveKeyframes}
 					onMoveCommit={(id, x, y) => void handleMoveCommit(id, x, y)}
 					onMoveSelect={handleMoveSelect}
+					onMoveConflict={() => placementError = 'Move cancelled because this character was moved or removed.'}
 					onOpenEntity={(id) => windowStore.open('entity-detail', id)}
 					onDeletePlacement={(id) => void deletePlacement(id)}
 					onCanvasClick={handleCanvasClick}

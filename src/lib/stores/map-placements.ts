@@ -124,6 +124,7 @@ function createPlacementsStore() {
 	function applyPrefetched(rows: MapPlacement[]): void {
 		const snapshot = staged.get(rows);
 		select(snapshot ? snapshot.filters : { locationId: rows[0]?.locationId ?? undefined });
+		if (JSON.stringify(rows) === JSON.stringify(get(placements))) return;
 		placements.applyStaged(rows, snapshot?.changes ?? new Set());
 	}
 
