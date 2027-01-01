@@ -93,8 +93,10 @@ async function seedAshHostWar(
 		});
 		return m;
 	}
-	const mapNorth = await makeMap('Northmarch', north.id);
+	// Newest opens first. Starting on Greyhold would let its held textures
+	// occupy every Pixi worker before Northmarch can load on CI.
 	const mapGrey = await makeMap('Greyhold', grey.id);
+	const mapNorth = await makeMap('Northmarch', north.id);
 
 	// ── Regions (carry locationId so causal centroids resolve). On Greyhold,
 	//    Grey + Keep sit in different halves so the caused_by edge is drawable. ──
