@@ -57,12 +57,9 @@
 		armedPlaceableId = null,
 		brushActive = false,
 		artifactOverrides = new Map(),
-		preview,
-		onMoveStart,
 		moveMode = false,
 		moveKeyframes = new Map(),
 		onMoveCommit,
-		onMoveConflict,
 		onMoveSelect,
 		onOpenEntity,
 		onDeletePlacement,
@@ -100,8 +97,6 @@
 		// position. projection.ts owns the fold; this layer keeps owning identity/
 		// style/window/interaction. Empty map when nothing moves.
 		artifactOverrides?: Map<string, ArtifactPosition>;
-		preview?: (ArtifactPosition & { id: string }) | null;
-		onMoveStart?: () => void;
 		// Slice 4 PR-F (DS4) — Move tool active. Markers become draggable (cursor
 		// grab); a drag authors a move_entity keyframe at the playhead via
 		// onMoveCommit. The marker-tap context menu is suppressed in this mode.
@@ -115,7 +110,6 @@
 		// parent POSTs the move_entity event; the projection override then repaints
 		// the marker at the committed/interpolated position on the next tick.
 		onMoveCommit?: (placementId: string, x: number, y: number) => void;
-		onMoveConflict?: () => void;
 		// Fired when a marker is clicked (not dragged) in Move mode — selects it for
 		// keyboard nudging (DS4 a11y). The parent owns the keyboard interaction.
 		onMoveSelect?: (placementId: string) => void;
@@ -146,16 +140,12 @@
 	// marker-rebuild effect doesn't fire mid-gesture). ghost is a persistent
 	// Graphics added to the layer at grab time and destroyed on release.
 	type DragState = {
-		mapId: string;
-		playhead: number | null;
-		cx: number;
-		cy: number;
 		placementId: string;
 		marker: PixiContainer;
 		baselineCx: number;
 		baselineCy: number;
 	};
-	let drag = $state.raw<DragState | null>(null);
+	let drag: DragState | null = null;
 	let ghost: PixiGraphics | null = null;
 
 	// Slice 4 PR-E (DS3) — per-type hover: a size pulse (scale → 1.15) plus a
@@ -306,18 +296,6 @@
 		if (!app || !PIXI || !viewport) return;
 		if (!activeMap?.width || !activeMap?.height) return;
 
-		// The pointer owns the marker and ghost until release. A refresh can
-		// change the rest of the list without cancelling this window's gesture.
-		if (drag) {
-			const { placementId, mapId, cx, cy } = drag;
-			if (moveMode && !hidden && $visible && mapId === activeMap.id && playhead === drag.playhead) {
-				const row = activePlacements.find(p => p.id === placementId);
-				const pos = row && (artifactOverrides.get(placementId) ?? row);
-				if (pos && pos.x * activeMap.width === cx && pos.y * activeMap.height === cy) return;
-				onMoveConflict?.();
-			}
-			cleanupDrag();
-		}
 		const generation = ++renderGeneration;
 		const targetMapId = activeMap.id;
 		if (hidden) onReady?.(targetMapId);
@@ -325,6 +303,13 @@
 		// Capture moveMode for the closures below; reading it here also makes this
 		// effect rebuild markers (grab cursor + drag handler) when the tool toggles.
 		const inMoveMode = moveMode;
+
+		// A reactive change (playhead, placements, override map, style, tool) rebuilds
+		// every marker below — which would destroy the marker + ghost out from under
+		// an in-flight drag while the viewport pointer listeners + paused pan plugin
+		// stayed live until the next pointer event (codex P1). Cancel the drag here
+		// first so cleanup is synchronous with the teardown, not deferred.
+		if (drag) cleanupDrag();
 
 		if (!layer) {
 			layer = new PIXI.Container();
@@ -368,11 +353,9 @@
 			// Reading artifactOverrides here (it changes identity each playhead
 			// tick) keeps this rebuild effect re-running on scrub so the marker
 			// glides along the interpolated path.
-			// The keyboard preview moves the sprite, never the drag's conflict baseline.
-			const stored = artifactOverrides.get(placement.id) ?? placement;
-			const shown = preview?.id === placement.id ? preview : stored;
-			const cx = shown.x * mapW;
-			const cy = shown.y * mapH;
+			const override = artifactOverrides.get(placement.id);
+			const cx = (override ? override.x : placement.x) * mapW;
+			const cy = (override ? override.y : placement.y) * mapH;
 
 			// Slice 3 T9 + B6 / Settings Phase 2 Item 1 — style cascade resolved
 			// per-placement at render. Color layers (top wins): placement.data.style
@@ -516,7 +499,7 @@
 				marker.on('pointerdown', (e: FederatedPointerEvent) => {
 					if (e.button !== 0) return;
 					e.stopPropagation();
-					startDrag(placement.id, marker, stored.x * mapW, stored.y * mapH);
+					startDrag(placement.id, marker, cx, cy);
 				});
 			}
 
@@ -590,8 +573,7 @@
 		// the live value to marker.position each frame, so it's the visible spot.
 		const baselineCx = marker.position?.x ?? cx;
 		const baselineCy = marker.position?.y ?? cy;
-		drag = { placementId, marker, baselineCx, baselineCy, mapId: activeMap!.id, playhead, cx, cy };
-		onMoveStart?.();
+		drag = { placementId, marker, baselineCx, baselineCy };
 		marker.cursor = 'grabbing';
 		ghost = new PIXI.Graphics();
 		if (layer) layer.addChild(ghost);
@@ -896,8 +878,6 @@
 		}
 	});
 </script>
-
-<svelte:window onkeydown={(e) => { if (drag && e.key === 'Escape') cleanupDrag(); }} />
 
 {#if menu}
 	<ContextMenu items={menuItems} x={menu.x} y={menu.y} onClose={() => (menu = null)} />

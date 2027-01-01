@@ -3,7 +3,8 @@ import { storyFetch } from '$lib/story-fetch.js';
 // (server first, then update local store). Behaves like worldMaps + the
 // other map-scoped stores in this folder.
 
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
+import { sameRows } from '$lib/stores/pending-writes.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 
 export type Faction = {
@@ -44,7 +45,7 @@ function createFactionStore() {
 			collected.push(...body.rows);
 			cursor = body.next_cursor;
 		} while (cursor != null);
-		store.set(collected);
+		if (!sameRows(get(store), collected)) store.set(collected);
 	}
 
 	async function create(input: FactionInput): Promise<Faction> {

@@ -1,6 +1,6 @@
 # 0019 — Share World Map data by map, not by window
 
-One global history froze the first map when a second opened; separate copies would let two views disagree about Undo. Share history, Redo, painted time, regions and layers by map, and markers by Location. Moves belong to the map. Each window owns its camera, tools and gestures: a refresh preserves a drag unless the target moved or disappeared, in which case the window cancels it and explains why.
+One global history froze the first map when a second opened; separate copies would let two views disagree about Undo. Share history, Redo, painted time, regions and layers by map, and markers by Location. Moves belong to the map. Each window owns its camera and tools. Reading the same rows again leaves them in place.
 
 Opening a map reads anchors and events together, regions, layers and markers. Overlapping openings share reads, including the wait for a slow first load; later openings pick up outside edits without hiding the picture or tools. Reselecting the current map refreshes the three lists and only uncertain history. Playback borrows the destination session at look-ahead, not on each tick or again on transfer.
 

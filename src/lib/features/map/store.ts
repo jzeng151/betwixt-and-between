@@ -1,5 +1,6 @@
 import { mapPart } from './map-part.js';
 import { storyFetch } from '$lib/story-fetch.js';
+import { sameRows } from '$lib/stores/pending-writes.js';
 import { get, writable } from 'svelte/store';
 import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } from './types.js';
 import type { MapArtLayer } from './projection.js';
@@ -63,7 +64,7 @@ function createWorldMapStore() {
 			if (!res.ok) throw new Error('Failed to load maps');
 			const data: WorldMap[] = await res.json();
 			if (generation !== mapListGeneration) return;
-			maps.set(data);
+			if (!sameRows(get(maps), data)) maps.set(data);
 			worldMapsLoadStatus.set('ready');
 		})().catch((error) => {
 			if (generation === mapListGeneration) worldMapsLoadStatus.set('error');
@@ -253,7 +254,7 @@ export function createRegionStore() {
 	// retained for call-site clarity; the guard is generation-based, not map-based.
 	function applyPrefetchedRegions(_mapId: string, loadedRegions: MapRegion[]): void {
 		++loadSeq;
-		regions.set(loadedRegions);
+		if (!sameRows(get(regions), loadedRegions)) regions.set(loadedRegions);
 	}
 
 

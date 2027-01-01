@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { sharedList, missedReads, failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
+import { pendingRowEdits, sharedList, missedReads, failedWrites, flushPendingWrites, trackWrite, trackCreation, writeRetryKey } from '$lib/stores/pending-writes.js';
 
 afterEach(() => failedWrites.set([]));
 
@@ -115,4 +115,21 @@ it.each(['success', 'reset'])('ignores a failed extra read superseded by %s', as
   old.reject(new Error('stale'));
   await extra;
   expect(get(missedReads).has(reload)).toBe(false);
+});
+
+it('an equal refresh keeps the list during edits but a hidden confirmed change still notifies', async () => {
+  const original = { id: 'scout', name: 'Scout', data: {} };
+  const pending = pendingRowEdits<typeof original>();
+  const list = sharedList<typeof original>(async () => {}, pending.refresh);
+  const finish = list.begin(original.id);
+  const edit = pending.queue(original, { name: 'Draft' });
+  const visible = [{ ...original, ...edit.optimistic }];
+  list.set(visible);
+  await list.read(async () => [{ ...original }]);
+  expect(get(list)).toBe(visible);
+  await list.read(async () => [{ ...original, name: 'Elsewhere' }]);
+  expect(get(list)).not.toBe(visible);
+  expect(get(list)).toEqual(visible);
+  expect(edit.finish()?.name).toBe('Elsewhere');
+  await finish();
 });
