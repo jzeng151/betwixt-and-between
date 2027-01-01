@@ -24,7 +24,8 @@ async function pixels(canvas: Locator) {
 
 const retry = ['retry events', 'retry anchors', 'retry markers', 'retry layers', 'retry regions'];
 const reopen = ['markers', 'regions', 'layers'].flatMap(part => [`join ${part}`, `reselect ${part}`]);
-const refresh = ['regions', 'layers', 'markers'].flatMap(part => [`refresh join ${part}`, `refresh switch ${part}`]);
+const refresh = ['regions', 'layers', 'markers'].flatMap(part => [`refresh join ${part}`, `refresh switch ${part}`, `refresh auto ${part}`])
+	.concat('refresh committed regions', 'refresh unavailable regions');
 const away = [...refresh, 'refresh picture', 'Undo then switch', 'snapshot then close', 'keep Redo', 'keep paint time', 'slow marker deletion'];
 for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placements', 'same scene', 'delete shared map', 'different maps', 'Undo beside a blank map', 'same map', 'close first', 'shared textures', 'reopen', 'minimize', 'during init', 'offline return', 'return with queued Undo']) {
 	test(`map canvas still paints: ${action}`, async ({ page, request }) => {
@@ -264,6 +265,14 @@ for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placeme
 				}
 				const regions = action.endsWith('regions'), layer = action.endsWith('layers');
 				const switching = action.includes('switch');
+				const unknown = action.includes('unavailable'), committed = unknown || action.includes('committed');
+				const automatic = committed || action.includes('auto');
+				const path = regions ? details : layer ? layers : placements;
+				let recoveries = 0;
+				if (automatic) await page.route(u => u.pathname + u.search === path, route => {
+					recoveries++;
+					return unknown ? route.fulfill({ status: 503, json: {} }) : route.continue();
+				});
 				async function remove(target: Locator, other = false) {
 					const box = (await target.boundingBox())!;
 					await target.click({ button: 'right', position: {
@@ -280,7 +289,7 @@ for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placeme
 				const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
 				const url = regions ? `**${details}/regions/*` : layer ? '**/api/world-map-layer-prefs' : '**/map-placements/*';
 				await page.route(url, async route => {
-					if (!regions) expect((await route.fetch()).ok()).toBe(true);
+					if (!regions || committed) expect((await route.fetch()).ok()).toBe(true);
 					sent.resolve();
 					await release.promise;
 					await route.abort('failed');
@@ -293,16 +302,18 @@ for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placeme
 					if (switching && regions) { await choose(spare); await picker.selectOption(id); }
 				} finally { release.resolve(); }
 				await failed;
-				if (!switching) await open();
+				if (automatic) await expect.poll(() => recoveries).toBe(1);
+				else if (!switching) await open();
 				else if (!regions) { await choose(spare); await choose(id); }
-				if (!switching || !regions) await expect(canvas).toHaveCount(2);
+				if (!automatic && (!switching || !regions)) await expect(canvas).toHaveCount(2);
 				await page.waitForLoadState('networkidle');
 				if (regions) {
 					const cleaned = page.waitForResponse(r => r.url().includes('/api/relationships') && r.request().method() === 'GET');
 					await remove(canvas.last(), true);
 					await cleaned;
-					expect((await (await request.get(details)).json()).regions).toHaveLength(1);
-					expect(await (await request.get('/api/intervals')).json()).toHaveLength(1);
+					if (unknown) await expect(maps.getByRole('alert')).toContainText(/Village.*Timeline/);
+					expect((await (await request.get(details)).json()).regions).toHaveLength(committed ? 0 : 1);
+					expect(await (await request.get('/api/intervals')).json()).toHaveLength(committed && !unknown ? 0 : 1);
 				} else {
 					if (layer) expect(await (await request.get(layers)).json()).toMatchObject([{ layerKey: 'art', visible: 0 }]);
 					else expect(await (await request.get(placements)).json()).toEqual([]);
@@ -493,7 +504,7 @@ for (const action of [...retry, ...reopen, ...away, 'restore both', 'two placeme
 			}
 			if (action === 'same map') {
 				await expect(maps.last().getByRole('button', { name: 'Draw region' })).toBeEnabled();
-				expect.soft(reads).toHaveLength(2);
+				await expect.poll(() => reads.length).toBe(4);
 				await paint(310, maps.first());
 				await expect.poll(() => pixels(canvas.last())).toMatchObject({ paint: 'grass' });
 				await maps.last().getByRole('button', { name: 'Undo', exact: true }).click();

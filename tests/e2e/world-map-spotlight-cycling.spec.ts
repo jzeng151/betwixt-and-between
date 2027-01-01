@@ -240,29 +240,30 @@ test('a failed playback look-ahead reads each part just once across ticks', asyn
 	await expect(win.getByText('The map could not be refreshed.')).toHaveCount(0);
 });
 
-test('two windows cycling to the same nested destination share its history read', async ({ page, request }) => {
+for (const views of [1, 2]) test(`${views} view(s) cycling to the same nested destination use at most two history pairs`, async ({ page, request }) => {
 	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
 	await page.setViewportSize({ width: 2080, height: 1340 });
-	await page.addInitScript(({ userId, north, loc }) => {
+	await page.addInitScript(({ userId, north, loc, views }) => {
 		localStorage.setItem('tutorial-dismissed', 'true');
 		const atlas = { id: 'world-map', appId: 'world-map', mapTarget: { id: north }, entityId: null,
 			x: 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 };
 		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
-			atlas, { ...atlas, id: `world-map-${loc}`, entityId: loc, x: 1110, zIndex: 101 },
+			atlas, ...(views === 2 ? [{ ...atlas, id: `world-map-${loc}`, entityId: loc, x: 1110, zIndex: 101 }] : []),
 			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
 				minimized: false, maximized: false, zIndex: 102 }
 		] }));
-	}, { userId: E2E_USER_ID, north: mapNorthId, loc: greyLocationId });
+	}, { userId: E2E_USER_ID, north: mapNorthId, loc: greyLocationId, views });
 	await page.goto('/app');
 	const maps = page.locator('.map-switcher');
 	const both = (id: string) => expect.poll(() => maps.evaluateAll(nodes => nodes.map(n => (n as HTMLSelectElement).value)),
-		{ timeout: 15000 }).toEqual([id, id]);
+		{ timeout: 15000 }).toEqual(Array(views).fill(id));
 	await both(mapNorthId);
 	await expect(page.locator('.map-loading-overlay')).toHaveCount(0);
-	const reads: string[] = [], parts: string[] = [];
+	const reads: string[] = [], returns: string[] = [], parts: string[] = [];
 	page.on('request', r => {
 		if (r.method() !== 'GET') return;
 		if (r.url().includes(`/maps/${mapGreyId}/`)) reads.push(r.url().split('/').pop()!);
+		if (r.url().includes(`/maps/${mapNorthId}/`)) returns.push(r.url().split('/').pop()!);
 		if (r.url().endsWith(`/maps/${mapGreyId}`)) parts.push('regions');
 		if (r.url().endsWith(`/world-map-layer-prefs?worldMapId=${mapGreyId}`)) parts.push('layers');
 		if (r.url().endsWith(`/map-placements?locationId=${greyLocationId}`)) parts.push('placements');
@@ -282,6 +283,8 @@ test('two windows cycling to the same nested destination share its history read'
 		expect(count).toBeLessThanOrEqual(2);
 	}
 	expect(reads.sort()).toEqual(['anchors', 'events']);
+	// A second window can still hold North when the first stages the return.
+	expect(views === 1 ? [['anchors', 'events']] : [[], ['anchors', 'events']]).toContainEqual(returns.sort());
 });
 
 test('reduced-motion switches hold the old map and block input until destination art is ready', async ({

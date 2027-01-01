@@ -1652,10 +1652,10 @@
 			return;
 		}
 		if (region?.locationId) {
-			const otherRegions = get(geometry.regions).filter(
-				(r) => r.locationId === region.locationId && r.id !== regionId
-			);
-			if (otherRegions.length === 0) {
+			if (!await geometry.part.confirm(mapId)) {
+				const name = $entities.find(e => e.id === region.locationId)?.name ?? region.locationId;
+				historyError = `Could not confirm the remaining regions. Check ${name} in the Timeline.`;
+			} else if (!get(geometry.regions).some(r => r.locationId === region.locationId && r.id !== regionId)) {
 				for (const iv of $intervalsStore.filter((i) => i.entityId === region.locationId)) {
 					try { await intervalsStore.deleteInterval(iv.id); } catch {}
 				}
@@ -1687,15 +1687,16 @@
 	// ── Actions ────────────────────────────────────────────────────────────
 
 	let disposed = false;
-	function switchMap(id: string | null, prepared?: MapSession) {
+	function switchMap(id: string | null, prepared?: MapSession, reopen = true) {
 		untrack(() => {
 			if (disposed) return;
 			if (id === session.id) {
 				session.refresh();
-				return loadHistory(session, actOrder);
+				return loadHistory(session, actOrder, reopen);
 			}
 			const previous = session;
 			session = prepared ?? (id ? acquireMap(id) : new MapSession());
+			if (id && !prepared) loadHistory(session, actOrder, true);
 			previous.release();
 			historyError = '';
 			moveKbSelection = null;
@@ -2081,7 +2082,7 @@
 				// (auto-select / deep-link / drill) bypass this wrapper, so they
 				// don't pin.
 				pinView();
-				switchMap(id);
+				switchMap(id, undefined, false);
 			}}
 			onCreateMap={handleCreateMap}
 			onOpenDeleteConfirm={openDeleteConfirm}

@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type APIRequestContext } from '@playwright/test';
+import postgres from 'postgres';
 import { clearAll } from './helpers/db.js';
 import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
@@ -64,8 +65,8 @@ async function atlas(page: Page, request: APIRequestContext, fromLocation = fals
 	const open = () => page.getByRole('button', { name: 'Open map', exact: true }).click();
 	async function start() {
 		await page.goto('/app');
-		await expect(canvas).toBeVisible({ timeout: 15000 });
-		await expect.poll(async () => (await pixels(canvas)).scout).toBe('icon');
+		await expect(canvas.first()).toBeVisible({ timeout: 15000 });
+		await expect.poll(async () => (await pixels(canvas.first())).scout).toBe('icon');
 	}
 	return { detail, events, placements, marker, post, add, maps, canvas, start, open };
 }
@@ -108,5 +109,89 @@ for (const change of ['unchanged', 'another marker', 'moved', 'removed']) {
 		}
 		await expect.poll(() => pixels(canvas)).toMatchObject({ scout: 'blank',
 			other: change === 'another marker' || change === 'moved' ? 'icon' : 'blank' });
+	});
+}
+
+for (const change of ['stroke', 'Undo', 'blank snapshot', 'lost checkpoint refresh', 'Try again']) {
+	test(`A fresh history after ${change}`, async ({ page, request }) => {
+		const { detail, events, maps, canvas, start, post, open } = await atlas(page, request);
+		const anchors = `${detail}/anchors`;
+		const stroke = (x: number, y: number) => post(events, { tPosition: 0, kind: 'paint_stroke', payloadJsonb: {
+			path: [{ x: x - 0.05, y }, { x: x + 0.05, y }],
+			brushSize: 0.04, softness: 0.5, mode: 'fill', textureKey: 'Grass'
+		} });
+		const latest = await stroke(0.25, 110 / 480);
+		const checkpoint = change === 'lost checkpoint refresh' || change === 'Try again';
+		if (checkpoint) {
+			// Seed the automatic checkpoint with the server's own projection. The
+			// socket test driver doesn't reliably run the automatic checkpoint job.
+			const snapshot = await post(anchors, { tPosition: 0 });
+			expect(snapshot.stateJsonb.strokes).toHaveLength(1);
+			const url = process.env.DATABASE_URL!;
+			if (process.env.BETWIXT_E2E_PGLITE !== '1' || new URL(url).hostname !== '127.0.0.1') throw Error('Expected local PGlite');
+			const sql = postgres(url, { max: 1, prepare: false });
+			try {
+				expect(await sql`UPDATE map_anchors SET is_synthetic = true WHERE id = ${snapshot.id} RETURNING id`).toHaveLength(1);
+			} finally { await sql.end(); }
+		}
+		await start();
+		await expect.poll(() => pixels(canvas)).toMatchObject({ old: 'grass', paint: 'blank' });
+		const warning = maps.getByRole('alert').filter({ hasText: 'The map could not be refreshed.' });
+		if (checkpoint) {
+			await page.route(`**${anchors}`, route => route.abort(), { times: 1 });
+			const failed = page.waitForEvent('requestfailed', r => r.url().endsWith(anchors));
+			await maps.getByRole('button', { name: 'Undo', exact: true }).click();
+			await failed;
+			expect((await (await request.get(events)).json()).rows).toHaveLength(0);
+			expect((await (await request.get(anchors)).json()).rows.some((a: { isSynthetic: boolean }) => a.isSynthetic)).toBe(false);
+			await expect.soft(warning).toHaveCount(1);
+		} else if (change === 'stroke') await stroke(0.5, 230 / 480);
+		else if (change === 'Undo') await post(`${events}/undo`, { eventId: latest.id });
+		else await post(anchors, { tPosition: 1, stateJsonb: { regions: [], artifacts: [], chains: [], cells: [], strokes: [] } });
+
+		if (change === 'Try again') await warning.getByRole('button', { name: 'Try again' }).click({ timeout: 5000 });
+		else {
+			await open();
+			await expect(canvas).toHaveCount(2);
+		}
+		const expected = change === 'stroke' ? 'grass' : 'blank';
+		for (const view of await canvas.all()) await expect.poll(() => pixels(view)).toMatchObject({ old: expected, paint: expected });
+		await expect(warning).toHaveCount(0);
+	});
+}
+
+for (const overlap of [true, false]) {
+	test(`Count map reads: ${overlap ? 'overlapping' : 'separate'} openings and reselect`, async ({ page, request }) => {
+		const { detail, events, placements, maps, canvas, start, open } = await atlas(page, request);
+		const id = detail.split('/').pop()!;
+		const paths = [`${detail}/anchors`, events, detail, `/api/world-map-layer-prefs?worldMapId=${id}`, placements];
+		const counts = paths.map(() => 0);
+		const held = Promise.withResolvers<void>();
+		await page.route(u => paths.includes(u.pathname + u.search), async route => {
+			const u = new URL(route.request().url());
+			const index = paths.indexOf(u.pathname + u.search);
+			counts[index]++;
+			if (overlap || index < 2 && counts[index] > 1) await held.promise;
+			await route.continue();
+		});
+		const first = start();
+		try {
+			await expect.poll(() => counts.slice(), { timeout: 15000 }).toEqual([1, 1, 1, 1, 1]);
+			if (!overlap) await first;
+			await open();
+			await expect(maps).toHaveCount(2);
+			if (!overlap) {
+				await expect(canvas).toHaveCount(2);
+				for (const view of await canvas.all()) await expect.poll(() => pixels(view)).toMatchObject({ scout: 'icon' });
+				await expect(maps.locator('.map-loading-overlay')).toHaveCount(0);
+				for (const win of await maps.all()) await expect(win.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+			}
+		} finally { held.resolve(); }
+		await first;
+		await page.waitForLoadState('networkidle');
+		const n = overlap ? 1 : 2;
+		expect(counts).toEqual([n, n, n, n, n]);
+		await maps.first().getByLabel('Active map').selectOption(id);
+		await expect.poll(() => counts.slice()).toEqual([n, n, n + 1, n + 1, n + 1]);
 	});
 }

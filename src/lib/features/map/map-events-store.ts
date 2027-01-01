@@ -137,14 +137,7 @@ export function createMapEventsStore(anchorsStore = mapAnchorsStore) {
 		if (!res.ok) throw new Error(`Failed to delete event: ${await errorMessage(res)}`);
 		if (lastLoadedMapId !== mapId) return;
 		store.update((rows) => rows.filter((r) => r.id !== eventId));
-		// codex P2 (PR #58): deleteMapEvent soft-deletes the event AND invalidates
-		// synthetic anchors that folded it (same invalidation as undo). The 204
-		// response carries nothing, so refetch the anchor set to drop the stale
-		// synthetic snapshot — else projectState keeps rendering the deleted
-		// terrain/ownership until a reload. Best-effort (mirrors undo()).
-		void anchorsStore.load(mapId, true).catch((err) => {
-			console.error('anchor re-sync after event delete failed; projection may be stale until reload', err);
-		});
+		anchorsStore.resyncAfterWrite(mapId);
 	}
 
 	function undo(mapId: string): Promise<MapEvent | null> {
@@ -251,7 +244,7 @@ export function createMapEventsStore(anchorsStore = mapAnchorsStore) {
 		if (actOrder !== rows.actOrder) keepRedo([]);
 		actOrder = rows.actOrder;
 		const prior = get(store);
-		if (prior.length !== rows.length || rows.some((row, i) => prior[i] !== row)) store.set(rows.slice());
+		if (prior.length !== rows.length || rows.some((row, i) => prior[i] !== row && JSON.stringify(prior[i]) !== JSON.stringify(row))) store.set(rows.slice());
 	}
 
 	function keepRedo(openMaps: (string | null)[]) {

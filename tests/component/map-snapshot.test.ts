@@ -9,6 +9,7 @@ import WorldMap from '$lib/features/map/WorldMap.svelte';
 import RegionLayer from '$lib/features/map/PixiRegionLayer.svelte';
 import { PIXI_STAGE_CONTEXT } from '$lib/features/map/pixi-context.js';
 import { acquireMap, forgetClosedMaps, holdMap, liveMap } from '$lib/features/map/map-session.svelte.js';
+import { mapPart } from '$lib/features/map/map-part.js';
 import { worldMapStore } from '$lib/features/map/store.js';
 import { factions } from '$lib/features/map/factions-store.js';
 import { mapEventsStore } from '$lib/features/map/map-events-store.js';
@@ -537,8 +538,8 @@ it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 
 		if (action === 'same rows') {
 			const project = vi.spyOn(projection, 'projectState');
 			const rows = get(historyOf('map-a'));
-			historyOf('map-a').applyPrefetched('map-a', rows.slice());
-			liveMap('map-a')!.anchors.applyPrefetched('map-a', get(liveMap('map-a')!.anchors).slice());
+			historyOf('map-a').applyPrefetched('map-a', structuredClone(rows));
+			liveMap('map-a')!.anchors.applyPrefetched('map-a', structuredClone(get(liveMap('map-a')!.anchors)));
 			await tick();
 			expect.soft(project).not.toHaveBeenCalled();
 			historyOf('map-a').applyPrefetched('map-a', rows.slice(1));
@@ -649,6 +650,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 
 			return;
 		}
 		await vi.waitFor(() => expect(get(historyOf(id))).toEqual(maps[id].events));
+		if (id === 'map-a') await new Promise(resolve => setImmediate(resolve));
 		expect(get(historyOf('map-a'))).toBe(previous);
 		if (action === 'owner after Undo') {
 			const button = (name: string) => within(atlas.view.container).getByRole('button', { name });
@@ -690,7 +692,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 
 			atlas.close();
 			delayed.resolve();
 			await saving;
-			expect(reads).toEqual([id]);
+			expect(reads).toEqual([id, id]);
 			expect(get(historyOf(id))).toEqual(maps[id].events.slice(0, -1));
 			expect(get(historyOf(id).redoStack)).toHaveLength(1);
 			return;
@@ -699,7 +701,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 
 		const before = get(historyOf(id));
 		atlas.close();
 		await new Promise(resolve => setImmediate(resolve));
-		expect(reads).toEqual(id === 'map-a' ? [id] : ['map-a', id]);
+		expect(reads).toEqual(['map-a', id]);
 		expect(get(historyOf(id))).toBe(before);
 		expect(get(historyOf(id).redoStack)).toHaveLength(1);
 	} finally {
@@ -711,6 +713,7 @@ it.each(['retry', 'other map', 'same map', 'during save', 'rejoin during save', 
 
 it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['different', 'second']])(
 	'Undo with two initially blank windows on %s maps, closing the %s', async (mode, close) => {
+	const reads: ReturnType<typeof history>[] = [];
 	vi.stubGlobal('Blob', Blob);
 	vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 	vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -736,7 +739,12 @@ it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['differ
 				req.request = new Request('http://localhost/', init);
 				return undo(req);
 			}
-			if (url.endsWith('/events')) return init?.method === 'POST' ? record(req) : history(req);
+			if (url.endsWith('/events')) {
+				if (init?.method === 'POST') return record(req);
+				const response = history(req);
+				reads.push(response);
+				return response;
+			}
 			return Response.json({ rows: [], actOrder: '' });
 		});
 		await worldMapStore.loadMaps();
@@ -788,6 +796,9 @@ it.each([['same', 'first'], ['same', 'second'], ['different', 'first'], ['differ
 		expect(get(historyOf(right.id))).toMatchObject([{ worldMapId: right.id }]);
 	} finally {
 		cleanup();
+		// A warm window is usable while its history GET is still in PGlite.
+		await mapEventsStore.pending;
+		await Promise.allSettled(reads);
 		timeline.change([]);
 		worldMapStore.maps.set([]);
 		await db.$client.close();
@@ -979,4 +990,21 @@ it.each(['story write', 'brush command between chunks'])('only a pending map com
 	}
 	expect(save).not.toHaveBeenCalled();
 	expect(view.getByRole('alert').textContent).toContain('Still saving your changes. Try again in a moment.');
+});
+
+it('waits for the last write before confirming an uncertain list on its own map', async () => {
+	const fetch = vi.fn(async (id: string) => [id]);
+	const install = vi.fn();
+	const list = mapPart(fetch, install);
+	await list.load('atlas');
+	const held = Promise.withResolvers<void>();
+	const saving = list.write(() => held.promise)();
+	await expect(list.write(async () => { throw new Error('offline'); })()).rejects.toThrow('offline');
+	const safe = list.confirm('atlas');
+	expect(fetch).toHaveBeenCalledTimes(1);
+	held.resolve();
+	await saving;
+	expect(await safe).toBe(true);
+	expect(fetch).toHaveBeenCalledTimes(2);
+	expect(install).toHaveBeenLastCalledWith('atlas', ['atlas']);
 });

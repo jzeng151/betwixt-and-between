@@ -15,7 +15,7 @@ export function mapForRegion(locationId: string) {
 }
 
 export class MapSession {
-	readonly anchors = createMapAnchorsStore();
+	readonly anchors = createMapAnchorsStore(() => this.failHistory());
 	readonly events = createMapEventsStore(this.anchors);
 	readonly layers = createLayerPrefsStore();
 	geometry = createRegionStore();
@@ -31,7 +31,7 @@ export class MapSession {
 	settled = $state(false);
 	healthy = $state(false);
 	private historyFailed = $state(false);
-	failHistory() { this.order = undefined; this.historyFailed = true; }
+	failHistory() { this.current = false; this.order = undefined; this.historyFailed = true; }
 	get refreshFailed() { return this.historyFailed || this.parts.some(part => part?.status.current === 'error'); }
 	authoredTime = $state<number>();
 	private order?: string;
@@ -54,10 +54,10 @@ export class MapSession {
 		this.markers = id ? acquirePlacements(id) : undefined;
 	}
 
-	// One read per map/order, even when several windows see the same timeline edit.
+	// A fresh opening shares any read in flight. Keep settled rows usable meanwhile.
 	async history(order: string, matches: (order?: string) => boolean, retry = false) {
 		const id = this.id;
-		if (!id || !this.users || (this.order === order && !retry)) return;
+		if (!id || !this.users || (this.order === order && (!retry || !this.current))) return;
 		this.order = order;
 		this.current = false;
 		const generation = ++this.generation;
@@ -76,6 +76,7 @@ export class MapSession {
 				if (changed) this.authoredTime = undefined;
 				this.anchors.applyPrefetched(id, anchors);
 				this.events.applyPrefetched(id, events);
+				this.order = order;
 				this.current = this.healthy = true;
 				this.historyFailed = false;
 				return cleared;

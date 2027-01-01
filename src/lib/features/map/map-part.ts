@@ -12,15 +12,25 @@ export function mapPart<T>(
 	let reading: Promise<T> | undefined;
 	let wanted: (() => void | Promise<void>) | undefined;
 	let writes = 0;
-	const flush = () => { if (!writes) return wanted?.(); };
+	let drained: PromiseWithResolvers<void> | undefined;
+	let owner: string | undefined;
+	let uncertain = false;
+	function flush() {
+		if (writes) return;
+		drained?.resolve();
+		drained = undefined;
+		return wanted?.();
+	}
 
 	function apply(id: string, rows: T) {
 		install(id, rows);
+		uncertain = false;
 		reading = wanted = undefined;
 		state.set('loaded');
 	}
 
 	function load(id: string) {
+		owner = id;
 		if (reading) return;
 		wanted = () => read(id);
 		return flush();
@@ -43,10 +53,21 @@ export function mapPart<T>(
 			reading = undefined;
 			writes++;
 			try { return await save(...args); }
-			finally { writes--; void flush(); }
+			catch (err) {
+				uncertain = true;
+				if (owner) void load(owner);
+				throw err;
+			} finally { writes--; void flush(); }
 		};
 	}
+	async function confirm(id: string) {
+		// Keep the last picture usable, but don't base destructive cleanup on it.
+		while (writes) await (drained ??= Promise.withResolvers<void>()).promise;
+		if (uncertain) await Promise.allSettled([reading ?? read(id)]);
+		return !uncertain;
+	}
 	function reset() {
+		owner = undefined;
 		wanted = () => {
 			reading = wanted = undefined;
 			clear?.();
@@ -54,5 +75,5 @@ export function mapPart<T>(
 		};
 		void flush();
 	}
-	return { load, apply, write, reset, subscribe: state.subscribe, status: fromStore(state) };
+	return { load, apply, write, confirm, reset, subscribe: state.subscribe, status: fromStore(state) };
 }
