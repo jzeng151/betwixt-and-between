@@ -698,12 +698,12 @@ it('empty names remain invalid for unchecked saves, folders and non-notes', asyn
 	await expect(PATCH(event({ name: '', expected: { name: 'Cass' } }))).rejects.toMatchObject({ status: 400 });
 });
 
-it.each(['row', 'arrow', 'close row'])('the disclosure follows the last click through a title save: %s', async via => {
+it.each(['row', 'arrow', 'title', 'close row', 'close title'])('the disclosure follows the last click through a title save: %s', async via => {
 	const { view, note } = await withNote();
 	const row = view.container.querySelector<HTMLDetailsElement>('details.note')!;
 	const arrow = row.querySelector('.caret')!;
 	const body = row.querySelector('textarea')!;
-	const open = via !== 'close row';
+	const open = !via.startsWith('close');
 	if (open) await fireEvent.click(arrow); // withNote starts expanded
 	const sent = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
 	patch.mockImplementationOnce(async (key, change) => {
@@ -718,7 +718,8 @@ it.each(['row', 'arrow', 'close row'])('the disclosure follows the last click th
 	await fireEvent.blur(title);
 	await sent.promise;
 	try {
-		await fireEvent.click(via === 'arrow' ? arrow : row.querySelector('.note-title')!);
+		const target = via.endsWith('title') ? '.inline-edit-text' : '.note-title';
+		await fireEvent.click(via === 'arrow' ? arrow : row.querySelector(target)!);
 		expect.soft([row.open, arrow.textContent]).toEqual(open ? [true, '▼'] : [false, '▶']);
 		if (open) {
 			body.focus();

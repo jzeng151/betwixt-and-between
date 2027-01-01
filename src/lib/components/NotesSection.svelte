@@ -118,7 +118,7 @@
 					<summary
 						class="note-summary"
 						onclick={(e) => {
-							if (e.target instanceof Element && e.target.closest('label, button, input')) return;
+							if (e.target instanceof Element && e.target.closest('button, input')) return;
 							e.preventDefault();
 							toggle(note.id);
 						}}

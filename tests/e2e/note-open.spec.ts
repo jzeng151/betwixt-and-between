@@ -78,13 +78,14 @@ async function startSentence(page: Page, row: Locator, prefix: string) {
 	await page.keyboard.press('ArrowLeft');
 }
 
-for (const via of ['row', 'arrow', 'Enter', 'Space']) {
+for (const via of ['row', 'title', 'arrow', 'Enter', 'Space']) {
 	test(`opening by ${via} keeps typing across a late title reply`, async ({ page, request }) => {
 		const { win, row, id } = await openCharacter(page, request);
 		await win.getByRole('button', { name: 'Edit', exact: true }).click();
 		const body = row.locator('textarea');
 		await duringReply(page, id, () => rename(row), async () => {
 			if (via === 'row') await row.locator('.note-title').click(); // blank space beside the short title
+			else if (via === 'title') await row.locator('.inline-edit-text').click();
 			else if (via === 'arrow') await row.locator('.caret').click();
 			else await row.locator('summary').press(via);
 			await expect(body).toBeVisible();
@@ -126,14 +127,19 @@ test('an earlier body save leaves a new edit and a second, auto-opened note alon
 	await finishSentence(page, request, win, row, id, 'Second', 'Letter');
 });
 
-test('a character window title reply does not interrupt the Wiki writer', async ({ page, request }) => {
-	const { win, row, id } = await openCharacter(page, request);
+async function openWikiBesideEditor(page: Page, win: Locator) {
 	await win.getByLabel('Arrange window').selectOption('right');
 	await win.getByRole('button', { name: 'Edit', exact: true }).click();
 	await page.getByRole('button', { name: 'Wiki', exact: true }).click();
 	const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
 	await wiki.getByLabel('Arrange window').selectOption('left');
 	await wiki.getByRole('button', { name: 'Cass', exact: true }).click();
+	return wiki;
+}
+
+test('a character window title reply does not interrupt the Wiki writer', async ({ page, request }) => {
+	const { win, row, id } = await openCharacter(page, request);
+	const wiki = await openWikiBesideEditor(page, win);
 	await wiki.getByRole('button', { name: 'Edit', exact: true }).click();
 	const attachment = wiki.locator('details.note');
 	await duringReply(page, id, () => rename(row), async () => {
@@ -144,16 +150,53 @@ test('a character window title reply does not interrupt the Wiki writer', async 
 	await finishSentence(page, request, wiki, attachment, id, 'Wiki');
 });
 
-test('the read-only title and row follow the disclosure, editable text renames without toggling', async ({ page, request }) => {
+for (const field of ['title', 'body']) {
+	for (const open of [true, false]) {
+		test(`title text in edit and read-only stays ${open ? 'open' : 'closed'} through a ${field} reply`, async ({ page, request }) => {
+			const { win, row, id } = await openCharacter(page, request);
+			const wiki = await openWikiBesideEditor(page, win);
+			const reader = wiki.locator('details.note');
+			const expected = open ? [true, '▼'] : [false, '▶'];
+			for (const note of [row, reader]) await note.locator('.caret').click();
+			await duringReply(page, id, async () => {
+				if (field === 'title') return rename(row);
+				await row.locator('textarea').fill('Fresh ink');
+				await row.locator('textarea').press('Tab');
+			}, async () => {
+				for (const note of [row, reader]) {
+					if (open) await note.locator('.caret').click();
+					await note.locator('.inline-edit-text, .note-title-text').click();
+					expect.soft(await state(note)).toEqual(expected);
+				}
+			});
+			await expect(row.locator('input')).toHaveCount(0);
+			await expect(reader).toContainText(field === 'title' ? 'Crossing' : 'Fresh ink');
+			for (const note of [row, reader]) expect(await state(note)).toEqual(expected);
+		});
+	}
+}
+
+test('the pencil and title input never toggle the note', async ({ page, request }) => {
 	const { win, row, id } = await openCharacter(page, request);
 	await row.getByText('Letter').click();
 	expect.soft(await state(row)).toEqual([true, '▼']);
+	await win.getByRole('button', { name: 'Edit', exact: true }).click();
+	const pencil = row.getByRole('button', { name: 'Rename' });
+	const title = row.locator('input');
+	await pencil.click();
+	expect(await state(row)).toEqual([true, '▼']);
+	await title.click();
+	await title.press('Control+a');
+	expect(await title.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 6]);
+	expect(await state(row)).toEqual([true, '▼']);
+	await page.keyboard.type('Discard');
+	await title.press('Escape');
+	await expect(row.locator('.inline-edit-text')).toHaveText('Letter');
+	expect(await state(row)).toEqual([true, '▼']);
 	await row.locator('.note-title').click();
 	expect(await state(row)).toEqual([false, '▶']);
-	await win.getByRole('button', { name: 'Edit', exact: true }).click();
-	await row.getByText('Letter').click();
+	await pencil.click();
 	expect(await state(row)).toEqual([false, '▶']);
-	const title = row.locator('input');
 	await expect(title).toBeFocused();
 	await title.fill('First');
 	await title.press('Space');
@@ -165,6 +208,21 @@ test('the read-only title and row follow the disclosure, editable text renames w
 	expect(await state(row)).toEqual([false, '▶']);
 });
 
+test('clicking from the title input to the row saves on blur and toggles once', async ({ page, request }) => {
+	const { win, row, id } = await openCharacter(page, request);
+	await win.getByRole('button', { name: 'Edit', exact: true }).click();
+	await duringReply(page, id, async () => {
+		await row.getByRole('button', { name: 'Rename' }).click();
+		await row.locator('input').fill('Crossing');
+		expect(await state(row)).toEqual([false, '▶']);
+		await row.locator('summary').click({ position: { x: 4, y: 4 } }); // padding outside the input
+	}, async () => {
+		expect(await state(row)).toEqual([true, '▼']);
+		await startSentence(page, row, 'A raven');
+	});
+	await finishSentence(page, request, win, row, id, 'A raven');
+});
+
 test('a local note on an uncreated character stays open through rename and saves on Done', async ({ page, request }) => {
 	await page.goto('/app');
 	await page.getByRole('button', { name: 'Create a character', exact: true }).click();
@@ -173,7 +231,7 @@ test('a local note on an uncreated character stays open through rename and saves
 	await win.getByText('+ Add note').click();
 	const row = win.locator('details.note');
 	await expect(row.locator('textarea')).toBeVisible();
-	await row.getByText('Untitled Note').click();
+	await row.getByRole('button', { name: 'Rename' }).click();
 	expect(await state(row)).toEqual([true, '▼']);
 	await row.locator('input').fill('Crossing');
 	await row.locator('input').press('Enter');
