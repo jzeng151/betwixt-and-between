@@ -698,6 +698,47 @@ it('empty names remain invalid for unchecked saves, folders and non-notes', asyn
 	await expect(PATCH(event({ name: '', expected: { name: 'Cass' } }))).rejects.toMatchObject({ status: 400 });
 });
 
+it.each(['row', 'arrow', 'title', 'close row', 'close title'])('the disclosure follows the last click through a title save: %s', async via => {
+	const { view, note } = await withNote();
+	const row = view.container.querySelector<HTMLDetailsElement>('details.note')!;
+	const arrow = row.querySelector('.caret')!;
+	const body = row.querySelector('textarea')!;
+	const open = !via.startsWith('close');
+	if (open) await fireEvent.click(arrow); // withNote starts expanded
+	const sent = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+	patch.mockImplementationOnce(async (key, change) => {
+		const result = await PATCH(event(change, key));
+		sent.resolve();
+		await reply.promise;
+		return result;
+	});
+	await fireEvent.click(row.querySelector('.edit-btn')!);
+	const title = row.querySelector('input')!;
+	await fireEvent.input(title, { target: { value: 'Crossing' } });
+	await fireEvent.blur(title);
+	await sent.promise;
+	try {
+		const target = via.endsWith('title') ? '.inline-edit-text' : '.note-title';
+		await fireEvent.click(via === 'arrow' ? arrow : row.querySelector(target)!);
+		expect.soft([row.open, arrow.textContent]).toEqual(open ? [true, '▼'] : [false, '▶']);
+		if (open) {
+			body.focus();
+			await fireEvent.input(body, { target: { value: 'A raven.' } });
+			body.setSelectionRange(7, 7);
+		}
+	} finally {
+		reply.resolve();
+		await flushPendingWrites();
+	}
+	expect([row.open, arrow.textContent]).toEqual(open ? [true, '▼'] : [false, '▶']);
+	if (open) {
+		expect(body).toHaveFocus();
+		expect(body.selectionStart).toBe(7);
+		await type(body, 'A raven crossed the bay.');
+	}
+	expect(await saved(note)).toMatchObject({ name: 'Crossing', data: { body: open ? 'A raven crossed the bay.' : 'Ink' } });
+});
+
 it('restores the saved title and body of a collapsed attached note', async () => {
 	const { view, note } = await withNote();
 	await fireEvent.click(view.container.querySelector('.note-title .edit-btn')!);
