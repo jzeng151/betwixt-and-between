@@ -1,3 +1,5 @@
+import { mapPart } from './map-part.js';
+import { getContext } from 'svelte';
 import { storyFetch } from '$lib/story-fetch.js';
 // Slice 3 E2 — layer visibility client store.
 //
@@ -33,50 +35,16 @@ type MapState = {
 	status: LoadStatus;
 };
 
-function createLayerPrefsStore() {
-	const state = writable<MapState>({ mapId: null, prefs: new Map(), status: 'idle' });
+export function createLayerPrefsStore() {
+	const state = writable<Omit<MapState, 'status'>>({ mapId: null, prefs: new Map() });
 	let loadToken = 0;
-
-	function reset(): void {
-		loadToken += 1;
-		state.set({ mapId: null, prefs: new Map(), status: 'idle' });
-	}
-
-	async function load(mapId: string): Promise<void> {
-		const token = ++loadToken;
-		// Flip to 'loading' synchronously (before the await) so the canvas
-		// hides layers for the whole round-trip instead of painting the
-		// default-visible state first.
-		state.set({ mapId: null, prefs: new Map(), status: 'loading' });
-		let res: Response;
-		try {
-			res = await storyFetch(
-				`/api/world-map-layer-prefs?worldMapId=${encodeURIComponent(mapId)}`
-			);
-		} catch (err) {
-			// Network failure — fall back to defaults-visible so the canvas
-			// doesn't stay blank forever, then let the caller log.
-			if (token === loadToken) {
-				state.set({ mapId: null, prefs: new Map(), status: 'error' });
-			}
-			throw err;
-		}
-		if (!res.ok) {
-			// 404 = map not found / not owned. Don't crash — fall back to
-			// defaults-visible (status 'error') rather than a permanent blank.
-			if (token === loadToken) {
-				state.set({ mapId: null, prefs: new Map(), status: 'error' });
-			}
-			return;
-		}
-		const rows = (await res.json()) as RawPref[];
-		if (token !== loadToken) return;
-		const prefs = new Map<string, boolean>();
-		for (const row of rows) {
-			prefs.set(row.layerKey, row.visible === 1);
-		}
-		state.set({ mapId, prefs, status: 'loaded' });
-	}
+	const part = mapPart(prefetch, (mapId, prefs) => {
+		loadToken++;
+		state.set({ mapId, prefs });
+	}, () => {
+		loadToken++;
+		state.set({ mapId: null, prefs: new Map() });
+	});
 
 	/** Read the visibility for a layer on the currently-loaded map.
 	 * Missing keys default to true (per the schema's column default).
@@ -126,23 +94,9 @@ function createLayerPrefsStore() {
 		}
 	}
 
-	// Cycle staged-prefetch (Codex PR #72 #505). `prefetch` reads a map's prefs
-	// WITHOUT touching the store (so the cycling driver can buffer them and apply on
-	// commit); like load() it's non-blocking — a network/404 failure yields an empty
-	// map (defaults-visible) rather than throwing, so a prefs miss can't fail the
-	// whole cycle commit. `applyPrefetched` installs the buffered prefs as the loaded
-	// state (bumping the token so an in-flight load() of another map no-ops), avoiding
-	// the load()-path flash to an empty 'loading' state during an auto-cycle.
+	// Only a genuine 404 is authoritative defaults; don't cycle on a transient failure.
 	async function prefetch(mapId: string): Promise<Map<string, boolean>> {
 		const prefs = new Map<string, boolean>();
-		// Unlike load() (which falls back to defaults-visible to avoid a permanent blank
-		// on the ACTIVE map), prefetch must NOT mask a transient failure as authoritative
-		// defaults: the cycle commit installs the result as status:'loaded' and skips the
-		// normal load(), so a network/500 error would silently turn every saved-hidden
-		// layer visible with no retry. A genuine 404 (map has no prefs row) IS a real
-		// empty → defaults. So: 404 → empty; any other failure → throw, which fails the
-		// cycle bundle (prefetchCycle → cycleFailed → hold + retry next Play) (Codex PR
-		// #72 #859).
 		const res = await storyFetch(`/api/world-map-layer-prefs?worldMapId=${encodeURIComponent(mapId)}`);
 		if (res.status === 404) return prefs;
 		if (!res.ok) throw new Error(`Failed to prefetch layer prefs: ${res.status}`);
@@ -150,13 +104,9 @@ function createLayerPrefsStore() {
 		for (const row of rows) prefs.set(row.layerKey, row.visible === 1);
 		return prefs;
 	}
-	function applyPrefetched(mapId: string, prefs: Map<string, boolean>): void {
-		loadToken += 1;
-		state.set({ mapId, prefs, status: 'loaded' });
-	}
 
-	const subscribe: Readable<MapState>['subscribe'] = state.subscribe;
-	return { subscribe, load, prefetch, applyPrefetched, toggle, reset, isVisible };
+	const { subscribe } = derived([state, part], ([data, status]) => ({ ...data, status }));
+	return { subscribe, status: part.status, load: part.load, prefetch, applyPrefetched: part.apply, reset: part.reset, isVisible, toggle: part.write(toggle) };
 }
 
 export const layerPrefs = createLayerPrefsStore();
@@ -166,7 +116,8 @@ export const layerPrefs = createLayerPrefsStore();
  *  Returns true if the layer is visible (including the default-missing
  *  case). */
 export function layerVisibility(layerKey: LayerKey): Readable<boolean> {
-	return derived(layerPrefs, ($state) => {
+	const prefs = getContext<Readable<MapState>>(layerPrefs) ?? layerPrefs;
+	return derived(prefs, ($state) => {
 		// While the saved prefs are still loading, report NOT visible so the
 		// canvas stays blank instead of flashing every layer on and then
 		// snapping to the saved config a moment later. 'loaded'/'error'/'idle'

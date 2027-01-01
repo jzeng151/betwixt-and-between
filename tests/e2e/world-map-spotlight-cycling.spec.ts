@@ -21,7 +21,8 @@
  */
 
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
-import { E2E_USER_HEADERS } from './pglite-config.js';
+import { watchLoading } from './helpers/map-loading.js';
+import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
 
@@ -92,8 +93,10 @@ async function seedAshHostWar(
 		});
 		return m;
 	}
-	const mapNorth = await makeMap('Northmarch', north.id);
+	// Newest opens first. Starting on Greyhold would let its held textures
+	// occupy every Pixi worker before Northmarch can load on CI.
 	const mapGrey = await makeMap('Greyhold', grey.id);
+	const mapNorth = await makeMap('Northmarch', north.id);
 
 	// ── Regions (carry locationId so causal centroids resolve). On Greyhold,
 	//    Grey + Keep sit in different halves so the caused_by edge is drawable. ──
@@ -208,6 +211,86 @@ async function seedAshHostWar(
 		eventCount
 	};
 }
+
+test('a failed playback look-ahead reads each part just once across ticks', async ({ page, request }) => {
+	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
+	await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+	await page.goto('/app');
+	const win = await openWorldMap(page);
+	const picker = win.locator('.map-switcher');
+	await picker.selectOption(mapNorthId);
+	await expect(win.getByRole('button', { name: 'Draw region' })).toBeEnabled();
+	const details = `/api/maps/${mapGreyId}`;
+	const paths = [details, `${details}/anchors`, `${details}/events`,
+		`/api/world-map-layer-prefs?worldMapId=${mapGreyId}`, `/api/map-placements?locationId=${greyLocationId}`];
+	const reads: string[] = [];
+	await page.route(url => paths.includes(url.pathname + url.search), async route => {
+		const url = new URL(route.request().url());
+		reads.push(url.pathname + url.search);
+		await route.fulfill({ status: 503, json: {} });
+	});
+	await page.click('button[title="Timeline"]');
+	const timeline = page.locator('.window[aria-label="Timeline"]');
+	await timeline.locator('.scrub-toggle').click();
+	await timeline.locator('.rows').click({ position: { x: 20, y: 25 } });
+	const player = page.locator('.window[aria-label="Story Player"]');
+	await player.locator('.speed-select').selectOption('2');
+	await player.locator('.play-btn').click();
+	await expect.poll(async () => Number(await timeline.locator('.playhead').getAttribute('aria-valuenow')),
+		{ timeout: 20000 }).toBeGreaterThan(1.8);
+	expect(reads.sort()).toEqual(paths.sort());
+	await expect(picker).toHaveValue(mapNorthId);
+	await expect(win.getByText('The map could not be refreshed.')).toHaveCount(0);
+});
+
+for (const views of [1, 2]) test(`${views} view(s) cycling to the same nested destination use at most two history pairs`, async ({ page, request }) => {
+	const { mapNorthId, mapGreyId, greyLocationId } = await seedAshHostWar(request);
+	await page.setViewportSize({ width: 2080, height: 1340 });
+	await page.addInitScript(({ userId, north, loc, views }) => {
+		localStorage.setItem('tutorial-dismissed', 'true');
+		const atlas = { id: 'world-map', appId: 'world-map', mapTarget: { id: north }, entityId: null,
+			x: 80, y: 10, width: 960, height: 730, minimized: false, maximized: false, zIndex: 100 };
+		sessionStorage.setItem('betwixt-windows-v1', JSON.stringify({ userId, windows: [
+			atlas, ...(views === 2 ? [{ ...atlas, id: `world-map-${loc}`, entityId: loc, x: 1110, zIndex: 101 }] : []),
+			{ id: 'timeline', appId: 'timeline', entityId: null, x: 10, y: 755, width: 1100, height: 460,
+				minimized: false, maximized: false, zIndex: 102 }
+		] }));
+	}, { userId: E2E_USER_ID, north: mapNorthId, loc: greyLocationId, views });
+	await page.goto('/app');
+	const maps = page.locator('.map-switcher');
+	const both = (id: string) => expect.poll(() => maps.evaluateAll(nodes => nodes.map(n => (n as HTMLSelectElement).value)),
+		{ timeout: 15000 }).toEqual(Array(views).fill(id));
+	await both(mapNorthId);
+	await expect(page.locator('.map-loading-overlay')).toHaveCount(0);
+	const reads: string[] = [], returns: string[] = [], parts: string[] = [];
+	page.on('request', r => {
+		if (r.method() !== 'GET') return;
+		if (r.url().includes(`/maps/${mapGreyId}/`)) reads.push(r.url().split('/').pop()!);
+		if (r.url().includes(`/maps/${mapNorthId}/`)) returns.push(r.url().split('/').pop()!);
+		if (r.url().endsWith(`/maps/${mapGreyId}`)) parts.push('regions');
+		if (r.url().endsWith(`/world-map-layer-prefs?worldMapId=${mapGreyId}`)) parts.push('layers');
+		if (r.url().endsWith(`/map-placements?locationId=${greyLocationId}`)) parts.push('placements');
+	});
+	const messages = await watchLoading(page.locator('body'));
+	await page.locator('.scrub-toggle').click();
+	const rows = page.locator('.window[aria-label="Timeline"] .rows');
+	await rows.click({ position: { x: 20, y: 25 } });
+	const player = page.locator('.window[aria-label="Story Player"]');
+	await player.locator('.speed-select').selectOption('2');
+	await player.locator('.play-btn').click();
+	await both(mapGreyId);
+	await both(mapNorthId);
+	expect(await messages.jsonValue()).toEqual([]);
+	for (const part of ['layers', 'placements', 'regions']) {
+		// A window may join after the other read completed, but ticks and transfer aren't joins.
+		const count = parts.filter(name => name === part).length;
+		expect(count).toBeGreaterThan(0);
+		expect(count).toBeLessThanOrEqual(2);
+	}
+	expect(reads.sort()).toEqual(['anchors', 'events']);
+	// A second window can still hold North when the first stages the return.
+	expect(views === 1 ? [['anchors', 'events']] : [[], ['anchors', 'events']]).toContainEqual(returns.sort());
+});
 
 test('reduced-motion switches hold the old map and block input until destination art is ready', async ({
 	page,

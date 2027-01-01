@@ -6,10 +6,11 @@ export function saveRegion(
 	polygon: number[][] | null,
 	locationId: string | null,
 	color: string,
-	draftId: string | undefined
+	draftId: string | undefined,
+	store: Pick<typeof worldMapStore, 'updateRegion' | 'createRegion'> = worldMapStore
 ) {
 	// A lost PATCH may have changed the link even when the form is back at its original value.
-	if (regionId) return worldMapStore.updateRegion(mapId, regionId, { locationId });
+	if (regionId) return store.updateRegion(mapId, regionId, { locationId });
 	if (!polygon) throw new Error('Missing region outline');
-	return worldMapStore.createRegion(mapId, { locationId, color, polygon, draftId });
+	return store.createRegion(mapId, { locationId, color, polygon, draftId });
 }

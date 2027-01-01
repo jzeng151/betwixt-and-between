@@ -1,10 +1,13 @@
+import { mapPart } from './map-part.js';
 import { storyFetch } from '$lib/story-fetch.js';
+import { sameRows } from '$lib/stores/pending-writes.js';
 import { get, writable } from 'svelte/store';
 import type { WorldMap, MapRegion, CreateRegionPayload, UpdateRegionPayload } from './types.js';
 import type { MapArtLayer } from './projection.js';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import { mapEventsStore } from './map-events-store.js';
-import { mapCommand, mapRetries, saveMapWrite } from './history-page.js';
+import { forgetMap, liveMap } from './map-session.svelte.js';
+import { historyViews, mapCommand, mapRetries, saveMapWrite } from './history-page.js';
 
 export const worldMapsLoadStatus = writable<'idle' | 'loading' | 'ready' | 'error'>('idle');
 // Survives closing a panel/window or switching away from a map during its save.
@@ -22,36 +25,12 @@ export type LoadRegionsResult =
 
 function createWorldMapStore() {
 	const maps = writable<WorldMap[]>([]);
-	// SINGLE-ACTIVE-WINDOW assumption: `regions` is a singleton holding exactly ONE
-	// map's regions at a time — every load/apply does `regions.set(...)`, replacing
-	// the whole list, and each WorldMap instance filters it by its own activeMapId.
-	// This is correct only because the app surfaces ONE map view at a time. If two
-	// World Map windows are ever mounted at once, a load/commit in one would blank the
-	// other's regions (it would filter the shared store to an absent map). Known
-	// follow-up (Codex PR #72 #449): multi-window support needs window-local region
-	// state (a per-instance store, or keying this by mapId). Confirmed 2026-06-06 that
-	// multi-window maps are NOT reachable today, so this is deferred, not a live bug.
-	const regions = writable<MapRegion[]>([]);
-	// Codex P1 on PR #55 (commit e32c973): rapid map switches A→B→C
-	// could let B's loadMapRegions response arrive AFTER C's started and
-	// clobber the regions store with B's data. Mirror the pattern from
-	// map-anchors-store / map-events-store: drop out-of-order writes. The
-	// caller's activeMapId === mapId guard alone isn't enough because this
-	// function writes to the shared regions store unconditionally.
-	//
-	// Slice 8 PR2 review (Codex): a map-id-only guard has an A→B→A ABA hole —
-	// after load(A-old) → applyPrefetched(B) → applyPrefetched(A), the stale
-	// load(A-old) response would match "A" again and clobber the newer commit.
-	// Use a monotonic generation token instead (same pattern as the relationships
-	// store): every commit — load OR cached apply — bumps it, so any older
-	// in-flight load is dropped regardless of which map it was for.
-	let loadSeq = 0;
 	let mapListLoadPromise: Promise<void> | null = null;
 	let mapListGeneration = 0;
 	function upsertMap(all: WorldMap[], map: WorldMap): WorldMap[] {
 		const previous = all.find((item) => item.id === map.id);
 		if (previous && (['gridType', 'gridCellsX', 'gridCellsY'] as const).some((key) => previous[key] !== map[key])) {
-			mapEventsStore.clearGridRedo(map.id);
+			(liveMap(map.id)?.events ?? mapEventsStore).clearGridRedo(map.id);
 		}
 		return previous ? all.map((item) => item.id === map.id ? map : item) : [...all, map];
 	}
@@ -85,7 +64,7 @@ function createWorldMapStore() {
 			if (!res.ok) throw new Error('Failed to load maps');
 			const data: WorldMap[] = await res.json();
 			if (generation !== mapListGeneration) return;
-			maps.set(data);
+			if (!sameRows(get(maps), data)) maps.set(data);
 			worldMapsLoadStatus.set('ready');
 		})().catch((error) => {
 			if (generation === mapListGeneration) worldMapsLoadStatus.set('error');
@@ -95,47 +74,6 @@ function createWorldMapStore() {
 		return request.finally(() => {
 			if (mapListLoadPromise === request) mapListLoadPromise = null;
 		});
-	}
-
-	async function loadMapRegions(mapId: string): Promise<LoadRegionsResult> {
-		const seq = ++loadSeq;
-		const res = await storyFetch(`/api/maps/${mapId}`);
-		if (seq !== loadSeq) return { status: 'superseded' }; // a newer load/commit superseded this
-		if (!res.ok) {
-			if (res.status === 404) return { status: 'not-found' };
-			throw new Error('Failed to load map');
-		}
-		const data = await res.json();
-		if (seq !== loadSeq) return { status: 'superseded' }; // re-check after JSON parse
-		const { regions: loadedRegions, ...map } = data;
-		regions.set(loadedRegions as MapRegion[]);
-		return { status: 'loaded', map: map as WorldMap };
-	}
-
-	// Cinematic Spotlight (Slice 8) PR2 — between-map cycling, switch-only-when-
-	// ready. Fetch a candidate map's regions WITHOUT touching the shared regions
-	// store, so the cycling resolver can cache them and commit a switch only once
-	// the data is in hand (no loading flash mid-playback). Returns null on 404.
-	async function prefetchMapRegions(
-		mapId: string
-	): Promise<{ map: WorldMap; regions: MapRegion[] } | null> {
-		const res = await storyFetch(`/api/maps/${mapId}`);
-		if (!res.ok) {
-			if (res.status === 404) return null;
-			throw new Error('Failed to prefetch map');
-		}
-		const data = await res.json();
-		const { regions: loadedRegions, ...map } = data;
-		return { map: map as WorldMap, regions: loadedRegions as MapRegion[] };
-	}
-
-	// Commit regions already fetched by prefetchMapRegions. Bumps the generation
-	// token so any in-flight loadMapRegions (for any map) is dropped as stale,
-	// keeping the ordering guarantee intact across a cached commit. mapId is
-	// retained for call-site clarity; the guard is generation-based, not map-based.
-	function applyPrefetchedRegions(_mapId: string, loadedRegions: MapRegion[]): void {
-		++loadSeq;
-		regions.set(loadedRegions);
 	}
 
 	async function createMap(
@@ -236,8 +174,89 @@ function createWorldMapStore() {
 		get(mapRetries).get(id)?.retry(); // Let the deleted map's queue finish with a refusal.
 		commitMapMutation();
 		maps.update((all) => all.filter((m) => m.id !== id));
-		regions.update((all) => all.filter((r) => r.mapId !== id));
+		for (const view of historyViews) if (view.id === id) view.deleted();
+		forgetMap(id);
 	}
+
+	async function duplicateMap(mapId: string): Promise<WorldMap> {
+		const res = await storyFetch(`/api/maps/${mapId}/duplicate`, { method: 'POST' });
+		if (!res.ok) throw new Error(await errorMessage(res));
+		const data = await res.json();
+		const { regions: _regions, ...clone } = data;
+		commitMapMutation();
+		maps.update((all) => upsertMap(all, clone as WorldMap));
+		return clone as WorldMap;
+	}
+
+	async function uploadImage(mapId: string, file: File): Promise<WorldMap> {
+		return writeGeometry(mapId, async () => {
+			const formData = new FormData();
+			formData.append('file', file);
+			const res = await storyFetch(`/api/maps/${mapId}/upload-image`, {
+				method: 'POST',
+				body: formData
+			});
+			if (!res.ok) throw new Error(await errorMessage(res));
+			const updated: WorldMap = await res.json();
+			commitMapMutation();
+			maps.update((all) => all.some((m) => m.id === mapId) ? upsertMap(all, updated) : all);
+			return updated;
+		});
+	}
+
+	return {
+		maps,
+		...createRegionStore(),
+		loadMaps,
+		createMap,
+		updateMap,
+		deleteMap,
+		duplicateMap,
+		uploadImage
+	};
+}
+
+// Each active map has its own region list and generation, including during A→B→A.
+export function createRegionStore() {
+	const regions = writable<MapRegion[]>([]);
+	// A newer load or staged commit supersedes the old reply, even across A→B→A.
+	let loadSeq = 0;
+
+	async function loadMapRegions(mapId: string): Promise<LoadRegionsResult> {
+		const seq = ++loadSeq;
+		const data = await prefetchMapRegions(mapId);
+		if (seq !== loadSeq) return { status: 'superseded' };
+		if (!data) return { status: 'not-found' };
+		applyPrefetchedRegions(mapId, data.regions);
+		return { status: 'loaded', map: data.map };
+	}
+
+	// Cinematic Spotlight (Slice 8) PR2 — between-map cycling, switch-only-when-
+	// ready. Fetch a candidate map's regions WITHOUT touching the shared regions
+	// store, so the cycling resolver can cache them and commit a switch only once
+	// the data is in hand (no loading flash mid-playback). Returns null on 404.
+	async function prefetchMapRegions(
+		mapId: string
+	): Promise<{ map: WorldMap; regions: MapRegion[] } | null> {
+		const res = await storyFetch(`/api/maps/${mapId}`);
+		if (!res.ok) {
+			if (res.status === 404) return null;
+			throw new Error('Failed to prefetch map');
+		}
+		const data = await res.json();
+		const { regions: loadedRegions, ...map } = data;
+		return { map: map as WorldMap, regions: loadedRegions as MapRegion[] };
+	}
+
+	// Commit regions already fetched by prefetchMapRegions. Bumps the generation
+	// token so any in-flight loadMapRegions (for any map) is dropped as stale,
+	// keeping the ordering guarantee intact across a cached commit. mapId is
+	// retained for call-site clarity; the guard is generation-based, not map-based.
+	function applyPrefetchedRegions(_mapId: string, loadedRegions: MapRegion[]): void {
+		++loadSeq;
+		if (!sameRows(get(regions), loadedRegions)) regions.set(loadedRegions);
+	}
+
 
 	async function createRegion(mapId: string, payload: CreateRegionPayload): Promise<MapRegion> {
 		const { locationId, polygon: outline, draftId = crypto.randomUUID() } = payload;
@@ -265,60 +284,18 @@ function createWorldMapStore() {
 	}
 
 	async function deleteRegion(mapId: string, regionId: string): Promise<void> {
-		regions.update((all) => all.filter((r) => r.id !== regionId));
 		const res = await storyFetch(`/api/maps/${mapId}/regions/${regionId}`, { method: 'DELETE' });
-		if (!res.ok) {
-			await loadMapRegions(mapId);
-			throw new Error('Failed to delete region');
-		}
+		if (!res.ok) throw new Error('Failed to delete region');
+		// Until confirmed, this outline may still protect its location's intervals.
+		regions.update((all) => all.filter((r) => r.id !== regionId));
 	}
 
-	async function duplicateMap(mapId: string): Promise<WorldMap> {
-		const res = await storyFetch(`/api/maps/${mapId}/duplicate`, { method: 'POST' });
-		if (!res.ok) throw new Error(await errorMessage(res));
-		const data = await res.json();
-		const { regions: cloneRegions, ...clone } = data;
-		commitMapMutation();
-		maps.update((all) => upsertMap(all, clone as WorldMap));
-		// New regions belong to a different mapId, so they won't collide with the
-		// currently-loaded set. Append rather than replace — caller switches to
-		// the clone via the picker, which triggers loadMapRegions if needed.
-		regions.update((all) => [...all, ...(cloneRegions as MapRegion[])]);
-		return clone as WorldMap;
-	}
-
-	async function uploadImage(mapId: string, file: File): Promise<WorldMap> {
-		return writeGeometry(mapId, async () => {
-			const formData = new FormData();
-			formData.append('file', file);
-			const res = await storyFetch(`/api/maps/${mapId}/upload-image`, {
-				method: 'POST',
-				body: formData
-			});
-			if (!res.ok) throw new Error(await errorMessage(res));
-			const updated: WorldMap = await res.json();
-			commitMapMutation();
-			maps.update((all) => all.some((m) => m.id === mapId) ? upsertMap(all, updated) : all);
-			return updated;
-		});
-	}
-
-	return {
-		maps,
-		regions,
-		loadMaps,
-		loadMapRegions,
-		prefetchMapRegions,
-		applyPrefetchedRegions,
-		createMap,
-		updateMap,
-		deleteMap,
-		duplicateMap,
-		createRegion,
-		updateRegion,
-		deleteRegion,
-		uploadImage
-	};
+	const part = mapPart(prefetchMapRegions, (id, data) => {
+		if (!data) throw new Error('Map not found');
+		applyPrefetchedRegions(id, data.regions);
+	});
+	return { regions, part, loadMapRegions, prefetchMapRegions, applyPrefetchedRegions,
+		createRegion: part.write(createRegion), updateRegion: part.write(updateRegion), deleteRegion: part.write(deleteRegion) };
 }
 
 export const worldMapStore = createWorldMapStore();

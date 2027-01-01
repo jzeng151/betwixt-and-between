@@ -4,7 +4,7 @@ import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS, viewport: { width: 2080, height: 1340 } });
 
-async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'hero' | 'port' | 'region' | 'linked' | 'one' = 'one', neighbour?: 'Lake' | 'Village') {
+async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | 'wide' | 'wide pair' | 'hero' | 'port' | 'region' | 'linked' | 'one' = 'one', neighbour?: 'Lake' | 'Village') {
 	await clearAll(request);
 	async function post(url: string, data: object) {
 		const response = await request.post(url, { data });
@@ -17,10 +17,11 @@ async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | '
 		const { id } = await post('/api/maps', { name });
 		expect((await request.patch(`/api/maps/${id}`, { data: {
 			baseImageUrl: 'about:blank', width: 640, height: 480, locationId: name === 'Bay' ? undefined : locationId,
-			...(setup === 'wide' ? { gridCellsX: 128, gridCellsY: 96 } : {})
+			...(setup.startsWith('wide') ? { gridCellsX: 128, gridCellsY: 96 } : {})
 		} })).ok()).toBe(true);
 		return id as string;
 	}
+	if (setup === 'wide pair') await seed('Bay');
 	const id = await seed('Atlas');
 	if (setup === 'pair' || setup === 'port') await seed('Bay');
 	if (setup === 'port') await page.addInitScript(({ userId, locationId }) => {
@@ -57,7 +58,7 @@ async function openMap(page: Page, request: APIRequestContext, setup: 'pair' | '
 	const button = (name: string) => win.getByRole('button', { name, exact: true });
 	await button('Maximize').click();
 	const canvas = win.locator('.pixi-stage canvas');
-	await expect(canvas).toBeVisible();
+	await expect(canvas).toBeVisible(setup === 'wide pair' ? { timeout: 15_000 } : {});
 	await expect(button('Draw region')).toBeEnabled();
 	const path = `/api/maps/${id}`;
 	const detail = async () => (await request.get(path)).json();
@@ -159,7 +160,7 @@ test('placing a character recovers its stored row after a lost reply', async ({ 
 	expect(await placements()).toMatchObject([{ id: JSON.parse(bodies[0]).id }]);
 });
 
-async function wideStroke(page: Page, request: APIRequestContext) {
+async function wideStroke(page: Page, request: APIRequestContext, pair = false) {
 	const png = await page.evaluate(() => {
 		const c = document.createElement('canvas'), ctx = c.getContext('2d')!;
 		ctx.fillStyle = 'lime';
@@ -167,7 +168,11 @@ async function wideStroke(page: Page, request: APIRequestContext) {
 		return c.toDataURL().split(',')[1];
 	});
 	await page.route('**/grass_01_tile_256_01.png', route => route.fulfill({ contentType: 'image/png', body: Buffer.from(png, 'base64') }));
-	const { button, canvas, win, rows } = await openMap(page, request, 'wide');
+	const { button, canvas, win, rows } = await openMap(page, request, pair ? 'wide pair' : 'wide');
+	if (pair) {
+		await win.getByLabel('Active map').selectOption({ label: 'Atlas' });
+		await expect(button('Draw region')).toBeEnabled();
+	}
 	await button('Brush').click();
 	await win.getByTestId('brush-palette').locator('.size-button', { hasText: '5' }).click();
 	const box = (await canvas.boundingBox())!;
@@ -185,6 +190,28 @@ async function wideStroke(page: Page, request: APIRequestContext) {
 	const cells = async () => (await rows()).flatMap((r: { payloadJsonb: { cells: unknown[] } }) => r.payloadJsonb.cells);
 	return { draw, button, canvas, rows, cells, win };
 }
+
+test('finish a partial Redo across a map switch', async ({ page, request }) => {
+	const { button, rows, cells, win } = await wideStroke(page, request, true);
+	const painted = await cells();
+	await button('Undo').click();
+	await expect.poll(rows).toEqual([]);
+	let posts = 0;
+	await page.route('**/events', route => route.request().method() === 'POST' && ++posts === 2
+		? route.fulfill({ status: 429, json: { message: 'Too soon' } }) : route.continue());
+	await button('Redo').click();
+	await expect(win.getByRole('alert')).toContainText('Retry Redo to finish');
+	await expect.poll(cells).toHaveLength(256);
+	for (const label of ['Bay', 'Atlas']) {
+		await win.getByLabel('Active map').selectOption({ label });
+		await expect(button('Draw region')).toBeEnabled();
+	}
+	await expect(button('Redo')).toBeEnabled();
+	await button('Redo').click();
+	await expect.poll(cells).toEqual(painted);
+	await button('Undo').click();
+	await expect.poll(rows).toEqual([]);
+});
 
 test('one Redo restores a whole wide stroke after reload', async ({ page, request }) => {
 	const { button, canvas, rows, cells } = await wideStroke(page, request);

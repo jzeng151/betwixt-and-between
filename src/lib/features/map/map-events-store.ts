@@ -51,7 +51,7 @@ function compareCommit(a: MapEvent, b: MapEvent): number {
 	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-function createMapEventsStore() {
+export function createMapEventsStore(anchorsStore = mapAnchorsStore) {
 	const store = writable<MapEvent[]>([]);
 	// See map-anchors-store.ts for the rationale. Codex P1 on PR #55.
 	let lastLoadedMapId: string | null = null;
@@ -121,8 +121,8 @@ function createMapEventsStore() {
 		if (created.undoneAt) cancelQueuedHistory(mapId);
 		if (!redoOf) redoStore.update(stack => stack.filter(r => r.worldMapId !== mapId));
 		if (lastLoadedMapId !== mapId || actOrder !== order) return created;
-		if (invalidatedAnchorIds?.length) mapAnchorsStore.dropLocal(mapId, invalidatedAnchorIds);
-		else if (checkpointCreated || replayed) mapAnchorsStore.resyncAfterWrite(mapId);
+		if (invalidatedAnchorIds?.length) anchorsStore.dropLocal(mapId, invalidatedAnchorIds);
+		else if (checkpointCreated || replayed) anchorsStore.resyncAfterWrite(mapId);
 		// A retry can return a row that another window has already undone.
 		store.update(rows => {
 			const others = rows.filter(r => r.id !== id && r.id !== created.id);
@@ -137,14 +137,7 @@ function createMapEventsStore() {
 		if (!res.ok) throw new Error(`Failed to delete event: ${await errorMessage(res)}`);
 		if (lastLoadedMapId !== mapId) return;
 		store.update((rows) => rows.filter((r) => r.id !== eventId));
-		// codex P2 (PR #58): deleteMapEvent soft-deletes the event AND invalidates
-		// synthetic anchors that folded it (same invalidation as undo). The 204
-		// response carries nothing, so refetch the anchor set to drop the stale
-		// synthetic snapshot — else projectState keeps rendering the deleted
-		// terrain/ownership until a reload. Best-effort (mirrors undo()).
-		void mapAnchorsStore.load(mapId, true).catch((err) => {
-			console.error('anchor re-sync after event delete failed; projection may be stale until reload', err);
-		});
+		anchorsStore.resyncAfterWrite(mapId);
 	}
 
 	function undo(mapId: string): Promise<MapEvent | null> {
@@ -170,12 +163,12 @@ function createMapEventsStore() {
 				restore();
 				if (err instanceof Refusal && err.status === 404) {
 					const token = loadToken;
-					const [events, anchors] = await Promise.all([prefetch(mapId), mapAnchorsStore.prefetch(mapId)]);
+					const [events, anchors] = await Promise.all([prefetch(mapId), anchorsStore.prefetch(mapId)]);
 					if (token === loadToken && lastLoadedMapId === mapId) {
 						if (events.actOrder !== anchors.actOrder || events.actOrder !== actOrder) {
 							throw new Refusal(409, 'The acts changed since this map was loaded. Reload the map.');
 						}
-						mapAnchorsStore.applyPrefetched(mapId, anchors);
+						anchorsStore.applyPrefetched(mapId, anchors);
 						applyPrefetched(mapId, events);
 					}
 				}
@@ -188,7 +181,7 @@ function createMapEventsStore() {
 			// A legacy server may have popped a different command. Restore the prediction then.
 			if (!undoneIds.has(target.id) && order === actOrder) restore();
 			store.update(rows => rows.filter(r => !undoneIds.has(r.id)));
-			mapAnchorsStore.resyncAfterWrite(mapId);
+			anchorsStore.resyncAfterWrite(mapId);
 		}
 		// Stack in reverse commit order so Redo starts at the oldest chunk.
 		undone.sort((a, b) => compareCommit(b, a));
@@ -250,7 +243,8 @@ function createMapEventsStore() {
 		++loadToken;
 		if (actOrder !== rows.actOrder) keepRedo([]);
 		actOrder = rows.actOrder;
-		store.set(rows.slice());
+		const prior = get(store);
+		if (prior.length !== rows.length || rows.some((row, i) => prior[i] !== row && JSON.stringify(prior[i]) !== JSON.stringify(row))) store.set(rows.slice());
 	}
 
 	function keepRedo(openMaps: (string | null)[]) {

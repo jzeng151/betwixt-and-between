@@ -16,7 +16,9 @@
 	import { focusTrap } from '$lib/actions/focus-trap.js';
 	import { factions as factionsStore, type Faction } from './factions-store.js';
 	import { MAP_PALETTE, DEFAULT_FACTION_COLOR } from './color-palette.js';
-	import { layerPrefs } from './layer-prefs-store.js';
+	import { holdMap, useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const layerPrefs = $derived(currentMap().layers);
 	import { LAYER_KEYS, LAYER_LABELS, artLayerPrefKey, type LayerKey } from './layers.js';
 	import { worldMapStore } from './store.js';
 	import {
@@ -71,7 +73,7 @@
 		layersBusy = new Set([...layersBusy, key]);
 		layersError = '';
 		try {
-			await layerPrefs.toggle(activeMapId, key);
+			await holdMap(activeMapId, layerPrefs.toggle(activeMapId, key));
 		} catch (err) {
 			layersError = err instanceof Error ? err.message : String(err);
 		} finally {

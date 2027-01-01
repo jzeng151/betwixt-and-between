@@ -45,9 +45,13 @@ export function removalHistory() {
 type Reload = () => Promise<void>;
 export const missedReads = writable(new Set<Reload>());
 
+export function sameRows<T>(a: T[], b: T[]) {
+	return a.length === b.length && a.every((row, i) => row === b[i] || JSON.stringify(row) === JSON.stringify(b[i]));
+}
+
 // A list requested before a write was answered cannot decide that row.
 // Keep the writer's result and check once after the last queued write.
-export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (row: T) => T, parents?: (row: T) => string[]) {
+export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (row: T, changed: () => void) => T, parents?: (row: T) => string[]) {
 	const store = writable<T[]>([]);
 	const writes = new Set<{ id?: string }>();
 	const reads = new Set<Set<string>>();
@@ -121,14 +125,17 @@ export function sharedList<T extends { id: string }>(reload: Reload, overlay?: (
 		const keep = get(store).filter((row) => protectedIds.has(row.id) || active.has(row.id));
 		const saved = new Map(keep.map((row) => [row.id, row]));
 		const next: T[] = [];
+		let confirmedChanged = false;
 		for (const row of rows) {
 			if (protectedIds.has(row.id) || active.has(row.id)) {
 				const current = saved.get(row.id);
-				if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row) : current);
+				if (current) next.push(!protectedIds.has(row.id) && overlay ? overlay(row, () => { confirmedChanged = true; }) : current);
 				saved.delete(row.id);
 			} else next.push(row);
 		}
-		store.set([...next, ...saved.values()]);
+		const merged = [...next, ...saved.values()];
+		// Pending edits can hide a change to the confirmed row. Otherwise an equal read is a no-op.
+		if (confirmedChanged || !sameRows(get(store), merged)) store.set(merged);
 		if (!protectedIds.size && !active.size) clearWarning();
 	}
 	function applyStaged(rows: T[], changes: ReadonlySet<string>) {
@@ -188,9 +195,10 @@ function dataEdit(before: Data, after: Data, fields?: string[], named?: readonly
 export function pendingRowEdits<T extends { id: string; data: Data }>() {
 	type Edit = (base: T) => Partial<T>;
 	const rows = new Map<string, { saved: T; edits: Set<Edit> }>();
-	function refresh(row: T): T {
+	function refresh(row: T, changed?: () => void): T {
 		const pending = rows.get(row.id);
 		if (!pending) return row;
+		if (changed && !sameRows([pending.saved], [row])) changed();
 		pending.saved = row;
 		let visible = pending.saved;
 		for (const edit of pending.edits) visible = { ...visible, ...edit(visible) };

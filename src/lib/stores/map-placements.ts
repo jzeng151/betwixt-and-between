@@ -10,6 +10,7 @@ import { pendingRowEdits, sharedList, rowWriteQueue } from '$lib/stores/pending-
  * payload stays small at scene-change time.
  */
 import { get } from 'svelte/store';
+import { mapPart } from '$lib/features/map/map-part.js';
 import type {
 	MapPlacement,
 	CreatePlacementPayload,
@@ -145,4 +146,32 @@ function createPlacementsStore() {
 	};
 }
 
-export const mapPlacements = createPlacementsStore();
+// Variants of a Location share markers, but not their move keyframes.
+function locationStore() {
+	const rows = createPlacementsStore();
+	const part = mapPart(locationId => rows.prefetch({ locationId }), (_, data) => rows.applyPrefetched(data), rows.reset);
+	const store = { ...rows, create: part.write(rows.create), update: part.write(rows.update), delete: part.write(rows.delete) };
+	return { store, part, users: 0 };
+}
+const locations = new Map<string, ReturnType<typeof locationStore>>();
+export function acquirePlacements(id: string) {
+	let entry = locations.get(id);
+	if (!entry) locations.set(id, entry = locationStore());
+	entry.users++;
+	const { store, part } = entry;
+	const load = () => part.load(id);
+	void load();
+	return { id, store, load, status: part.status, release() {
+		if (--entry.users) return;
+		part.reset();
+	} };
+}
+
+const standalone = createPlacementsStore();
+export const mapPlacements = {
+	...standalone,
+	removeEntity(id: string) {
+		standalone.removeEntity(id);
+		for (const { store } of locations.values()) store.removeEntity(id);
+	}
+};

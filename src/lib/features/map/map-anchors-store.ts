@@ -3,7 +3,7 @@ import { storyFetch } from '$lib/story-fetch.js';
 // map_anchors store. Scoped per world_map — load(mapId) replaces the
 // current list. Mutations write-through and update locally.
 
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { errorMessage } from '$lib/util/api-error-message.js';
 import type { AnchorState } from './projection.js';
 
@@ -22,20 +22,11 @@ export type AnchorInput = {
 	stateJsonb?: AnchorState;
 };
 
-function createMapAnchorsStore() {
+export function createMapAnchorsStore(onFailure?: () => void) {
 	const store = writable<MapAnchor[]>([]);
-	// Tracks the most recent load() target so out-of-order responses from
-	// stale map switches don't clobber the current map's data. Codex P1 on
-	// PR #55: a slow load(A) resolving after the user switched to map B
-	// would otherwise overwrite B's freshly-loaded rows with A's stale
-	// content. Each load() records its target; on response, we no-op the
-	// store.set() if the target changed during the await.
+	// The owner gates writes and resyncs. A token also orders successive
+	// reads for that same map, including a switch away and back.
 	let lastLoadedMapId: string | null = null;
-	// codex P2: monotonic load token. lastLoadedMapId only distinguishes
-	// DIFFERENT maps; two same-map loads (resyncAfterWrite fires one per
-	// authored-anchor write) could resolve out of order and let an older load
-	// overwrite the store with a stale anchor set. Each load captures a token
-	// and only commits if it is still the latest.
 	let loadToken = 0;
 
 	let actOrder: string | undefined;
@@ -43,17 +34,21 @@ function createMapAnchorsStore() {
 	async function load(mapId: string, resync = false): Promise<void> {
 		lastLoadedMapId = mapId;
 		const token = ++loadToken;
-		const rows = await prefetch(mapId);
+		const rows = await prefetch(mapId).catch(err => {
+			if (!resync) throw err;
+			console.error('Could not refresh checkpoints:', err);
+		});
+		if (token !== loadToken || lastLoadedMapId !== mapId) return;
 		// A background checkpoint read cannot advance the timeline without events.
-		if (token === loadToken && lastLoadedMapId === mapId && (!resync || rows.actOrder === actOrder)) {
-			applyPrefetched(mapId, rows);
-		}
+		if (!rows || (resync && rows.actOrder !== actOrder)) return onFailure?.();
+		applyPrefetched(mapId, rows);
 	}
 	function applyPrefetched(mapId: string, rows: HistoryRows<MapAnchor>): void {
 		actOrder = rows.actOrder;
 		lastLoadedMapId = mapId;
 		++loadToken;
-		store.set(rows.slice());
+		const prior = get(store);
+		if (prior.length !== rows.length || rows.some((row, i) => prior[i] !== row && JSON.stringify(prior[i]) !== JSON.stringify(row))) store.set(rows.slice());
 	}
 
 	// Codex P1 on PR #55 (commit be1f09c): mutation responses must also
@@ -63,20 +58,10 @@ function createMapAnchorsStore() {
 	// lands (a tx is a tx); only the optimistic local update is gated.
 	// When the user returns to A, .load(A) refetches the canonical state.
 
-	// codex P2 (PR #58): authored-anchor writes invalidate synthetic anchors
-	// at/after their t_position server-side (invalidateSyntheticAnchorsAtOrAfter
-	// in createMapAnchor / updateMapAnchor / deleteMapAnchor), but the mutation
-	// response only carries the single written row (or 204 on delete). If the
-	// client holds a later synthetic anchor, it stays in the local store and
-	// projectState keeps selecting that stale snapshot, hiding the user's anchor
-	// change until a full reload. Refetch the canonical set after the optimistic
-	// update reconciles. Best-effort — a failed resync only leaves the stale
-	// snapshot until the next reload, so swallow rather than fail the mutation.
-	// Event POSTs also use this when a new automatic checkpoint was created.
+	// A write can invalidate synthetic checkpoints not included in its reply.
+	// A failed refresh makes the picture uncertain, not the write itself.
 	function resyncAfterWrite(mapId: string): void {
-		void load(mapId, true).catch((err) => {
-			console.error('anchor resync after write failed; projection may be stale until reload', err);
-		});
+		if (lastLoadedMapId === mapId) void load(mapId, true);
 	}
 
 	function create(mapId: string, input: AnchorInput): Promise<MapAnchor> {

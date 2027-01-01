@@ -13,7 +13,9 @@
 	 * on mount, dismiss on Escape / click-outside.
 	 */
 	import { clampToViewport } from '$lib/os/context-menu-clamp.js';
-	import { mapPlacements } from '$lib/stores/map-placements.js';
+	import { useMap } from './map-session.svelte.js';
+	const currentMap = useMap();
+	const mapPlacements = $derived(currentMap().placements);
 	import { entities } from '$lib/stores/entities.js';
 	import { resolveStyle, type StyleOverride } from '$lib/features/map/style-cascade.js';
 	import { resolvePaletteHex } from '$lib/entity-type-colors.js';
