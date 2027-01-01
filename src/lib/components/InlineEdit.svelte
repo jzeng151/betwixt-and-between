@@ -96,9 +96,10 @@
     {placeholder}
   />
 {:else}
-  <span class="inline-edit-wrap">
+  <label class="inline-edit-wrap">
     <span class="inline-edit-text {cls}">{value || placeholder}</span>
     <button
+      type="button"
       class="edit-btn"
       onclick={startEdit}
       title="Rename"
@@ -109,7 +110,7 @@
         <path d="M7.5 1.5 l2 2 -6 6 -2.5 0.5 0.5-2.5 6-6z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>
       </svg>
     </button>
-  </span>
+  </label>
 {/if}
 
 <style>
@@ -117,10 +118,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-  }
-
-  .inline-edit-text {
-    cursor: default;
+    cursor: pointer;
   }
 
   .edit-btn {

@@ -118,14 +118,13 @@
 					<summary
 						class="note-summary"
 						onclick={(e) => {
+							if (e.target instanceof Element && e.target.closest('label, button, input')) return;
 							e.preventDefault();
 							toggle(note.id);
 						}}
 					>
 						<span class="caret">{isOpen ? '▼' : '▶'}</span>
-						<!-- svelte-ignore a11y_click_events_have_key_events -->
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<span class="note-title" onclick={(e) => e.stopPropagation()}>
+						<span class="note-title">
 							{#if readOnly}
 								<span class="note-title-text">{entryName(note)}</span>
 							{:else}
