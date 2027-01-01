@@ -57,6 +57,8 @@
 		armedPlaceableId = null,
 		brushActive = false,
 		artifactOverrides = new Map(),
+		preview,
+		onMoveStart,
 		moveMode = false,
 		moveKeyframes = new Map(),
 		onMoveCommit,
@@ -98,6 +100,8 @@
 		// position. projection.ts owns the fold; this layer keeps owning identity/
 		// style/window/interaction. Empty map when nothing moves.
 		artifactOverrides?: Map<string, ArtifactPosition>;
+		preview?: (ArtifactPosition & { id: string }) | null;
+		onMoveStart?: () => void;
 		// Slice 4 PR-F (DS4) — Move tool active. Markers become draggable (cursor
 		// grab); a drag authors a move_entity keyframe at the playhead via
 		// onMoveCommit. The marker-tap context menu is suppressed in this mode.
@@ -364,9 +368,11 @@
 			// Reading artifactOverrides here (it changes identity each playhead
 			// tick) keeps this rebuild effect re-running on scrub so the marker
 			// glides along the interpolated path.
-			const override = artifactOverrides.get(placement.id);
-			const cx = (override ? override.x : placement.x) * mapW;
-			const cy = (override ? override.y : placement.y) * mapH;
+			// The keyboard preview moves the sprite, never the drag's conflict baseline.
+			const stored = artifactOverrides.get(placement.id) ?? placement;
+			const shown = preview?.id === placement.id ? preview : stored;
+			const cx = shown.x * mapW;
+			const cy = shown.y * mapH;
 
 			// Slice 3 T9 + B6 / Settings Phase 2 Item 1 — style cascade resolved
 			// per-placement at render. Color layers (top wins): placement.data.style
@@ -510,7 +516,7 @@
 				marker.on('pointerdown', (e: FederatedPointerEvent) => {
 					if (e.button !== 0) return;
 					e.stopPropagation();
-					startDrag(placement.id, marker, cx, cy);
+					startDrag(placement.id, marker, stored.x * mapW, stored.y * mapH);
 				});
 			}
 
@@ -585,6 +591,7 @@
 		const baselineCx = marker.position?.x ?? cx;
 		const baselineCy = marker.position?.y ?? cy;
 		drag = { placementId, marker, baselineCx, baselineCy, mapId: activeMap!.id, playhead, cx, cy };
+		onMoveStart?.();
 		marker.cursor = 'grabbing';
 		ghost = new PIXI.Graphics();
 		if (layer) layer.addChild(ghost);
@@ -889,6 +896,8 @@
 		}
 	});
 </script>
+
+<svelte:window onkeydown={(e) => { if (drag && e.key === 'Escape') cleanupDrag(); }} />
 
 {#if menu}
 	<ContextMenu items={menuItems} x={menu.x} y={menu.y} onClose={() => (menu = null)} />

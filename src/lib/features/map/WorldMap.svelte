@@ -191,6 +191,7 @@
 		if ((activeTool === 'place' || activeTool === 'move') && !canPlaceOrMove) activeTool = 'select';
 	});
 	let placementError = $state('');
+	let moveCancelled = $state(false);
 	let historyError = $state('');
 	// F17 — freeform brush commit failures (the layer has no UI of its own).
 	let strokeError = $state('');
@@ -230,6 +231,19 @@
 		}
 	}
 
+	// A drop is grabbable here even before its turn in the map queue. The
+	// newest unanswered drop wins for each marker; keyboard nudges never do.
+	let drops = $state.raw<(ArtifactPosition & { mapId: string; placementId: string; at: number | null })[]>([]);
+	const movePositions = $derived.by(() => {
+		const base = renderedState?.artifactOverrides;
+		if (!drops.length) return base;
+		const positions = new Map(base);
+		for (const drop of drops) {
+			if (drop.mapId === activeMapId && drop.at === $playhead) positions.set(drop.placementId, drop);
+		}
+		return positions;
+	});
+
 	// Slice 4 PR-F (DS4) — author a move_entity keyframe at the current playhead.
 	// Shared by the Move-tool drag (PixiPlacementLayer) and keyboard nudge. Uses
 	// the same optimistic events-store create path as brush/region writes; the
@@ -243,7 +257,9 @@
 		// Author at the current playhead, defaulting to 0 when idle. Keep an idle
 		// edit visible through map-local projection state; World Map must not
 		// activate the global Timeline playhead.
-		const tPosition = $playhead ?? 0;
+		const drop = { mapId, placementId, at: $playhead, x, y };
+		drops = [...drops, drop];
+		const tPosition = drop.at ?? 0;
 		try {
 			await mapEventsStore.create(mapId, {
 				tPosition,
@@ -251,9 +267,12 @@
 				payloadJsonb: { placement_id: placementId, position: { x, y }, tween: 'ease_in_out' }
 			});
 			revealAuthoredTime(mapId, tPosition);
+			moveCancelled = false;
 			moveAnnouncement = `Moved to ${(x * 100).toFixed(0)}%, ${(y * 100).toFixed(0)}% at T ${tPosition.toFixed(3)}`;
 		} catch (err) {
 			placementError = err instanceof Error ? err.message : String(err);
+		} finally {
+			drops = drops.filter(move => move !== drop);
 		}
 	}
 	// ARIA live-region text announcing the most recent move-keyframe commit
@@ -263,7 +282,7 @@
 	// Slice 4 PR-F (DS4) — keyboard move authoring. Clicking a marker in Move mode
 	// selects it for nudging (no drag); arrow keys adjust the pending fractional
 	// position, Enter commits a keyframe at the playhead, Escape cancels. The
-	// pending position is previewed on the marker via movePreview below.
+	// pending position is only a preview until Enter; a grab discards it.
 	let moveKbSelection = $state<{ id: string; name: string; x: number; y: number } | null>(null);
 	// Leaving Move mode drops any keyboard selection.
 	$effect(() => {
@@ -275,7 +294,7 @@
 		if (!pl) return;
 		// Seed the nudge from the placement's CURRENT rendered position (the
 		// movement override if it has one at this T, else its static baseline).
-		const ov = renderedState?.artifactOverrides.get(placementId);
+		const ov = movePositions?.get(placementId);
 		const ent = $entities.find((e) => e.id === pl.placeableId);
 		moveKbSelection = {
 			id: placementId,
@@ -322,17 +341,6 @@
 				return false;
 		}
 	}
-
-	// Position overrides handed to PixiPlacementLayer: the projection's committed
-	// movement overrides, plus the live keyboard-nudge preview for the selected
-	// placement so its marker tracks the pending position before commit.
-	let movePreview = $derived.by<Map<string, ArtifactPosition>>(() => {
-		const base = renderedState?.artifactOverrides ?? new Map<string, ArtifactPosition>();
-		if (!moveKbSelection) return base;
-		const merged = new Map(base);
-		merged.set(moveKbSelection.id, { x: moveKbSelection.x, y: moveKbSelection.y });
-		return merged;
-	});
 
 	// Committed move_entity keyframe positions per placement_id, sorted by
 	// t_position — feeds the Move-tool amber path (DS4). Malformed payloads are
@@ -2255,12 +2263,14 @@
 					isInScope={$isInScope}
 					armedPlaceableId={canvasMode === 'place-armed' ? armedPlaceableId : null}
 					brushActive={brushActive}
-					artifactOverrides={movePreview}
+					artifactOverrides={movePositions}
+					preview={moveKbSelection}
+					onMoveStart={() => moveKbSelection = null}
 					moveMode={canvasMode === 'move'}
 					moveKeyframes={moveKeyframes}
 					onMoveCommit={(id, x, y) => void handleMoveCommit(id, x, y)}
 					onMoveSelect={handleMoveSelect}
-					onMoveConflict={() => placementError = 'Move cancelled because this character was moved or removed.'}
+					onMoveConflict={() => moveCancelled = true}
 					onOpenEntity={(id) => windowStore.open('entity-detail', id)}
 					onDeletePlacement={(id) => void deletePlacement(id)}
 					onCanvasClick={handleCanvasClick}
@@ -2355,16 +2365,17 @@
 				{#if retrySave.repeated}Reload to leave without confirming this save.{/if}
 				<button type="button" onclick={() => { retrySave?.retry(); if (refreshFailed) void refreshHistory(); }}>Try again</button>
 			</div>
-		{:else if refreshFailed || historyError || placementError || strokeError}
+		{:else if refreshFailed || historyError || placementError || moveCancelled || strokeError}
 			<div class="placement-error" role="alert">
 				{#if refreshFailed}The map could not be refreshed.{/if}
 				{historyError} {placementError}
+				{#if moveCancelled}Move cancelled because this character was moved or removed.{/if}
 				{#if strokeError}Stroke failed: {strokeError}{/if}
 				{#if refreshFailed || [historyError, placementError, strokeError].some(message => message.includes('The acts changed since'))}
 					<button type="button" onclick={refreshHistory}>Try again</button>
 				{/if}
 				{#if !refreshFailed}
-					<button type="button" onclick={() => { historyError = placementError = strokeError = ''; }}>✕</button>
+					<button type="button" onclick={() => { historyError = placementError = strokeError = ''; moveCancelled = false; }}>✕</button>
 				{/if}
 			</div>
 		{/if}
