@@ -226,6 +226,7 @@ it('isolates a new character from the saved editor with the same draftId', async
   await fireEvent.click(local.getByRole('button', { name: 'Done editing' }));
   await waitFor(() => expect(saved).toHaveBeenCalledOnce());
   const id = saved.mock.calls[0][0];
+  patch.mockResolvedValueOnce(Response.json({ id, name: 'Mara North', type: 'Character', data: {} }));
   const real = render(EntityDetail, { entityId: id, initialMode: 'edit' });
   const savedTitle = real.container.querySelector<HTMLInputElement>('.inline-edit-input')!;
   expect(savedTitle).toHaveValue('Mara');

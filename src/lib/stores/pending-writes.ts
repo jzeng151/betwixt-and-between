@@ -3,7 +3,7 @@ import { get, writable } from 'svelte/store';
 const pending = new Set<Promise<unknown>>();
 const latest = new Map<symbol | string, Promise<unknown>>();
 const creations = new Map<string, Promise<unknown>>();
-export const failedWrites = writable<Array<{ message: string; retryKey?: symbol | string; creationId?: string; fields?: string[] }>>([]);
+export const failedWrites = writable<Array<{ message: string; unconfirmed?: boolean; retryKey?: symbol | string; creationId?: string; fields?: string[] }>>([]);
 
 // Register the entire submission before its fetch starts. storyFetch owns
 // keyed failures, so a refusal unblocks the next save without double reporting.
@@ -284,6 +284,7 @@ export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, crea
 				return [
 					...errors.filter((failure) => !retryKey || failure.retryKey !== retryKey),
 					{ message: error instanceof Error ? error.message : 'A change could not be saved', retryKey,
+						...(error?.unconfirmed ? { unconfirmed: true } : {}),
 						...(creationId ? { creationId } : {}), ...(refused.size ? { fields: [...refused] } : {}) }
 				];
 			});
@@ -294,5 +295,7 @@ export function trackWrite<T>(task: Promise<T>, retryKey?: symbol | string, crea
 
 export async function flushPendingWrites(): Promise<void> {
 	while (pending.size) await Promise.allSettled(pending);
-	if (get(failedWrites).length) throw new Error('Some changes failed to save. Review them in Account before leaving this workspace.');
+	const failures = get(failedWrites);
+	if (failures.some(f => f.unconfirmed)) throw Object.assign(new Error('Some saves could not be confirmed. Review them in Account before leaving this workspace.'), { unconfirmed: true });
+	if (failures.length) throw new Error('Some changes failed to save. Review them in Account before leaving this workspace.');
 }

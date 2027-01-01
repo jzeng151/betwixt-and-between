@@ -24,7 +24,9 @@
 -->
 
 <script lang="ts">
-	import { entityField } from '$lib/util/pending-commit.js';
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry();
+	import { entityField, entryName } from '$lib/util/pending-commit.js';
 	import { editorEntities } from '$lib/features/character/character-draft.js';
 	const entities = editorEntities();
 	import { relationships } from '$lib/stores/relationships.js';
@@ -110,10 +112,15 @@
 	// the editor and run its save-on-removal cleanup.
 	const editorId = $derived(entityId);
 	const editorField = $derived(field);
-	const editor = $derived(entityField(entities, editorId, editorField));
+	const editor = $derived(session?.row(editorId).field(editorField) ?? entityField(entities, editorId, editorField));
 	const locked = $derived(readOnly);
 	const draft = $derived(readOnly ? currentValue : editor.value);
 	let saveError = $state<string | null>(null);
+
+	// The form remembers prose after the input unmounts. Don't tie kind to save-on-removal.
+	$effect(() => {
+		if (!locked && kind === 'textarea') editor.prose = true;
+	});
 
 	// Firefox can remove a focused input without firing blur (e.g. Ctrl+W).
 	$effect(() => {
@@ -379,7 +386,7 @@
 
 	{#if editor.conflict}
 		<div class="field-error">
-			<p role="alert">This {entity?.type === 'Note' ? 'note' : 'entry'} {editor.conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'}
+			<p role="alert">{entity?.type === 'Note' ? `${entryName(entity)}: body` : 'This entry'} {editor.conflict.changed ? 'changed again. Review the new saved text.' : 'changed elsewhere.'}
 				{readOnly ? 'Choose Edit to compare the texts.' : 'Compare the saved text with your draft and choose which to keep.'}</p>
 			{#if !readOnly}
 				<label>Saved text<textarea readonly value={editor.conflict.saved}></textarea></label>
@@ -389,7 +396,8 @@
 		</div>
 	{:else if editor.failed}
 		<p class="field-error" role="alert">
-			Couldn't save this change.
+			{entity?.type === 'Note' ? `${entryName(entity)}: ${editor.unconfirmed ? "Couldn't confirm the body was saved." : 'body was not saved.'}`
+				: editor.unconfirmed ? "Couldn't confirm this save." : "Couldn't save this change."}
 			{#if readOnly}
 				Choose Edit to retry.
 			{:else}

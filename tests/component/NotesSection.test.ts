@@ -50,7 +50,7 @@ it('keeps a failed attached title visible after rollback and retries the typed n
   const title = ui.getByDisplayValue('Before');
   await fireEvent.input(title, { target: { value: 'Keep this' } });
   await fireEvent.keyDown(title, { key: 'Enter' });
-  expect(await ui.findByRole('alert')).toHaveTextContent("Couldn't save");
+  expect(await ui.findByRole('alert')).toHaveTextContent("Couldn't confirm the title was saved.");
   expect(ui.getByText('Keep this')).toBeVisible();
   expect(note.name).toBe('Before');
   await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));

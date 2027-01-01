@@ -3,7 +3,7 @@
 
 import { SvelteMap } from 'svelte/reactivity';
 import { fromStore } from 'svelte/store';
-import type { Entity } from '$lib/stores/entities.js';
+import type { Entity, ExpectedText } from '$lib/stores/entities.js';
 import type { editorEntities } from '$lib/features/character/character-draft.js';
 import { failedWrites, trackWrite } from '$lib/stores/pending-writes.js';
 
@@ -33,22 +33,23 @@ interface Draft {
 		id: string;
 		field?: string;
 		released?: boolean;
-		onSaved?: (receipt?: Receipt) => void;
+		history?: Map<string, History>;
 		name: string;
 		retryKey: string;
-		cancel: () => void;
-		compare: () => { saved: string; changed: boolean; useSaved: () => void; keepDraft: () => void } | undefined;
 	};
 	base: string;
+	alt?: string; // Only for the server comparison, never an undo target.
 	state:
-		| { kind: 'typing' }
-		| { kind: 'saving'; sent: string; done: Promise<void> }
-		| { kind: 'failed'; sent: string }
-		| { kind: 'conflict'; saved: string };
+		| { kind: 'typing' | 'kept'; held?: string }
+		| { kind: 'saving'; claim: Claim; sender: Draft['owner']; sent: string; done: Promise<void> }
+		| { kind: 'failed'; unconfirmed: boolean; sender: Draft['owner']; sent: string }
+		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
+const unsaved = () => [...drafts.values()].filter(d => d.state.kind !== 'kept');
 
 function warnAboutDrafts(event: BeforeUnloadEvent) {
+	if (!unsaved().length) return;
 	event.preventDefault();
 	event.returnValue = '';
 }
@@ -88,27 +89,36 @@ export function retireEntryDrafts(entities: EntityStore, id: string) {
 	}
 }
 
-function draftNotice(owner: Draft['owner']) {
-	return `${owner.name} – ${owner.field ?? 'title'} is unsaved. Open Wiki → All entries to save or discard the draft.`;
+export const entryName = (entry?: Entity) => entry?.name || (entry?.type === 'Note' ? 'Untitled note' : entry?.type ?? 'missing entry');
+
+export function draftLabel(field?: string) {
+	return field === 'notes' ? 'Timeline snippet' : field ?? 'title';
+}
+
+function draftNotice(owner: Draft['owner'], unconfirmed = false) {
+	return `${owner.name} – ${draftLabel(owner.field)} ${unconfirmed ? 'save could not be confirmed' : 'is unsaved'}. Open Wiki → All entries to save or discard the draft.`;
 }
 
 // Acknowledging a notice doesn't discard a draft. Check after queued writes settle.
 export function requireSavedEntryDrafts() {
-	const notices = [...drafts.values()].map(({ owner }) => ({ retryKey: owner.retryKey, message: draftNotice(owner) }));
+	const notices = unsaved().map(({ owner, state }) => {
+		const unconfirmed = state.kind === 'failed' && state.unconfirmed;
+		return { retryKey: owner.retryKey, unconfirmed, message: draftNotice(owner, unconfirmed) };
+	});
 	if (!notices.length) return;
 	failedWrites.update(all => [...all.filter(f => !notices.some(n => n.retryKey === f.retryKey)), ...notices]);
-	throw new Error(`${notices[0].message} Review unsaved changes in Account.`);
+	throw Object.assign(new Error(`${notices[0].message} Review these changes in Account.`), { unconfirmed: notices.some(n => n.unconfirmed) });
 }
 
-// An attached note may have no other editor after its host is deleted.
+// All entries is a separate editor. Its decisions must not enter another window’s undo list.
 export function recoverableDrafts(entities: EntityStore, rows: { id: string }[]) {
 	const notices = fromStore(failedWrites);
-	return [...drafts.values()].flatMap(({ owner, state, value }) => {
+	return unsaved().flatMap(({ owner, state, value }) => {
 		if (owner.entities !== entities || state.kind === 'saving') return [];
 		const missing = !rows.some(row => row.id === owner.id);
 		if (!missing && state.kind === 'conflict') return [];
 		if (!missing && state.kind === 'typing' && !notices.current.some(f => f.retryKey === owner.retryKey)) return [];
-		return [{ owner, value, missing }];
+		return [{ owner, value, missing, editor: entityField(entities, owner.id, owner.field) }];
 	});
 }
 
@@ -116,7 +126,7 @@ export function recoverableDrafts(entities: EntityStore, rows: { id: string }[])
 export function conflictingDrafts(entities: EntityStore, rows: { id: string }[]) {
 	return [...drafts.values()].flatMap(({ owner, state, value }) =>
 		owner.entities === entities && state.kind === 'conflict' && rows.some(row => row.id === owner.id)
-			? [{ owner, value, ...owner.compare()! }] : []
+			? [{ owner, value, ...entityField(entities, owner.id, owner.field).conflict! }] : []
 	);
 }
 
@@ -129,27 +139,48 @@ function confirmedRow(entities: EntityStore, id: string) {
 	return () => local.current.find(e => e.id === id);
 }
 
-type SubmitField = (key: string, value: string, base: Promise<string>) => Promise<void>;
+export const unconfirmedSave = (error?: { current?: Entity; status?: number }) =>
+	!error?.current && (!error?.status || error.status === 408 || error.status >= 500);
+type SaveResult = void | { unchanged?: string[] };
+type SubmitField = (key: string, value: string, base: Promise<ExpectedText>) => Promise<SaveResult>;
 
-type Receipt = { text: string; prior: string; unconfirmedBase?: string };
+// Submission order matters: a late match can separate earlier edits from queued ones.
+type Claim = { text?: string; pending?: Map<string, History> };
+type History = { origin: string; absent: boolean; mine: Claim[] };
+const owns = (mine: Claim[], text: string) => mine.some(c => c.text === text);
 
-export function entityField(entities: EntityStore, id: string, field?: string, onSaved?: (receipt?: Receipt) => void) {
-	const retryKey = fieldKey(id, field);
+export function entityField(entities: EntityStore, id: string, field?: string,
+	history?: Map<string, History>, restoring?: () => Promise<unknown> | undefined) {
+	const retryKey = fieldKey(id, field), label = field ?? '';
 	const key = `${storeKey(entities)}:${retryKey}`;
-	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, cancel, compare, onSaved };
+	const owner: Draft['owner'] = { entities, id, field, name: '', retryKey: 'id' in entities ? key : retryKey, commitNow, history };
+	const storedText = (value: string) => field === undefined ? value.trim() : value;
+	function begin(shown: string) {
+		const origin = storedText(shown), last = history?.get(label);
+		if (last && (last.origin === origin || owns(last.mine, origin))) return;
+		history?.set(label, { origin, absent: !!field && row()?.data[field] === undefined, mine: [] });
+	}
 	function textOf(entry?: Entity) {
 		const value = field === undefined ? entry?.name : entry?.data[field];
 		return typeof value === 'string' ? value : '';
 	}
 	const row = confirmedRow(entities, id);
 
+	function restored(text: string, origin: string) {
+		// Advance the base after undo, but leave another editor’s draft and Retry intact.
+		const draft = drafts.get(key);
+		if (!draft || draft.base !== text) return;
+		if (draft.owner === owner && draft.value === origin && draft.state.kind !== 'saving') dropDraft(key);
+		else setDraft(key, { ...draft, base: origin, alt: undefined });
+	}
+
 	async function commitNow(submit?: SubmitField, choosing = false): Promise<void> {
 		const draft = drafts.get(key);
-		if (!draft) return;
-		const { state, value, base } = draft;
+		if (!draft || (draft.state.kind === 'kept' && !submit)) return;
+		const { state, value, base, alt, owner: author } = draft;
 		owner.name ||= draft.owner.name;
-		if (state.kind === 'conflict') throw new Error(conflictMessage);
-		const sent = field === undefined ? value.trim() : value;
+		if (state.kind === 'conflict' && !choosing) throw new Error(conflictMessage);
+		const sent = storedText(value);
 		const pending = state.kind === 'saving' ? state : undefined;
 		if (field === undefined && !sent) {
 			cancel();
@@ -157,47 +188,62 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		}
 		if (pending && !submit && pending.sent === value) return pending.done;
 
-		// Queue the visible change now. Only the previous receipt can advance
-		// this draft's starting text, never an intervening list refresh.
-		const expected = pending ? pending.done.catch(() => {}).then(() => drafts.get(key)?.base ?? base) : Promise.resolve(base);
-		const entry = row();
-		const saved = textOf(entry);
+		// Retry already checks the proposed text, so keep the original single expectation.
+		const comparison = ({ base, alt }: Draft): ExpectedText => alt === undefined || (state.kind === 'failed' && sent === alt) ? base : sent === base ? alt : [base, alt];
+		const expected = pending ? pending.done.then(() => comparison(drafts.get(key) ?? draft)) : Promise.resolve(comparison(draft));
+		const entry = row(), saved = textOf(entry);
+		const claim: Claim = { text: sent, pending: history };
 		async function write() {
 			if (!entry) throw new Error('Could not find an entry. Open Wiki and choose All entries to recover or discard your draft.');
-			if (!pending && saved !== base && saved !== sent) throw new Error(conflictMessage);
-			if (field === undefined) await entities.updateEntity(id, { name: sent }, retryKey, undefined, expected.then(name => ({ name })));
-			else if (submit) await submit(field, sent, expected);
-			else await entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
+			// Typing changes the draft owner, not who submitted the text being taken over.
+			const sender = 'sender' in state ? state.sender : author;
+			const previous = sender.history?.get(label);
+			if (sender !== owner && previous) previous.mine = previous.mine.filter(c => c.text !== sent);
+			if (!pending && (alt === undefined || state.kind === 'failed') && saved !== base && saved !== alt && saved !== sent)
+				throw Object.assign(new Error(conflictMessage), { current: entry });
+			if (author !== owner || !history?.has(label)) begin(saved);
+			const edit = history?.get(label);
+			if (history && edit) history.set(label, { ...edit, mine: [...edit.mine, claim] });
+			if (field === undefined) return entities.updateEntity(id, { name: sent }, retryKey, undefined, expected.then(name => ({ name })));
+			if (submit) return submit(field, sent, expected);
+			return entities.updateEntity(id, { data: { ...entry.data, [field]: sent } }, retryKey, [field],
 				expected.then(text => ({ data: { [field]: text } })));
-			return expected;
 		}
-		const done = write().then(prior => finish(prior), error => finish(undefined, error));
-		const attempt = { kind: 'saving' as const, sent: value, done };
+		const done = Promise.all([expected, write()]).then(([, row]) => finish(true, undefined, row?.unchanged), error => finish(false, error));
+		const attempt = { kind: 'saving' as const, claim, sender: owner, sent: value, done };
 		setDraft(key, { ...draft, owner, state: attempt });
 		return trackWrite(done, owner.retryKey);
 
-		function finish(prior?: string, error?: unknown) {
+		function finish(ok: boolean, error?: { current?: Entity; status?: number }, unchanged?: string[]) {
+			const unknown = entry && !ok && unconfirmedSave(error);
+			const edit = claim.pending?.get(label), index = edit?.mine.indexOf(claim) ?? -1;
+			claim.pending = undefined;
+			if (edit && index >= 0 && (ok ? unchanged?.includes(label) : !unknown)) {
+				claim.text = undefined; // A refusal still needs a fresh read on Cancel.
+				if (ok && sent !== edit.origin && !owns(edit.mine.slice(0, index), sent))
+					Object.assign(edit, { origin: sent, absent: false, mine: edit.mine.slice(index + 1) });
+			}
 			const current = drafts.get(key);
 			if (!current) return;
-			const ok = prior !== undefined;
-			// New typing in another window doesn't transfer the sender's undo history.
-			if (ok) (owner.released ? current.owner : owner).onSaved?.({ text: sent, prior });
 			if (current.state !== attempt) {
-				if (ok) setDraft(key, { ...current, base: sent });
+				if (ok) setDraft(key, { ...current, base: sent, alt: undefined });
+				else if (unknown) setDraft(key, { ...current, alt: current.alt ?? sent });
 				return;
 			}
 			if (!ok) {
-				const latest = (error as { current?: Entity } | undefined)?.current ?? row();
+				const latest = error?.current ?? row();
 				const text = textOf(latest);
-				if (latest && text !== current.base && text !== sent) {
-					setDraft(key, { ...current, state: { kind: 'conflict', saved: choosing ? base : text } });
+				if (latest && text !== current.base && text !== current.alt && text !== sent) {
+					setDraft(key, { ...current, state: { kind: 'conflict', sender: attempt.sender, saved: choosing ? base : text } });
 					throw new Error(`${conflictMessage} ${draftNotice(owner)}`);
 				}
-				setDraft(key, { ...current, state: { kind: 'failed', sent: value } });
-				throw new Error(error instanceof Error ? `${error.message} ${draftNotice(owner)}` : draftNotice(owner));
+				setDraft(key, { ...current, alt: current.alt ?? (unknown ? sent : undefined), state: { kind: 'failed', sender: attempt.sender, sent: value, unconfirmed: !!unknown } });
+				// Keep plain retry errors, not a parser diagnostic or a misleading HTTP failure.
+				const reason = error instanceof Error && (!unknown || (!error.status && error.name === 'Error')) ? `${error.message} ` : '';
+				throw Object.assign(new Error(reason + draftNotice(owner, !!unknown)), { unconfirmed: !!unknown });
 			}
 			if (current.value === value) dropDraft(key);
-			else setDraft(key, { ...current, base: sent, state: { kind: 'typing' } });
+			else setDraft(key, { ...current, base: sent, alt: undefined, state: { kind: 'typing' } });
 		}
 	}
 
@@ -208,9 +254,9 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		function choose(keep: boolean) {
 			const latest = row();
 			if (!draft || drafts.get(key) !== draft || !latest || textOf(latest) !== saved) return;
-			onSaved?.(undefined);
 			if (!keep) return cancel();
-			setDraft(key, { ...draft, base: saved, state: { kind: 'typing' } });
+			history?.delete(label);
+			setDraft(key, { ...draft, base: saved, alt: undefined });
 			void commitNow(undefined, true).catch(() => {});
 		}
 		return { saved, changed: saved !== draft.state.saved, useSaved: () => choose(false), keepDraft: () => choose(true) };
@@ -223,49 +269,80 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 		else dropDraft(key);
 	}
 
-	function failed(draft?: Draft) {
-		return draft?.state.kind === 'failed' && draft.value === draft.state.sent;
-	}
+	const failed = (d?: Draft) => d?.state.kind === 'failed' && d.value === d.state.sent;
 
 	return {
+		prose: field === 'body',
 		get draft() { return drafts.get(key); },
-		get value() { return drafts.get(key)?.value ?? textOf(row()); },
+		get stored() { return textOf(row()); },
+		keep(text: string, alt: string) {
+			const draft = drafts.get(key);
+			if (!draft) setDraft(key, { owner, edit: Symbol(), value: text, base: text, alt, state: { kind: 'kept' } });
+			else if (draft.base === text) setDraft(key, { ...draft, alt });
+		},
+		get value() {
+			const draft = drafts.get(key);
+			return draft && (draft.state.kind !== 'kept' || this.owned) ? draft.value : textOf(row());
+		},
 		get owned() { return drafts.get(key)?.owner === owner; },
+		get sending() { const state = this.draft?.state; return state?.kind === 'saving' && state.sender === owner && state.done; },
 		set mounted(value: boolean) {
 			owner.released = !value;
 			const draft = drafts.get(key);
-			if (value && draft?.owner.released) { owner.name = draft.owner.name; setDraft(key, { ...draft, owner }); }
+			if (!value && draft?.state.kind === 'kept' && this.owned) dropDraft(key);
+			if (value && draft && row()?.type === 'Note') return;
+			if (value && draft?.owner.released) {
+				if (draft.state.kind === 'saving' && draft.state.sender.released) {
+					const previous = draft.state.sender.history?.get(label);
+					const pending = previous?.mine.filter(c => c.pending) ?? [draft.state.claim];
+					if (previous && draft.alt !== undefined) history?.set(label, previous);
+					else { begin(draft.base); history?.get(label)?.mine.push(...pending); }
+					for (const c of pending) c.pending = history;
+					draft.state.sender = owner;
+				}
+				owner.name = draft.owner.name;
+				setDraft(key, { ...draft, owner });
+			}
 		},
 		get changed() {
 			const d = drafts.get(key);
 			return d && (d.state.kind === 'typing' || ('sent' in d.state && d.value !== d.state.sent));
 		},
 		submit: commitNow,
-		restored(text: string, prior: string) {
-			// A confirmed undo advances the base of typing that began while it was in flight.
-			const draft = drafts.get(key);
-			if (!draft || draft.base !== text) return;
-			if (draft.value === prior) dropDraft(key);
-			else setDraft(key, { ...draft, base: prior });
-		},
-		get conflict() { return drafts.get(key)?.owner.compare(); },
+		restored,
+		get conflict() { return compare(); },
 		get failed() { return failed(drafts.get(key)); },
-		edit(value: string, prior?: string) {
+		get unconfirmed() { const state = this.draft?.state; return state?.kind === 'failed' && state.unconfirmed; },
+		emptyName: false,
+		edit(value: string) {
 			const draft = drafts.get(key);
 			const entry = row();
-			owner.name ||= entry?.name ?? '';
+			owner.name ||= entryName(entry);
+			this.emptyName = !field && entry?.type === 'Character' && !value.trim();
 			const current = textOf(entry);
-			const base = draft?.base ?? prior ?? current;
-			if (prior === undefined && value === base && value === current && draft?.state.kind !== 'saving') return cancel();
-			setDraft(key, { owner, edit: Symbol(), value, base, state: draft?.state ?? { kind: 'typing' } });
+			const base = draft?.base ?? current;
+			const state = draft?.state;
+			if (value === base && value === current && draft?.alt === undefined && state?.kind !== 'saving') return cancel();
+			if (!this.owned) begin(this.value);
+			const typing = !state || state.kind === 'kept' ? { kind: 'typing' as const, held: this.owned ? draft?.value : undefined } : state;
+			setDraft(key, { ...draft, owner, edit: Symbol(), value, base, state: typing });
 		},
-		cancel,
-		discardForUndo() {
+		// Standalone fields have no session; an entry's Escape only cancels its own input.
+		cancel() {
 			const draft = drafts.get(key);
-			if (draft?.state.kind === 'failed') onSaved?.({ text: draft.state.sent, prior: draft.base, unconfirmedBase: draft.base });
+			this.emptyName = false;
+			if ((history && draft?.owner !== owner) || draft?.state.kind === 'kept') return;
+			if (draft?.state.kind === 'typing' && draft.state.held !== undefined) setDraft(key, { ...draft, value: draft.state.held, state: { kind: 'kept' } });
+			else cancel();
+		},
+		discardForUndo(recover?: Map<string, Draft>) {
+			const draft = drafts.get(key);
+			if (draft && draft.state.kind !== 'kept' && draft.state.kind !== 'saving') recover?.set(key, draft);
 			cancel();
 		},
-		save(retry = false) {
+		async save(retry = false) {
+			const wait = restoring?.();
+			if (wait) await wait.catch(() => {});
 			const draft = drafts.get(key);
 			if (!draft || !row() || draft.state.kind === 'conflict' || (!retry && (failed(draft) || draft.owner !== owner))) return;
 			void commitNow().catch(() => {});
@@ -273,22 +350,17 @@ export function entityField(entities: EntityStore, id: string, field?: string, o
 	};
 }
 
-// One edit session per window. Text belongs to the shared field, not to
-// this session. Only the list of fields this window can undo is local.
+// The draft is shared. Each editor remembers its own starting text and submissions.
 export function entityForm(entities: EntityStore, id: string) {
 	const fields = new Map<string, ReturnType<typeof entityField>>();
-	const written = new Map<string, Receipt>();
-	const replay = new SvelteMap<string, Receipt>();
+	const history = new Map<string, History>();
+	let restoring: Promise<unknown> | undefined;
 	const row = confirmedRow(entities, id);
 	const inherited = new Set<symbol>();
-	function field(key: string) {
+	// The empty key is the row name, not a data property.
+	function field(key = '') {
 		if (!fields.has(key)) {
-			const editor = entityField(entities, id, key, receipt => {
-				replay.delete(key);
-				const last = written.get(key);
-				if (!receipt) written.delete(key);
-				else written.set(key, last?.text === receipt.prior || last?.unconfirmedBase === receipt.prior ? { ...receipt, prior: last.prior } : receipt);
-			});
+			const editor = entityField(entities, id, key || undefined, history, () => restoring);
 			const draft = editor.draft;
 			if (draft && draft.state.kind !== 'typing') inherited.add(draft.edit);
 			fields.set(key, editor);
@@ -297,20 +369,21 @@ export function entityForm(entities: EntityStore, id: string) {
 	}
 
 	const cancelling = new Set<symbol>();
-	function save(retry = false) {
-		// A recovery read may already show the undo beneath newer typing.
-		for (const [key, { text, prior }] of replay) {
-			if (!field(key).owned) continue;
-			if ((row()?.data[key] ?? '') === prior) field(key).restored(text, prior);
-			replay.delete(key);
-		}
-		const active = [...fields.values()].filter(f => f.draft && !cancelling.has(f.draft.edit) && (f.owned || (retry && f.failed)));
-		if (!active.some(f => f.changed || (retry && f.failed))) return;
-		// Collect the fields that pass their comparison into one PATCH. A
-		// second blur includes this window's still-unconfirmed fields, too.
+	const stored = (key: string) => field(key).stored;
+	function save(retry = false, group?: string[], done = false) {
+		if (!row()) return; // Deletion hides the row before it retires the drafts.
+		const active = (group?.map(field) ?? [...fields.values()]).filter(f =>
+			f.draft && (done || f.draft.state.kind !== 'kept') && !cancelling.has(f.draft.edit) &&
+			(f.failed ? retry || (group && f.owned) : f.owned && !f.conflict));
+		if (!active.some(f => f.changed || f.draft?.state.kind === 'kept' || (retry && f.failed))) return;
+		// On blur a lone reversion follows the row (including a late read). Done saves the displayed text.
+		const only = !done && !retry && active.length === 1 && active[0].draft;
+		if (only && only.state.kind === 'failed' && only.state.sent !== only.value &&
+			only.value === only.base && only.value === stored(only.owner.field ?? '')) return active[0].cancel();
+		// Include this window’s still-unconfirmed fields in the same PATCH.
 		const values: Record<string, string> = {};
-		const bases: Record<string, Promise<string>> = {};
-		const request = Promise.withResolvers<void>();
+		const bases: Record<string, Promise<ExpectedText>> = {};
+		const request = Promise.withResolvers<SaveResult>();
 		const saves = active.map(f => f.submit((key, value, base) => {
 			bases[key] = base;
 			values[key] = value;
@@ -320,75 +393,115 @@ export function entityForm(entities: EntityStore, id: string) {
 		if (keys.length) {
 			const expected = Promise.all(keys.map(async k => [k, await bases[k]])).then(pairs => ({ data: Object.fromEntries(pairs) }));
 			const result = entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, expected);
-			void Promise.resolve(result).then(() => request.resolve(), request.reject);
+			void Promise.resolve(result).then(request.resolve, request.reject);
 		}
 		return Promise.allSettled(saves);
 	}
 
 	const restoreKey = `entity:${id}:restore`;
 	let changed = false;
-	async function restore() {
-		// Discard now, before any wait. Only a submitted save can still earn a receipt.
-		await Promise.all([...fields.values()].map(async f => {
-			if (!f.draft || !(f.owned || (f.draft.owner.released ?? inherited.has(f.draft.edit)))) return;
-			const { state, edit } = f.draft;
+	// A shared note belongs to its writer until this editor types or retries.
+	function discardable(f: ReturnType<typeof entityField>) {
+		const d = f.draft;
+		if (!d || f.owned) return d;
+		return row()?.type !== 'Note' && (d.owner.released ?? inherited.has(d.edit)) ? d : undefined;
+	}
+	async function restore(recover: Map<string, Draft>) {
+		if (!row()) return; // Leave missing drafts available to copy in Wiki.
+		// Snapshot the submissions before waiting: a later save is not part of this Cancel.
+		const undo = new Map([...history].filter(([, edit]) => edit.mine.length));
+		const pending: Promise<void>[] = [];
+		for (const f of fields.values()) {
+			const draft = discardable(f);
+			if (!draft) { if (f.sending) pending.push(f.sending.catch(() => {})); continue; }
+			const { state, edit } = draft;
 			changed ||= state.kind === 'conflict';
-			f.discardForUndo();
-			if (state.kind !== 'saving') return;
+			f.discardForUndo(recover);
+			if (state.kind !== 'saving') continue;
 			cancelling.add(edit);
-			await state.done.catch(() => {});
-			cancelling.delete(edit);
-			if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(); }
-		}));
-		const undo = new Map(written);
+			pending.push(state.done.catch(() => {}).then(() => {
+				cancelling.delete(edit);
+				if (f.draft?.edit === edit) { changed ||= !!f.conflict; f.discardForUndo(recover); }
+			}));
+		}
+		if (pending.length) await Promise.all(pending);
 		if (undo.size && 'refreshAfterMutation' in entities) await entities.refreshAfterMutation();
-		const data = { ...row()?.data };
+		const latest = row();
+		if (!latest) {
+			// The read just revealed a deletion. Keep unsaved text in Wiki, not on the missing row.
+			for (const [key, draft] of recover) if (!drafts.has(key)) setDraft(key, draft);
+			history.clear();
+			return;
+		}
+		const data = { ...latest.data };
+		let name: string | undefined;
 		const expected: Record<string, string> = {};
-		for (const [key, receipt] of undo) {
-			if (written.get(key) !== receipt || field(key).draft) { undo.delete(key); continue; }
-			// If the last submission never landed, undo only the earlier confirmed saves.
-			if (receipt.unconfirmedBase !== undefined && (data[key] ?? '') === receipt.unconfirmedBase) receipt.text = receipt.unconfirmedBase;
-			delete receipt.unconfirmedBase;
-			const { text, prior } = receipt;
-			if ((data[key] ?? '') === prior) continue;
-			if ((data[key] ?? '') !== text) { changed = true; continue; }
-			if (prior) data[key] = prior;
-			else delete data[key];
+		for (const [key, edit] of undo) {
+			if (history.get(key) !== edit || field(key).owned) { undo.delete(key); continue; }
+			const text = stored(key), { origin, absent, mine } = edit;
+			if (text === origin) continue;
+			if (!owns(mine, text)) { changed = true; continue; }
+			if (!key) { name = origin; continue; }
+			if (absent && !origin) delete data[key]; else data[key] = origin;
 			expected[key] = text;
 		}
 		const keys = Object.keys(expected);
-		if (keys.length) await entities.updateEntity(id, { data }, undefined, keys, { data: expected });
-		for (const key of keys) field(key).restored(expected[key], undo.get(key)!.prior);
-		for (const [key, receipt] of undo) if (written.get(key) === receipt) written.delete(key);
+		if (keys.length || name !== undefined) {
+			const title = name === undefined ? undefined : latest.name;
+			await entities.updateEntity(id, { name, data: keys.length ? data : undefined }, undefined, keys,
+				{ name: title, data: keys.length ? expected : undefined });
+			if (name !== undefined) field().restored(latest.name, name);
+			for (const key of keys) field(key).restored(expected[key], undo.get(key)!.origin);
+		}
+		for (const [key, edit] of undo) if (history.get(key) === edit) history.delete(key);
 		if (changed) {
 			changed = false;
 			return 'Some fields changed elsewhere. We kept the newer text.';
 		}
 	}
 	function cancel() {
-		const name = row()?.name;
-		replay.clear();
-		const result = restore();
-		void trackWrite(result.catch(() => {
-			for (const [key, { text, prior, unconfirmedBase }] of written) replay.set(key, { text, prior: unconfirmedBase ?? prior });
-			throw new Error(`Couldn't undo your changes to ${name}. Open the character to check.`);
+		const name = entryName(row());
+		const recover = new Map<string, Draft>();
+		const result = restore(recover);
+		restoring = result;
+		const settled = () => { restoring = undefined; };
+		void result.then(settled, settled);
+		void trackWrite(result.catch(error => {
+			const refused = !unconfirmedSave(error);
+			if (!refused) for (const [key, { mine, origin }] of history) {
+				const text = stored(key), draft = recover.get(`${storeKey(entities)}:${fieldKey(id, key || undefined)}`);
+				if (owns(mine, text)) field(key).keep(text, origin);
+				else if (draft?.alt !== undefined && owns(mine, draft.alt)) field(key).keep(draft.alt, draft.base);
+			}
+			const message = refused ? "Couldn't undo your changes to" : "Couldn't confirm the undo for";
+			const notice = new Error(`${message} ${name}. Open the ${row()?.type === 'Character' ? 'character' : 'entry'} to check.`);
+			throw Object.assign(notice, { unconfirmed: !refused });
 		}), restoreKey);
 		return result;
 	}
-	function value(key: string) {
-		const f = field(key), receipt = replay.get(key);
-		return !f.draft && receipt?.prior === f.value ? receipt.text : f.value;
-	}
-	function edit(key: string, text: string) {
-		field(key).edit(text);
-		if (!field(key).draft) replay.delete(key);
+	const undoable = (key: string, edit: History) => stored(key) !== edit.origin && owns(edit.mine, stored(key));
+	function needsQuestion() {
+		return !!row() && [...fields].some(([key, editor]) => {
+			if (!editor.prose) return false;
+			const draft = discardable(editor);
+			const edit = history.get(key);
+			return (draft && (draft.alt !== undefined || draft.state.kind !== 'typing' || draft.value !== draft.base)) ||
+				(edit && undoable(key, edit));
+		});
 	}
 	function done() {
-		for (const [key, { text, prior }] of replay) if (!field(key).draft) field(key).edit(text, prior);
 		failedWrites.update(all => all.filter(f => f.retryKey !== restoreKey));
-		save();
+		save(false, undefined, true);
 	}
-	return { field, value, edit, save, cancel, done };
+	return { name: () => entryName(row()), field, value: (key: string) => field(key).value, save, cancel, done, needsQuestion,
+		edit: (key: string, text: string) => field(key).edit(text),
+		get canUndo() { return [...history].some(([key, edit]) => undoable(key, edit)); },
+		get owned() { return !!row() && [...fields.values()].some(f => f.owned); },
+		get pending() {
+			return [...fields.values()].flatMap(f => f.owned && f.draft?.state.kind === 'saving' ? [f.draft.state.done] : []);
+		},
+		set mounted(value: boolean) { for (const f of fields.values()) f.mounted = value; }
+	};
 }
 
 /** Links commit drafts; leaving waits for submitted writes without submitting text. */

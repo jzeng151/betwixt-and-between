@@ -6,6 +6,7 @@ import EntityDetail from '$lib/components/EntityDetail.svelte';
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { _resetPendingCommitRegistry } from '$lib/util/pending-commit.js';
+import { confirmUndo } from './confirm-undo.js';
 
 const character = { id: 'cass', name: 'Cass', type: 'Character', data: { affiliation: 'Guild', role: '' } };
 const patches: Record<string, string>[] = [];
@@ -45,7 +46,7 @@ it.each([true, false])('keeps typing in Motivation while Affiliation settles (su
 	await fireEvent.input(motivation, { target: { value: 'Find her brother' } });
 	respond(success);
 	if (success) await waitFor(() => expect(get(entities)[0].data.role).toBe('Ally'));
-	else await ui.findByText(/couldn't save/i);
+	else await ui.findByText(/couldn't confirm these character details were saved/i);
 	expect(motivation).toHaveFocus();
 	expect(motivation).toHaveValue('Find her brother');
 	expect(affiliation).toHaveValue('Rebels');
@@ -63,7 +64,7 @@ it('keeps rejected Motivation text for retry', async () => {
 	motivation.blur();
 	await waitFor(() => expect(patches).toHaveLength(1));
 	respond(false);
-	await ui.findByText(/couldn't save/i);
+	await ui.findByText(/couldn't confirm these character details were saved/i);
 	expect(motivation).toHaveValue('Win back the throne');
 	await fireEvent.click(ui.getByRole('button', { name: 'Retry' }));
 	await waitFor(() => expect(patches[1].motivation).toBe('Win back the throne'));
@@ -82,6 +83,7 @@ it.each([true, false])('moving focus to Cancel leaves Motivation unsaved until l
 	expect(button).toHaveFocus();
 	if (cancel) {
 		await fireEvent.click(button);
+		await confirmUndo();
 		await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 		expect(ui.getByLabelText('Motivation')).toHaveValue('');
 		expect(patches).toEqual([]);
@@ -100,6 +102,7 @@ it('Escape in Motivation cancels editing without submitting the focused value', 
 	motivation.focus();
 	await fireEvent.input(motivation, { target: { value: 'Do not save' } });
 	await fireEvent.keyDown(motivation, { key: 'Escape' });
+	await confirmUndo();
 	await fireEvent.click(await ui.findByRole('button', { name: 'Edit' }));
 	expect(ui.getByLabelText('Motivation')).toHaveValue('');
 	expect(patches).toEqual([]);
@@ -135,11 +138,13 @@ it.each(['pending', 'saved', 'retry'])('Cancel restores the starting values afte
 	const cancel = ui.getByRole('button', { name: 'Cancel' });
 	if (state === 'pending') cancel.focus();
 	await fireEvent.click(cancel);
+	await confirmUndo();
 	respond(true);
 	if (state === 'retry') {
-		expect(await ui.findByRole('alert')).toHaveTextContent(/couldn't undo your changes/i);
+		expect(await ui.findByRole('alert')).toHaveTextContent(/couldn't confirm whether your changes were undone/i);
 		expect(saved.motivation).toBe('Leave forever');
 		await fireEvent.click(cancel);
+		await confirmUndo();
 	}
 	await flushPendingWrites();
 	expect(saved.motivation).toBe('Find home');
@@ -189,6 +194,7 @@ it('Done establishes the next Cancel baseline without undoing an unrelated field
 	await flushPendingWrites();
 	await entities.updateEntity('cass', { data: { ...get(entities)[0].data, body: 'Biography' } });
 	await fireEvent.click(ui.getByRole('button', { name: 'Cancel' }));
+	await confirmUndo();
 	await flushPendingWrites();
 	expect(patches.at(-1)).toMatchObject({ affiliation: 'Rebels', body: 'Biography' });
 	expect(patches.at(-1)).not.toHaveProperty('motivation');

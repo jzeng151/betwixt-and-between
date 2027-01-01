@@ -20,6 +20,7 @@ import AccountSettings from '$lib/components/apps/AccountSettings.svelte';
 import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
 import EntryStoryPicker from './EntryStoryPicker.svelte';
+import { confirmUndo } from './confirm-undo.js';
 
 vi.mock('$lib/os/preferences-sync.js', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/os/preferences-sync.js')>(), flushPendingPreferences: async () => {}
@@ -203,6 +204,7 @@ it.each(['same window', 'second window', 'another tab', 'refused Cancel'])('Canc
 	if (scenario === 'refused Cancel') {
 		patch.mockResolvedValueOnce(new Response('Refused', { status: 400 }));
 		await fireEvent.click(a.getByText('Cancel'));
+		await confirmUndo();
 		await a.findByRole('alert');
 	}
 	if (scenario === 'another tab') {
@@ -216,6 +218,7 @@ it.each(['same window', 'second window', 'another tab', 'refused Cancel'])('Canc
 	await type(motivation, 'Second!');
 	await vi.waitFor(async () => expect((await saved()).data.motivation).toBe('Second!'));
 	await fireEvent.click(a.getByText('Cancel'));
+	await confirmUndo();
 	await a.findByText('Edit');
 	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: scenario === 'same window' ? 'Home' : 'Second' });
 });
@@ -232,6 +235,7 @@ it.each(['Done', 'Cancel'])('keeps typing enabled and preserves edits made durin
 	});
 	try {
 		await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 		expect(check).toHaveBeenCalled();
 		const input = view.getByLabelText('Motivation');
 		expect(input).toBeEnabled();
@@ -241,6 +245,7 @@ it.each(['Done', 'Cancel'])('keeps typing enabled and preserves edits made durin
 		expect(view.getByLabelText('Motivation')).toHaveValue('While waiting');
 		expect(view.queryByText(/changed elsewhere/i)).toBeNull();
 		await fireEvent.click(view.getByText(finish));
+		if (finish === 'Cancel') await confirmUndo();
 		await view.findByText('Edit');
 		await flushPendingWrites();
 		expect((await saved()).data.motivation).toBe(finish === 'Done' ? 'While waiting' : 'Home');
@@ -322,6 +327,7 @@ it('changing color alone does not submit text before blur', async () => {
 	expect((await saved()).data).toMatchObject({ motivation: 'Home', color: expect.any(String) });
 	expect(input).toHaveValue('Still typing');
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await flushPendingWrites();
 	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home', color: '#c8942a' });
 });
@@ -405,6 +411,7 @@ async function holdCancel(view: ReturnType<typeof open>, refuse = false) {
 		return result;
 	});
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await written.promise;
 	return reply.resolve;
 }
@@ -485,6 +492,7 @@ it.each([false, true])('Done waits for Cancel and saves the newer typing (refuse
 	expect(requireSavedEntryDrafts).not.toThrow();
 });
 
+const unknownUndo = "We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check the entry before leaving.";
 const undoWarning = "Couldn't undo your changes. Press Cancel to try again, or Done to keep them.";
 
 it.each(['before reply', 'after reply', 'failed Done'])('Done keeps a new snippet after a refused undo: %s', async when => {
@@ -525,6 +533,7 @@ it('a fresh Cancel after a refused undo also undoes the new snippet', async () =
 	await type(view.getByLabelText('Timeline snippet'), 'Mine');
 	await vi.waitFor(async () => expect((await saved()).data.notes).toBe('Mine'));
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await view.findByText('Edit');
 	await flushPendingWrites().finally(requireSavedEntryDrafts);
 	expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: 'Home' });
@@ -580,6 +589,7 @@ it.each(['waiting', 'Retry', 'multiple fields'])('Cancel checks a lost submissio
 			await vi.waitFor(() => expect(entities.confirmed(id)?.data.motivation).toBe('First'));
 		}
 		await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 	} finally { gate.release(); }
 	await view.findByText('Edit');
 	await flushPendingWrites().finally(requireSavedEntryDrafts);
@@ -594,6 +604,7 @@ it.each(['lost before storing', 'lost after storing'])('Cancel joins a lost subm
 	await view.findByText('Retry');
 	expect((await saved()).data.motivation).toBe(reason === 'lost before storing' ? 'First' : 'Second');
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await view.findByText('Edit');
 	expect((await saved()).data.motivation).toBe('Home');
 	expect(view.queryByText(/changed elsewhere/i)).toBeNull();
@@ -606,6 +617,7 @@ it('Cancel warns when another tab has replaced a lost submission', async () => {
 	await view.findByText('Retry');
 	await PATCH(event({ fields: ['motivation'], data: { motivation: 'Theirs' } }));
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await view.findByText('Edit');
 	expect(view.queryByText(/kept the newer text/i)).toBeVisible();
 	expect((await saved()).data.motivation).toBe('Theirs');
@@ -620,11 +632,13 @@ it.each(['Cancel', 'Done'])('a failed check remembers the lost submission for %s
 	const check = vi.spyOn(entities, 'refreshAfterMutation').mockRejectedValueOnce(new TypeError('Offline'));
 	try {
 		await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
-		expect(view.getByText(undoWarning)).toBeVisible();
-		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('undo your changes to Cass')]);
+		expect(view.getByText(unknownUndo)).toBeVisible();
+		expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('confirm the undo for Cass')]);
 	} finally { check.mockRestore(); }
 	await fireEvent.click(view.getByText(action));
+	if (action === 'Cancel') await confirmUndo();
 	await view.findByText('Edit');
 	await flushPendingWrites().finally(requireSavedEntryDrafts);
 	expect((await saved()).data.motivation).toBe(action === 'Done' ? 'First' : 'Home');
@@ -648,12 +662,14 @@ it.each(['Wiki first', 'popout first'].flatMap(order => ['Retry', 'Cancel', 'clo
 		const affiliation = wiki.getByPlaceholderText('Affiliation');
 		await fireEvent.input(affiliation, { target: { value: 'Rebels' } });
 		await fireEvent.keyDown(affiliation, { key: 'Escape' });
+		if (action === 'closed') await confirmUndo();
 		await wiki.findByText('Edit');
 		if (action !== 'closed') {
 			expect((popout.getByLabelText('Motivation') as HTMLTextAreaElement).value).toBe('Island draft');
 			expect(popout.getByText('Retry')).toBeVisible();
 			expect(requireSavedEntryDrafts).toThrow(/Cass.*motivation/);
 			await fireEvent.click(popout.getByText(action));
+			if (action === 'Cancel') await confirmUndo();
 		}
 		await flushPendingWrites().finally(requireSavedEntryDrafts);
 		expect((await saved()).data).toEqual({ affiliation: 'Guild', motivation: action === 'Retry' ? 'Island draft' : 'Home' });
@@ -703,6 +719,7 @@ it.each(['minimize', 'Done and Edit', 'close and open Wiki'].flatMap(action => [
 			expect(editor.getByLabelText('Motivation')).toHaveValue('First');
 			if (when === 'after') await answer();
 			await fireEvent.click(editor.getByText('Cancel'));
+			await confirmUndo();
 			if (when === 'before') await answer();
 			await editor.findByText('Edit');
 			expect((await saved()).data.motivation).toBe('Home');
@@ -722,9 +739,11 @@ it.each(['typing', 'saved'])('an open sender keeps its held save when a second w
 		expect(input).toHaveValue('Second');
 		expect((await saved()).data.motivation).toBe(state === 'saved' ? 'Second' : 'First');
 		await fireEvent.click(other.getByText('Cancel'));
+		await confirmUndo();
 		await other.findByText('Edit');
 		expect((await saved()).data.motivation).toBe('First');
 		await fireEvent.click(sender.getByText('Cancel'));
+		await confirmUndo();
 		await sender.findByText('Edit');
 		expect((await saved()).data.motivation).toBe('Home');
 	});
@@ -735,6 +754,7 @@ it.each(['close', 'minimize'].flatMap(action => ['success', '503 then Cancel', '
 		const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
 		await withHeldSave(async (sender, answer) => {
 			await fireEvent.click(sender.getByText('Cancel'));
+			await confirmUndo();
 			if (action === 'close') {
 				sender.unmount();
 				await fireEvent.click(wiki.getByText('Edit'));
@@ -754,7 +774,7 @@ it.each(['close', 'minimize'].flatMap(action => ['success', '503 then Cancel', '
 				await expect(answer()).rejects.toThrow(/Account/);
 				await entities.refreshAfterMutation();
 				const account = render(AccountSettings, { user });
-				expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+				expect(account.getByText("Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 				const later = open();
 				await fireEvent.click(later.getByText(outcome === '503 then Cancel' ? 'Cancel' : 'Done'));
 				await later.findByText('Edit');
@@ -771,6 +791,7 @@ it('Cancel handover leaves newer typing for the first editor mounted after the u
 	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
 	await withHeldSave(async (sender, answer) => {
 		await fireEvent.click(sender.getByText('Cancel'));
+		await confirmUndo();
 		await fireEvent.input(sender.getByLabelText('Timeline snippet'), { target: { value: 'Later' } });
 		sender.unmount();
 		await fireEvent.click(wiki.getByText('Edit'));
@@ -833,6 +854,7 @@ it.each(['minimize', 'Done and Edit', 'switch entries'])('the remounted popout o
 	expect(popout.getByText('Retry')).toBeVisible();
 	expect(requireSavedEntryDrafts).toThrow(/Cass.*motivation/);
 	await fireEvent.click(popout.getByText('Cancel'));
+	await confirmUndo();
 	await popout.findByText('Edit');
 	await flushPendingWrites().finally(requireSavedEntryDrafts);
 	expect(patch).toHaveBeenCalledOnce();
@@ -857,6 +879,7 @@ it.each(['lost before storing', 'lost after storing'].flatMap(loss => ['during',
 		});
 		try {
 			await fireEvent.click(view.getByText('Cancel'));
+			await confirmUndo();
 			expect(check).toHaveBeenCalledOnce();
 			await fireEvent.input(input, { target: { value: 'Later' } });
 			if (blur === 'during') await fireEvent.blur(input);
@@ -871,6 +894,7 @@ it.each(['lost before storing', 'lost after storing'].flatMap(loss => ['during',
 		expect(patch.mock.calls.at(-1)?.[1]).toMatchObject({ expected: { data: { motivation: prior } } });
 		expect((await saved()).data.motivation).toBe('Later');
 		await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 		await view.findByText('Edit');
 		expect((await saved()).data.motivation).toBe('Home');
 	}
@@ -880,8 +904,9 @@ async function failedCancel(reason: string) {
 	const view = await firstEdit();
 	failUndo(reason).release();
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await expect(flushPendingWrites()).rejects.toThrow(/Account/);
-	expect.soft(await view.findByRole('alert')).toHaveTextContent(undoWarning);
+	expect.soft(await view.findByRole('alert')).toHaveTextContent(unknownUndo);
 	expect((await saved()).data.motivation).toBe(reason === 'lost after storing' ? 'Home' : 'First');
 	return view;
 }
@@ -895,6 +920,7 @@ it.each(['mouse', 'Escape', 'close'])('Cancel drops the unblurred snippet before
 	try {
 		if (action === 'Escape') await fireEvent.keyDown(snippet, { key: 'Escape' });
 		else await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 		await gate.started;
 		expect.soft(snippet).toHaveValue('');
 	} finally { gate.release(); }
@@ -920,14 +946,15 @@ it.each(failures.flatMap(reason => ['Cancel', 'Done', 'Acknowledge'].map(action 
 		const gate = failUndo(reason);
 		try {
 			await fireEvent.click(view.getByText('Cancel'));
+			await confirmUndo();
 			await gate.started;
 			view.unmount();
 		} finally { gate.release(); }
 		await expect(flushPendingWrites()).rejects.toThrow(/Account/);
 		expect(get(failedWrites)).toHaveLength(1);
-		expect(account.getByText("Couldn't undo your changes to Cass. Open the character to check.")).toBeVisible();
+		expect(account.getByText("Couldn't confirm the undo for Cass. Open the character to check.")).toBeVisible();
 		const again = open();
-		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge failed changes'));
+		if (action === 'Acknowledge') await fireEvent.click(account.getByText('Acknowledge notices'));
 		else {
 			await fireEvent.click(again.getByText(action));
 			await again.findByText('Edit');
@@ -947,7 +974,8 @@ it('two windows failing to undo Cass leave just one notice, separate from Dave',
 		await flushPendingWrites().catch(() => {}); // Earlier failed undos are still in Account.
 		failUndo('503').release();
 		await fireEvent.click(view.getByText('Cancel'));
-		await view.findByText(undoWarning);
+		await confirmUndo();
+		await view.findByText(unknownUndo);
 		view.unmount();
 	}
 	expect(get(failedWrites).map(f => f.message)).toEqual([expect.stringContaining('Cass'), expect.stringContaining('Dave')]);
@@ -970,7 +998,8 @@ it('Done replays after a committed undo times out even if the recovery read fail
 		throw new DOMException('Timed out', 'TimeoutError');
 	});
 	await fireEvent.click(view.getByText('Cancel'));
-	await view.findByText(undoWarning);
+	await confirmUndo();
+	await view.findByText(unknownUndo);
 	expect((await saved()).data.motivation).toBe('Home');
 	await fireEvent.click(view.getByText('Done'));
 	await view.findByText('Edit');
@@ -1016,6 +1045,7 @@ it('Done may reapply First when another tab deliberately put back exactly the or
 it('Cancel twice after a stored undo with a lost reply counts Home as undone, not changed elsewhere', async () => {
 	const view = await failedCancel('lost after storing');
 	await fireEvent.click(view.getByText('Cancel'));
+	await confirmUndo();
 	await view.findByText('Edit');
 	await flushPendingWrites();
 	expect(view.queryByText(/changed elsewhere/i)).toBeNull();
@@ -1028,6 +1058,7 @@ it.each(['during', 'after', 'back to Home'])('keeps later typing over a stored u
 	const gate = failUndo('lost after storing');
 	try {
 		await fireEvent.click(view.getByText('Cancel'));
+		await confirmUndo();
 		await gate.started;
 		if (when === 'during') await fireEvent.input(input, { target: { value: 'Later' } });
 	} finally { gate.release(); }
