@@ -1301,7 +1301,18 @@
 				!factionsSettled ||
 				(activeMap?.locationId != null && session.placementsLoading))
 	);
-	let mapLoadingOverlayVisible = $derived(mapLoading && !retrySave && !($isPlaying && !viewPinned));
+	// A second window can have the rows before this stage has the textures.
+	let waitingForLayers = $derived(
+		backgroundReadyMapId !== activeMapId ||
+		terrainTilesReadyMapId !== activeMapId ||
+		artReadyMapId !== activeMapId ||
+		waterReadyMapId !== activeMapId ||
+		placementsReadyMapId !== activeMapId
+	);
+	let mapLoadingOverlayVisible = $derived(
+		!($isPlaying && !viewPinned) &&
+			((mapLoading && !retrySave) || (mapTransitionActive && waitingForLayers))
+	);
 
 	// ── Stage callbacks ──────────────────────────────────────────────────
 	// Pixi polygon-draw entry + commit/cancel + click-to-place. The Pixi
@@ -2124,12 +2135,7 @@
 		<PixiStage
 			{activeMap}
 			{reducedMotion}
-			transitionPaused={mapLoadingOverlayVisible ||
-				backgroundReadyMapId !== activeMapId ||
-				terrainTilesReadyMapId !== activeMapId ||
-				artReadyMapId !== activeMapId ||
-				waterReadyMapId !== activeMapId ||
-				placementsReadyMapId !== activeMapId}
+			transitionPaused={mapLoadingOverlayVisible || waitingForLayers}
 			onViewport={(vp) => (pixiViewport = vp)}
 			onTransitionChange={(active) => (mapTransitionActive = active)}
 		>

@@ -21,6 +21,7 @@
  */
 
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { watchLoading } from './helpers/map-loading.js';
 import { E2E_USER_HEADERS, E2E_USER_ID } from './pglite-config.js';
 
 test.use({ extraHTTPHeaders: E2E_USER_HEADERS });
@@ -268,6 +269,7 @@ for (const views of [1, 2]) test(`${views} view(s) cycling to the same nested de
 		if (r.url().endsWith(`/world-map-layer-prefs?worldMapId=${mapGreyId}`)) parts.push('layers');
 		if (r.url().endsWith(`/map-placements?locationId=${greyLocationId}`)) parts.push('placements');
 	});
+	const messages = await watchLoading(page.locator('body'));
 	await page.locator('.scrub-toggle').click();
 	const rows = page.locator('.window[aria-label="Timeline"] .rows');
 	await rows.click({ position: { x: 20, y: 25 } });
@@ -276,6 +278,7 @@ for (const views of [1, 2]) test(`${views} view(s) cycling to the same nested de
 	await player.locator('.play-btn').click();
 	await both(mapGreyId);
 	await both(mapNorthId);
+	expect(await messages.jsonValue()).toEqual([]);
 	for (const part of ['layers', 'placements', 'regions']) {
 		// A window may join after the other read completed, but ticks and transfer aren't joins.
 		const count = parts.filter(name => name === part).length;
