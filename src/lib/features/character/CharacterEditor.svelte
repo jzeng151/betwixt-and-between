@@ -8,9 +8,9 @@
   import { roleColor, initials } from '$lib/character-roles.js';
   import { entities } from '$lib/stores/entities.js';
   import { windowStore } from '$lib/os/windows-store.js';
-  import { entityField } from '$lib/util/pending-commit.js';
   import InlineEdit from '$lib/components/InlineEdit.svelte';
-  import { characterSession } from './character-session.js';
+  import TitleRecovery from '$lib/components/TitleRecovery.svelte';
+  import { entrySession } from '$lib/util/entry-session.svelte.js';
   import CharacterEditorBody from '$lib/features/character/CharacterEditorBody.svelte';
   import { openEntity } from '$lib/navigation.js';
   // Characters now route to the unified 'entity-detail' window (Issue 19A,
@@ -130,7 +130,6 @@
 
   let mode = $state<'view' | 'edit'>('view');
   const titleId = $derived(entityId);
-  const title = $derived(titleId ? entityField(entities, titleId) : undefined);
 
   // Mode reset only fires when entityId actually changes (real
   // navigation), not on every parent re-render. Window.svelte's root
@@ -156,12 +155,13 @@
     }
   });
 
-  const session = characterSession(() => {
+  const session = entrySession(entities, () => entityId, () => mode === 'edit', () => {
     confirmingDelete = false;
     deleteError = '';
     mode = 'view';
   });
 
+  const title = $derived(titleId ? session.row(titleId).field() : undefined);
   let confirmingDelete = $state(false);
   let deleting = $state(false);
   let deleteError = $state('');
@@ -303,14 +303,14 @@
           type="button"
           class="mode-cancel"
           onmousedown={(event) => event.preventDefault()}
-          use:session.mount
-          onclick={session.cancel}
+          bind:this={session.controls.button}
+          onclick={() => session.cancel()}
         >Cancel</button>
       {/if}
       <button
         type="button"
         class="mode-toggle"
-        onclick={() => mode === 'view' ? mode = 'edit' : session.done()}
+        onclick={e => { if (e.detail <= 1) mode === 'view' ? mode = 'edit' : session.done(); }}
       >{mode === 'view' ? 'Edit' : 'Done'}</button>
     </div>
 
@@ -322,18 +322,10 @@
       {/if}
     </h1>
 
-    {#if title?.conflict}
-      <p class="save-error" role="alert">This name changed elsewhere. Choose which name to keep.</p>
-      <label>Saved name<input readonly value={title.conflict.saved} /></label>
-      <button type="button" onclick={title.conflict.useSaved}>Use saved name</button>
-      <button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
-    {:else if title?.failed}
-      <p class="save-error" role="alert">Couldn't save the name “{title.value}”.
-        <button type="button" onclick={() => title?.save(true)}>Retry</button>
-      </p>
-    {/if}
-
-    <CharacterEditorBody {session} {entityId} readOnly={mode === 'view'} />
+    <TitleRecovery {title} readOnly={mode === 'view'} />
+    {#if session.notice}<p role="alert">{session.notice}</p>{/if}
+    {#if session.kept}<p role="status">{session.kept}</p>{/if}
+    <CharacterEditorBody {entityId} readOnly={mode === 'view'} />
 
     <div class="detail-footer">
       {#if confirmingDelete}
@@ -617,7 +609,6 @@
     padding: 0 18px;
   }
 
-  .save-error { color: var(--color-rel-rival); font-size: 12px; padding: 0 18px; }
   .muted { color: var(--color-text-muted); font-size: 13px; }
   .center { text-align: center; padding: 40px 0; }
 

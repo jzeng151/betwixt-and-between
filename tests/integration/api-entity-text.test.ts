@@ -84,3 +84,13 @@ it('checks both fields at UPDATE, not at the earlier entity read', async () => {
 		expect(await saved()).toMatchObject({ name: 'Other', data: initial });
 	} finally { spy.mockRestore(); }
 });
+
+it('reports only unchanged text on the compared PATCH, including the trimmed title', async () => {
+	const patch = { name: ' Start ', data: { notes: 'Mine', role: 'Guide' },
+		expected: { name: 'Stale', data: { notes: 'Sketch', role: 'Earlier' } } };
+	const first = await update(patch);
+	expect(first.status).toBe(200);
+	expect((await first.json()).unchanged.sort()).toEqual(['', 'role']);
+	expect((await (await update(patch)).json()).unchanged.sort()).toEqual(['', 'notes', 'role']);
+	expect(await saved()).not.toHaveProperty('unchanged');
+});

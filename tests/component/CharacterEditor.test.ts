@@ -7,6 +7,7 @@ import { entities, type Entity } from '$lib/stores/entities.js';
 import { relationships } from '$lib/stores/relationships.js';
 import { windowStore } from '$lib/os/windows-store.js';
 import { openEntity } from '$lib/navigation.js';
+import { confirmUndo } from './confirm-undo.js';
 
 vi.mock('$lib/navigation.js', () => ({
 	openEntity: vi.fn()
@@ -750,6 +751,7 @@ describe('EntityDetail — Cancel button in edit mode', () => {
 		await tick();
 		expect(motivation).toHaveValue('Drafted but not saved');
 		await fireEvent.click(getByText('Cancel'));
+		await confirmUndo();
 		await tick();
 		// Mode flipped back; the Edit button is the toggle now.
 		expect(getByText('Edit')).toBeInTheDocument();
@@ -776,6 +778,7 @@ describe('EntityDetail — Cancel button in edit mode', () => {
 		expect(await fireEvent.mouseDown(cancelBtn)).toBe(false);
 		expect(motivation).toHaveFocus();
 		await fireEvent.click(cancelBtn);
+		await confirmUndo();
 		await tick();
 		// No PATCH should have fired between the snapshot and now.
 		const newPatches = fetchMock.mock.calls

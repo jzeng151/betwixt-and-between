@@ -43,10 +43,11 @@
 	import { CharacterRefreshFailed, entities as persistedEntities, type Entity } from '$lib/stores/entities.js';
 	import { openEntity } from '$lib/navigation.js';
 	import { relationships } from '$lib/stores/relationships.js';
-	import { characterSession } from '$lib/features/character/character-session.js';
+	import { entrySession } from '$lib/util/entry-session.svelte.js';
 	import { provideCharacterDraft } from '$lib/features/character/character-draft.js';
-	import { entityField, retireEntryDrafts } from '$lib/util/pending-commit.js';
+	import { entryName, retireEntryDrafts } from '$lib/util/pending-commit.js';
 	import InlineEdit from './InlineEdit.svelte';
+	import TitleRecovery from './TitleRecovery.svelte';
 	import ActEditor from './ActEditor.svelte';
 	import EventEditor from './EventEditor.svelte';
 	import SceneEditor from './SceneEditor.svelte';
@@ -137,17 +138,9 @@
 		}
 	}
 
-	let host = $state<HTMLDivElement>();
-	const session = characterSession(() => mode = 'view');
-	function cancelEdit() {
-		// Cancel the focused inline field now, never when an async restore returns.
-		const el = document.activeElement;
-		if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && host?.contains(el) && !el.closest('.char-detail')) {
-			el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-		}
-		if (entity?.type === 'Character') return session.cancel();
-		mode = 'view';
-	}
+	const titleId = $derived(entity?.id);
+	const session = entrySession(entities, () => titleId, () => mode === 'edit', () => mode = 'view');
+	const questionId = $props.id();
 
 	// Body textarea row count: shrink on small viewports so NotesSection
 	// stays in reach on phones (Pass 6 design decision). resize:vertical
@@ -191,24 +184,27 @@
 
 	async function persistStyle(next: StyleOverride, field: keyof StyleOverride) {
 		if (!entity) return;
+		const edit = session.current;
 		const data = { ...(entity.data as Record<string, unknown>) };
 		// Drop the key entirely when the override is empty so it inherits.
 		if (Object.keys(next).length === 0) delete data.style;
 		else data.style = next;
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:style.${field}`, ['style']);
+		edit.appearance('style', data.style);
 	}
 
 	async function setInPalette(v: boolean) {
 		if (!entity) return;
+		const edit = session.current;
 		const data = { ...(entity.data as Record<string, unknown>) };
 		// Default is true → omit the key when shown; persist `false` to opt out.
 		if (v) delete data.is_asset;
 		else data.is_asset = false;
 		await entities.updateEntity(entity.id, { data }, `entity:${entity.id}:data:is_asset`, ['is_asset']);
+		edit.keep('palette membership', 'is_asset', v !== (edit.initial?.is_asset !== false));
 	}
 
-	const titleId = $derived(entity?.id);
-	const title = $derived(titleId ? entityField(entities, titleId) : undefined);
+	const title = $derived(titleId ? session.row(titleId).field() : undefined);
 
 	let confirmingDelete = $state(false);
 	let deleting = $state(false);
@@ -218,8 +214,8 @@
 	let savedCharacterId = $state<string>();
 	async function finishEdit() {
 		if (!draft) {
-			if (mode === 'edit' && entity?.type === 'Character') return session.done();
-			mode = mode === 'view' ? 'edit' : 'view';
+			if (mode === 'edit') return session.done();
+			mode = 'edit';
 			return;
 		}
 		if (saving) return;
@@ -300,14 +296,16 @@
 {#if entity}
 	<!-- The scrollable character region must be reachable by keyboard in read-only mode. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div bind:this={host} oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+	<div oninputcapture={session.typed} class="entity-detail-host" data-entity-id={draft ? undefined : entity.id} data-entity-type={entity.type} inert={saving}
+		onblurcapture={e => { if (session.controls.question?.open) e.stopPropagation(); }}
 		role={entity.type === 'Character' ? 'region' : undefined}
 		aria-label={entity.type === 'Character' ? 'Character details' : undefined}
 		tabindex={entity.type === 'Character' ? 0 : undefined}>
 		<div class="entity-detail-header">
 			<div class="entity-detail-eyebrow-row">
 				<span class="entity-detail-eyebrow">{mode === 'edit' ? eyebrowFor(entity) : entity.type}</span>
-				<div class="entity-detail-actions">
+				<!-- A double-click must not activate the action that replaces the first button. -->
+				<div class="entity-detail-actions" onclickcapture={e => { if (e.detail > 1) e.stopPropagation(); }}>
 					{#if !draft}
 						<button type="button" class="copy-link" onclick={() => sendReferenceToBoard({ kind: 'entity', id: entity.id }, entity.name)}>Send to whiteboard…</button>
 						<button type="button" class="copy-link" onclick={copyWikiLink}>Copy Wiki link</button>
@@ -315,11 +313,13 @@
 					{#if mode === 'edit'}
 						<button
 							type="button"
-							class="mode-cancel" use:session.mount
+							class="mode-cancel" bind:this={session.controls.button}
 							onmousedown={(event) => event.preventDefault()}
-							onclick={() => draft ? onClose?.() : cancelEdit()}
+							onclick={() => draft ? onClose?.() : session.cancel()}
 							disabled={deleting}
 						>Cancel</button>
+					{:else}
+						<span class="cancel-space" aria-hidden="true"></span>
 					{/if}
 					<button
 						type="button"
@@ -345,6 +345,16 @@
 			{#if copyStatus === 'failed'}
 				<input aria-label="Wiki link" readonly value={`[[#${entity.id}]]`} onclick={(event) => event.currentTarget.select()} />
 			{/if}
+			{#if session.notice}<p role="alert">{session.notice}</p>{/if}
+			{#if session.kept}<p role="status">{session.kept}</p>{/if}
+			{#if mode === 'edit' && !draft}
+				<dialog onkeydown={e => e.stopPropagation()} bind:this={session.controls.question} role="alertdialog" aria-labelledby={questionId} aria-describedby="{questionId}-why">
+					<strong id={questionId}>Undo changes to {entryName(entity)}?</strong>
+					<p id="{questionId}-why">This includes writing in descriptions, synopses, Motivation, the body and attached notes, even if already saved. If we couldn't confirm a save here, undo may also remove identical text saved elsewhere.</p>
+					<button type="button" class="keep-editing" onclick={() => session.controls.question?.close()}>Keep editing</button>
+					<button type="button" class="undo" onclick={() => { session.controls.question?.close(); session.cancel(true); }}>Undo changes</button>
+				</dialog>
+			{/if}
 			{#if saveError}<p role="alert">{saveError}</p>{/if}
 			{#if savedCharacterId}
 				<button type="button" disabled={saving} onclick={openSavedCharacter}>Open saved character</button>
@@ -353,26 +363,10 @@
 				{#if mode === 'edit' && title}
 					<InlineEdit value={entity.name} editor={title} forceEditing />
 				{:else}
-					<span class="entity-detail-title-text">{entity.name}</span>
+					<span class="entity-detail-title-text">{entryName(entity)}</span>
 				{/if}
 			</div>
-			{#if title?.conflict}
-				<p role="alert">This title {title.conflict.changed ? 'changed again. Review the new saved title.' : 'changed elsewhere.'} {mode === 'edit' ? 'Choose which text to keep.' : 'Choose Edit to compare the titles.'}</p>
-				{#if mode === 'edit'}
-					<label>Saved text<input readonly value={title.conflict.saved} /></label>
-					<button type="button" onclick={title.conflict.useSaved}>Use saved text</button>
-					<button type="button" onclick={title.conflict.keepDraft}>Save my draft</button>
-				{/if}
-			{:else if title?.failed}
-				<p role="alert">
-					Couldn't save the title.
-					{#if mode === 'edit'}
-						<button type="button" onclick={() => title?.save(true)}>Retry</button>
-					{:else}
-						Choose Edit to retry.
-					{/if}
-				</p>
-			{/if}
+			<TitleRecovery {title} readOnly={mode === 'view'} />
 		</div>
 
 		{#if entity.type === 'Act'}
@@ -384,7 +378,7 @@
 		{:else if entity.type === 'Location'}
 			<LocationEditor entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Character'}
-			<CharacterWikiEditor {session} entityId={entity.id} readOnly={mode === 'view'} />
+			<CharacterWikiEditor entityId={entity.id} readOnly={mode === 'view'} />
 		{:else if entity.type === 'Note'}
 			<!-- Note has no structured-fields editor branch — the universal
 			     Body section below covers Note's editing surface entirely
@@ -448,7 +442,7 @@
 			{#if confirmingDelete}
 				<div class="delete-confirm">
 					<span class="delete-confirm-msg">
-						Delete <strong>{entity.name}</strong>?
+						Delete <strong>{entryName(entity)}</strong>?
 					</span>
 					<div class="delete-confirm-btns">
 						<button
@@ -519,7 +513,15 @@
 		align-items: center;
 		gap: 6px;
 	}
-	.mode-toggle {
+	dialog {
+		max-width: min(24rem, 90vw);
+		background: var(--color-surface);
+		color: var(--color-text);
+		border: 1px solid var(--color-border);
+		border-radius: 8px;
+	}
+	dialog::backdrop { background: #0007; }
+	.mode-toggle, .keep-editing {
 		background: var(--color-accent, #c8942a);
 		color: var(--color-on-accent);
 		border: none;
@@ -530,10 +532,13 @@
 		font-family: var(--font-ui, 'Inter', sans-serif);
 		cursor: pointer;
 	}
-	.mode-toggle:hover {
+	.mode-toggle:hover, .keep-editing:hover {
 		filter: brightness(1.1);
 	}
-	.mode-cancel, .copy-link {
+	/* Don't move Copy under the pointer when Cancel disappears. */
+	.cancel-space { visibility: hidden; }
+	.cancel-space::before { content: 'Cancel'; }
+	.mode-cancel, .copy-link, .undo, .cancel-space {
 		background: transparent;
 		color: var(--color-text-muted, #6b7280);
 		border: 1px solid var(--color-border, #2a2d35);

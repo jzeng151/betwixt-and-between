@@ -7,9 +7,12 @@
 -->
 
 <script lang="ts">
+	import { editingEntry } from '$lib/util/entry-session.svelte.js';
+	const session = editingEntry();
 	import { entities } from '$lib/stores/entities.js';
+	import { DIRECTION } from '$lib/features/graph/edge-policy.js';
 	import { relationships, type Relationship } from '$lib/stores/relationships.js';
-	import EntityLink from '$lib/components/EntityLink.svelte';
+	import EntityLink, { linkLabel } from '$lib/components/EntityLink.svelte';
 	import type { RelationshipType, EntityType } from '$lib/server/db/schema.js';
 	import type { Entity } from '$lib/stores/entities.js';
 
@@ -70,18 +73,29 @@
 		);
 	}
 
-	async function removeRelationship(id: string) {
+	function linkKey(r: Relationship) {
+		if (r.label || r.startActId || r.endActId || r.startPosition != null || r.endPosition != null || r.revealedAtPosition != null) return r.id;
+		const pair = [r.fromId, r.toId];
+		if (DIRECTION[r.type] === 'symmetric') pair.sort();
+		return `${r.type}:${pair.join(':')}`;
+	}
+
+	async function removeRelationship(link: Relationship, label: string) {
+		const edit = session?.current;
 		try {
-			await relationships.deleteRelationship(id);
+			await relationships.deleteRelationship(link.id);
+			edit?.keepLink(linkKey(link), label, -1);
 		} catch {
 			onError("Couldn't remove relationship.");
 		}
 	}
 
-	async function pickEntity(relType: RelationshipType, targetId: string) {
+	async function pickEntity(group: typeof REL_GROUPS[number], targetId: string) {
 		pickerGroup = null;
+		const edit = session?.current, name = $entities.find(e => e.id === targetId)?.name;
 		try {
-			await relationships.createRelationship(entityId, targetId, relType);
+			const link = await relationships.createRelationship(entityId, targetId, group.type);
+			edit?.keepLink(linkKey(link), `${name ?? 'another entry'} (${group.label})`, 1);
 		} catch {
 			onError("Couldn't add relationship.");
 		}
@@ -104,11 +118,12 @@
 		<p class="section-label">{group.label}</p>
 		<div class="chip-row">
 			{#each linked as link (link.rel.id)}
+				{@const label = linkLabel(link.other, link.rel, $entities, $relationships)}
 				<EntityLink
 					id={link.other.id}
-					name={link.other.name}
+					name={label}
 					relationshipType={group.type}
-					onRemove={!readOnly ? () => removeRelationship(link.rel.id) : undefined}
+					onRemove={!readOnly ? () => removeRelationship(link.rel, `${label} (${group.label})`) : undefined}
 				/>
 			{/each}
 			<div class="picker-wrap">
@@ -127,7 +142,7 @@
 							<p class="picker-empty">Nothing available to add.</p>
 						{:else}
 							{#each opts as opt}
-								<button class="picker-item" onclick={() => pickEntity(group.type, opt.id)}>
+								<button class="picker-item" onclick={() => pickEntity(group, opt.id)}>
 									<span class="picker-name">{opt.name}</span>
 									<span class="picker-type">{opt.type}</span>
 								</button>

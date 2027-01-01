@@ -10,7 +10,7 @@
 <script lang="ts">
 	import { setContext, onDestroy, tick } from 'svelte';
 	import { sendReferenceToBoard } from '$lib/features/whiteboard/send-to-board.js';
-	import { conflictingDrafts, recoverableDrafts } from '$lib/util/pending-commit.js';
+	import { conflictingDrafts, draftLabel, recoverableDrafts } from '$lib/util/pending-commit.js';
 	import { entities, entityLoadStatus, entitySnapshotReady } from '$lib/stores/entities.js';
 	import { intervals as intervalsStore } from '$lib/features/timeline/intervals-store.js';
 	import { relationships } from '$lib/stores/relationships.js';
@@ -221,7 +221,7 @@
 {#snippet recovery()}
 	{#each conflicts as { owner, value, saved, changed, keepDraft, useSaved } (owner)}
 		<section class="recovery" aria-label="Compare Wiki drafts">
-			<p role="alert">{owner.name} – {owner.field ?? 'title'} {changed ? 'changed again.' : 'changed elsewhere.'} Compare the saved text with your draft below and choose which to keep.</p>
+			<p role="alert">{owner.name} – {draftLabel(owner.field)} {changed ? 'changed again.' : 'changed elsewhere.'} Compare the saved text with your draft below and choose which to keep.</p>
 			<label>Saved text<textarea readonly value={saved}></textarea></label>
 			<label>My draft<textarea readonly {value}></textarea></label>
 			<button type="button" onclick={useSaved}>Use saved text</button>
@@ -234,15 +234,16 @@
 				<p role="alert">Some entries are missing. Reload the list or copy your text before discarding it.</p>
 				<button type="button" disabled={$entityLoadStatus === 'loading'} onclick={() => entities.load().catch(() => {})}>Reload entries</button>
 			{/if}
-			{#each unsaved as { owner, value, missing } (owner)}
+			{#each unsaved as { owner, value, missing, editor } (owner)}
 				<label>
-					{owner.name} – {owner.field ?? 'title'}
+					{owner.name} – {draftLabel(owner.field)}
 					<textarea readonly {value}></textarea>
 				</label>
+				{#if editor.unconfirmed}<p>Couldn't confirm the save. Discard draft removes only your local copy.</p>{/if}
 				{#if !missing}
-					<button type="button" onclick={() => owner.commitNow().catch(() => {})}>Save my draft</button>
+					<button type="button" onclick={() => editor.save(true)}>Save my draft</button>
 				{/if}
-				<button type="button" onclick={owner.cancel}>Discard draft</button>
+				<button type="button" onclick={editor.cancel}>Discard draft</button>
 			{/each}
 		</section>
 	{/if}

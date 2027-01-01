@@ -14,7 +14,8 @@ import {
 	BULK_UPDATE_CHUNK
 } from '$lib/server/intervals.js';
 import { intervals as intervalsTable, relationships as relationshipsTable } from '$lib/server/db/schema.js';
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, not, or, sql } from 'drizzle-orm';
+import { isFolder } from '../../notes/_folder.server.js';
 import { readJson } from '$lib/server/read-json.js';
 import { isExclusionViolation, isPgError, isUniqueViolation } from '$lib/server/pg-errors.js';
 import {
@@ -38,6 +39,7 @@ export const GET: RequestHandler = async (event) => {
 
 /**
  * Patch an entity. Accepts `name`, `data`, `parentId`, `position` and optional `expected` (text comparison) or `fields` (data keys to update).
+ * Compared PATCH replies also list `unchanged` fields (empty key for the title), not part of the stored row.
  * For Acts/Scenes, position changes cascade siblings server-side
  * (locked D18/Issue 12A) and recompute intervals. parentId changes for
  * Scenes trigger a cross-act move via the moveSceneToAct primitive
@@ -58,7 +60,8 @@ export const PATCH: RequestHandler = async (event) => {
 	// Validate scalar inputs before touching anything: a non-string name used
 	// to reach name.trim() (TypeError → 500), and a float/NaN position reaches
 	// an integer column + the sibling-bump math.
-	if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
+	const blankTitle = name === '' && body.expected !== undefined;
+	if (!blankTitle && name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
 		error(400, 'name must be a non-empty string');
 	}
 	validateFields(body);
@@ -68,6 +71,7 @@ export const PATCH: RequestHandler = async (event) => {
 		!!value && typeof value === 'object' && !Array.isArray(value);
 	const text = (value: unknown) => typeof value === 'string' && !value.includes('\0');
 	const checks: ReturnType<typeof sql>[] = [];
+	const compared: string[] = [];
 	let merged: ReturnType<typeof sql> | undefined;
 	const { expected, fields } = body;
 	if (fields !== undefined) {
@@ -85,28 +89,31 @@ export const PATCH: RequestHandler = async (event) => {
 			(name === undefined) !== (expected.name === undefined) || (data === undefined) !== (expected.data === undefined)) {
 			error(400, 'Send the starting text for each edited field, separately from moves.');
 		}
-		if (name !== undefined) {
-			if (!text(expected.name)) error(400, 'Expected name must be text.');
-			checks.push(sql`${entities.name} in (${expected.name}, ${name.trim()})`);
+		function options(value: unknown) {
+			if (text(value)) return [value];
+			if (Array.isArray(value) && value.length === 2 && value.every(text)) return value;
+			error(400, 'Expected one starting text or a pair of texts.');
 		}
+		if (name !== undefined) checks.push(sql`${entities.name} in ${[...options(expected.name), name.trim()]}`);
 		if (data !== undefined) {
 			if (!record(data) || !record(expected.data) || !Object.keys(expected.data).length) {
 				error(400, 'Choose at least one data field to compare.');
 			}
-			const changes = Object.create(null);
+			const changes = Object.create(null), allowed = Object.create(null);
 			for (const [key, prior] of Object.entries(expected.data)) {
-				if (!key || !text(key) || (prior !== null && !text(prior))) error(400, 'Expected text or null.');
-				if (!Object.hasOwn(data, key)) continue;
-				if (data[key] !== null && !text(data[key])) error(400, 'Only text fields can be compared.');
-				changes[key] = data[key];
+				if (!key || !text(key)) error(400, 'Expected a field name.');
+				const value = Object.hasOwn(data, key) ? data[key] : null;
+				if (value !== null && !text(value)) error(400, 'Only text fields can be compared.');
+				if (Object.hasOwn(data, key)) changes[key] = value;
+				compared.push(key);
+				allowed[key] = [...options(prior ?? ''), value ?? ''];
 			}
-			const prior = sql`${JSON.stringify(expected.data)}::jsonb`;
+			const prior = sql`${JSON.stringify(allowed)}::jsonb`;
 			const next = sql`${JSON.stringify(changes)}::jsonb`;
 			checks.push(sql`not exists (
-				select 1 from jsonb_each_text(${prior}) as old(key, value)
-				where (case when jsonb_typeof(${entities.data}->old.key) = 'string'
-					then ${entities.data}->>old.key else '' end) not in
-					(coalesce(old.value, ''), coalesce(${next}->>old.key, ''))
+				select 1 from jsonb_each(${prior}) as old(key, choices)
+				where not (old.choices ? (case when jsonb_typeof(${entities.data}->old.key) = 'string'
+					then ${entities.data}->>old.key else '' end))
 			)`);
 			// A named key omitted from the replacement is a removal (form Cancel).
 			merged = sql`(${entities.data} - array(select jsonb_object_keys(${prior}))) || ${next}`;
@@ -116,8 +123,13 @@ export const PATCH: RequestHandler = async (event) => {
 	let conflict = false;
 	const updated = await db.transaction(async (tx) => {
 		if (parentId !== undefined || position !== undefined) await lockStory(tx, storyId);
-		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId));
-		const [entity] = await tx.select().from(entities).where(where);
+		// Only a compared edit can put back a blank title from Notes.
+		const where = and(eq(entities.id, event.params.id), eq(entities.storyId, storyId),
+			blankTitle ? and(eq(entities.type, 'Note'), not(isFolder)) : undefined);
+		// Keep the before-image valid through UPDATE, including a concurrent identical correction.
+		const selection = tx.select().from(entities).where(where);
+		const [entity] = await (expected ? selection.for('no key update') : selection);
+		if (!entity && blankTitle) error(400, 'name must be a non-empty string');
 		if (!entity) error(404, 'Entity not found');
 
 		const updates: Record<string, unknown> = {};
@@ -169,7 +181,11 @@ export const PATCH: RequestHandler = async (event) => {
 		if (merged) validate(row.data);
 		if (snapshot) await recomputeAllIntervals(tx, storyId, snapshot);
 		else if (reorder && entity.parentId) await recomputeIntervalsForAct(tx, entity.parentId, storyId);
-		return row;
+		if (!expected) return row;
+		const value = (v: unknown) => typeof v === 'string' ? v : '';
+		const unchanged = compared.filter(key => value(entity.data[key]) === value(row.data[key]));
+		if (name !== undefined && entity.name === row.name) unchanged.push('');
+		return { ...row, unchanged };
 	}).catch((err) => {
 		if ((err as { status?: number }).status) throw err;
 		if (isUniqueViolation(err)) {

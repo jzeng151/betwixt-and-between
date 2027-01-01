@@ -192,11 +192,15 @@ test.describe('EntityDetail Cancel button', () => {
 		const synopsis = page.locator(
 			'.entity-detail-host [data-field="synopsis"] textarea.field-textarea'
 		);
-		await synopsis.click(); // ensure focus so Cancel's mousedown dispatches Escape to it
+		await synopsis.click();
 		await synopsis.fill('discarded draft');
 
-		// Click Cancel — mousedown dispatches Escape to the textarea, reverting draft
+		// Cancel protects the focused draft until the writer confirms.
 		await page.locator('.entity-detail-host .mode-cancel').click();
+		const question = page.getByRole('alertdialog', { name: 'Undo changes to Act A?' });
+		await expect(question.getByText('Keep editing')).toBeFocused();
+		await expect(synopsis).toHaveValue('discarded draft');
+		await question.getByRole('button', { name: 'Undo changes' }).click();
 
 		// Field should revert to original
 		const panel = page.locator('.entity-detail-host');

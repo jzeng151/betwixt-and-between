@@ -301,7 +301,7 @@ it.each(['body', 'title clash', 'deleted', 'attached note'])('Acknowledge cannot
 	try {
 		const account = render(Account, { user });
 		const acknowledge = async () => {
-			await fireEvent.click(account.getByRole('button', { name: 'Acknowledge failed changes' }));
+			await fireEvent.click(account.getByRole('button', { name: title ? 'Acknowledge failed changes' : 'Acknowledge notices' }));
 			expect(get(failedWrites)).toHaveLength(0);
 		};
 		await acknowledge();

@@ -80,6 +80,7 @@ test('Cancel with a blurred edit and an attached note needs neither autosave nor
 	await page.route('**/api/entities/*', r => r.request().method() === 'PATCH' ? r.fulfill({ status: 503 }) : r.continue());
 	await page.route('**/api/relationships', r => r.request().method() === 'GET' ? r.fulfill({ status: 503 }) : r.continue());
 	await name.fill('Discard me');
+	await win.getByLabel('Motivation').fill('Discard this too');
 	await win.getByRole('button', { name: '+ Add note' }).click();
 	await win.getByPlaceholder('Write the note…').fill('Discard the note too');
 	await win.getByRole('button', { name: 'Cancel' }).click();
@@ -111,7 +112,8 @@ test('Done after a failed Cancel keeps later text and lets the writer switch sto
 	await saved;
 	await page.route(`**/api/entities/${row.id}`, r => r.fulfill({ status: 503 }), { times: 1 });
 	await win.getByRole('button', { name: 'Cancel', exact: true }).click();
-	await expect(win.getByRole('alert')).toHaveText("Couldn't undo your changes. Press Cancel to try again, or Done to keep them.");
+	await win.getByRole('alertdialog').getByText('Undo changes', { exact: true }).click();
+	await expect(win.getByRole('alert')).toHaveText("We couldn't confirm whether your changes were undone. Press Cancel to try again, or Done to save what's shown. Check the entry before leaving.");
 	await win.getByLabel('Timeline snippet').fill('Mine');
 	await win.getByRole('button', { name: 'Done editing' }).click();
 	await expect(edit).toBeVisible();
@@ -145,6 +147,15 @@ test('Tab through character controls to Cancel restores Motivation after a blur 
 		await page.keyboard.press('Shift+Tab');
 	}
 	await expect(cancel).toBeFocused();
+	const question = win.getByRole('alertdialog');
+	await page.keyboard.press('Enter');
+	await expect(question.getByText('Keep editing')).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(cancel).toBeFocused();
+	await page.keyboard.press('Enter');
+	await expect(question.getByText('Keep editing')).toBeFocused();
+	await page.keyboard.press('Tab');
+	await expect(question.getByText('Undo changes', { exact: true })).toBeFocused();
 	await page.keyboard.press('Enter');
 	await expect(edit).toBeVisible();
 	await expect(win.getByText('Find home', { exact: true })).toBeVisible();
