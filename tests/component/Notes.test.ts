@@ -701,22 +701,20 @@ it.each(['Save my draft', 'Use saved text'])('honours %s while the body is savin
   expect(saved).toMatchObject({ name: choice === 'Save my draft' ? 'Revised' : 'Their title', data: { body: 'Two' } });
 });
 
-it('does not retry or acknowledge a refused body by choosing the title', async () => {
+it.each([422, 503])('offers Retry for the body when a Wiki rename follows a grouped %i', async status => {
   const ui = await openNote();
-  notesStore.editDraft('note', { name: 'Mine', body: 'Too long' });
-  saved.name = 'Elsewhere';
-  await notesStore.loadEntries();
-  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 422 }));
+  notesStore.editDraft('note', { name: 'My title', body: 'My body' });
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status }));
   expect(await notesStore.flushDrafts()).toBe(false);
-  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: ['body'] }]);
-  await fireEvent.click(ui.getByText('Save my draft'));
-  await ui.findByText('Retry saving');
-  expect(saved).toMatchObject({ name: 'Mine', data: { body: 'Original' } });
-  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: ['body'] }]);
+  saved.name = 'Wiki title';
+  await notesStore.loadEntries();
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Wiki title');
   await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(saved.data.body).toBe('My body'));
+  expect(saved.name).toBe('Wiki title');
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('My title');
+  await fireEvent.click(ui.getByText('Use saved text'));
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
-  expect(saved.data.body).toBe('Too long');
-  await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
 it.each(['name', 'body'] as const)('splits a grouped 409 once, retaining only the disputed %s', async field => {
@@ -907,28 +905,115 @@ it('treats a null body as empty when checking a title choice', async () => {
   expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('');
 });
 
-it('does not retry a refused body from the disputed title’s timer or a leave flush', async () => {
-  const ui = await openNote();
+describe('typing past a refused save', () => {
+  for (const field of ['name', 'body'] as const) {
+    for (const conflict of [true, false]) {
+      for (const delay of [100, 500]) {
+        it.each(([422, 503, 'lost'] as const).flatMap(outcome => [true, false].map(failAgain => ({ outcome, failAgain }))))(
+          `${field}, competing sibling: ${conflict}, reply after ${delay}ms: $outcome; second fails: $failAgain`, async ({ outcome, failAgain }) => {
+            const ui = await openNote();
+            const first = Promise.withResolvers<void>();
+            const normal = vi.mocked(fetch).getMockImplementation()!;
+            const attempts: unknown[] = [];
+            const payload = (text: string) => field === 'name'
+              ? { name: text, expectedName: 'Opening' } : { body: text, expectedBody: 'Original' };
+            vi.mocked(fetch).mockImplementation(async (url, init) => {
+              if (init?.method === 'PATCH') {
+                attempts.push(JSON.parse(init.body as string));
+                if (attempts.length === 1) {
+                  await first.promise;
+                  if (outcome === 'lost') throw new TypeError('connection lost');
+                  return new Response('', { status: outcome });
+                }
+                if (failAgain && attempts.length === 2) return new Response('', { status: 422 });
+              }
+              return normal(url, init);
+            });
+            vi.useFakeTimers();
+            try {
+              if (conflict) {
+                notesStore.editDraft('note', field === 'name' ? { body: 'My body' } : { name: 'My title' });
+                if (field === 'name') saved.data.body = 'Other';
+                else saved.name = 'Other';
+                await notesStore.loadEntries();
+              }
+              notesStore.editDraft('note', { [field]: 'First' });
+              await vi.advanceTimersByTimeAsync(300);
+              notesStore.editDraft('note', { [field]: 'First revised' });
+              await vi.advanceTimersByTimeAsync(delay);
+              expect(attempts).toEqual([payload('First')]);
+              first.resolve();
+              await vi.advanceTimersByTimeAsync(600);
+              // An expired timer joined the refused write. No unprompted replay;
+              // keep Retry visible until the next normal save opportunity.
+              if (delay > 300) {
+                expect(attempts).toEqual([payload('First')]);
+                expect(ui.getByText('Retry saving')).toBeVisible();
+                await fireEvent.click(ui.getByText('Retry saving'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              const both = [payload('First'), payload('First revised')];
+              expect(attempts).toEqual(both);
+              expect(!!ui.queryByText('Retry saving')).toBe(failAgain);
+              if (conflict) {
+                await fireEvent.click(ui.getByText('Use saved text'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              if (failAgain && !conflict) {
+                await fireEvent.click(ui.getByText('Retry saving'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              expect(attempts).toEqual(failAgain ? [...both, payload('First revised')] : both);
+              expect(field === 'name' ? saved.name : saved.data.body).toBe('First revised');
+              expect(await notesStore.flushDrafts()).toBe(true);
+            } finally {
+              first.resolve();
+              vi.useRealTimers();
+            }
+          }
+        );
+      }
+    }
+  }
+});
+
+it.each(['title', 'body', 'none'])('can retry the latest text of an unselected note (conflict: %s)', async conflict => {
+  const ui = render(Notes);
+  await ui.findByText('Drafts');
+  await waitFor(() => expect(get(notesStore.entries)).toHaveLength(1));
   vi.useFakeTimers();
+  const hold = Promise.withResolvers<Response>();
   try {
-    notesStore.editDraft('note', { name: 'Mine', body: 'Refused' });
-    saved.name = 'Other';
+    if (conflict === 'title') {
+      notesStore.editDraft('note', { name: 'Mine' });
+      saved.name = 'Other';
+    } else if (conflict === 'body') {
+      notesStore.editDraft('note', { body: 'Mine' });
+      saved.data.body = 'Other';
+    }
     await notesStore.loadEntries();
-    vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 422 }));
+    const field = conflict === 'body' ? 'name' : 'body';
+    notesStore.editDraft('note', { [field]: 'First' });
+    vi.mocked(fetch).mockReturnValueOnce(hold.promise);
     await vi.advanceTimersByTimeAsync(300);
-    expect(ui.getByText('Retry saving')).toBeVisible();
-    notesStore.editDraft('note', { name: 'Revised' });
-    await vi.advanceTimersByTimeAsync(300);
-    expect(await notesStore.flushDrafts()).toBe(false);
+    notesStore.editDraft('note', { [field]: 'First revised' });
+    await vi.advanceTimersByTimeAsync(500);
+    hold.resolve(new Response('', { status: 503 }));
+    await vi.advanceTimersByTimeAsync(500);
     expect(writes).toEqual([]);
-    expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Revised');
     await fireEvent.click(ui.getByText('Retry saving'));
     await vi.advanceTimersByTimeAsync(1);
-    expect(writes).toEqual(['Refused']);
-    await fireEvent.click(ui.getByText('Use saved text'));
-    await vi.advanceTimersByTimeAsync(1);
+    expect(field === 'name' ? saved.name : saved.data.body).toBe('First revised');
+    expect(writes).toHaveLength(1);
+    expect(await notesStore.flushDrafts()).toBe(conflict === 'none');
+    if (conflict !== 'none') {
+      await fireEvent.click(ui.getByText(/Review changes to/));
+      await fireEvent.click(ui.getByText('Use saved text'));
+      await vi.advanceTimersByTimeAsync(1);
+    }
     expect(get(notesStore.saveState)).toBe('saved');
   } finally {
+    hold.resolve(new Response('', { status: 503 }));
     vi.useRealTimers();
   }
 });

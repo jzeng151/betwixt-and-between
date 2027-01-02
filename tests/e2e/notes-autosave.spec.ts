@@ -242,6 +242,75 @@ test('a Wiki rename leaves only the Notes title unresolved, including at both ex
   }
 });
 
+test('a refusal after the next timer leaves the revised paragraph retryable beside the title conflict', async ({ page, request }) => {
+  const folder = await (await request.post('/api/notes/folders', { data: { name: `Revision ${Date.now()}` } })).json();
+  const hold = Promise.withResolvers<void>();
+  try {
+    const note = await (await request.post('/api/notes/entries', {
+      data: { name: 'Letter', body: 'Ink', parentId: folder.id }
+    })).json();
+    const path = `/api/notes/entries/${note.id}`;
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByTitle('Notes', { exact: true }).click();
+    const notes = page.getByRole('dialog', { name: 'Notes', exact: true });
+    await notes.getByText(folder.name, { exact: true }).click();
+    await notes.getByText('Letter', { exact: true }).click();
+    await expect(notes.getByPlaceholder('Entry title')).toHaveValue('Letter');
+    expect((await request.patch(path, { data: { name: 'Renamed' } })).ok()).toBe(true);
+    await notes.getByPlaceholder('Entry title').fill('My title');
+    await expect(notes.getByLabel('Saved title')).toHaveValue('Renamed');
+
+    const patches: unknown[] = [];
+    await page.route(`**${path}`, async route => {
+      if (route.request().method() !== 'PATCH') return route.continue();
+      patches.push(route.request().postDataJSON());
+      if (patches.length === 1) {
+        await hold.promise;
+        return route.fulfill({ status: 422 });
+      }
+      if (patches.length <= 3) return route.fulfill({ status: 503 });
+      await route.continue();
+    });
+    const body = notes.getByPlaceholder('Start writing...');
+    await body.fill('First');
+    await expect.poll(() => patches).toEqual([{ body: 'First', expectedBody: 'Ink' }]);
+    await body.press('End');
+    await page.keyboard.type(' revised');
+    // Let the second 300 ms timer fire while the first PATCH is still pending.
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 500)));
+    expect(patches).toHaveLength(1);
+    hold.resolve();
+    const revised = { body: 'First revised', expectedBody: 'Ink' };
+    await expect(notes.getByText('Retry saving')).toBeVisible();
+    expect(patches).toHaveLength(1);
+    await expect(body).toHaveValue('First revised');
+
+    const target = await (await request.post('/api/stories', { data: { name: `Target ${Date.now()}` } })).json();
+    await page.getByTitle('Settings', { exact: true }).click();
+    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+    await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+    await settings.getByRole('button', { name: `Open ${target.name}`, exact: true }).click();
+    await expect(settings.getByRole('alert')).toContainText('retry your notes');
+    await settings.getByRole('button', { name: 'Account', exact: true }).click();
+    await settings.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect(settings.getByRole('alert')).toContainText('Retry saving in Notes');
+    await settings.getByRole('button', { name: 'Close', exact: true }).click();
+    expect(patches).toEqual([{ body: 'First', expectedBody: 'Ink' }, revised, revised]);
+    await notes.getByRole('button', { name: 'Use saved text' }).click();
+    await expect(notes.getByPlaceholder('Entry title')).toHaveValue('Renamed');
+    await expect(notes.getByRole('status')).toHaveText('Saved');
+    expect(patches.slice(1)).toEqual([revised, revised, revised]);
+    const load = page.waitForEvent('load');
+    await page.evaluate(() => location.reload());
+    await load;
+    expect(await (await request.get(path)).json()).toMatchObject({ name: 'Renamed', data: { body: 'First revised' } });
+  } finally {
+    hold.resolve();
+    await request.delete(`/api/notes/folders/${folder.id}`);
+  }
+});
+
 test('folder deletion counts nested notes and stops typing while the DELETE reply is held', async ({ page, request }) => {
   const folder = await (await request.post('/api/notes/folders', { data: { name: 'Folder to remove' } })).json();
   const url = `/api/notes/folders/${folder.id}`;

@@ -28,7 +28,6 @@ const expected = { name: 'expectedName', body: 'expectedBody' } as const;
 type PendingDraft = NoteDraft & {
 	expectedName?: string; expectedBody?: string; deleted?: boolean; copying?: boolean;
 	edits?: Partial<Record<keyof NoteDraft, symbol>>;
-	paused?: keyof NoteDraft;
 };
 
 function createNotesStore() {
@@ -42,7 +41,7 @@ function createNotesStore() {
 	const uncertainDeletes = new SvelteMap<string, FolderPreview>();
 	const uncertain = (id: string) => [...uncertainDeletes.values()].some(target => target.notes.includes(id));
 	const saving = new Map<string, Promise<boolean>>();
-	const saveErrors = new Set<string>();
+	const saveErrors = new SvelteSet<string>();
 	const entryVersions = new Map<string, number>();
 	let version = 0;
 	let folderLoadRequest = 0;
@@ -156,17 +155,14 @@ function createNotesStore() {
 		if (!draft || draft.edits?.[field] !== edit || current()?.[field] !== entry[field] ||
 			!conflicts(entry)?.[field] || uncertain(id)) return;
 		const next = { ...draft };
-		if (next.paused === field) delete next.paused;
-		if (choice === 'draft') {
-			next[expected[field]] = entry[field];
-			drafts.set(id, next);
-			await flushDrafts(id);
-		} else {
+		if (choice === 'draft') next[expected[field]] = entry[field];
+		else {
 			delete next[field];
 			delete next[expected[field]];
-			if (next.name === undefined && next.body === undefined) clearDraft(id);
-			else drafts.set(id, next);
+			if (next.name === undefined && next.body === undefined) return clearDraft(id);
 		}
+		drafts.set(id, next);
+		await flushDrafts(id);
 	}
 
 	function editDraft(id: string, draft: NoteDraft) {
@@ -178,10 +174,9 @@ function createNotesStore() {
 			if (draft[field] === undefined) continue;
 			next[expected[field]] ??= entry?.[field];
 			next.edits[field] = Symbol();
-			if (next.paused === field) delete next.paused;
 		}
 		drafts.set(id, next);
-		if (!next.paused) saveErrors.delete(id);
+		saveErrors.delete(id);
 		updateSaveState();
 		clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => void flushDrafts(), 300);
@@ -194,7 +189,7 @@ function createNotesStore() {
 		const conflict = current && conflicts(current);
 		const patch = { ...draft };
 		for (const field of fields) {
-			if (field === disputed || conflict?.[field] || field === draft.paused) {
+			if (field === disputed || conflict?.[field]) {
 				delete patch[field];
 				delete patch[expected[field]];
 			}
@@ -202,21 +197,20 @@ function createNotesStore() {
 		if (patch.name !== undefined || patch.body !== undefined) return patch;
 	}
 
-	async function flushDrafts(id?: string, retry = false): Promise<boolean> {
+	async function flushDrafts(id?: string): Promise<boolean> {
 		if (!id) clearTimeout(saveTimer);
 		const ids = id ? [id] : [...drafts.keys()];
 		const results = await Promise.all(ids.map((noteId) => {
 			const active = saving.get(noteId);
 			if (active) return active;
-			const draft = drafts.get(noteId);
-			if (!draft) return true;
-			if (retry && draft.paused) drafts.set(noteId, { ...draft, paused: undefined });
+			if (!drafts.has(noteId)) return true;
 			let patch = eligible(noteId);
 			if (!patch) {
 				saveErrors.add(noteId);
 				updateSaveState();
 				return false;
 			}
+			saveErrors.delete(noteId);
 			const task = (async () => {
 				try {
 					while (patch) {
@@ -226,17 +220,8 @@ function createNotesStore() {
 					}
 					return !drafts.has(noteId);
 				} catch {
-					// A failed partial save needs Retry or fresh input in that field.
-					// Neither a sibling decision nor its timer is a retry.
-					const live = drafts.get(noteId);
-					const row = get(entries).find(e => e.id === noteId);
-					const conflict = row && conflicts(row);
-					if (live && patch && conflict && conflict.name !== conflict.body) {
-						const field = conflict.name ? 'body' : 'name';
-						if (patch[field] !== undefined && patch[field] === live[field]) {
-							drafts.set(noteId, { ...live, paused: field });
-						}
-					}
+					// The debounce for later typing may already have joined this save.
+					// Keep the live draft retryable on the next ordinary flush.
 					return false;
 				} finally {
 					if (drafts.has(noteId)) saveErrors.add(noteId);
@@ -573,6 +558,7 @@ function createNotesStore() {
 		drafts,
 		saveState,
 		editDraft,
+		failedDraft: (id: string) => saveErrors.has(id) ? eligible(id) : undefined,
 		conflicts,
 		resolveConflict,
 		recoverDraft,

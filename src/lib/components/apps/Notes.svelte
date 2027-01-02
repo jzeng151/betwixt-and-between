@@ -55,6 +55,12 @@
 
   const conflict = $derived(selectedEntry && notesStore.conflicts(selectedEntry));
   const otherConflict = $derived($noteEntries.find((entry) => notesStore.drafts.get(entry.id)?.deleted || notesStore.conflicts(entry)));
+  const failedNotes = $derived($noteEntries.flatMap(entry => {
+    const failed = notesStore.failedDraft(entry.id);
+    if (!failed) return [];
+    const field = failed.name === undefined ? 'body' : failed.body === undefined ? 'title' : 'title and body';
+    return [{ entry, field }];
+  }));
   let resolutionError = $state('');
 
   async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard', field?: 'name' | 'body') {
@@ -384,22 +390,20 @@
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
         This note changed elsewhere. Choose which version to keep{conflict.name && conflict.body ? ' for each field' : ''}.
-        {#if draft?.paused && !conflict[draft.paused]}
-          Couldn't save the {draft.paused === 'name' ? 'title' : 'body'}.
-          <button onclick={() => selectedEntryId && notesStore.flushDrafts(selectedEntryId, true)}>Retry saving</button>
-        {/if}
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;
           selectedFolderId = otherConflict.folderId;
           selectEntry(otherConflict.id);
         }}>{notesStore.drafts.get(otherConflict.id)?.deleted ? 'Recover draft of' : 'Review changes to'} {otherConflict.name}</button>
-      {:else if $saveState === 'error'}
-        Couldn't save. Your draft is kept in this session.
-        <button onclick={() => notesStore.flushDrafts(undefined, true)}>Retry saving</button>
       {:else if $saveState === 'saving'}Saving...
       {:else if $saveState === 'unsaved'}Unsaved changes
-      {:else}Saved{/if}
+      {:else if $saveState === 'saved'}Saved{/if}
+      {#each failedNotes as { entry, field } (entry.id)}
+        <div>Couldn't save the {field} of “{entry.name}”. Your draft is kept in this session.
+          <button onclick={() => notesStore.flushDrafts(entry.id)}>Retry saving</button>
+        </div>
+      {/each}
     </div>
     {#if viewMode === 'editor' && selectedEntry}
       {#if resolutionError}<div role="alert">{resolutionError}</div>{/if}
