@@ -593,6 +593,19 @@ it.each([1, 2])('warns before deleting the folder and its %i notes', async (coun
   expect(await ui.findByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
 });
 
+it('uses Untitled note for an empty title in a failed body save', async () => {
+  const ui = await openNote();
+  saved.name = '';
+  await notesStore.loadEntries();
+  failSave = true;
+  notesStore.editDraft('note', { body: 'Unsaved' });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByRole('status')).toHaveTextContent("Couldn't save the body of “Untitled note”.");
+  failSave = false;
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(saved.data.body).toBe('Unsaved'));
+});
+
 it.each([
   ['title', 'title'], ['title', 'body'], ['body', 'title'], ['body', 'body']
 ])('keeps my %s and the saved sibling, deciding %s first', async (mine, first) => {

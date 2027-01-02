@@ -400,7 +400,7 @@
       {:else if $saveState === 'unsaved'}Unsaved changes
       {:else if $saveState === 'saved'}Saved{/if}
       {#each failedNotes as { entry, field } (entry.id)}
-        <div>Couldn't save the {field} of “{entry.name}”. Your draft is kept in this session.
+        <div>Couldn't save the {field} of “{entry.name || 'Untitled note'}”. Your draft is kept in this session.
           <button onclick={() => notesStore.flushDrafts(entry.id)}>Retry saving</button>
         </div>
       {/each}
