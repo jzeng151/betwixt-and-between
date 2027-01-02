@@ -311,10 +311,17 @@ test('a refusal after the next timer leaves the revised paragraph retryable besi
   }
 });
 
-for (const width of ['default', 'wide']) {
-  for (const field of ['title', 'body']) {
-    for (const action of ['Save my draft', 'Use saved text']) {
-      test(`double-clicking ${action} for ${field} decides only that field (${width})`, async ({ page, request }) => {
+const choiceCases = ['default', 'wide'].flatMap(width => ['title', 'body'].flatMap(field => [
+  { width, field, action: 'Save my draft', delay: 0 },
+  { width, field, action: 'Use saved text', delay: 0 },
+  { width, field, action: 'Use saved text', delay: 300 }
+]));
+
+for (const gesture of ['double tap', 'double click', 'triple click']) {
+  test.describe(gesture, () => {
+    test.use({ hasTouch: gesture === 'double tap' });
+    for (const { width, field, action, delay } of choiceCases) {
+      test(`${action} for ${field} decides only that field (${width}, check ${delay} ms)`, async ({ page, request }) => {
         const folder = await (await request.post('/api/notes/folders', { data: { name: 'Choices' } })).json();
         try {
           const note = await (await request.post('/api/notes/entries', {
@@ -341,24 +348,50 @@ for (const width of ['default', 'wide']) {
           const box = (await target.boundingBox())!;
           const mine = action === 'Save my draft';
           const isTitle = field === 'title';
-          // In the default window the remaining pair can move under the pointer.
-          await page.mouse.dblclick(box.x + box.width / 2, box.y + (mine ? box.height / 2 : box.height - 5), { delay: 110 });
+          const choices: string[] = [];
+          await page.route(`**${path}`, async route => {
+            choices.push(route.request().method());
+            if (!delay || route.request().method() !== 'GET') return route.continue();
+            const response = await route.fetch();
+            await new Promise(resolve => setTimeout(resolve, delay));
+            await route.fulfill({ response });
+          });
+          // Keep the pointer fixed as the remaining pair moves under it.
+          const x = box.x + box.width / 2;
+          const y = box.y + (mine ? box.height / 2 : box.height - 5);
+          if (gesture === 'double tap') {
+            await page.touchscreen.tap(x, y);
+            await page.waitForTimeout(190);
+            await page.touchscreen.tap(x, y);
+          } else if (gesture === 'double click') await page.mouse.dblclick(x, y, { delay: 110 });
+          else await page.mouse.click(x, y, { clickCount: 3, delay: 80 });
+
+          await page.waitForTimeout(600);
           await expect(notes.getByLabel(isTitle ? 'Saved title' : 'Saved text')).toHaveCount(0);
+          expect(choices).toEqual([mine ? 'PATCH' : 'GET']);
           await expect(notes.getByLabel(isTitle ? 'Saved text' : 'Saved title')).toBeVisible();
           await expect(isTitle ? body : title).toHaveValue(isTitle ? 'My body' : 'My title');
           await expect.poll(stored).toMatchObject({ name: mine && isTitle ? 'My title' : 'Wiki title',
             data: { body: mine && !isTitle ? 'My body' : 'Wiki body' } });
           const remaining = notes.getByRole('button', { name: mine ? 'Use saved text' : 'Save my draft' });
-          await remaining.press(width === 'default' ? 'Enter' : 'Space');
+          if (gesture === 'double tap') await remaining.tap();
+          else if (gesture === 'triple click') await remaining.click();
+          else await remaining.press(width === 'default' ? 'Enter' : 'Space');
           await expect(notes.getByRole('status')).toHaveText('Saved');
-          expect(await stored()).toMatchObject({ name: mine === isTitle ? 'My title' : 'Wiki title',
-            data: { body: mine === isTitle ? 'Wiki body' : 'My body' } });
+          expect(choices).toEqual(mine ? ['PATCH', 'GET'] : ['GET', 'PATCH']);
+          const expected = { name: mine === isTitle ? 'My title' : 'Wiki title',
+            data: { body: mine === isTitle ? 'Wiki body' : 'My body' } };
+          expect(await stored()).toMatchObject(expected);
+          const load = page.waitForEvent('load');
+          await page.evaluate(() => location.reload());
+          await load;
+          expect(await stored()).toMatchObject(expected);
         } finally {
           await request.delete(`/api/notes/folders/${folder.id}`);
         }
       });
     }
-  }
+  });
 }
 
 test('folder deletion counts nested notes and stops typing while the DELETE reply is held', async ({ page, request }) => {

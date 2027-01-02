@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { entities } from '$lib/stores/entities.js';
 import Notes from '$lib/components/apps/Notes.svelte';
@@ -593,6 +593,12 @@ it.each([1, 2])('warns before deleting the folder and its %i notes', async (coun
   expect(await ui.findByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
 });
 
+// Keep event time independent of the test runner and of the autosave clock.
+function chooseAt(button: HTMLElement, timeStamp: number, detail = 1) {
+  const click = new MouseEvent('click', { bubbles: true, detail });
+  return fireEvent(button, Object.defineProperty(click, 'timeStamp', { value: timeStamp }));
+}
+
 it('uses Untitled note for an empty title in a failed body save', async () => {
   const ui = await openNote();
   saved.name = '';
@@ -606,6 +612,47 @@ it('uses Untitled note for an empty title in a failed body save', async () => {
   await waitFor(() => expect(saved.data.body).toBe('Unsaved'));
 });
 
+it('ignores all inputs for 500 ms from the accepted choice without extending the interval', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'My body' });
+  saved = { ...saved, name: 'Wiki title', data: { body: 'Wiki body' } };
+  await notesStore.loadEntries();
+  const resolve = vi.spyOn(notesStore, 'resolveConflict');
+  await chooseAt(ui.getByText('Use saved text for title'), 0);
+  const next = await ui.findByText('Save my draft');
+  next.focus();
+  await chooseAt(next, 190);
+  await chooseAt(next, 499, 0);
+  expect(resolve).toHaveBeenCalledOnce();
+  expect(next).toHaveFocus();
+  expect(writes).toEqual([]);
+  await chooseAt(next, 500, 0);
+  await waitFor(() => expect(saved.data.body).toBe('My body'));
+  expect(resolve).toHaveBeenCalledTimes(2);
+});
+
+it('starts a new 500 ms interval in each Notes window and on selecting another note', async () => {
+  const first = await openNote();
+  const load = vi.spyOn(notesStore, 'loadEntries');
+  const other = render(Notes, { entryId: 'note' });
+  await load.mock.results[0].value;
+  const [one] = get(notesStore.entries);
+  const two = { ...one, id: 'two' };
+  notesStore.entries.set([one, two]);
+  notesStore.editDraft('note', { name: 'Mine', body: 'My body' });
+  notesStore.editDraft('two', { name: 'Second title' });
+  saved = { ...saved, name: 'Wiki', data: { body: 'Wiki body' } };
+  notesStore.entries.set([one, two].map(row => ({ ...row, name: 'Wiki', body: 'Wiki body' })));
+  await tick();
+  await chooseAt(within(first.container).getByText('Use saved text for title'), 10);
+  await chooseAt(await within(other.container).findByText('Use saved text'), 20);
+  await waitFor(() => expect(notesStore.drafts.has('note')).toBe(false));
+  await other.rerender({ entryId: 'two' });
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...saved, id: 'two' }));
+  await chooseAt(within(other.container).getByText('Use saved text'), 30);
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
 it.each([
   ['title', 'title'], ['title', 'body'], ['body', 'title'], ['body', 'body']
 ])('keeps my %s and the saved sibling, deciding %s first', async (mine, first) => {
@@ -616,7 +663,7 @@ it.each([
   await notesStore.loadEntries();
   const action = (field: string) => field === mine ? 'Save my draft' : 'Use saved text';
   const second = first === 'title' ? 'body' : 'title';
-  await fireEvent.click(ui.getByRole('button', { name: `${action(first)} for ${first}` }));
+  await chooseAt(ui.getByRole('button', { name: `${action(first)} for ${first}` }), 0);
   await waitFor(() => expect(ui.queryByLabelText(first === 'title' ? 'Saved title' : 'Saved text')).toBeNull());
   expect(await notesStore.flushDrafts()).toBe(false);
   expect(saved).toMatchObject({ name: mine === first && first === 'title' ? 'My title' : 'Their title',
@@ -624,7 +671,7 @@ it.each([
   const leaving = new Event('beforeunload', { cancelable: true });
   window.dispatchEvent(leaving);
   expect(leaving.defaultPrevented).toBe(true);
-  await fireEvent.click(ui.getByRole('button', { name: action(second) }));
+  await chooseAt(ui.getByRole('button', { name: action(second) }), 600);
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
   const name = mine === 'title' ? 'My title' : 'Their title';
   const body = mine === 'body' ? 'My body' : 'Their body';
@@ -790,12 +837,12 @@ it('stops at a second 409 and keeps both decisions guarded by the newest saved v
   expect(writes).toEqual([]);
   saved.name = 'Third';
   vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
-  await fireEvent.click(ui.getByRole('button', { name: 'Save my draft for title' }));
+  await chooseAt(ui.getByRole('button', { name: 'Save my draft for title' }), 0);
   await waitFor(() => expect(ui.getByLabelText('Saved title')).toHaveValue('Third'));
   expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Mine');
   expect(writes).toEqual([]);
-  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text for title' }));
-  await fireEvent.click(await ui.findByRole('button', { name: 'Use saved text' }));
+  await chooseAt(ui.getByRole('button', { name: 'Use saved text for title' }), 600);
+  await chooseAt(await ui.findByRole('button', { name: 'Use saved text' }), 1200);
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
 });
 
@@ -1058,12 +1105,12 @@ it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a f
   const replace = action === 'replace both';
   const actionLabel = replace ? 'Save my draft' : 'Use saved text';
   if (both) {
-    await fireEvent.click(ui.getByRole('button', { name: `${actionLabel} for title` }));
+    await chooseAt(ui.getByRole('button', { name: `${actionLabel} for title` }), 0);
     await waitFor(() => expect(ui.queryByLabelText('Saved title')).toBeNull());
     expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
     expect(body).toHaveValue('My body');
   }
-  await fireEvent.click(ui.getByText(actionLabel));
+  await chooseAt(ui.getByText(actionLabel), 600);
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
   expect(saved.name).toBe(replace ? 'Local' : 'Attached title');
   expect(saved.data.body).toBe(replace ? 'My body' : action === 'edit body' ? 'Independent' : 'Other body');
@@ -1127,14 +1174,14 @@ it('keeps the draft if the saved choice cannot be verified or has changed again'
   vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
   expect(await notesStore.flushDrafts()).toBe(false);
   vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 503 }));
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 0);
   await ui.findByText(/Couldn't check the saved note/);
   expect(editor).toHaveValue('Only copy');
   saved.data.body = 'Yet another version';
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 600);
   await waitFor(() => expect(ui.getByLabelText('Saved text')).toHaveValue('Yet another version'));
   expect(editor).toHaveValue('Only copy');
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 1200);
   await waitFor(() => expect(editor).toHaveValue('Yet another version'));
 });
 

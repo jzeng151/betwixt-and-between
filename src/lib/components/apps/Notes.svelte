@@ -63,6 +63,14 @@
   }));
   let resolutionError = $state('');
 
+  // The other field can move under a second tap, which can also have detail=1.
+  let lastChoiceAt = -Infinity;
+  function choose(event: MouseEvent, choice: 'draft' | 'saved', field: 'name' | 'body') {
+    if (event.timeStamp - lastChoiceAt < 500) return;
+    lastChoiceAt = event.timeStamp;
+    void resolve(choice, field);
+  }
+
   async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard', field?: 'name' | 'body') {
     const entry = selectedEntry;
     if (!entry) return;
@@ -160,6 +168,7 @@
 
   function selectEntry(id: string) {
     ++navigation;
+    if (selectedEntryId !== id) lastChoiceAt = -Infinity;
     typedTitle = null;
     resolutionError = '';
     confirmDeleteEntryId = null;
@@ -430,9 +439,8 @@
       {#snippet choices(field: 'name' | 'body')}
         {@const suffix = conflict?.name && conflict.body ? (field === 'name' ? ' for title' : ' for body') : ''}
         <div class="entry-actions">
-          <!-- A first decision can move the other pair under the second click. -->
-          <button onclick={event => event.detail < 2 && resolve('saved', field)}>Use saved text{suffix}</button>
-          <button onclick={event => event.detail < 2 && resolve('draft', field)}>Save my draft{suffix}</button>
+          <button onclick={event => choose(event, 'saved', field)}>Use saved text{suffix}</button>
+          <button onclick={event => choose(event, 'draft', field)}>Save my draft{suffix}</button>
         </div>
       {/snippet}
       {#if conflict?.name}
