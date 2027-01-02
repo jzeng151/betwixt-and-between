@@ -384,9 +384,9 @@
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
         This note changed elsewhere. Choose which version to keep{conflict.name && conflict.body ? ' for each field' : ''}.
-        {#if $saveState === 'error' && draft?.name !== undefined && draft.body !== undefined && conflict.name !== conflict.body}
-          Couldn't save the {conflict.name ? 'body' : 'title'}.
-          <button onclick={() => selectedEntryId && notesStore.flushDrafts(selectedEntryId)}>Retry saving</button>
+        {#if draft?.paused && !conflict[draft.paused]}
+          Couldn't save the {draft.paused === 'name' ? 'title' : 'body'}.
+          <button onclick={() => selectedEntryId && notesStore.flushDrafts(selectedEntryId, true)}>Retry saving</button>
         {/if}
       {:else if otherConflict}
         <button onclick={() => {
@@ -396,7 +396,7 @@
         }}>{notesStore.drafts.get(otherConflict.id)?.deleted ? 'Recover draft of' : 'Review changes to'} {otherConflict.name}</button>
       {:else if $saveState === 'error'}
         Couldn't save. Your draft is kept in this session.
-        <button onclick={() => notesStore.flushDrafts()}>Retry saving</button>
+        <button onclick={() => notesStore.flushDrafts(undefined, true)}>Retry saving</button>
       {:else if $saveState === 'saving'}Saving...
       {:else if $saveState === 'unsaved'}Unsaved changes
       {:else}Saved{/if}

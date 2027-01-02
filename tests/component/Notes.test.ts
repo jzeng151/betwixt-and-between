@@ -826,12 +826,12 @@ it('keeps newer typing through a held 409 and the following guarded body save', 
   expect(patches.at(-1)).toEqual({ name: 'Third', expectedName: 'Elsewhere' });
 });
 
-it('does not strand typing made before a grouped 409 outlasts the next debounce', async () => {
+it.each(['title', 'both'])('saves the latest body when a 409 for %s outlasts its timer', async initial => {
   const ui = await openNote();
   vi.useFakeTimers();
   const reply = Promise.withResolvers<Response>();
   try {
-    notesStore.editDraft('note', { name: 'First', body: 'One' });
+    notesStore.editDraft('note', initial === 'both' ? { name: 'First', body: 'One' } : { name: 'First' });
     vi.mocked(fetch).mockReturnValueOnce(reply.promise);
     await vi.advanceTimersByTimeAsync(300);
     notesStore.editDraft('note', { name: 'Second', body: 'Two' });
@@ -877,6 +877,32 @@ it.each(['refusal', 'malformed response', 'lost reply'])('can retry just the bod
   expect(ui.getByLabelText('Saved title')).toHaveValue('Other');
   await fireEvent.click(ui.getByText('Use saved text'));
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it('does not retry a refused body from the disputed title’s timer or a leave flush', async () => {
+  const ui = await openNote();
+  vi.useFakeTimers();
+  try {
+    notesStore.editDraft('note', { name: 'Mine', body: 'Refused' });
+    saved.name = 'Other';
+    await notesStore.loadEntries();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 422 }));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ui.getByText('Retry saving')).toBeVisible();
+    notesStore.editDraft('note', { name: 'Revised' });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await notesStore.flushDrafts()).toBe(false);
+    expect(writes).toEqual([]);
+    expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Revised');
+    await fireEvent.click(ui.getByText('Retry saving'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toEqual(['Refused']);
+    await fireEvent.click(ui.getByText('Use saved text'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get(notesStore.saveState)).toBe('saved');
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
