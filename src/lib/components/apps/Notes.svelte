@@ -430,8 +430,9 @@
       {#snippet choices(field: 'name' | 'body')}
         {@const suffix = conflict?.name && conflict.body ? (field === 'name' ? ' for title' : ' for body') : ''}
         <div class="entry-actions">
-          <button onclick={() => resolve('saved', field)}>Use saved text{suffix}</button>
-          <button onclick={() => resolve('draft', field)}>Save my draft{suffix}</button>
+          <!-- A first decision can move the other pair under the second click. -->
+          <button onclick={event => event.detail < 2 && resolve('saved', field)}>Use saved text{suffix}</button>
+          <button onclick={event => event.detail < 2 && resolve('draft', field)}>Save my draft{suffix}</button>
         </div>
       {/snippet}
       {#if conflict?.name}

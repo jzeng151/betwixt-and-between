@@ -311,6 +311,56 @@ test('a refusal after the next timer leaves the revised paragraph retryable besi
   }
 });
 
+for (const width of ['default', 'wide']) {
+  for (const field of ['title', 'body']) {
+    for (const action of ['Save my draft', 'Use saved text']) {
+      test(`double-clicking ${action} for ${field} decides only that field (${width})`, async ({ page, request }) => {
+        const folder = await (await request.post('/api/notes/folders', { data: { name: 'Choices' } })).json();
+        try {
+          const note = await (await request.post('/api/notes/entries', {
+            data: { name: 'Letter', body: 'Ink', parentId: folder.id }
+          })).json();
+          const path = `/api/notes/entries/${note.id}`;
+          const stored = async () => (await request.get(path)).json();
+          await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+          await page.goto('/app');
+          await page.getByTitle('Notes', { exact: true }).click();
+          const notes = page.getByRole('dialog', { name: 'Notes', exact: true });
+          if (width === 'wide') await notes.getByLabel('Arrange window').selectOption('right');
+          else expect(await notes.boundingBox()).toMatchObject({ width: 320, height: 450 });
+          await notes.getByText(folder.name, { exact: true }).click();
+          await notes.getByText('Letter', { exact: true }).click();
+          const title = notes.getByPlaceholder('Entry title');
+          const body = notes.getByPlaceholder('Start writing...');
+          await expect(body).toHaveValue('Ink');
+          expect((await request.patch(path, { data: { name: 'Wiki title', body: 'Wiki body' } })).ok()).toBe(true);
+          await title.fill('My title');
+          await body.fill('My body');
+          const target = notes.getByRole('button', { name: `${action} for ${field}` });
+          await target.scrollIntoViewIfNeeded();
+          const box = (await target.boundingBox())!;
+          const mine = action === 'Save my draft';
+          const isTitle = field === 'title';
+          // In the default window the remaining pair can move under the pointer.
+          await page.mouse.dblclick(box.x + box.width / 2, box.y + (mine ? box.height / 2 : box.height - 5), { delay: 110 });
+          await expect(notes.getByLabel(isTitle ? 'Saved title' : 'Saved text')).toHaveCount(0);
+          await expect(notes.getByLabel(isTitle ? 'Saved text' : 'Saved title')).toBeVisible();
+          await expect(isTitle ? body : title).toHaveValue(isTitle ? 'My body' : 'My title');
+          await expect.poll(stored).toMatchObject({ name: mine && isTitle ? 'My title' : 'Wiki title',
+            data: { body: mine && !isTitle ? 'My body' : 'Wiki body' } });
+          const remaining = notes.getByRole('button', { name: mine ? 'Use saved text' : 'Save my draft' });
+          await remaining.press(width === 'default' ? 'Enter' : 'Space');
+          await expect(notes.getByRole('status')).toHaveText('Saved');
+          expect(await stored()).toMatchObject({ name: mine === isTitle ? 'My title' : 'Wiki title',
+            data: { body: mine === isTitle ? 'Wiki body' : 'My body' } });
+        } finally {
+          await request.delete(`/api/notes/folders/${folder.id}`);
+        }
+      });
+    }
+  }
+}
+
 test('folder deletion counts nested notes and stops typing while the DELETE reply is held', async ({ page, request }) => {
   const folder = await (await request.post('/api/notes/folders', { data: { name: 'Folder to remove' } })).json();
   const url = `/api/notes/folders/${folder.id}`;
