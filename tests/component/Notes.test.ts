@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { entities } from '$lib/stores/entities.js';
 import Notes from '$lib/components/apps/Notes.svelte';
@@ -593,6 +593,491 @@ it.each([1, 2])('warns before deleting the folder and its %i notes', async (coun
   expect(await ui.findByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
 });
 
+// Keep event time independent of the test runner and of the autosave clock.
+function chooseAt(button: HTMLElement, timeStamp: number, detail = 1) {
+  const click = new MouseEvent('click', { bubbles: true, detail });
+  return fireEvent(button, Object.defineProperty(click, 'timeStamp', { value: timeStamp }));
+}
+
+it('uses Untitled note for an empty title in a failed body save', async () => {
+  const ui = await openNote();
+  saved.name = '';
+  await notesStore.loadEntries();
+  failSave = true;
+  notesStore.editDraft('note', { body: 'Unsaved' });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByRole('status')).toHaveTextContent("Couldn't save the body of “Untitled note”.");
+  failSave = false;
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(saved.data.body).toBe('Unsaved'));
+});
+
+it('ignores all inputs for 500 ms from the accepted choice without extending the interval', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'My body' });
+  saved = { ...saved, name: 'Wiki title', data: { body: 'Wiki body' } };
+  await notesStore.loadEntries();
+  const resolve = vi.spyOn(notesStore, 'resolveConflict');
+  await chooseAt(ui.getByText('Use saved text for title'), 0);
+  const next = await ui.findByText('Save my draft');
+  next.focus();
+  await chooseAt(next, 190);
+  await chooseAt(next, 499, 0);
+  expect(resolve).toHaveBeenCalledOnce();
+  expect(next).toHaveFocus();
+  expect(writes).toEqual([]);
+  await chooseAt(next, 500, 0);
+  await waitFor(() => expect(saved.data.body).toBe('My body'));
+  expect(resolve).toHaveBeenCalledTimes(2);
+});
+
+it('starts a new 500 ms interval in each Notes window and on selecting another note', async () => {
+  const first = await openNote();
+  const load = vi.spyOn(notesStore, 'loadEntries');
+  const other = render(Notes, { entryId: 'note' });
+  await load.mock.results[0].value;
+  const [one] = get(notesStore.entries);
+  const two = { ...one, id: 'two' };
+  notesStore.entries.set([one, two]);
+  notesStore.editDraft('note', { name: 'Mine', body: 'My body' });
+  notesStore.editDraft('two', { name: 'Second title' });
+  saved = { ...saved, name: 'Wiki', data: { body: 'Wiki body' } };
+  notesStore.entries.set([one, two].map(row => ({ ...row, name: 'Wiki', body: 'Wiki body' })));
+  await tick();
+  await chooseAt(within(first.container).getByText('Use saved text for title'), 10);
+  await chooseAt(await within(other.container).findByText('Use saved text'), 20);
+  await waitFor(() => expect(notesStore.drafts.has('note')).toBe(false));
+  await other.rerender({ entryId: 'two' });
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...saved, id: 'two' }));
+  await chooseAt(within(other.container).getByText('Use saved text'), 30);
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it.each([
+  ['title', 'title'], ['title', 'body'], ['body', 'title'], ['body', 'body']
+])('keeps my %s and the saved sibling, deciding %s first', async (mine, first) => {
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: '  My title  ' } });
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'My body' } });
+  saved = { ...saved, name: 'Their title', data: { body: 'Their body' } };
+  await notesStore.loadEntries();
+  const action = (field: string) => field === mine ? 'Save my draft' : 'Use saved text';
+  const second = first === 'title' ? 'body' : 'title';
+  await chooseAt(ui.getByRole('button', { name: `${action(first)} for ${first}` }), 0);
+  await waitFor(() => expect(ui.queryByLabelText(first === 'title' ? 'Saved title' : 'Saved text')).toBeNull());
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(saved).toMatchObject({ name: mine === first && first === 'title' ? 'My title' : 'Their title',
+    data: { body: mine === first && first === 'body' ? 'My body' : 'Their body' } });
+  const leaving = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leaving.defaultPrevented).toBe(true);
+  await chooseAt(ui.getByRole('button', { name: action(second) }), 600);
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  const name = mine === 'title' ? 'My title' : 'Their title';
+  const body = mine === 'body' ? 'My body' : 'Their body';
+  expect(saved).toMatchObject({ name, data: { body } });
+  expect(writes).toHaveLength(1);
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+  cleanup();
+  notesStore.entries.set([]);
+  await notesStore.loadEntries();
+  expect(get(notesStore.entries)).toMatchObject([{ name, body }]);
+});
+
+it('checks only the reviewed field, preserving sibling typing during verification', async () => {
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: '' } });
+  saved.name = 'Their title';
+  await notesStore.loadEntries();
+  const check = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(check.promise);
+  await fireEvent.click(ui.getByText('Use saved text'));
+  saved.data.body = 'Their body';
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'My body' } });
+  check.resolve(Response.json(saved));
+  await waitFor(() => expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Their title'));
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('My body');
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Their body');
+  expect(writes).toEqual([]);
+});
+
+it.each(['name', 'body'] as const)('autosaves just the sibling of a %s conflict after 300 ms', async field => {
+  const ui = await openNote();
+  vi.useFakeTimers();
+  try {
+    notesStore.editDraft('note', { name: '', body: 'My body' });
+    if (field === 'name') saved.name = 'Elsewhere';
+    else saved.data.body = 'Elsewhere';
+    await notesStore.loadEntries();
+    await vi.advanceTimersByTimeAsync(299);
+    expect(writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toHaveLength(1);
+    expect(saved).toMatchObject(field === 'name'
+      ? { name: 'Elsewhere', data: { body: 'My body' } }
+      : { name: '', data: { body: 'Elsewhere' } });
+    expect(await notesStore.flushDrafts()).toBe(false);
+    expect(writes).toHaveLength(1);
+    expect(ui.getByRole('status')).toHaveTextContent('changed elsewhere');
+    await fireEvent.click(ui.getByText('Save my draft'));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved).toMatchObject({ name: '', data: { body: 'My body' } });
+    expect(writes).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['Save my draft', 'Use saved text'])('honours %s while the body is saving', async choice => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'My title', body: 'One' });
+  saved.name = 'Their title';
+  await notesStore.loadEntries();
+  const hold = Promise.withResolvers<void>();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const patches: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patches.push(JSON.parse(init.body as string));
+      await hold.promise;
+    }
+    return normal(url, init);
+  });
+  const saving = notesStore.flushDrafts();
+  try {
+    notesStore.editDraft('note', { name: 'Revised', body: 'Two' });
+    await tick();
+    await fireEvent.click(ui.getByText(choice));
+    expect(patches).toEqual([{ body: 'One', expectedBody: 'Original' }]);
+  } finally {
+    hold.resolve();
+    await saving;
+  }
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  expect(patches.slice(1)).toEqual([
+    { body: 'Two', expectedBody: 'One' },
+    ...(choice === 'Save my draft' ? [{ name: 'Revised', expectedName: 'Their title' }] : [])
+  ]);
+  expect(saved).toMatchObject({ name: choice === 'Save my draft' ? 'Revised' : 'Their title', data: { body: 'Two' } });
+});
+
+it.each([422, 503])('offers Retry for the body when a Wiki rename follows a grouped %i', async status => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'My title', body: 'My body' });
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  saved.name = 'Wiki title';
+  await notesStore.loadEntries();
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Wiki title');
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(saved.data.body).toBe('My body'));
+  expect(saved.name).toBe('Wiki title');
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('My title');
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it.each(['name', 'body'] as const)('splits a grouped 409 once, retaining only the disputed %s', async field => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  if (field === 'name') saved.name = 'Renamed';
+  else saved.data.body = 'Rewritten';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const patches = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH');
+  expect(patches.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+    { name: 'Mine', expectedName: 'Opening', body: 'New', expectedBody: 'Original' },
+    field === 'name' ? { body: 'New', expectedBody: 'Original' } : { name: 'Mine', expectedName: 'Opening' }
+  ]);
+  expect(saved).toMatchObject(field === 'name'
+    ? { name: 'Renamed', data: { body: 'New' } }
+    : { name: 'Mine', data: { body: 'Rewritten' } });
+  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: [field] }]);
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
+it.each(['422', '503', 'bad 409', 'no progress', 'wrong row', 'bad success', 'timeout', 'lost reply'])(
+  'does not split or forget a grouped save after %s', async failure => {
+    await openNote();
+    notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+    const normal = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+      switch (failure) {
+        case 'timeout': throw new DOMException('Timed out', 'TimeoutError');
+        case 'lost reply': await normal(url, init); throw new TypeError('lost');
+        case 'bad success': return Response.json({ ...saved, name: 'Mine' });
+        case 'wrong row': return Response.json({ ...saved, id: 'other', name: 'Elsewhere' }, { status: 409 });
+        case 'bad 409': return Response.json({ id: 'note', name: 'Elsewhere' }, { status: 409 });
+        case 'no progress': return Response.json(saved, { status: 409 });
+        default: return new Response('', { status: Number(failure) });
+      }
+    });
+    expect(await notesStore.flushDrafts()).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1);
+    expect(get(notesStore.entries)).toMatchObject([{ id: 'note', name: 'Opening', body: 'Original' }]);
+    expect(notesStore.drafts.get('note')).toMatchObject({ name: 'Mine', body: 'New', expectedName: 'Opening', expectedBody: 'Original' });
+    expect(get(notesStore.saveState)).toBe('error');
+    expect(await notesStore.flushDrafts()).toBe(true);
+    expect(saved).toMatchObject({ name: 'Mine', data: { body: 'New' } });
+  }
+);
+
+it('stops at a second 409 and keeps both decisions guarded by the newest saved values', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  saved.name = 'Their title';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  saved.data.body = 'Their body';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Their body');
+  expect(writes).toEqual([]);
+  saved.name = 'Third';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  await chooseAt(ui.getByRole('button', { name: 'Save my draft for title' }), 0);
+  await waitFor(() => expect(ui.getByLabelText('Saved title')).toHaveValue('Third'));
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Mine');
+  expect(writes).toEqual([]);
+  await chooseAt(ui.getByRole('button', { name: 'Use saved text for title' }), 600);
+  await chooseAt(await ui.findByRole('button', { name: 'Use saved text' }), 1200);
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it('keeps newer typing through a held 409 and the following guarded body save', async () => {
+  const ui = await openNote();
+  const first = Promise.withResolvers<Response>();
+  const second = Promise.withResolvers<void>();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const patches: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patches.push(JSON.parse(init.body as string));
+      if (patches.length === 1) return first.promise;
+      if (patches.length === 2) await second.promise;
+    }
+    return normal(url, init);
+  });
+  notesStore.editDraft('note', { name: 'First', body: 'One' });
+  const flushing = notesStore.flushDrafts();
+  notesStore.editDraft('note', { name: 'Second' });
+  saved.name = 'Elsewhere';
+  first.resolve(Response.json(saved, { status: 409 }));
+  try {
+    await waitFor(() => expect(patches).toHaveLength(2));
+    notesStore.editDraft('note', { name: 'Third', body: 'Two' });
+  } finally {
+    second.resolve();
+    await flushing;
+  }
+  expect(patches).toEqual([
+    { name: 'First', expectedName: 'Opening', body: 'One', expectedBody: 'Original' },
+    { body: 'One', expectedBody: 'Original' },
+    { body: 'Two', expectedBody: 'One' }
+  ]);
+  expect(saved).toMatchObject({ name: 'Elsewhere', data: { body: 'Two' } });
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Third');
+  await fireEvent.click(ui.getByText('Save my draft'));
+  await waitFor(() => expect(saved.name).toBe('Third'));
+  expect(patches.at(-1)).toEqual({ name: 'Third', expectedName: 'Elsewhere' });
+});
+
+it.each(['title', 'both'])('saves the latest body when a 409 for %s outlasts its timer', async initial => {
+  const ui = await openNote();
+  vi.useFakeTimers();
+  const reply = Promise.withResolvers<Response>();
+  try {
+    notesStore.editDraft('note', initial === 'both' ? { name: 'First', body: 'One' } : { name: 'First' });
+    vi.mocked(fetch).mockReturnValueOnce(reply.promise);
+    await vi.advanceTimersByTimeAsync(300);
+    notesStore.editDraft('note', { name: 'Second', body: 'Two' });
+    await vi.advanceTimersByTimeAsync(300);
+    saved.name = 'Elsewhere';
+    reply.resolve(Response.json(saved, { status: 409 }));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(writes).toEqual(['Two']);
+    expect(saved).toMatchObject({ name: 'Elsewhere', data: { body: 'Two' } });
+    expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Second');
+    expect(await notesStore.flushDrafts()).toBe(false);
+    await fireEvent.click(ui.getByText('Use saved text'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get(notesStore.saveState)).toBe('saved');
+  } finally {
+    reply.resolve(Response.json(saved, { status: 409 }));
+    vi.useRealTimers();
+  }
+});
+
+it.each(['refusal', 'malformed response', 'lost reply'])('can retry just the body after a %s with the title still disputed', async failure => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  saved.name = 'Other';
+  await notesStore.loadEntries();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+    if (failure === 'refusal') return new Response('', { status: 422 });
+    if (failure === 'malformed response') return new Response('{');
+    await normal(url, init);
+    throw new TypeError('lost');
+  });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Other');
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(ui.queryByText('Retry saving')).toBeNull());
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const attempts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH');
+  expect(attempts.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+    { body: 'New', expectedBody: 'Original' }, { body: 'New', expectedBody: 'Original' }
+  ]);
+  expect(saved).toMatchObject({ name: 'Other', data: { body: 'New' } });
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Other');
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it.each(['edited', 'deleted'])('lets a later list show a note %s during saved-text verification', async change => {
+  await openNote();
+  notesStore.editDraft('note', { body: 'Draft' });
+  saved.data.body = 'Other';
+  await notesStore.loadEntries();
+  const check = Promise.withResolvers<Response>();
+  const list = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(check.promise).mockReturnValueOnce(list.promise);
+  const choice = notesStore.resolveConflict(get(notesStore.entries)[0], 'saved', 'body');
+  const loading = notesStore.loadEntries();
+  check.resolve(Response.json(saved));
+  await choice;
+  list.resolve(Response.json(change === 'deleted' ? [] : [{ ...saved, name: 'More recent' }]));
+  await loading;
+  expect(get(notesStore.entries).map(row => row.name)).toEqual(change === 'deleted' ? [] : ['More recent']);
+});
+
+it('treats a null body as empty when checking a title choice', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine' });
+  saved.name = 'Elsewhere';
+  await notesStore.loadEntries();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...saved, data: { body: null } }));
+  await notesStore.resolveConflict(get(notesStore.entries)[0], 'saved', 'name');
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Elsewhere');
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('');
+});
+
+describe('typing past a refused save', () => {
+  for (const field of ['name', 'body'] as const) {
+    for (const conflict of [true, false]) {
+      for (const delay of [100, 500]) {
+        it.each(([422, 503, 'lost'] as const).flatMap(outcome => [true, false].map(failAgain => ({ outcome, failAgain }))))(
+          `${field}, competing sibling: ${conflict}, reply after ${delay}ms: $outcome; second fails: $failAgain`, async ({ outcome, failAgain }) => {
+            const ui = await openNote();
+            const first = Promise.withResolvers<void>();
+            const normal = vi.mocked(fetch).getMockImplementation()!;
+            const attempts: unknown[] = [];
+            const payload = (text: string) => field === 'name'
+              ? { name: text, expectedName: 'Opening' } : { body: text, expectedBody: 'Original' };
+            vi.mocked(fetch).mockImplementation(async (url, init) => {
+              if (init?.method === 'PATCH') {
+                attempts.push(JSON.parse(init.body as string));
+                if (attempts.length === 1) {
+                  await first.promise;
+                  if (outcome === 'lost') throw new TypeError('connection lost');
+                  return new Response('', { status: outcome });
+                }
+                if (failAgain && attempts.length === 2) return new Response('', { status: 422 });
+              }
+              return normal(url, init);
+            });
+            vi.useFakeTimers();
+            try {
+              if (conflict) {
+                notesStore.editDraft('note', field === 'name' ? { body: 'My body' } : { name: 'My title' });
+                if (field === 'name') saved.data.body = 'Other';
+                else saved.name = 'Other';
+                await notesStore.loadEntries();
+              }
+              notesStore.editDraft('note', { [field]: 'First' });
+              await vi.advanceTimersByTimeAsync(300);
+              notesStore.editDraft('note', { [field]: 'First revised' });
+              await vi.advanceTimersByTimeAsync(delay);
+              expect(attempts).toEqual([payload('First')]);
+              first.resolve();
+              await vi.advanceTimersByTimeAsync(600);
+              // An expired timer joined the refused write. No unprompted replay;
+              // keep Retry visible until the next normal save opportunity.
+              if (delay > 300) {
+                expect(attempts).toEqual([payload('First')]);
+                expect(ui.getByText('Retry saving')).toBeVisible();
+                await fireEvent.click(ui.getByText('Retry saving'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              const both = [payload('First'), payload('First revised')];
+              expect(attempts).toEqual(both);
+              expect(!!ui.queryByText('Retry saving')).toBe(failAgain);
+              if (conflict) {
+                await fireEvent.click(ui.getByText('Use saved text'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              if (failAgain && !conflict) {
+                await fireEvent.click(ui.getByText('Retry saving'));
+                await vi.advanceTimersByTimeAsync(1);
+              }
+              expect(attempts).toEqual(failAgain ? [...both, payload('First revised')] : both);
+              expect(field === 'name' ? saved.name : saved.data.body).toBe('First revised');
+              expect(await notesStore.flushDrafts()).toBe(true);
+            } finally {
+              first.resolve();
+              vi.useRealTimers();
+            }
+          }
+        );
+      }
+    }
+  }
+});
+
+it.each(['title', 'body', 'none'])('can retry the latest text of an unselected note (conflict: %s)', async conflict => {
+  const ui = render(Notes);
+  await ui.findByText('Drafts');
+  await waitFor(() => expect(get(notesStore.entries)).toHaveLength(1));
+  vi.useFakeTimers();
+  const hold = Promise.withResolvers<Response>();
+  try {
+    if (conflict === 'title') {
+      notesStore.editDraft('note', { name: 'Mine' });
+      saved.name = 'Other';
+    } else if (conflict === 'body') {
+      notesStore.editDraft('note', { body: 'Mine' });
+      saved.data.body = 'Other';
+    }
+    await notesStore.loadEntries();
+    const field = conflict === 'body' ? 'name' : 'body';
+    notesStore.editDraft('note', { [field]: 'First' });
+    vi.mocked(fetch).mockReturnValueOnce(hold.promise);
+    await vi.advanceTimersByTimeAsync(300);
+    notesStore.editDraft('note', { [field]: 'First revised' });
+    await vi.advanceTimersByTimeAsync(500);
+    hold.resolve(new Response('', { status: 503 }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(writes).toEqual([]);
+    await fireEvent.click(ui.getByText('Retry saving'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(field === 'name' ? saved.name : saved.data.body).toBe('First revised');
+    expect(writes).toHaveLength(1);
+    expect(await notesStore.flushDrafts()).toBe(conflict === 'none');
+    if (conflict !== 'none') {
+      await fireEvent.click(ui.getByText(/Review changes to/));
+      await fireEvent.click(ui.getByText('Use saved text'));
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(get(notesStore.saveState)).toBe('saved');
+  } finally {
+    hold.resolve(new Response('', { status: 503 }));
+    vi.useRealTimers();
+  }
+});
+
 it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
   const ui = await openNote();
   const title = ui.getByPlaceholderText('Entry title');
@@ -618,14 +1103,24 @@ it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a f
     expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
   }
   const replace = action === 'replace both';
-  await fireEvent.click(ui.getByText(replace ? 'Save my draft' : 'Use saved text'));
+  const actionLabel = replace ? 'Save my draft' : 'Use saved text';
+  if (both) {
+    await chooseAt(ui.getByRole('button', { name: `${actionLabel} for title` }), 0);
+    await waitFor(() => expect(ui.queryByLabelText('Saved title')).toBeNull());
+    expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
+    expect(body).toHaveValue('My body');
+  }
+  await chooseAt(ui.getByText(actionLabel), 600);
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
   expect(saved.name).toBe(replace ? 'Local' : 'Attached title');
   expect(saved.data.body).toBe(replace ? 'My body' : action === 'edit body' ? 'Independent' : 'Other body');
   expect(title).toHaveValue(saved.name);
   if (replace) {
     const calls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/entries/note'));
-    expect(JSON.parse(calls.at(-1)![1]!.body as string)).toMatchObject({ expectedName: 'Attached title', expectedBody: 'Other body' });
+    expect(calls.slice(-2).map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+      { name: 'Local', expectedName: 'Attached title' },
+      { body: 'My body', expectedBody: 'Other body' }
+    ]);
   }
 });
 
@@ -679,14 +1174,14 @@ it('keeps the draft if the saved choice cannot be verified or has changed again'
   vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
   expect(await notesStore.flushDrafts()).toBe(false);
   vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 503 }));
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 0);
   await ui.findByText(/Couldn't check the saved note/);
   expect(editor).toHaveValue('Only copy');
   saved.data.body = 'Yet another version';
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 600);
   await waitFor(() => expect(ui.getByLabelText('Saved text')).toHaveValue('Yet another version'));
   expect(editor).toHaveValue('Only copy');
-  await fireEvent.click(ui.getByText('Use saved text'));
+  await chooseAt(ui.getByText('Use saved text'), 1200);
   await waitFor(() => expect(editor).toHaveValue('Yet another version'));
 });
 

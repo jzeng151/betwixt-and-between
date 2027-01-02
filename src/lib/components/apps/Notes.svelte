@@ -55,15 +55,29 @@
 
   const conflict = $derived(selectedEntry && notesStore.conflicts(selectedEntry));
   const otherConflict = $derived($noteEntries.find((entry) => notesStore.drafts.get(entry.id)?.deleted || notesStore.conflicts(entry)));
+  const failedNotes = $derived($noteEntries.flatMap(entry => {
+    const failed = notesStore.failedDraft(entry.id);
+    if (!failed) return [];
+    const field = failed.name === undefined ? 'body' : failed.body === undefined ? 'title' : 'title and body';
+    return [{ entry, field }];
+  }));
   let resolutionError = $state('');
 
-  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard') {
+  // The other field can move under a second tap, which can also have detail=1.
+  let lastChoiceAt = -Infinity;
+  function choose(event: MouseEvent, choice: 'draft' | 'saved', field: 'name' | 'body') {
+    if (event.timeStamp - lastChoiceAt < 500) return;
+    lastChoiceAt = event.timeStamp;
+    void resolve(choice, field);
+  }
+
+  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard', field?: 'name' | 'body') {
     const entry = selectedEntry;
     if (!entry) return;
     resolutionError = '';
     try {
       if (choice === 'draft' || choice === 'saved') {
-        await notesStore.resolveConflict(entry, choice);
+        if (field) await notesStore.resolveConflict(entry, choice, field);
         return;
       }
       const created = await notesStore.recoverDraft(entry, choice === 'copy');
@@ -154,6 +168,7 @@
 
   function selectEntry(id: string) {
     ++navigation;
+    if (selectedEntryId !== id) lastChoiceAt = -Infinity;
     typedTitle = null;
     resolutionError = '';
     confirmDeleteEntryId = null;
@@ -383,19 +398,21 @@
       {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
-        This note changed elsewhere. Choose which version to keep for all changes shown.
+        This note changed elsewhere. Choose which version to keep{conflict.name && conflict.body ? ' for each field' : ''}.
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;
           selectedFolderId = otherConflict.folderId;
           selectEntry(otherConflict.id);
         }}>{notesStore.drafts.get(otherConflict.id)?.deleted ? 'Recover draft of' : 'Review changes to'} {otherConflict.name}</button>
-      {:else if $saveState === 'error'}
-        Couldn't save. Your draft is kept in this session.
-        <button onclick={() => notesStore.flushDrafts()}>Retry saving</button>
       {:else if $saveState === 'saving'}Saving...
       {:else if $saveState === 'unsaved'}Unsaved changes
-      {:else}Saved{/if}
+      {:else if $saveState === 'saved'}Saved{/if}
+      {#each failedNotes as { entry, field } (entry.id)}
+        <div>Couldn't save the {field} of “{entry.name || 'Untitled note'}”. Your draft is kept in this session.
+          <button onclick={() => notesStore.flushDrafts(entry.id)}>Retry saving</button>
+        </div>
+      {/each}
     </div>
     {#if viewMode === 'editor' && selectedEntry}
       {#if resolutionError}<div role="alert">{resolutionError}</div>{/if}
@@ -411,6 +428,7 @@
       <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
+        aria-label={conflict?.name ? 'My draft title' : 'Entry title'}
         readonly={deletingNote || draft?.copying}
         type="text"
         value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
@@ -418,24 +436,27 @@
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
-      {#if conflict}
-        {#if conflict.name}
-          <label class="saved-text">Saved title
-            <input readonly value={selectedEntry.name} />
-          </label>
-        {/if}
-        {#if conflict.body}
-          <label class="saved-text">Saved text
-            <textarea readonly value={selectedEntry.body}></textarea>
-          </label>
-        {/if}
+      {#snippet choices(field: 'name' | 'body')}
+        {@const suffix = conflict?.name && conflict.body ? (field === 'name' ? ' for title' : ' for body') : ''}
         <div class="entry-actions">
-          <button onclick={() => resolve('saved')}>Use saved text</button>
-          <button onclick={() => resolve('draft')}>Save my draft</button>
+          <button onclick={event => choose(event, 'saved', field)}>Use saved text{suffix}</button>
+          <button onclick={event => choose(event, 'draft', field)}>Save my draft{suffix}</button>
         </div>
+      {/snippet}
+      {#if conflict?.name}
+        <label class="saved-text">Saved title
+          <input readonly value={selectedEntry.name} />
+        </label>
+        {@render choices('name')}
+      {/if}
+      {#if conflict?.body}
+        <label class="saved-text">Saved text
+          <textarea readonly value={selectedEntry.body}></textarea>
+        </label>
+        {@render choices('body')}
       {/if}
       <textarea
-        aria-label={conflict ? 'My draft' : 'Note body'}
+        aria-label={conflict?.body ? 'My draft' : 'Note body'}
         class="entry-body"
         readonly={deletingNote || draft?.copying}
         bind:this={bodyInput}
