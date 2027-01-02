@@ -73,8 +73,7 @@ function createNotesStore() {
 		saveState.set(saving.size ? 'saving' : saveErrors.size || uncertainDeletes.size ? 'error' : drafts.size ? 'unsaved' : 'saved');
 	}
 
-	function conflicts(entry: NoteEntry) {
-		const draft = drafts.get(entry.id);
+	function conflicts(entry: NoteEntry, draft = drafts.get(entry.id)) {
 		if (!draft || draft.deleted) return null;
 		const name = draft.expectedName !== undefined && draft.expectedName !== entry.name && draft.name?.trim() !== entry.name;
 		const body = draft.expectedBody !== undefined && draft.expectedBody !== entry.body && draft.body !== entry.body;
@@ -185,14 +184,14 @@ function createNotesStore() {
 		saveTimer = setTimeout(() => void flushDrafts(), 300);
 	}
 
-	function eligible(id: string, skip?: NoteDraft) {
+	function eligible(id: string, skip?: NoteDraft, disputed?: keyof NoteDraft) {
 		const draft = drafts.get(id);
 		if (!draft || draft.deleted || uncertain(id)) return;
 		const current = get(entries).find(e => e.id === id);
 		const conflict = current && conflicts(current);
 		const patch = { ...draft };
 		for (const field of fields) {
-			if (conflict?.[field] || patch[field] === skip?.[field]) delete patch[field];
+			if (field === disputed || conflict?.[field] || patch[field] === skip?.[field]) delete patch[field];
 		}
 		if (patch.name !== undefined || patch.body !== undefined) return patch;
 	}
@@ -216,8 +215,9 @@ function createNotesStore() {
 			const task = (async () => {
 				try {
 					while (patch) {
-						await updateEntry(noteId, patch, `note-draft:${noteId}`);
-						patch = eligible(noteId, skip);
+						const disputed = await updateEntry(noteId, patch, `note-draft:${noteId}`);
+						// Re-select from the live draft: typing can outlast another debounce.
+						patch = eligible(noteId, skip, disputed);
 					}
 					return !drafts.has(noteId);
 				} catch {
@@ -481,11 +481,11 @@ function createNotesStore() {
 		});
 	}
 
-	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
+	async function updateEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string) {
 		return writeEntry(() => saveEntry(id, updates, retryKey));
 	}
 
-	async function saveEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<void> {
+	async function saveEntry(id: string, updates: PendingDraft & { folderId?: string | null }, retryKey?: string): Promise<keyof NoteDraft | undefined> {
 		const payload: Record<string, unknown> = {};
 		if (updates.name !== undefined) {
 			payload.name = updates.name;
@@ -508,8 +508,18 @@ function createNotesStore() {
 		const saved = checkedEntry(id, data);
 		if (!res.ok) {
 			install(saved);
+			// A grouped refusal stored neither value. Only a real two-to-one
+			// split can try again here, under the original guard.
+			const changed = conflicts(saved, updates);
+			if (retryKey && updates.name !== undefined && updates.body !== undefined &&
+				updates.expectedName !== undefined && updates.expectedBody !== undefined &&
+				changed && changed.name !== changed.body) {
+				return changed.name ? 'name' : 'body';
+			}
 			throw new Error('The saved text changed');
 		}
+		if ((updates.name !== undefined && saved.name !== updates.name.trim()) ||
+			(updates.body !== undefined && saved.body !== updates.body)) throw new Error('Unconfirmed note update');
 		const draft = drafts.get(id);
 		if (draft && retryKey) {
 			const next = { ...draft };

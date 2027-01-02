@@ -719,6 +719,166 @@ it('does not retry or acknowledge a refused body by choosing the title', async (
   await expect(flushPendingWrites()).resolves.toBeUndefined();
 });
 
+it.each(['name', 'body'] as const)('splits a grouped 409 once, retaining only the disputed %s', async field => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  if (field === 'name') saved.name = 'Renamed';
+  else saved.data.body = 'Rewritten';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const patches = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH');
+  expect(patches.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+    { name: 'Mine', expectedName: 'Opening', body: 'New', expectedBody: 'Original' },
+    field === 'name' ? { body: 'New', expectedBody: 'Original' } : { name: 'Mine', expectedName: 'Opening' }
+  ]);
+  expect(saved).toMatchObject(field === 'name'
+    ? { name: 'Renamed', data: { body: 'New' } }
+    : { name: 'Mine', data: { body: 'Rewritten' } });
+  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: [field] }]);
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
+it.each(['422', '503', 'bad 409', 'no progress', 'wrong row', 'bad success', 'timeout', 'lost reply'])(
+  'does not split or forget a grouped save after %s', async failure => {
+    await openNote();
+    notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+    const normal = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+      switch (failure) {
+        case 'timeout': throw new DOMException('Timed out', 'TimeoutError');
+        case 'lost reply': await normal(url, init); throw new TypeError('lost');
+        case 'bad success': return Response.json({ ...saved, name: 'Mine' });
+        case 'wrong row': return Response.json({ ...saved, id: 'other', name: 'Elsewhere' }, { status: 409 });
+        case 'bad 409': return Response.json({ id: 'note', name: 'Elsewhere' }, { status: 409 });
+        case 'no progress': return Response.json(saved, { status: 409 });
+        default: return new Response('', { status: Number(failure) });
+      }
+    });
+    expect(await notesStore.flushDrafts()).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1);
+    expect(get(notesStore.entries)).toMatchObject([{ id: 'note', name: 'Opening', body: 'Original' }]);
+    expect(notesStore.drafts.get('note')).toMatchObject({ name: 'Mine', body: 'New', expectedName: 'Opening', expectedBody: 'Original' });
+    expect(get(notesStore.saveState)).toBe('error');
+    expect(await notesStore.flushDrafts()).toBe(true);
+    expect(saved).toMatchObject({ name: 'Mine', data: { body: 'New' } });
+  }
+);
+
+it('stops at a second 409 and keeps both decisions guarded by the newest saved values', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  saved.name = 'Their title';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  saved.data.body = 'Their body';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Their body');
+  expect(writes).toEqual([]);
+  saved.name = 'Third';
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(saved, { status: 409 }));
+  await fireEvent.click(ui.getByRole('button', { name: 'Save my draft for title' }));
+  await waitFor(() => expect(ui.getByLabelText('Saved title')).toHaveValue('Third'));
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Mine');
+  expect(writes).toEqual([]);
+  await fireEvent.click(ui.getByRole('button', { name: 'Use saved text for title' }));
+  await fireEvent.click(await ui.findByRole('button', { name: 'Use saved text' }));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
+it('keeps newer typing through a held 409 and the following guarded body save', async () => {
+  const ui = await openNote();
+  const first = Promise.withResolvers<Response>();
+  const second = Promise.withResolvers<void>();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const patches: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patches.push(JSON.parse(init.body as string));
+      if (patches.length === 1) return first.promise;
+      if (patches.length === 2) await second.promise;
+    }
+    return normal(url, init);
+  });
+  notesStore.editDraft('note', { name: 'First', body: 'One' });
+  const flushing = notesStore.flushDrafts();
+  notesStore.editDraft('note', { name: 'Second' });
+  saved.name = 'Elsewhere';
+  first.resolve(Response.json(saved, { status: 409 }));
+  try {
+    await waitFor(() => expect(patches).toHaveLength(2));
+    notesStore.editDraft('note', { name: 'Third', body: 'Two' });
+  } finally {
+    second.resolve();
+    await flushing;
+  }
+  expect(patches).toEqual([
+    { name: 'First', expectedName: 'Opening', body: 'One', expectedBody: 'Original' },
+    { body: 'One', expectedBody: 'Original' },
+    { body: 'Two', expectedBody: 'One' }
+  ]);
+  expect(saved).toMatchObject({ name: 'Elsewhere', data: { body: 'Two' } });
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Third');
+  await fireEvent.click(ui.getByText('Save my draft'));
+  await waitFor(() => expect(saved.name).toBe('Third'));
+  expect(patches.at(-1)).toEqual({ name: 'Third', expectedName: 'Elsewhere' });
+});
+
+it('does not strand typing made before a grouped 409 outlasts the next debounce', async () => {
+  const ui = await openNote();
+  vi.useFakeTimers();
+  const reply = Promise.withResolvers<Response>();
+  try {
+    notesStore.editDraft('note', { name: 'First', body: 'One' });
+    vi.mocked(fetch).mockReturnValueOnce(reply.promise);
+    await vi.advanceTimersByTimeAsync(300);
+    notesStore.editDraft('note', { name: 'Second', body: 'Two' });
+    await vi.advanceTimersByTimeAsync(300);
+    saved.name = 'Elsewhere';
+    reply.resolve(Response.json(saved, { status: 409 }));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(writes).toEqual(['Two']);
+    expect(saved).toMatchObject({ name: 'Elsewhere', data: { body: 'Two' } });
+    expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Second');
+    expect(await notesStore.flushDrafts()).toBe(false);
+    await fireEvent.click(ui.getByText('Use saved text'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get(notesStore.saveState)).toBe('saved');
+  } finally {
+    reply.resolve(Response.json(saved, { status: 409 }));
+    vi.useRealTimers();
+  }
+});
+
+it.each(['refusal', 'malformed response', 'lost reply'])('can retry just the body after a %s with the title still disputed', async failure => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'New' });
+  saved.name = 'Other';
+  await notesStore.loadEntries();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (url, init) => {
+    if (failure === 'refusal') return new Response('', { status: 422 });
+    if (failure === 'malformed response') return new Response('{');
+    await normal(url, init);
+    throw new TypeError('lost');
+  });
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Other');
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(ui.queryByText('Retry saving')).toBeNull());
+  expect(await notesStore.flushDrafts()).toBe(false);
+  const attempts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PATCH');
+  expect(attempts.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+    { body: 'New', expectedBody: 'Original' }, { body: 'New', expectedBody: 'Original' }
+  ]);
+  expect(saved).toMatchObject({ name: 'Other', data: { body: 'New' } });
+  expect(ui.getByLabelText('Saved title')).toHaveValue('Other');
+  await fireEvent.click(ui.getByText('Use saved text'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+});
+
 it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
   const ui = await openNote();
   const title = ui.getByPlaceholderText('Entry title');

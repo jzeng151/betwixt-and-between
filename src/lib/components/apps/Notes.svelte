@@ -384,6 +384,10 @@
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
         This note changed elsewhere. Choose which version to keep{conflict.name && conflict.body ? ' for each field' : ''}.
+        {#if $saveState === 'error' && draft?.name !== undefined && draft.body !== undefined && conflict.name !== conflict.body}
+          Couldn't save the {conflict.name ? 'body' : 'title'}.
+          <button onclick={() => selectedEntryId && notesStore.flushDrafts(selectedEntryId)}>Retry saving</button>
+        {/if}
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;

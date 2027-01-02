@@ -164,6 +164,84 @@ test('a conflicting retry keeps both versions until the writer chooses a body', 
   }
 });
 
+test('a Wiki rename leaves only the Notes title unresolved, including at both exit barriers', async ({ page, request }) => {
+  const tag = Date.now();
+  const host = await (await request.post('/api/entities', { data: { type: 'Character', name: `Cass ${tag}` } })).json();
+  const folder = await (await request.post('/api/notes/folders', { data: { name: `Cases ${tag}` } })).json();
+  const hold = Promise.withResolvers<void>();
+  try {
+    const note = await (await request.post('/api/notes/entries', {
+      data: { name: 'Letter', body: 'Ink', parentId: folder.id }
+    })).json();
+    const path = `/api/notes/entries/${note.id}`;
+    const stored = async () => (await request.get(path)).json();
+    expect((await request.post('/api/relationships', {
+      data: { type: 'note_of', fromId: note.id, toId: host.id }
+    })).ok()).toBe(true);
+    await page.addInitScript(() => localStorage.setItem('tutorial-dismissed', 'true'));
+    await page.goto('/app');
+    await page.getByTitle('Wiki', { exact: true }).click();
+    const wiki = page.getByRole('dialog', { name: 'Wiki', exact: true });
+    await wiki.getByLabel('Arrange window').selectOption('left');
+    await wiki.getByRole('button', { name: host.name, exact: true }).click();
+    await wiki.getByRole('button', { name: 'Edit', exact: true }).click();
+    const attached = wiki.locator(`details[data-entity-id="${note.id}"]`);
+    await attached.getByText('Letter', { exact: true }).click();
+    await expect(attached.locator('textarea')).toHaveValue('Ink');
+    await page.getByTitle('Notes', { exact: true }).click();
+    const notes = page.getByRole('dialog', { name: 'Notes', exact: true });
+    await notes.getByLabel('Arrange window').selectOption('right');
+    await notes.getByText(folder.name, { exact: true }).click();
+    await notes.getByText('Letter', { exact: true }).click();
+    const patches: unknown[] = [];
+    await page.route(`**${path}`, async route => {
+      if (route.request().method() === 'PATCH') {
+        patches.push(route.request().postDataJSON());
+        await hold.promise;
+      }
+      await route.continue();
+    });
+    await notes.getByPlaceholder('Entry title').fill('My title');
+    await notes.getByPlaceholder('Start writing...').fill('New paragraph');
+    await expect.poll(() => patches).toEqual([
+      { name: 'My title', expectedName: 'Letter', body: 'New paragraph', expectedBody: 'Ink' }
+    ]);
+    await attached.getByRole('button', { name: 'Rename' }).click();
+    await attached.locator('input').fill('Wiki title');
+    await wiki.getByRole('button', { name: 'Done editing' }).click();
+    await expect.poll(stored).toMatchObject({ name: 'Wiki title', data: { body: 'Ink' } });
+    const conflict = page.waitForResponse(r => r.url().endsWith(path) && r.request().method() === 'PATCH');
+    hold.resolve();
+    expect((await conflict).status()).toBe(409);
+    await expect.poll(stored).toMatchObject({ name: 'Wiki title', data: { body: 'New paragraph' } });
+    await expect(notes.getByLabel('Saved title')).toHaveValue('Wiki title');
+    await expect(notes.getByPlaceholder('Entry title')).toHaveValue('My title');
+
+    const target = await (await request.post('/api/stories', { data: { name: `Target ${tag}` } })).json();
+    await page.getByTitle('Settings', { exact: true }).click();
+    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+    await settings.getByRole('button', { name: 'Stories', exact: true }).click();
+    await settings.getByRole('button', { name: `Open ${target.name}`, exact: true }).click();
+    await expect(settings.getByRole('alert')).toContainText('retry your notes');
+    await settings.getByRole('button', { name: 'Account', exact: true }).click();
+    await settings.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect(settings.getByRole('alert')).toContainText('Retry saving in Notes');
+    await settings.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(notes.getByPlaceholder('Entry title')).toHaveValue('My title');
+    await notes.getByRole('button', { name: 'Use saved text' }).click();
+    await expect(notes.getByRole('status')).toHaveText('Saved');
+    expect(patches.slice(1)).toEqual([{ body: 'New paragraph', expectedBody: 'Ink' }]);
+    const reloaded = page.waitForEvent('load');
+    await page.evaluate(() => location.reload());
+    await reloaded;
+    expect(await stored()).toMatchObject({ name: 'Wiki title', data: { body: 'New paragraph' } });
+  } finally {
+    hold.resolve();
+    await request.delete(`/api/notes/folders/${folder.id}`);
+    await request.delete(`/api/entities/${host.id}`);
+  }
+});
+
 test('folder deletion counts nested notes and stops typing while the DELETE reply is held', async ({ page, request }) => {
   const folder = await (await request.post('/api/notes/folders', { data: { name: 'Folder to remove' } })).json();
   const url = `/api/notes/folders/${folder.id}`;
