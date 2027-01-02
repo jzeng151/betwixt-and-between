@@ -1,5 +1,5 @@
 import { Blob } from 'node:buffer';
-import { cleanup, fireEvent, render } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestDb, seedTestUser } from '../helpers/test-db.js';
 import { GET as list, POST } from '../../src/routes/api/entities/+server.js';
@@ -7,7 +7,9 @@ import { GET, PATCH, DELETE } from '../../src/routes/api/entities/[id]/+server.j
 import { entities } from '$lib/stores/entities.js';
 import { failedWrites, flushPendingWrites } from '$lib/stores/pending-writes.js';
 import { _resetPendingCommitRegistry, entityForm, retireEntryDrafts } from '$lib/util/pending-commit.js';
+import Wiki from '$lib/components/apps/Wiki.svelte';
 import EntryWindow from './EntryWindow.svelte';
+import { confirmUndo } from './confirm-undo.js';
 
 let db: Awaited<ReturnType<typeof createTestDb>>;
 let user: NonNullable<App.Locals['user']>;
@@ -78,6 +80,50 @@ it.each(['Done', 'blur', 'Retry', 'close', 'minimise'])('%s stores Affiliation d
 	expect(row.field('motivation').conflict?.saved).toBe('Outside');
 	expect(row.value('motivation')).toBe('Return');
 	expect(row.field('affiliation').draft).toBeUndefined();
+});
+
+it.each(['older', 'newer'])('Save my draft uses the right guard for a list arriving during the split: %s', async timing => {
+	const view = render(EntryWindow, { entityId: id });
+	const motivation = view.getByLabelText('Motivation');
+	await fireEvent.input(motivation, { target: { value: 'Return' } });
+	await fireEvent.input(view.getByPlaceholderText('Affiliation'), { target: { value: 'Fleet' } });
+	const snapshot = await list(event());
+	const reply = Promise.withResolvers<Response>(), release = Promise.withResolvers<void>();
+	const older = timing === 'older';
+	const competing = older ? 'Outside' : 'Newest';
+	const fetchSpy = vi.spyOn(globalThis, 'fetch');
+	if (older) fetchSpy.mockReturnValueOnce(reply.promise);
+	const read = older ? entities.load({ fresh: true }) : undefined;
+	patch.mockImplementationOnce(send).mockImplementationOnce(async body => {
+		await release.promise;
+		return send(body);
+	});
+	try {
+		await elsewhere({ motivation: 'Outside' });
+		await fireEvent.blur(motivation);
+		const comparison = await view.findByLabelText('Saved text');
+		expect(comparison).toHaveValue('Outside');
+		expect(bodies()[1]).toEqual(resend);
+		if (older) {
+			reply.resolve(snapshot);
+			await read;
+		} else {
+			await elsewhere({ motivation: competing });
+			await entities.load({ fresh: true });
+		}
+		expect.soft(comparison).toHaveValue(competing);
+		await fireEvent.click(view.getByText('Save my draft'));
+		expect(bodies()).toHaveLength(2);
+	} finally {
+		fetchSpy.mockRestore();
+		reply.resolve(snapshot);
+		release.resolve();
+		await read;
+		await flushPendingWrites().catch(() => {});
+		await entities.load();
+	}
+	expect(bodies().slice(2)).toEqual([{ data: { ...original, ...pair }, expected: { data: { motivation: competing } } }]);
+	expect((await saved()).data).toEqual({ ...original, ...pair });
 });
 
 it.each(['Done', 'blur', 'close', 'minimise'])('%s while the smaller PATCH is pending does not send it twice', async action => {
@@ -386,4 +432,104 @@ it('a refused resend leaves only its field for Retry', async () => {
 	expect(bodies()).toHaveLength(3);
 	expect(bodies()[2]).toMatchObject({ expected: resend.expected });
 	expect((await saved()).data).toEqual({ ...original, motivation: 'Outside', affiliation: 'Fleet' });
+});
+
+// The submitting form has gone away. Cancel belongs to a different form,
+// even when the writer reopens the same window from the dock.
+const handoffs = ['close', 'minimise'].flatMap(action =>
+	['Wiki', 'reopened'].flatMap(where =>
+		['422', 'late success'].flatMap(first => [2, 3].map(count => ({ action, where, first, count })))
+	)
+);
+
+it.each(handoffs)('$where Cancel after $action prevents a split after $first ($count fields)', async ({ action, where, first, count }) => {
+	const view = render(EntryWindow, { entityId: id });
+	const own = within(view.container);
+	const wiki = within(render(Wiki, { windowId: 'wiki', entityId: id }).container);
+	await fireEvent.click(wiki.getByText('Edit'));
+	const earlier = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	const statuses: number[] = [];
+	patch.mockImplementationOnce(async body => {
+		const firstReply = first === '422' ? new Response(null, { status: 422 }) : await send(body);
+		statuses.push(firstReply.status);
+		await earlier.promise;
+		return firstReply;
+	}).mockImplementationOnce(async body => {
+		const conflict = await send(body);
+		statuses.push(conflict.status);
+		await release.promise;
+		return conflict;
+	});
+	try {
+		const motivation = own.getByLabelText('Motivation');
+		await fireEvent.input(motivation, { target: { value: 'Return' } });
+		await fireEvent.blur(motivation);
+		await waitFor(() => expect(statuses).toEqual([first === '422' ? 422 : 200]));
+		if (first === '422') {
+			earlier.resolve();
+			await own.findByText('Retry');
+		}
+		await elsewhere({ motivation: 'Outside' });
+		if (count === 3) await fireEvent.input(own.getByLabelText('Timeline snippet'), { target: { value: 'At sea' } });
+		const affiliation = own.getByPlaceholderText('Affiliation');
+		await fireEvent.input(affiliation, { target: { value: 'Fleet' } });
+		await fireEvent.blur(affiliation);
+		earlier.resolve();
+		await waitFor(() => expect(statuses[1]).toBe(409));
+		expect(bodies()[1]).toMatchObject({ expected: { data: {
+			motivation: first === '422' ? 'Home' : 'Return', affiliation: 'Guild', ...(count === 3 ? { notes: '' } : {})
+		} } });
+		if (action === 'close') view.unmount();
+		else await view.rerender({ entityId: id, minimized: true });
+		const target = where === 'Wiki' ? wiki : within(render(EntryWindow, { entityId: id }).container);
+		expect(target.getByPlaceholderText('Affiliation')).toHaveValue('Fleet');
+		await fireEvent.click(target.getByText('Cancel'));
+		await confirmUndo();
+	} finally {
+		earlier.resolve();
+		release.resolve();
+		await flushPendingWrites().catch(() => {});
+	}
+	expect.soft((await saved()).data).toEqual({ ...original, motivation: 'Outside' });
+	expect(bodies().slice(2)).toEqual([]); // Neither a split nor a compensating undo.
+});
+
+it.each(['retype', 'retire', 'retire then retype'])('a released save cannot reclaim a cancelled draft: %s', async action => {
+	const wiki = entityForm(entities, id);
+	for (const key of Object.keys(original)) wiki.field(key);
+	let undo: Promise<unknown> | undefined;
+	const retype = action !== 'retire';
+	await held(1, sender => {
+		sender.mounted = false;
+		undo = wiki.cancel();
+		if (action !== 'retype') retireEntryDrafts(entities, id);
+		if (retype) wiki.edit('affiliation', 'Harbour');
+	});
+	await undo;
+	expect(bodies()).toHaveLength(1);
+	expect((await saved()).data).toEqual({ ...original, motivation: 'Outside' });
+	expect(wiki.field('affiliation').draft?.value).toBe(retype ? 'Harbour' : undefined);
+	if (retype) {
+		await wiki.save();
+		expect((await saved()).data.affiliation).toBe('Harbour');
+	}
+});
+
+it('a failed name undo after handoff can retry without saving the cancelled fields', async () => {
+	const wiki = draft({ '': 'Cora' });
+	await wiki.save();
+	patch.mockClear();
+	for (const key of Object.keys(original)) wiki.field(key);
+	let undo: Promise<unknown> | undefined;
+	await held(1, sender => {
+		sender.mounted = false;
+		patch.mockImplementation(async body => (body as { name?: string }).name === 'Cass'
+			? new Response(null, { status: 422 }) : send(body));
+		undo = expect(wiki.cancel()).rejects.toMatchObject({ status: 422 });
+	});
+	await undo;
+	expect(bodies().slice(1)).toEqual([{ name: 'Cass', expected: { name: 'Cora' } }]);
+	patch.mockImplementation(send);
+	await wiki.cancel();
+	expect(await saved()).toMatchObject({ name: 'Cass', data: { ...original, motivation: 'Outside' } });
 });

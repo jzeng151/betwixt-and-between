@@ -47,6 +47,8 @@ interface Draft {
 		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
 const drafts = new SvelteMap<string, Draft>();
+// A different form can cancel a released draft while the sender awaits a reply.
+const cancelling = new Set<symbol>();
 const unsaved = () => [...drafts.values()].filter(d => d.state.kind !== 'kept');
 
 function warnAboutDrafts(event: BeforeUnloadEvent) {
@@ -370,7 +372,6 @@ export function entityForm(entities: EntityStore, id: string) {
 		return fields.get(key)!;
 	}
 
-	const cancelling = new Set<symbol>();
 	const stored = (key: string) => field(key).stored;
 	function save(retry = false, group?: string[], done = false) {
 		if (!row()) return; // Deletion hides the row before it retires the drafts.
@@ -565,6 +566,7 @@ export async function drainPendingCommit(requireSuccess = false, { includeDrafts
 export function _resetPendingCommitRegistry(): void {
 	REGISTRY.clear();
 	drafts.clear();
+	cancelling.clear();
 	if (typeof window !== 'undefined') window.removeEventListener('beforeunload', warnAboutDrafts);
 }
 

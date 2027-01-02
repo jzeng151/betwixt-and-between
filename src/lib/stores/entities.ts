@@ -331,6 +331,7 @@ function createEntityStore() {
 				const keys = split(result, guards);
 				if (!keys.length || keys.length >= Object.keys(guards).length) break;
 				pending.refresh(result);
+				list.protect(id);
 				guards = subset(guards, keys);
 				result = await send({ data: subset(edit.body().data!, keys), expected: { data: guards } });
 			}
