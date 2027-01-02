@@ -541,7 +541,7 @@ it('reconciles seeded moves, stale reads, lost DELETE replies and 404s without l
 			globalThis.fetch = vi.fn().mockResolvedValue(makeResponse({ ...current, name: typed, updatedAt: 3 }));
 			if (!exists) {
 				expect(await notesStore.flushDrafts()).toBe(false);
-				await notesStore.resolveConflict(get(noteEntries)[0], 'draft');
+				await notesStore.resolveConflict(get(noteEntries)[0], 'draft', 'name');
 			}
 			expect(await notesStore.flushDrafts()).toBe(true);
 			expect(get(noteEntries)[0].name).toBe(typed);

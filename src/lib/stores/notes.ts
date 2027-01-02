@@ -23,7 +23,12 @@ export type NoteEntry = {
 
 type NoteDraft = Partial<Pick<NoteEntry, 'name' | 'body'>>;
 
-type PendingDraft = NoteDraft & { expectedName?: string; expectedBody?: string; deleted?: boolean; copying?: boolean };
+const fields = ['name', 'body'] as const;
+const expected = { name: 'expectedName', body: 'expectedBody' } as const;
+type PendingDraft = NoteDraft & {
+	expectedName?: string; expectedBody?: string; deleted?: boolean; copying?: boolean;
+	edits?: Partial<Record<keyof NoteDraft, symbol>>;
+};
 
 function createNotesStore() {
 	const folders = writable<NoteFolder[]>([]);
@@ -117,46 +122,62 @@ function createNotesStore() {
 		}
 	}
 
-	async function resolveConflict(entry: NoteEntry, choice: 'draft' | 'saved') {
-		const conflict = conflicts(entry);
-		if (!conflict || saving.has(entry.id)) return;
-		const draft = drafts.get(entry.id);
+	function checkedEntry(id: string, row: Record<string, unknown>) {
+		if (row?.id !== id || typeof row.name !== 'string' || !row.data || typeof row.data !== 'object' ||
+			Array.isArray(row.data) || ('body' in row.data && typeof row.data.body !== 'string')) {
+			throw new Error('Invalid note response');
+		}
+		return asEntry(row);
+	}
+
+	function install(entry: NoteEntry) {
+		entryVersions.set(entry.id, ++version);
+		entries.update(all => all.map(e => e.id === entry.id ? entry : e));
+	}
+
+	async function resolveConflict(entry: NoteEntry, choice: 'draft' | 'saved', field: keyof NoteDraft) {
+		const { id } = entry;
+		if (!conflicts(entry)?.[field]) return;
+		const edit = drafts.get(id)?.edits?.[field];
+		// A sibling PATCH can replace both the entry and the draft. Wait for it,
+		// but invalidate this choice only if the reviewed field changed.
+		while (saving.has(id)) await saving.get(id);
+		const current = () => get(entries).find(e => e.id === id);
 		if (choice === 'saved') {
-			// This choice can discard the last copy without a PATCH. Check it still exists.
-			const res = await storyFetch(`/api/notes/entries/${entry.id}`);
-			if (res.status === 404) return markDeleted(entry.id);
+			const before = current();
+			const res = await storyFetch(`/api/notes/entries/${id}`, { cache: 'no-store' });
+			if (res.status === 404) return markDeleted(id);
 			if (!res.ok) throw new Error('Could not verify saved note');
-			const row = await res.json();
-			if (drafts.get(entry.id) !== draft || saving.has(entry.id)) return;
-			if (row.name !== entry.name || (row.data?.body ?? '') !== entry.body) return loadEntries();
-			if (!get(entries).includes(entry)) return;
+			const row = checkedEntry(id, await res.json());
+			if (before && current() === before && !saving.has(id)) install(row);
+			else if (row[field] !== entry[field]) return loadEntries();
 		}
+		const draft = drafts.get(id);
+		if (!draft || draft.edits?.[field] !== edit || current()?.[field] !== entry[field] ||
+			!conflicts(entry)?.[field] || uncertain(id)) return;
 		const next = { ...draft };
-		if (conflict.name) {
-			if (choice === 'draft') next.expectedName = entry.name;
-			else {
-				delete next.name;
-				delete next.expectedName;
-			}
+		if (choice === 'draft') {
+			next[expected[field]] = entry[field];
+			drafts.set(id, next);
+			await flushDrafts(id, field);
+		} else {
+			delete next[field];
+			delete next[expected[field]];
+			if (next.name === undefined && next.body === undefined) clearDraft(id);
+			else drafts.set(id, next);
 		}
-		if (conflict.body) {
-			if (choice === 'draft') next.expectedBody = entry.body;
-			else {
-				delete next.body;
-				delete next.expectedBody;
-			}
-		}
-		if (next.name === undefined && next.body === undefined) return clearDraft(entry.id);
-		drafts.set(entry.id, next);
-		void flushDrafts(entry.id);
 	}
 
 	function editDraft(id: string, draft: NoteDraft) {
 		const next = { ...drafts.get(id), ...draft };
 		// Each field starts from the saved value visible when typing began.
 		const entry = get(entries).find((e) => e.id === id);
-		if (draft.name !== undefined) next.expectedName ??= entry?.name;
-		if (draft.body !== undefined) next.expectedBody ??= entry?.body;
+		next.edits = { ...next.edits };
+		for (const field of fields) {
+			if (draft[field] === undefined) continue;
+			next[expected[field]] ??= entry?.[field];
+			next.edits[field] = Symbol();
+		}
 		drafts.set(id, next);
 		saveErrors.delete(id);
 		updateSaveState();
@@ -164,44 +185,45 @@ function createNotesStore() {
 		saveTimer = setTimeout(() => void flushDrafts(), 300);
 	}
 
-	async function flushDrafts(id?: string): Promise<boolean> {
+	function eligible(id: string, skip?: NoteDraft) {
+		const draft = drafts.get(id);
+		if (!draft || draft.deleted || uncertain(id)) return;
+		const current = get(entries).find(e => e.id === id);
+		const conflict = current && conflicts(current);
+		const patch = { ...draft };
+		for (const field of fields) {
+			if (conflict?.[field] || patch[field] === skip?.[field]) delete patch[field];
+		}
+		if (patch.name !== undefined || patch.body !== undefined) return patch;
+	}
+
+	async function flushDrafts(id?: string, choice?: keyof NoteDraft): Promise<boolean> {
 		if (!id) clearTimeout(saveTimer);
 		const ids = id ? [id] : [...drafts.keys()];
 		const results = await Promise.all(ids.map((noteId) => {
 			const active = saving.get(noteId);
 			if (active) return active;
 			if (!drafts.has(noteId)) return true;
-			const current = get(entries).find((e) => e.id === noteId);
-			if (uncertain(noteId) || drafts.get(noteId)?.deleted || (current && conflicts(current))) {
+			// Choosing one version is not a retry of a failed sibling.
+			const skip = choice && saveErrors.has(noteId) ? { ...drafts.get(noteId) } : undefined;
+			if (skip && choice) delete skip[choice];
+			let patch = eligible(noteId, skip);
+			if (!patch) {
 				saveErrors.add(noteId);
 				updateSaveState();
 				return false;
 			}
 			const task = (async () => {
 				try {
-					while (drafts.has(noteId)) {
-						const draft = drafts.get(noteId)!;
-						// A retry can include another field as well as the failed edit.
-						await updateEntry(noteId, draft, `note-draft:${noteId}`);
-						// Keep only edits that weren't in this successful PATCH.
-						const remaining = { ...drafts.get(noteId) };
-						if (remaining.name === draft.name) {
-							delete remaining.name;
-							delete remaining.expectedName;
-						}
-						if (remaining.body === draft.body) {
-							delete remaining.body;
-							delete remaining.expectedBody;
-						}
-						if (remaining.name !== undefined || remaining.body !== undefined) drafts.set(noteId, remaining);
-						else drafts.delete(noteId);
+					while (patch) {
+						await updateEntry(noteId, patch, `note-draft:${noteId}`);
+						patch = eligible(noteId, skip);
 					}
-					saveErrors.delete(noteId);
-					return true;
+					return !drafts.has(noteId);
 				} catch {
-					if (drafts.has(noteId)) saveErrors.add(noteId);
 					return false;
 				} finally {
+					if (drafts.has(noteId)) saveErrors.add(noteId);
 					saving.delete(noteId);
 					updateSaveState();
 					void refreshWhenIdle().catch(() => {});
@@ -479,23 +501,29 @@ function createNotesStore() {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(payload)
-		}, { retryKey });
+		}, { retryKey, fields: fields.filter(field => updates[field] !== undefined) });
 		if (res.status === 404) markDeleted(id);
 		if (!res.ok && res.status !== 409) throw new Error('Failed to update entry');
 		const data = await res.json();
-		// Typing during this save starts from our own acknowledged text. A 409
-		// supplies the competing saved row instead, even if the list is stale.
-		const draft = drafts.get(id);
-		if (res.ok && draft && retryKey) {
-			const next = { ...draft };
-			if (updates.name !== undefined) next.expectedName = data.name;
-			if (updates.body !== undefined) next.expectedBody = updates.body;
-			drafts.set(id, next);
+		const saved = checkedEntry(id, data);
+		if (!res.ok) {
+			install(saved);
+			throw new Error('The saved text changed');
 		}
-		entryVersions.set(id, ++version);
-		const saved = asEntry(data);
-		entries.update((all) => all.map(e => e.id === id ? saved : e));
-		if (!res.ok) throw new Error('The saved text changed');
+		const draft = drafts.get(id);
+		if (draft && retryKey) {
+			const next = { ...draft };
+			for (const field of fields) {
+				if (updates[field] === undefined) continue;
+				if (next[field] === updates[field]) {
+					delete next[field];
+					delete next[expected[field]];
+				} else next[expected[field]] = saved[field];
+			}
+			if (next.name === undefined && next.body === undefined) clearDraft(id);
+			else drafts.set(id, next);
+		}
+		install(saved);
 		publish({ saved: data });
 	}
 

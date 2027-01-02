@@ -57,13 +57,13 @@
   const otherConflict = $derived($noteEntries.find((entry) => notesStore.drafts.get(entry.id)?.deleted || notesStore.conflicts(entry)));
   let resolutionError = $state('');
 
-  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard') {
+  async function resolve(choice: 'draft' | 'saved' | 'copy' | 'discard', field?: 'name' | 'body') {
     const entry = selectedEntry;
     if (!entry) return;
     resolutionError = '';
     try {
       if (choice === 'draft' || choice === 'saved') {
-        await notesStore.resolveConflict(entry, choice);
+        if (field) await notesStore.resolveConflict(entry, choice, field);
         return;
       }
       const created = await notesStore.recoverDraft(entry, choice === 'copy');
@@ -383,7 +383,7 @@
       {:else if draft?.deleted}
         This note was deleted. Copy your draft, save it as a new note, or discard it.
       {:else if conflict}
-        This note changed elsewhere. Choose which version to keep for all changes shown.
+        This note changed elsewhere. Choose which version to keep{conflict.name && conflict.body ? ' for each field' : ''}.
       {:else if otherConflict}
         <button onclick={() => {
           if (!otherConflict) return;
@@ -411,6 +411,7 @@
       <!-- The server trims names. Keep a space typed before an autosave pause. -->
       <input
         class="entry-title"
+        aria-label={conflict?.name ? 'My draft title' : 'Entry title'}
         readonly={deletingNote || draft?.copying}
         type="text"
         value={draft?.name ?? (typedTitle?.trim() === selectedEntry.name ? typedTitle : selectedEntry.name)}
@@ -418,24 +419,27 @@
         oninput={(event) => editField('name', event.currentTarget.value)}
         placeholder="Entry title"
       />
-      {#if conflict}
-        {#if conflict.name}
-          <label class="saved-text">Saved title
-            <input readonly value={selectedEntry.name} />
-          </label>
-        {/if}
-        {#if conflict.body}
-          <label class="saved-text">Saved text
-            <textarea readonly value={selectedEntry.body}></textarea>
-          </label>
-        {/if}
+      {#snippet choices(field: 'name' | 'body')}
+        {@const suffix = conflict?.name && conflict.body ? (field === 'name' ? ' for title' : ' for body') : ''}
         <div class="entry-actions">
-          <button onclick={() => resolve('saved')}>Use saved text</button>
-          <button onclick={() => resolve('draft')}>Save my draft</button>
+          <button onclick={() => resolve('saved', field)}>Use saved text{suffix}</button>
+          <button onclick={() => resolve('draft', field)}>Save my draft{suffix}</button>
         </div>
+      {/snippet}
+      {#if conflict?.name}
+        <label class="saved-text">Saved title
+          <input readonly value={selectedEntry.name} />
+        </label>
+        {@render choices('name')}
+      {/if}
+      {#if conflict?.body}
+        <label class="saved-text">Saved text
+          <textarea readonly value={selectedEntry.body}></textarea>
+        </label>
+        {@render choices('body')}
       {/if}
       <textarea
-        aria-label={conflict ? 'My draft' : 'Note body'}
+        aria-label={conflict?.body ? 'My draft' : 'Note body'}
         class="entry-body"
         readonly={deletingNote || draft?.copying}
         bind:this={bodyInput}

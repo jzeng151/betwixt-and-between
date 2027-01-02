@@ -593,6 +593,132 @@ it.each([1, 2])('warns before deleting the folder and its %i notes', async (coun
   expect(await ui.findByText(`Delete "Drafts" and the ${count} ${count === 1 ? 'note' : 'notes'} inside?`)).toBeVisible();
 });
 
+it.each([
+  ['title', 'title'], ['title', 'body'], ['body', 'title'], ['body', 'body']
+])('keeps my %s and the saved sibling, deciding %s first', async (mine, first) => {
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: '  My title  ' } });
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'My body' } });
+  saved = { ...saved, name: 'Their title', data: { body: 'Their body' } };
+  await notesStore.loadEntries();
+  const action = (field: string) => field === mine ? 'Save my draft' : 'Use saved text';
+  const second = first === 'title' ? 'body' : 'title';
+  await fireEvent.click(ui.getByRole('button', { name: `${action(first)} for ${first}` }));
+  await waitFor(() => expect(ui.queryByLabelText(first === 'title' ? 'Saved title' : 'Saved text')).toBeNull());
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(saved).toMatchObject({ name: mine === first && first === 'title' ? 'My title' : 'Their title',
+    data: { body: mine === first && first === 'body' ? 'My body' : 'Their body' } });
+  const leaving = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leaving.defaultPrevented).toBe(true);
+  await fireEvent.click(ui.getByRole('button', { name: action(second) }));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  const name = mine === 'title' ? 'My title' : 'Their title';
+  const body = mine === 'body' ? 'My body' : 'Their body';
+  expect(saved).toMatchObject({ name, data: { body } });
+  expect(writes).toHaveLength(1);
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+  cleanup();
+  notesStore.entries.set([]);
+  await notesStore.loadEntries();
+  expect(get(notesStore.entries)).toMatchObject([{ name, body }]);
+});
+
+it('checks only the reviewed field, preserving sibling typing during verification', async () => {
+  const ui = await openNote();
+  await fireEvent.input(ui.getByPlaceholderText('Entry title'), { target: { value: '' } });
+  saved.name = 'Their title';
+  await notesStore.loadEntries();
+  const check = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(check.promise);
+  await fireEvent.click(ui.getByText('Use saved text'));
+  saved.data.body = 'Their body';
+  await fireEvent.input(ui.getByPlaceholderText('Start writing...'), { target: { value: 'My body' } });
+  check.resolve(Response.json(saved));
+  await waitFor(() => expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Their title'));
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('My body');
+  expect(ui.getByLabelText('Saved text')).toHaveValue('Their body');
+  expect(writes).toEqual([]);
+});
+
+it.each(['name', 'body'] as const)('autosaves just the sibling of a %s conflict after 300 ms', async field => {
+  const ui = await openNote();
+  vi.useFakeTimers();
+  try {
+    notesStore.editDraft('note', { name: '', body: 'My body' });
+    if (field === 'name') saved.name = 'Elsewhere';
+    else saved.data.body = 'Elsewhere';
+    await notesStore.loadEntries();
+    await vi.advanceTimersByTimeAsync(299);
+    expect(writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toHaveLength(1);
+    expect(saved).toMatchObject(field === 'name'
+      ? { name: 'Elsewhere', data: { body: 'My body' } }
+      : { name: '', data: { body: 'Elsewhere' } });
+    expect(await notesStore.flushDrafts()).toBe(false);
+    expect(writes).toHaveLength(1);
+    expect(ui.getByRole('status')).toHaveTextContent('changed elsewhere');
+    await fireEvent.click(ui.getByText('Save my draft'));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(saved).toMatchObject({ name: '', data: { body: 'My body' } });
+    expect(writes).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['Save my draft', 'Use saved text'])('honours %s while the body is saving', async choice => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'My title', body: 'One' });
+  saved.name = 'Their title';
+  await notesStore.loadEntries();
+  const hold = Promise.withResolvers<void>();
+  const normal = vi.mocked(fetch).getMockImplementation()!;
+  const patches: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patches.push(JSON.parse(init.body as string));
+      await hold.promise;
+    }
+    return normal(url, init);
+  });
+  const saving = notesStore.flushDrafts();
+  try {
+    notesStore.editDraft('note', { name: 'Revised', body: 'Two' });
+    await tick();
+    await fireEvent.click(ui.getByText(choice));
+    expect(patches).toEqual([{ body: 'One', expectedBody: 'Original' }]);
+  } finally {
+    hold.resolve();
+    await saving;
+  }
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  expect(patches.slice(1)).toEqual([
+    { body: 'Two', expectedBody: 'One' },
+    ...(choice === 'Save my draft' ? [{ name: 'Revised', expectedName: 'Their title' }] : [])
+  ]);
+  expect(saved).toMatchObject({ name: choice === 'Save my draft' ? 'Revised' : 'Their title', data: { body: 'Two' } });
+});
+
+it('does not retry or acknowledge a refused body by choosing the title', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine', body: 'Too long' });
+  saved.name = 'Elsewhere';
+  await notesStore.loadEntries();
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('', { status: 422 }));
+  expect(await notesStore.flushDrafts()).toBe(false);
+  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: ['body'] }]);
+  await fireEvent.click(ui.getByText('Save my draft'));
+  await ui.findByText('Retry saving');
+  expect(saved).toMatchObject({ name: 'Mine', data: { body: 'Original' } });
+  expect(get(failedWrites)).toMatchObject([{ retryKey: 'note-draft:note', fields: ['body'] }]);
+  await fireEvent.click(ui.getByText('Retry saving'));
+  await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
+  expect(saved.data.body).toBe('Too long');
+  await expect(flushPendingWrites()).resolves.toBeUndefined();
+});
+
 it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a failed title after an attached rename: %s', async (action) => {
   const ui = await openNote();
   const title = ui.getByPlaceholderText('Entry title');
@@ -618,14 +744,24 @@ it.each(['retry', 'edit body', 'keep both saved', 'replace both'])('protects a f
     expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
   }
   const replace = action === 'replace both';
-  await fireEvent.click(ui.getByText(replace ? 'Save my draft' : 'Use saved text'));
+  const actionLabel = replace ? 'Save my draft' : 'Use saved text';
+  if (both) {
+    await fireEvent.click(ui.getByRole('button', { name: `${actionLabel} for title` }));
+    await waitFor(() => expect(ui.queryByLabelText('Saved title')).toBeNull());
+    expect(ui.getByLabelText('Saved text')).toHaveValue('Other body');
+    expect(body).toHaveValue('My body');
+  }
+  await fireEvent.click(ui.getByText(actionLabel));
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
   expect(saved.name).toBe(replace ? 'Local' : 'Attached title');
   expect(saved.data.body).toBe(replace ? 'My body' : action === 'edit body' ? 'Independent' : 'Other body');
   expect(title).toHaveValue(saved.name);
   if (replace) {
     const calls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/entries/note'));
-    expect(JSON.parse(calls.at(-1)![1]!.body as string)).toMatchObject({ expectedName: 'Attached title', expectedBody: 'Other body' });
+    expect(calls.slice(-2).map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+      { name: 'Local', expectedName: 'Attached title' },
+      { body: 'My body', expectedBody: 'Other body' }
+    ]);
   }
 });
 
