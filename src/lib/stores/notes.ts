@@ -124,7 +124,7 @@ function createNotesStore() {
 
 	function checkedEntry(id: string, row: Record<string, unknown>) {
 		if (row?.id !== id || typeof row.name !== 'string' || !row.data || typeof row.data !== 'object' ||
-			Array.isArray(row.data) || ('body' in row.data && typeof row.data.body !== 'string')) {
+			Array.isArray(row.data) || ('body' in row.data && row.data.body != null && typeof row.data.body !== 'string')) {
 			throw new Error('Invalid note response');
 		}
 		return asEntry(row);
@@ -149,7 +149,7 @@ function createNotesStore() {
 			if (res.status === 404) return markDeleted(id);
 			if (!res.ok) throw new Error('Could not verify saved note');
 			const row = checkedEntry(id, await res.json());
-			if (before && current() === before && !saving.has(id)) install(row);
+			if (before && current() === before && !saving.has(id) && !reading) install(row);
 			else if (row[field] !== entry[field]) return loadEntries();
 		}
 		const draft = drafts.get(id);

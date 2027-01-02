@@ -879,6 +879,34 @@ it.each(['refusal', 'malformed response', 'lost reply'])('can retry just the bod
   await waitFor(() => expect(get(notesStore.saveState)).toBe('saved'));
 });
 
+it.each(['edited', 'deleted'])('lets a later list show a note %s during saved-text verification', async change => {
+  await openNote();
+  notesStore.editDraft('note', { body: 'Draft' });
+  saved.data.body = 'Other';
+  await notesStore.loadEntries();
+  const check = Promise.withResolvers<Response>();
+  const list = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(check.promise).mockReturnValueOnce(list.promise);
+  const choice = notesStore.resolveConflict(get(notesStore.entries)[0], 'saved', 'body');
+  const loading = notesStore.loadEntries();
+  check.resolve(Response.json(saved));
+  await choice;
+  list.resolve(Response.json(change === 'deleted' ? [] : [{ ...saved, name: 'More recent' }]));
+  await loading;
+  expect(get(notesStore.entries).map(row => row.name)).toEqual(change === 'deleted' ? [] : ['More recent']);
+});
+
+it('treats a null body as empty when checking a title choice', async () => {
+  const ui = await openNote();
+  notesStore.editDraft('note', { name: 'Mine' });
+  saved.name = 'Elsewhere';
+  await notesStore.loadEntries();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...saved, data: { body: null } }));
+  await notesStore.resolveConflict(get(notesStore.entries)[0], 'saved', 'name');
+  expect(ui.getByPlaceholderText('Entry title')).toHaveValue('Elsewhere');
+  expect(ui.getByPlaceholderText('Start writing...')).toHaveValue('');
+});
+
 it('does not retry a refused body from the disputed title’s timer or a leave flush', async () => {
   const ui = await openNote();
   vi.useFakeTimers();
