@@ -280,7 +280,8 @@ function createEntityStore() {
 		},
 		retryKey?: string,
 		dataKeys?: readonly string[],
-		expected?: Expected | Promise<Expected>
+		expected?: Expected | Promise<Expected>,
+		split?: (current: Entity, guards: NonNullable<Expected['data']>) => string[]
 	): Promise<Entity & { unchanged?: string[] }> {
 		const finish = list.begin(id);
 		const optimistic: Partial<Entity> = {
@@ -295,9 +296,7 @@ function createEntityStore() {
 		let conflict = false;
 		let waitForRefresh = !expected;
 		const controller = expected && new AbortController();
-		const run = enqueue(id, async () => {
-			const base = expected && await expected;
-			const body = { ...edit.body(), expected: base, fields: expected ? undefined : dataKeys };
+		function send(body: unknown) {
 			const request = storyFetch(`/api/entities/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
@@ -308,11 +307,35 @@ function createEntityStore() {
 				if (!res.ok && !conflict) throw Object.assign(new Error(expected ? 'Could not save this entry. Retry in Wiki.' : await res.text()), { status: res.status });
 				const row = await res.json();
 				if (expected && (row?.id !== id || typeof row.name !== 'string' || !row.data || typeof row.data !== 'object' ||
+					(conflict && split && (Array.isArray(row.data) || row.unchanged !== undefined || row.type !== pending.saved(id)?.type)) ||
 					(row.unchanged !== undefined && !Array.isArray(row.unchanged)))) throw new Error('Incomplete save reply.');
 				return row as Entity;
 			});
 			// Text editors track the whole save per field, not just receipt of headers.
 			return controller ? bounded(request, controller) : request;
+		}
+		// Keep every subset inside this row's queue slot: another submission
+		// may already be queued waiting for these fields to settle.
+		const run = enqueue(id, async () => {
+			const base = expected && await expected;
+			let guards = base?.data;
+			const body = edit.body();
+			const subset = <T>(data: Record<string, T>, keys: string[]) => Object.fromEntries(keys.map(k => [k, data[k]]));
+			if (split && guards && Object.keys(guards).length !== dataKeys?.length) {
+				const keys = Object.keys(guards);
+				if (!keys.length) throw Object.assign(new Error('This entry changed elsewhere.'), { current: confirmed(id) });
+				body.data = subset(body.data!, keys);
+			}
+			let result = await send({ ...body, expected: base, fields: expected ? undefined : dataKeys });
+			while (conflict && split && guards && Object.keys(guards).length > 1 && !deleting.has(id) && confirmed(id)) {
+				const keys = split(result, guards);
+				if (!keys.length || keys.length >= Object.keys(guards).length) break;
+				pending.refresh(result);
+				list.protect(id);
+				guards = subset(guards, keys);
+				result = await send({ data: subset(edit.body().data!, keys), expected: { data: guards } });
+			}
+			return result;
 		});
 
 		let updated: Entity | undefined;
