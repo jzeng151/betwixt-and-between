@@ -25,6 +25,7 @@ export function unregisterDirtyField(handle: EditableFieldHandle): void {
 }
 
 // Drafts belong to this document, not the lifetime of a particular Wiki window.
+type Saving = { kind: 'saving'; claim: Claim; sender: Draft['owner']; sent: string; done: Promise<void>; refused?: Entity };
 interface Draft {
 	edit: symbol;
 	value: string;
@@ -41,7 +42,7 @@ interface Draft {
 	alt?: string; // Only for the server comparison, never an undo target.
 	state:
 		| { kind: 'typing' | 'kept'; held?: string }
-		| { kind: 'saving'; claim: Claim; sender: Draft['owner']; sent: string; done: Promise<void> }
+		| Saving
 		| { kind: 'failed'; unconfirmed: boolean; sender: Draft['owner']; sent: string }
 		| { kind: 'conflict'; sender: Draft['owner']; saved: string };
 }
@@ -210,7 +211,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 				expected.then(text => ({ data: { [field]: text } })));
 		}
 		const done = Promise.all([expected, write()]).then(([, row]) => finish(true, undefined, row?.unchanged), error => finish(false, error));
-		const attempt = { kind: 'saving' as const, claim, sender: owner, sent: value, done };
+		const attempt: Saving = { kind: 'saving', claim, sender: owner, sent: value, done };
 		setDraft(key, { ...draft, owner, state: attempt });
 		return trackWrite(done, owner.retryKey);
 
@@ -226,6 +227,7 @@ export function entityField(entities: EntityStore, id: string, field?: string,
 			const current = drafts.get(key);
 			if (!current) return;
 			if (current.state !== attempt) {
+				attempt.refused = error?.current;
 				if (ok) setDraft(key, { ...current, base: sent, alt: undefined });
 				else if (unknown) setDraft(key, { ...current, alt: current.alt ?? sent });
 				return;
@@ -383,17 +385,61 @@ export function entityForm(entities: EntityStore, id: string) {
 		// Include this window’s still-unconfirmed fields in the same PATCH.
 		const values: Record<string, string> = {};
 		const bases: Record<string, Promise<ExpectedText>> = {};
-		const request = Promise.withResolvers<SaveResult>();
+		const requests = new Map<string, PromiseWithResolvers<SaveResult> & { edit: symbol; prior?: Saving }>();
 		const saves = active.map(f => f.submit((key, value, base) => {
 			bases[key] = base;
 			values[key] = value;
+			const request = Promise.withResolvers<SaveResult>();
+			const { state, edit } = f.draft!;
+			requests.set(key, { ...request, edit, prior: state.kind === 'saving' ? state : undefined });
 			return request.promise;
 		}));
 		const keys = Object.keys(values);
 		if (keys.length) {
-			const expected = Promise.all(keys.map(async k => [k, await bases[k]])).then(pairs => ({ data: Object.fromEntries(pairs) }));
-			const result = entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, expected);
-			void Promise.resolve(result).then(request.resolve, request.reject);
+			const expected = Promise.all(keys.map(async k => [k, await bases[k]] as const)).then(pairs => {
+				// A second blur may have submitted the same field before the first
+				// reply. Finish its deferred conflict check before sending it again.
+				const data = Object.fromEntries(pairs);
+				for (const [key, request] of requests) {
+					const current = request.prior?.refused;
+					if (!current || !disputed(key, data[key], current)) continue;
+					request.reject({ current });
+					requests.delete(key);
+					delete data[key];
+				}
+				return { data };
+			});
+			const result = entities.updateEntity(id, { data: { ...row()?.data, ...values } }, undefined, keys, expected, split);
+			void Promise.resolve(result).then(
+				saved => requests.forEach(request => request.resolve(saved)),
+				error => requests.forEach(request => request.reject(error))
+			);
+		}
+
+		// PATCH compares missing fields as empty text, including for unchanged.
+		function dataText(current: Entity, key: string) {
+			const text = current.data[key];
+			return typeof text === 'string' ? text : '';
+		}
+
+		function disputed(key: string, guard: ExpectedText | null, current: Entity) {
+			const text = dataText(current, key);
+			return text !== values[key] && !(Array.isArray(guard) ? guard.includes(text) : text === (guard ?? ''));
+		}
+
+		// A refused group wrote nothing. Settle the excluded fields against that
+		// reply, not the outcome of a later, smaller PATCH.
+		function split(current: Entity, guards: Record<string, ExpectedText | null>) {
+			const changed = (key: string) => disputed(key, guards[key], current);
+			if (!Object.keys(guards).some(changed)) return [];
+			for (const [key, request] of requests) {
+				if (dataText(current, key) === values[key]) request.resolve({ unchanged: [key] });
+				else if (changed(key) || field(key).draft?.edit !== request.edit || cancelling.has(request.edit))
+					request.reject({ current });
+				else continue;
+				requests.delete(key);
+			}
+			return [...requests.keys()];
 		}
 		return Promise.allSettled(saves);
 	}
